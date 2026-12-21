@@ -1,0 +1,20 @@
+Done. Wrote `~/workspace/singbox-rust/reports/HERMES.md`.
+
+Verdict: SHIP WITH NOTES — P0: 0, P1: 0, P2: 5, P3: 8 (internal/bench use only; hold external redistribution until v0.1.1).
+
+What I confirmed myself
+- Repack is real and consistent: tarball sha `46337e19f73068339b27d011019ef839ab7d7369fdf94d14dfe6a357687cf9a7` (matches sidecar), `SHA256SUMS` 4/4 OK both in `package/` and inside the extracted archive, 4 binaries byte-identical to the verified build (`cb68ba7d…`, `1199608e…`, `b2a9313d…`, `1bc9c4ab…`).
+- LICENSE (35,149 B, complete GPLv3 text, has END OF TERMS AND CONDITIONS) and updated README (2,795 B, has the full UNVERIFIED block) are in root and in the tarball, byte-identical (`cmp` all three files).
+- `scripts/smoke-test.sh` re-run on the shipped amd64-musl binary: T4, T5a–g, T6a–d all PASS, SMOKE_EXIT=0.
+- Source spot-check: zero-quarantine dry-run gate (lib.rs:285-356), `ObjectCursor::finish` unknown_field (cursor.rs:500-510), setuid guard (main.rs:32-36), clean-room grep 0 hits, 22 tests in tree (not re-run — source unchanged, smoke is the stronger check).
+
+P2s (all reproduced live on the shipped binary, all exit 0)
+- P2-1 tls.enabled:false silently ignores ech.enabled/utls.enabled (only reality checks parent enabled).
+- P2-2 shadowsocks v2ray-plugin plugin_opts forwards unknown k=v via `_ => opts.insert(...)`.
+- P2-3 route action:"sniff" drops match fields + outbound (cur.finish runs before the action match; blocking intent lost) — strongest of the four.
+- P2-4 dns detour discarded on local/fakeip/rcode://; empty-matcher dns.rules[] silently dropped.
+- P2-5 new: `reports/REPORT.md` (lines 97, 109) and `reports/VERIFY.md` (line 40) still quote the pre-repack tarball size/hash `64113646` / `b55dfccf…` and the old listing with no LICENSE. Packaging integrity is fine; the written trail is stale.
+
+P3s include README's unqualified "Zero-silent-ignore" claim while those four P2s are open, the repacked tarball's 0770 dir modes (was 0755), wireguard extra-CIDR/peer-field drops, LTO thin vs SPEC fat, dirty Concord tree without baseline hash, static-pie wording, binary size, and no reproducible-build check.
+
+Note: the LICENSE/README P2s from VERIFY are closed; the tarball hash change from `b55dfccf…` to `46337e19…` is recorded in HERMES.md (my §1), which also serves as the superseding evidence for the stale lines in REPORT/VERIFY.

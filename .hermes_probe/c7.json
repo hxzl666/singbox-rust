@@ -1,0 +1,3 @@
+{"outbounds":[{"type":"wireguard","tag":"wg","private_key":"eCtXsJZ27+4PbhDkHnB923tkUn2Gj59wZw5wFA75MnU=","address":["172.16.0.2/32","172.16.0.3/32"],
+ "peers":[{"server":"1.2.3.4","server_port":51820,"public_key":"Cr8hWlKfU1VfQV3FZl7p7iL5L7vJ4A0yH3o9GpWq2V0="}],
+ "peer_public_key":"Cr8hWlKfU1VfQV3FZl7p7iL5L7vJ4A0yH3o9GpWq2V0="}]}

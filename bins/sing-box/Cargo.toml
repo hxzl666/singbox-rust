@@ -1,0 +1,54 @@
+[package]
+name = "sing-box"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Clean-room sing-box compatible Rust proxy core powered by Concord"
+
+[[bin]]
+name = "sing-box"
+path = "src/main.rs"
+doc = false
+
+[features]
+jemalloc = ["concord-platform/jemalloc", "dep:tikv-jemallocator"]
+
+[dependencies]
+base64 = { workspace = true }
+concord-api = { workspace = true }
+concord-common = { workspace = true, features = ["io"] }
+concord-config = { workspace = true }
+concord-controller = { workspace = true }
+concord-engine = { workspace = true }
+concord-platform = { workspace = true }
+concord-proto = { workspace = true }
+concord-tls = { workspace = true }
+futures-util = { workspace = true }
+hex = { workspace = true }
+http = { workspace = true }
+http-body-util = { workspace = true }
+hyper = { workspace = true }
+hyper-util = { workspace = true }
+log = { workspace = true, features = ["release_max_level_debug"] }
+rand = { workspace = true }
+rustls = { workspace = true }
+serde_json = { workspace = true }
+singbox-config = { workspace = true }
+tempfile = { workspace = true }
+time = { workspace = true }
+tokio = { workspace = true, features = ["full"] }
+tokio-rustls = { workspace = true }
+tokio-util = { workspace = true }
+tracing = { workspace = true, features = ["release_max_level_debug"] }
+tracing-subscriber = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+
+[target.'cfg(all(target_os = "linux", target_env = "musl"))'.dependencies]
+tikv-jemallocator = { workspace = true, optional = true }
+
+[dev-dependencies]
+rcgen = { workspace = true }

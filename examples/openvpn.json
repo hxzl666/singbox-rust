@@ -1,0 +1,52 @@
+{
+  "log": {
+    "level": "info",
+    "timestamp": true
+  },
+  "inbounds": [
+    {
+      "type": "mixed",
+      "tag": "mixed-in",
+      "listen": "127.0.0.1",
+      "listen_port": 7890
+    }
+  ],
+  "outbounds": [
+    {
+      "type": "openvpn",
+      "tag": "ovpn",
+      "server": "198.51.100.20",
+      "server_port": 1194,
+      "proto": "udp",
+      "cipher": "AES-256-GCM",
+      "data_ciphers": [
+        "AES-256-GCM",
+        "AES-128-GCM",
+        "CHACHA20-POLY1305"
+      ],
+      "data_ciphers_fallback": "AES-128-GCM",
+      "auth": "SHA256",
+      "ca": "-----BEGIN CERTIFICATE-----\nMIIDHTCCAgWgAwIBAgIURa4kPKKQtbDfuIhGJaENeXDuviUwDQYJKoZIhvcNAQEL\nBQAwHjEcMBoGA1UEAwwTb3BlbnZwbi5leGFtcGxlLmNvbTAeFw0yNjEyMTkxODA0\nMzlaFw0zNjEyMTYxODA0MzlaMB4xHDAaBgNVBAMME29wZW52cG4uZXhhbXBsZS5j\nb20wggEiMA0GCSqGSIb3DQEBAQUAA4IBDwAwggEKAoIBAQDFufoayKHv8dBfVMu+\n1CSUawOkMz0SanRDSu4lsuhhYi8KouMDBSIx/n0cxQxMw6eGO8xRJPpb/Q3kO2qJ\nkZa5ONjiLKaPm2YeYrjbsKCsEMcbvcDi7lbH+C1zrFfplcNPK6Q3/j6O6GMgFg8Y\nwveSq4n0LHQ1sVTbz3dSvhwIJ5hYaH3JW3MdjyELQqTZZTE2Qqt+2Ckjj5t1vEXZ\ncTx/gi0swtjq56/ZOryHlqVP8jW/LuBVAMhsKUzR4lyLFUbYDmo15bBa0wQz6aIy\nwifGbe3zgfYZN2y+QQtzOleIt8ll4YsjTEheoCtqkIxSqAu0W2NPul6Hr0gTN/aP\nG61XAgMBAAGjUzBRMB0GA1UdDgQWBBQ+db+QFj27LHQ/9t1FTFZO9veWDTAfBgNV\nHSMEGDAWgBQ+db+QFj27LHQ/9t1FTFZO9veWDTAPBgNVHRMBAf8EBTADAQH/MA0G\nCSqGSIb3DQEBCwUAA4IBAQBe3T75JpxUBr9+7cYr7D8JtjYoEMZAywK7hxZyRKWd\nRh0ujsLZd+BqU997HKA9Udobkky61Cg6wTx3m1o75rwsibT4xUjn6C2vGC4OZgjR\nrczuWEb4grDsHrrpp8p3FNnQuOinJI+2f4D8zwB1jSoqC/UJ3KYCYibfn6s6H3wC\nCrYSFGM8XLwuVrVozXMKTR26m5+G58w2KMxwQTnDm8dB/2Z+r7XoSY4t973iqPm7\n/cv22DP+P4I6S/6J90t/WVWoyxkSo1JtuzpVGPS41MKdMuLEzAzNbpIQfj6wHOGp\n2sPQIfaU7m4Dvnf2JhiABF6PiD8fzLNHqu6LXAG3CQJj\n-----END CERTIFICATE-----\n",
+      "username": "alice",
+      "password": "CHANGE_ME_OPENVPN",
+      "tls_auth": "-----BEGIN OpenVPN Static key V1-----\n000102030405060708090a0b0c0d0e0f\n101112131415161718191a1b1c1d1e1f\n202122232425262728292a2b2c2d2e2f\n303132333435363738393a3b3c3d3e3f\n404142434445464748494a4b4c4d4e4f\n505152535455565758595a5b5c5d5e5f\n606162636465666768696a6b6c6d6e6f\n707172737475767778797a7b7c7d7e7f\n808182838485868788898a8b8c8d8e8f\n909192939495969798999a9b9c9d9e9f\na0a1a2a3a4a5a6a7a8a9aaabacadaeaf\nb0b1b2b3b4b5b6b7b8b9babbbcbdbebf\nc0c1c2c3c4c5c6c7c8c9cacbcccdcecf\nd0d1d2d3d4d5d6d7d8d9dadbdcdddedf\ne0e1e2e3e4e5e6e7e8e9eaebecedeeef\nf0f1f2f3f4f5f6f7f8f9fafbfcfdfeff\n-----END OpenVPN Static key V1-----\n",
+      "key_direction": 1,
+      "ping": 10,
+      "ping_restart": 60,
+      "handshake_timeout": 30,
+      "mtu": 1500,
+      "comp_lzo": false,
+      "remote_dns_resolve": true,
+      "dns": [
+        "1.1.1.1"
+      ]
+    },
+    {
+      "type": "direct",
+      "tag": "direct"
+    }
+  ],
+  "route": {
+    "final": "ovpn"
+  }
+}

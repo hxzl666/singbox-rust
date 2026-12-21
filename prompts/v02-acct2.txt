@@ -1,0 +1,8 @@
+You are builder (acct2, Gemini). Implement v0.2 per ~/workspace/singbox-rust/SPEC.md (v0.2) in ~/workspace/singbox-rust/. Create reports-v02/REPORT.md FIRST, append after each step (crash-safe, resume from checkpoint if restarted).
+Reuse Concord engine ~/workspace/concord-openclash/src/concord read-only (listeners anytls/hysteria2/vmess/vless/trojan/tuic/shadowsocks/snell/mieru + shadow-tls security; outbounds anytls/naive/mieru/snell/masque/tailscale exist - audit exact parse fields). Clean-room translation only, no GPL sing-box-extended/tachyon code.
+Deliver: server inbounds anytls/hysteria2/vmess-WS(+transports)/shadowsocks/trojan/vless/tuic/shadowtls/mieru/snell; outbounds anytls/naive/shadowtls/mieru/snell/masque/tailscale-endpoint; route.default_domain_resolver, ip_version, empty reject; .srs binary rule-sets local+remote. Version 0.2.0.
+Tests: cargo test, synthetic prod-shape config check (anytls+hy2+vmess-ws+socks, default_domain_resolver, ip_version+empty reject, .srs), loopback serve smoke vmess-ws/hy2/anytls if feasible, examples check.
+Build 4 binaries amd64/arm64 x glibc/musl (toolchains from v0.1, low-memory jobs=2), package tarball package/singbox-rust-v0.2.0-linux-release.tar.gz + SHA256SUMS, README update.
+Honest UNVERIFIED list, verbatim evidence. English.
+
+RESUME: previous acct2 run killed by runtime restart mid-build. Check reports-v02/REPORT.md checkpoint + existing code, continue, do not redo done work.

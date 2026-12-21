@@ -1,0 +1,181 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/singbox-config",
+    "bins/sing-box",
+]
+
+[workspace.package]
+version = "0.2.2"
+edition = "2024"
+rust-version = "1.100"
+license = "GPL-3.0-or-later"
+publish = false
+
+[workspace.dependencies]
+singbox-config = { path = "crates/singbox-config" }
+
+concord-common = { path = "../concord-openclash/src/concord/crates/common", default-features = false }
+concord-config = { path = "../concord-openclash/src/concord/crates/config" }
+concord-proxy = { path = "../concord-openclash/src/concord/crates/proxy" }
+concord-tls = { path = "../concord-openclash/src/concord/crates/tls" }
+concord-transport = { path = "../concord-openclash/src/concord/crates/transport" }
+concord-engine = { path = "../concord-openclash/src/concord/crates/engine" }
+concord-api = { path = "../concord-openclash/src/concord/crates/api" }
+concord-controller = { path = "../concord-openclash/src/concord/crates/controller" }
+concord-platform = { path = "../concord-openclash/src/concord/crates/platform" }
+concord-proto = { path = "../concord-openclash/src/concord/crates/proto" }
+concord-tsnet = { path = "../concord-openclash/src/concord/crates/tsnet" }
+
+base64 = "0.23"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+futures-util = { version = "0.3", default-features = false, features = ["std", "sink"] }
+hex = "0.4"
+http = "1"
+http-body-util = "0.1"
+hyper = { version = "1.12", features = ["client", "http1", "http2", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+indexmap = { version = "2", features = ["serde"] }
+libc = "0.2"
+log = "0.4"
+percent-encoding = "2"
+rand = "0.10"
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
+rustls = { version = "0.23.46", default-features = false, features = ["aws_lc_rs", "std", "tls12", "logging"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+sha2 = "0.11"
+tempfile = "3"
+tikv-jemallocator = { version = "0.7.0", default-features = false }
+time = { version = "0.3", features = ["formatting", "parsing", "macros"] }
+tokio = { version = "1.54.1", default-features = false }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
+tokio-util = { version = "0.7.20", features = ["rt"] }
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["std", "registry", "fmt"] }
+uuid = { version = "1", features = ["v4"] }
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 1
+debug = false
+
+[profile.dev.package.boring-sys]
+opt-level = 0
+
+[profile.release]
+opt-level = "z"
+lto = "thin"
+codegen-units = 1
+panic = "unwind"
+strip = true
+
+[profile.release.package.tokio]
+opt-level = 3
+
+[profile.release.package.mio]
+opt-level = 3
+
+[profile.release.package.bytes]
+opt-level = 3
+
+[profile.release.package.concord-config]
+opt-level = "s"
+
+[profile.release.package.concord-rules]
+opt-level = "s"
+
+[profile.release.package.concord-tun]
+opt-level = 3
+
+[profile.release.package.concord-netstack]
+opt-level = 3
+
+[profile.release.package.concord-net]
+opt-level = 3
+
+[profile.release.package.concord-tunnel]
+opt-level = 3
+
+[profile.release.package.concord-common]
+opt-level = 3
+
+[profile.release.package.concord-proxy]
+opt-level = 3
+
+[profile.release.package.concord-quic]
+opt-level = 3
+
+[profile.release.package.concord-mesh]
+opt-level = 3
+
+[profile.release.package.concord-transport]
+opt-level = 3
+
+[profile.release.package.concord-tls]
+opt-level = 3
+
+[profile.release.package.concord-inbound]
+opt-level = 3
+
+[profile.release.package.concord-download]
+opt-level = 3
+
+[profile.release.package.concord-group]
+opt-level = 3
+
+[profile.release.package.quinn]
+opt-level = 3
+
+[profile.release.package.quinn-proto]
+opt-level = 3
+
+[profile.release.package.quinn-udp]
+opt-level = 3
+
+[profile.release.package.aes]
+opt-level = 3
+
+[profile.release.package.aes-gcm]
+opt-level = 3
+
+[profile.release.package.ghash]
+opt-level = 3
+
+[profile.release.package.polyval]
+opt-level = 3
+
+[profile.release.package.aws-lc-sys]
+opt-level = 3
+
+[profile.release.package.boring-sys]
+opt-level = 3
+
+[profile.release.package.regex-syntax]
+opt-level = 3
+
+[profile.release.package.fancy-regex]
+opt-level = 3
+
+[profile.release.package.ruzstd]
+opt-level = 3
+
+[profile.release.package.rquickjs-sys]
+opt-level = 2
+
+[patch.crates-io]
+cpufeatures = { path = "../concord-openclash/src/concord/vendor/cpufeatures" }
+gotatun = { path = "../concord-openclash/src/concord/vendor/gotatun" }
+h3 = { path = "../concord-openclash/src/concord/vendor/h3" }
+h3-quinn = { path = "../concord-openclash/src/concord/vendor/h3-quinn" }
+boring = { path = "../concord-openclash/src/concord/vendor/boring" }
+h2 = { path = "../concord-openclash/src/concord/vendor/h2" }
+tun-rs = { path = "../concord-openclash/src/concord/vendor/tun-rs" }
+quinn = { path = "../concord-openclash/src/concord/vendor/quinn" }
+quinn-proto = { path = "../concord-openclash/src/concord/vendor/quinn-proto" }
+shadowsocks = { path = "../concord-openclash/src/concord/vendor/shadowsocks" }
+mio = { path = "../concord-openclash/src/concord/vendor/mio" }
+tokio = { path = "../concord-openclash/src/concord/vendor/tokio" }
+rustls = { path = "../concord-openclash/src/concord/vendor/rustls" }

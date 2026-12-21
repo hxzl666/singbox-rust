@@ -1,0 +1,144 @@
+{
+  "log": {
+    "level": "info",
+    "timestamp": true
+  },
+  "dns": {
+    "servers": [
+      {
+        "tag": "local-dns",
+        "type": "udp",
+        "server": "223.5.5.5",
+        "server_port": 53
+      }
+    ],
+    "final": "local-dns"
+  },
+  "inbounds": [
+    {
+      "type": "hysteria2",
+      "tag": "hy2-in",
+      "listen": "::",
+      "listen_port": 45896,
+      "users": [
+        {
+          "name": "admin",
+          "password": "CHANGE_ME_HY2_PASSWORD"
+        }
+      ],
+      "up_mbps": 100,
+      "down_mbps": 200,
+      "obfs": {
+        "type": "salamander",
+        "password": "CHANGE_ME_OBFS_PASSWORD"
+      },
+      "masquerade": "https://example.com",
+      "tls": {
+        "enabled": true
+      }
+    },
+    {
+      "type": "vmess",
+      "tag": "vmess-ws-in",
+      "listen": "127.0.0.1",
+      "listen_port": 10086,
+      "users": [
+        {
+          "name": "client1",
+          "uuid": "11111111-2222-3333-4444-555555555555",
+          "alterId": 0
+        }
+      ],
+      "transport": {
+        "type": "ws",
+        "path": "/vmess-ws"
+      }
+    },
+    {
+      "type": "shadowsocks",
+      "tag": "ss-inner",
+      "method": "aes-128-gcm",
+      "password": "CHANGE_ME_SS_PASSWORD"
+    },
+    {
+      "type": "shadowtls",
+      "tag": "shadowtls-in",
+      "listen": "::",
+      "listen_port": 8443,
+      "version": 3,
+      "users": [
+        {
+          "name": "stls-user",
+          "password": "CHANGE_ME_STLS_PASSWORD"
+        }
+      ],
+      "handshake": {
+        "server": "www.example.com",
+        "server_port": 443
+      },
+      "strict_mode": true,
+      "detour": "ss-inner"
+    },
+    {
+      "type": "mieru",
+      "tag": "mieru-in",
+      "listen": "::",
+      "listen_port": 19000,
+      "transport": "TCP",
+      "users": [
+        {
+          "name": "mieru-user",
+          "password": "CHANGE_ME_MIERU_PASSWORD"
+        }
+      ]
+    },
+    {
+      "type": "snell",
+      "tag": "snell-in",
+      "listen": "::",
+      "listen_port": 16160,
+      "psk": "CHANGE_ME_SNELL_PSK",
+      "version": 4,
+      "obfs": {
+        "mode": "http",
+        "host": "bing.com"
+      }
+    }
+  ],
+  "outbounds": [
+    {
+      "type": "direct",
+      "tag": "direct"
+    }
+  ],
+  "route": {
+    "default_domain_resolver": "local-dns",
+    "rules": [
+      {
+        "action": "sniff"
+      },
+      {
+        "ip_version": 6,
+        "action": "reject"
+      },
+      {
+        "ip_is_private": true,
+        "action": "reject"
+      },
+      {
+        "inbound": [
+          "hy2-in",
+          "vmess-ws-in",
+          "shadowtls-in",
+          "mieru-in",
+          "snell-in"
+        ],
+        "outbound": "direct"
+      },
+      {
+        "action": "reject"
+      }
+    ],
+    "final": "direct"
+  }
+}

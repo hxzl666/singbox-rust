@@ -1,0 +1,61 @@
+root agent idle; waiting for 1 background task(s) to finish
+I have implemented the v0.2.1 XHTTP top-level `snake_case` and `extra` `camelCase` parsing/validation logic, bumped versions to `0.2.1`, and added the v0.2.1 acceptance, wire-level, and loopback tests. `cargo test --offline -p singbox-config -p sing-box` is now running in the background; I will review the results once it finishes.
+Fixed `Tasks::current(...)` in `v021_xhttp.rs` and restarted `cargo test --offline -p singbox-config -p sing-box`; waiting for test results.
+Fixed those two test fixtures in `v021_xhttp.rs` (`outbounds` array in `v021_t3` and normalized `/xh/` path in `v021_t4`) and re-ran `cargo test --offline -p singbox-config -p sing-box`. Waiting for completion.
+Updated `v021_t4` to test `POST /xh/<session>/0` (since `OPTIONS` is CORS preflight before padding validation) and re-ran `cargo test --offline -p singbox-config -p sing-box`. Waiting for results.
+root agent idle; waiting for 1 background task(s) to finish
+All offline tests in `cargo test --offline -p singbox-config -p sing-box` passed (50 passed, 0 failed across `singbox-config` and `sing-box`, including all 6 tests in [v021_xhttp.rs](file:///home/hatch/workspace/singbox-rust/crates/singbox-config/tests/v021_xhttp.rs) and 6 tests in [cli_tests.rs](file:///home/hatch/workspace/singbox-rust/bins/sing-box/tests/cli_tests.rs)). Because no source files changed after `package/sing-box-v0.2.1-linux-amd64-glibc` was built, I am leaving it intact and building the remaining 3 release targets (`amd64-musl`, `arm64-glibc`, `arm64-musl`) sequentially with `CARGO_BUILD_JOBS=3`.
+Built the remaining 3 release binaries (`amd64-musl` in 7m21s, `arm64-glibc` in 7m23s, `arm64-musl` in 6m13s) with Concord untouched. Packaging `singbox-rust-v0.2.1-linux-release.tar.gz` and verifying its checksums now.
+`singbox-rust` v0.2.1 build, packaging, and verification are complete (not deployed).
+
+### 1. Offline Tests
+- Ran `CARGO_BUILD_JOBS=3 AWS_LC_SYS_NO_JITTER_ENTROPY=1 cargo test --offline -p singbox-config -p sing-box`: **50 passed, 0 failed, 0 ignored** (`13.73s` wall).
+  - `sing-box` integration ([cli_tests.rs](file:///home/hatch/workspace/singbox-rust/bins/sing-box/tests/cli_tests.rs)): `6 passed`
+  - `singbox-config` unit ([lib.rs](file:///home/hatch/workspace/singbox-rust/crates/singbox-config/src/lib.rs)): `6 passed`
+  - `singbox-config` integration ([spec_matrix.rs](file:///home/hatch/workspace/singbox-rust/crates/singbox-config/tests/spec_matrix.rs)): `18 passed`
+  - `singbox-config` integration ([v021_xhttp.rs](file:///home/hatch/workspace/singbox-rust/crates/singbox-config/tests/v021_xhttp.rs)): `6 passed`
+  - `singbox-config` integration ([v02_matrix.rs](file:///home/hatch/workspace/singbox-rust/crates/singbox-config/tests/v02_matrix.rs)): `14 passed`
+- Ran [smoke-test.sh](file:///home/hatch/workspace/singbox-rust/scripts/smoke-test.sh) on both `amd64-musl` and `amd64-glibc`: all live tests passed (`T7`, `T8a-d`, `T9a`, `T9c`, `T10a`, `P1-1`, `T10b`, `V021-T7a`, `V021-T7b`; `T9b` skipped due to sandbox UDP loopback restriction).
+
+### 2. Release Binaries & Tarball (`package/`)
+`sing-box-v0.2.1-linux-amd64-glibc` was reused unchanged (verified identical to `target/x86_64-unknown-linux-gnu/release/sing-box` with no code changes after its build); the remaining 3 targets were built with `CARGO_BUILD_JOBS=3` (no `cargo clean`, Concord untouched at `HEAD 62ba5f98e7de41dc517dc0166fa4b15f241a26c4`).
+
+| Artifact | Size (bytes) | Compile Duration | SHA-256 |
+|---|---:|---:|---|
+| [sing-box-v0.2.1-linux-amd64-glibc](file:///home/hatch/workspace/singbox-rust/package/sing-box-v0.2.1-linux-amd64-glibc) | 40,327,296 | Reused (built prior to resume) | `73ff1d68d329a485e3ac2c3279694857c13e8fa72d53468da2e7f4d3d91178e4` |
+| [sing-box-v0.2.1-linux-amd64-musl](file:///home/hatch/workspace/singbox-rust/package/sing-box-v0.2.1-linux-amd64-musl) (`INTERP=0`, `NEEDED=0`) | 41,224,968 | `7m 21s` cargo (`443s` wall) | `b10bfd275992d92f8d6b0d3f1327982e08ba2d81586e1d5b68db3dc00452a928` |
+| [sing-box-v0.2.1-linux-arm64-glibc](file:///home/hatch/workspace/singbox-rust/package/sing-box-v0.2.1-linux-arm64-glibc) | 34,690,352 | `7m 23s` cargo (`444s` wall) | `919b3b7261ec2b200d9338eb9b69cf8250f6ee79e2c7e86fd50cbf915d250bf8` |
+| [sing-box-v0.2.1-linux-arm64-musl](file:///home/hatch/workspace/singbox-rust/package/sing-box-v0.2.1-linux-arm64-musl) (`INTERP=0`, `NEEDED=0`) | 33,990,560 | `6m 13s` cargo (`375s` wall) | `2c030e2dabd2d0c18a20f892bb8323a7bc4872b4dc62f5ba9f12c1307fbdc3e7` |
+| [singbox-rust-v0.2.1-linux-release.tar.gz](file:///home/hatch/workspace/singbox-rust/package/singbox-rust-v0.2.1-linux-release.tar.gz) | 64,916,925 | — | `7a697b6d2901c56e20665744c254ffddfee6794d739e10860fc105e018c96b8e` |
+
+- [SHA256SUMS](file:///home/hatch/workspace/singbox-rust/package/SHA256SUMS) (`4/4 OK`) and [singbox-rust-v0.2.1-linux-release.tar.gz.sha256](file:///home/hatch/workspace/singbox-rust/package/singbox-rust-v0.2.1-linux-release.tar.gz.sha256) (`OK`) verified both in `package/` and after extracting the tarball.
+
+### 3. Verbatim Sample Config Verification (`amd64-musl`)
+Verified [vless-xhttp-snake-case.json](file:///home/hatch/workspace/singbox-rust/examples/vless-xhttp-snake-case.json) (`x_padding_bytes`, `sc_max_each_post_bytes`, `sc_min_posts_interval_ms`) unchanged with `./package/sing-box-v0.2.1-linux-amd64-musl`:
+
+```text
+=== version ===
+sing-box version 0.2.1-rust
+
+Environment: rust 1.100.0 linux/amd64 (x86_64-unknown-linux-musl, musl, jemalloc)
+Engine: concord 0.1.0
+Tags: with_utls,with_reality,with_xhttp,with_vless_encryption,with_clash_api,with_tun,with_wireguard,with_hysteria2,with_tuic,with_mux,with_anytls,with_naive,with_shadowtls,with_mieru,with_snell,with_masque,with_srs,with_server_inbounds
+=== check examples/vless-xhttp-snake-case.json ===
+OK
+EXIT=0
+=== check --json examples/vless-xhttp-snake-case.json ===
+{"ok":true,"errors":[]}
+EXIT=0
+=== check all examples/*.json ===
+examples/full-dns-fakeip-tun.json: {"ok":true,"errors":[]}
+examples/minimal-direct.json: {"ok":true,"errors":[]}
+examples/outbounds-v02-all.json: {"ok":true,"errors":[]}
+examples/server-inbounds-v02.json: {"ok":true,"errors":[]}
+examples/vless-mlkem-encryption.json: {"ok":true,"errors":[]}
+examples/vless-reality-vision.json: {"ok":true,"errors":[]}
+examples/vless-xhttp-snake-case.json: {"ok":true,"errors":[]}
+examples/vless-xhttp-split.json: {"ok":true,"errors":[]}
+```
+
+### 4. Build Report
+- Written full report to [BUILD.md](file:///home/hatch/workspace/singbox-rust/reports-v021/BUILD.md).

@@ -1,0 +1,12 @@
+Review written to `/home/hatch/workspace/singbox-rust/reports-v022/hermes-review.md`.
+
+Verdict: **CHANGES REQUIRED** — P0=0, P1=3, P2=7, P3=6.
+
+Key P1 findings:
+- Security notices are computed but never surfaced: `check`, `check --json`, and `run` discard `TranslatedConfig.notices` (`main.rs:78-97`, `lib.rs:462-470`), despite README promising check notices for CBC/local-DNS/MD5/tls-auth.
+- Path confinement remains open: absolute paths, `..`, and symlinks outside base are accepted (`tls_transport.rs:99-152`); regular-file/1 MiB guards work but are untested.
+- Legacy cert scope: no single-CA validation (multi-CERT `ca` passes), and engine ignores hostname mismatch even for all-v3 chains (`tls.rs:50-57`), which README understates.
+
+P2 highlights: `route.final` direct-first hazard unaddressed; mandatory fake-server/pushed-option tests absent; MD5 accepted and `comp_lzo`+AEAD unnoted; bare IPv6 DNS falsely rejected; empty `data_ciphers` silently defaults; weak `server`/credential bounds; large regression-test gaps.
+
+Verified implemented: cipher policy defaults/pinning/fallback/conflict, DNS consistency/literal validation, peer_info/credential injection guards, generic OpenVPN engine-error mapping, and core field mapping vs the Concord engine. `v022_openvpn` tests passed 14/14.

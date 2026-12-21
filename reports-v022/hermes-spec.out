@@ -1,0 +1,12 @@
+Wrote the review to `/home/hatch/workspace/singbox-rust/reports-v022/hermes-spec.md` (23,801 bytes), grounded in the current frontend (`outbounds.rs`, `lib.rs`, `tls_transport.rs`) and the read-only engine OpenVPN implementation (`config.rs`, `mod.rs`, `control.rs`, `push.rs`, `tunnel.rs`, `tls.rs`, `keys.rs`).
+
+Key findings:
+
+- P0-1: Silent AEAD→CBC downgrade — frontend emits no default `data-ciphers`; engine accepts any server-pushed supported cipher (including CBC) when `data_ciphers` is empty, and returns CBC `fallback` whenever the server offers no common cipher. Requires explicit non-empty policy, AEAD-first defaults, CBC only as explicit opt-in, and rejecting CBC fallback.
+- P0-2: Fail-closed/DNS-leak gap — `remote_dns_resolve: true` with empty `dns` falls back to the host resolver outside the tunnel; `dns` with `false` is silently ignored; invalid `dns` entries are skipped with only a tracing warning; no regression test that tunnel failure never reaches DIRECT.
+- P1-1: Path traversal/arbitrary file read in all `*_path` fields via `read_pem_file` (absolute paths, `..`, symlinks, no regular-file/size bounds).
+- P1-2: X.509 v1/v2 legacy verifier applies implicitly to every OpenVPN outbound, accepts multi-cert CA bundles, no hostname binding/revocation, v1 root exempt from basic constraints.
+- P1-3: No test/contract that password, client key, and tls-auth/crypt/crypt-v2 keys never appear in diagnostics/logs/JSON output.
+- P1-4: Pushed routes/DNS/redirect are ignored only by current engine implementation accident; cipher downgrade and auth-token rotation are applied; needs fake-server lock tests.
+- P2: `peer_info` newline/`=` injection into IV_* lines; weak MD5/SHA1 auth and `comp_lzo`+CBC; cipher/`data_ciphers[0]` and MTU range mismatch with engine clamps; minimal `server` validation; `tls_auth` omitted `key_direction` bidirectional semantics.
+- P3: Map dry-run errors to exact field paths; UNVERIFIED real-vpngate scope and example safety; keep engine read-only boundary explicit.

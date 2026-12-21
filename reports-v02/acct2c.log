@@ -1,0 +1,35 @@
+root agent idle; waiting for 1 background task(s) to finish
+Checking the workspace and resuming from Checkpoint 7b in [REPORT.md](file:///home/hatch/workspace/singbox-rust/reports-v02/REPORT.md). Both `amd64-glibc` and `amd64-musl` v0.2.0 binaries are already built and verified in [package/](file:///home/hatch/workspace/singbox-rust/package/), and the `aarch64-linux-musl-cross` toolchain is already present. I am installing `gcc-aarch64-linux-gnu` and `g++-aarch64-linux-gnu` now before building the two ARM64 release binaries.
+`apt-get update` is actively finishing decompression of the Ubuntu package indices before installing `gcc-aarch64-linux-gnu` and `g++-aarch64-linux-gnu`. Waiting for the installation task to finish.
+Installed `gcc-aarch64-linux-gnu` and `g++-aarch64-linux-gnu` (`13.3.0`). Now building and verifying `package/sing-box-v0.2.0-linux-arm64-glibc` (`CARGO_BUILD_JOBS=2`) before moving on to `arm64-musl`.
+Built and ELF-verified `package/sing-box-v0.2.0-linux-arm64-glibc` (`34,690,352` bytes, dynamically linked `aarch64` PIE, stripped) and logged Checkpoint 7c in [REPORT.md](file:///home/hatch/workspace/singbox-rust/reports-v02/REPORT.md). Now building the final binary, `package/sing-box-v0.2.0-linux-arm64-musl` (static + `jemalloc` + `LG_PAGE=12`).
+`arm64-musl` has reached the final `sing-box` crate compilation / LTO / link phase (`2.1 GiB` RAM available). Waiting for `task-40` to finish and complete ELF/jemalloc verification.
+`singbox-rust` v0.2.0 build, packaging, and final verification are complete, resumed cleanly from Checkpoint 7b without redoing completed work.
+
+### Completed Artifacts & Verbatim Verification
+
+1. **ARM64 Release Binaries (3/4 & 4/4)**:
+   - [sing-box-v0.2.0-linux-arm64-glibc](file:///home/hatch/workspace/singbox-rust/package/sing-box-v0.2.0-linux-arm64-glibc): `34,690,352` bytes, mode `0755`, dynamically linked `ARM aarch64` PIE (`/lib/ld-linux-aarch64.so.1`), stripped (`d0588b40dc312c521342932d73493cc73e4819f944f85cb85e68d9f47cab1e97`). Built with `gcc-aarch64-linux-gnu` `13.3.0`, `CARGO_BUILD_JOBS=2`, `lto = "thin"`.
+   - [sing-box-v0.2.0-linux-arm64-musl](file:///home/hatch/workspace/singbox-rust/package/sing-box-v0.2.0-linux-arm64-musl): `33,982,368` bytes, mode `0755`, statically linked `ARM aarch64` EXEC (`INTERP_COUNT=0`, `NEEDED_COUNT=0`), stripped (`2cb29004e82af9620193d02506725ecdce78b41a6221d425bffa6d161e6d6c4a`). Built with `aarch64-linux-musl-gcc` `11.2.1`, `--features jemalloc`, `JEMALLOC_SYS_WITH_LG_PAGE=12` (verified `--with-lg-page=12` in `tikv-jemalloc-sys` configure output and embedded `narenas:1,dirty_decay_ms:0,muzzy_decay_ms:0,tcache:false` string).
+2. **Release Tarball & Checksums**:
+   - [SHA256SUMS](file:///home/hatch/workspace/singbox-rust/package/SHA256SUMS): `sha256sum -c` passed **4/4 OK** in `package/` and after tarball extraction:
+     - `7e6375c4b85f8065cd1d1373f11901d73de0e7507b5c99b9eb67cf27ffc4faba  sing-box-v0.2.0-linux-amd64-glibc`
+     - `fbf952d2126b43164028a1e38d0b653e2888c50ea9c33f8d47dba954b66bd48f  sing-box-v0.2.0-linux-amd64-musl`
+     - `d0588b40dc312c521342932d73493cc73e4819f944f85cb85e68d9f47cab1e97  sing-box-v0.2.0-linux-arm64-glibc`
+     - `2cb29004e82af9620193d02506725ecdce78b41a6221d425bffa6d161e6d6c4a  sing-box-v0.2.0-linux-arm64-musl`
+   - [singbox-rust-v0.2.0-linux-release.tar.gz](file:///home/hatch/workspace/singbox-rust/package/singbox-rust-v0.2.0-linux-release.tar.gz) (`64,902,498` bytes) + [singbox-rust-v0.2.0-linux-release.tar.gz.sha256](file:///home/hatch/workspace/singbox-rust/package/singbox-rust-v0.2.0-linux-release.tar.gz.sha256) (`b3794569391b3db06dd48d6c2783c72a8140068e88d70355bcebe93ce1019919`, `sha256sum -c` OK).
+   - Tarball verified with `0755` directory modes on `singbox-rust-v0.2.0/` and `singbox-rust-v0.2.0/examples/`, `0755` on all 4 binaries, `0644` on `LICENSE` (`35,149` bytes), `README.md`, `SPEC.md`, `SHA256SUMS`, and all 7 `examples/*.json`. Extracted `sing-box-v0.2.0-linux-amd64-glibc check -c` passed **7/7 `OK`** on all bundled examples.
+3. **Documentation, Provenance & Reports**:
+   - [README.md](file:///home/hatch/workspace/singbox-rust/README.md) (updated for v0.2.0 with explicit `UNVERIFIED` scope).
+   - [REPORT.md](file:///home/hatch/workspace/singbox-rust/reports-v02/REPORT.md) (all checkpoints 0–8 marked `[x]` with verbatim outputs and honest `UNVERIFIED` list).
+   - [acct2.md](file:///home/hatch/workspace/singbox-rust/reports-v02/acct2.md) (Concord read-only provenance audit per [SPEC.md](file:///home/hatch/workspace/singbox-rust/SPEC.md) §1.3, transparently documenting that `acct2` made 0 edits to Concord while noting an unrelated external concurrent task modified desktop/controller files in `concord-openclash` between `13:03` and `13:32` UTC).
+
+### Explicitly `UNVERIFIED` Scope (v0.2.0)
+
+1. Cross-implementation live wire interop against external upstream Go `sing-box` 1.12, Xray-core, Caddy/NaiveProxy, Hysteria2, TUIC, Mieru, Snell, ShadowTLS, Cloudflare WARP MASQUE, and WireGuard peers.
+2. Live Hysteria2/QUIC UDP loopback datagram transfer (`T9b` blocked by container sandbox `EPERM` on `SOCK_DGRAM` `sendto` to `127.0.0.1`; config/`server::build`/bind verified).
+3. Third-party precompiled `.srs` corpora (`SagerNet/sing-geosite`, `MetaCubeX/meta-rules-dat`); only clean-room generated `.srs` v1/v2/v3 fixtures were tested.
+4. Tailscale (`endpoints[]` `type: "tailscale"`) live tailnet connectivity (intentionally fail-closed with `engine_unsupported` without `libconcord_tsnet.so`).
+5. Physical OpenWrt router TUN/TProxy/Redirect/FakeIP and real unredacted MT3000 production config execution.
+6. Native `aarch64` hardware execution of `arm64-glibc` and `arm64-musl` binaries (cross-compiled and ELF/allocator-verified on `x86_64`).
+7. Long-running 24h–72h RSS/soak stability and flash-size reduction (`33.98–41.22 MiB` stripped binaries).

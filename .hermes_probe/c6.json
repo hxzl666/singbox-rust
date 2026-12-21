@@ -1,0 +1,1 @@
+{"outbounds":[{"type":"shadowsocks","tag":"s","server":"1.2.3.4","server_port":8388,"method":"aes-128-gcm","password":"pw","plugin":"v2ray-plugin","plugin_opts":"tls;bogus_key=123"}]}

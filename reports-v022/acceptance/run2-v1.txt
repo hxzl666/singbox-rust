@@ -1,0 +1,53 @@
+2026-12-19 18:37:56 Consider setting groups/curves preference with tls-groups instead of forcing a specific curve with ecdh-curve.
+== tun addr:
+tun-ovpn1        UNKNOWN        10.9.0.1/24 fe80::f595:acfa:281d:51f8/64 
+== direct control leak listener (127.0.0.1:18081):
+OVPN-E2E-OK peer=127.0.0.1:57332 path=/direct-control
+curl_exit=0
+== direct control tunnel IP (expect sandbox EPERM, curl_exit=7):
+curl_exit=7
+== singbox mixed:
+LISTEN 0      0          127.0.0.1:17890      0.0.0.0:*    users:(("sing-box",pid=35724,fd=10))
+== curl via socks to tunnel IP:
+OVPN-E2E-OK peer=10.9.0.2:48912
+curl_exit=0
+== curl via socks to tunnel.test (remote DNS):
+OVPN-E2E-OK peer=10.9.0.2:48914
+curl_exit=0
+== UDP echo via socks UDP associate:
+greeting reply 0500
+associate reply 050000017f000001a4ae
+relay ('127.0.0.1', 42158)
+Traceback (most recent call last):
+  File "/tmp/ovpn-accept/helpers.py", line 35, in <module>
+    d, a = u.recvfrom(65535); print('udp reply from', a, 'raw', d)
+           ^^^^^^^^^^^^^^^^^
+TimeoutError: timed out
+udp_exit=1
+== responder log:
+TCP SYN peer=10.9.0.2:48912 seq=703713503
+TCP DATA peer=10.9.0.2:48912 len=87 req='GET /via-tunnel HTTP/1.1'
+TCP FIN peer=10.9.0.2:48912
+DNS-QUERY peer=10.9.0.2:48913 name=tunnel.test
+TCP SYN peer=10.9.0.2:48914 seq=3525649105
+TCP DATA peer=10.9.0.2:48914 len=87 req='GET /via-dns HTTP/1.1'
+TCP FIN peer=10.9.0.2:48914
+TCP FIN peer=10.9.0.2:48912
+UDP peer=10.9.0.2:48915 data=b'hello-udp'
+TCP FIN peer=10.9.0.2:48914
+TCP FIN peer=10.9.0.2:48912
+TCP FIN peer=10.9.0.2:48914
+TCP FIN peer=10.9.0.2:48912
+TCP FIN peer=10.9.0.2:48914
+TCP FIN peer=10.9.0.2:48912
+TCP FIN peer=10.9.0.2:48914
+TCP FIN peer=10.9.0.2:48912
+TCP FIN peer=10.9.0.2:48914
+== leak listener hits:
+HIT peer=127.0.0.1 path=/direct-control
+== singbox log:
+2026-12-19 18:37:58 [INFO] mixed mixed-in proxy listening at: 127.0.0.1:17890
+2026-12-19 18:37:58 [INFO] sing-box started
+2026-12-19 18:37:58 [INFO] [TCP] 127.0.0.1:43550 --> 10.9.0.1:18080 match Match using ovpn
+2026-12-19 18:37:58 [INFO] [TCP] 127.0.0.1:43554 --> tunnel.test:18080 match Match using ovpn
+2026-12-19 18:37:59 [INFO] [UDP] 127.0.0.1:53115 --> 10.9.0.1:18082 match Match using ovpn

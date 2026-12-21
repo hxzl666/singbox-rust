@@ -1,0 +1,2 @@
+{"outbounds":[{"type":"direct","tag":"direct"},{"type":"block","tag":"block"}],
+ "dns":{"servers":[{"tag":"loc","type":"local","detour":"block"}],"rules":[{"action":"reject"}]}}

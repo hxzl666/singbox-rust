@@ -1,0 +1,59 @@
+### Re-Verification Verdict: **PASS (GO for v0.2.0 release, with explicit SPEC §8.4 `UNVERIFIED` disclosures)**
+
+Updated [VERIFY.md](file:///home/hatch/workspace/singbox-rust/reports-v02/VERIFY.md). `P1-1`, `P2-1`, and `P3-1` are all **RESOLVED & RE-VERIFIED** (0 P0, 0 P1, 0 P2; 2 non-blocking P3 hygiene notes remain: `P3-2` and a minor `P3-3` note on [dns.rs](file:///home/hatch/workspace/singbox-rust/crates/singbox-config/src/dns.rs#L1405-L1476) `parse_dns_logical_subrule`).
+
+---
+
+### 1. Code Audit & `cargo test --offline --workspace` (**42/42 PASS**)
+- Confirmed same-family OR grouping (`domain`/`domain_suffix`/`domain_keyword`/`domain_regex`, `port`/`port_range`, `source_port`/`source_port_range`) in [srs.rs](file:///home/hatch/workspace/singbox-rust/crates/singbox-config/src/srs.rs#L870-L975) and [route.rs](file:///home/hatch/workspace/singbox-rust/crates/singbox-config/src/route.rs#L1484-L1611), and duplicate endpoint tag fix in [outbounds.rs](file:///home/hatch/workspace/singbox-rust/crates/singbox-config/src/outbounds.rs#L586-L593).
+- Verbatim test summary:
+```text
+rustc 1.100.0 (0ef1bc386 2026-11-09)
+cargo 1.100.0 (3acc79c0c 2026-11-05)
+     Running tests/cli_tests.rs:   test result: ok. 4 passed; 0 failed; 0 ignored
+     Running unittests src/lib.rs: test result: ok. 6 passed; 0 failed; 0 ignored
+       (includes srs::tests::p1_1_same_family_matchers_or_not_and_in_classical_srs ... ok)
+     Running tests/spec_matrix.rs: test result: ok. 18 passed; 0 failed; 0 ignored
+     Running tests/v02_matrix.rs:  test result: ok. 14 passed; 0 failed; 0 ignored
+       (includes p1_1_regression_remote_srs_domain_and_suffix_classical_or ... ok,
+                 p1_1_regression_route_same_family_matchers_or_not_and ... ok,
+                 p3_1_duplicate_endpoint_tag_no_spurious_unknown_field ... ok)
+```
+
+---
+
+### 2. Live Loopback Re-Verification (**14/14 PASS** across `amd64-glibc` and `amd64-musl`)
+```text
+================ sing-box-v0.2.0-linux-amd64-glibc ================
+[route domain+domain_suffix (hit=domain)] PASS localhost=EMPTY_BODY(body=False,hits=0) 127.0.0.1=200_OK(body=True,hits=1) rc=0
+[route domain+domain_suffix (hit=suffix)] PASS localhost=EMPTY_BODY(body=False,hits=0) 127.0.0.1=200_OK(body=True,hits=1) rc=0
+[route port+port_range] PASS port(39107)=EMPTY_BODY(body=False,hits=0) range(40769:40770->40769)=EMPTY_BODY(body=False,hits=0) allowed(44943)=200_OK(body=True,hits=1) rc=0
+[route cross-category AND] PASS both(localhost:39107)=EMPTY_BODY(body=False) dom_only(localhost:44943)=200_OK(body=True) port_only(127.0.0.1:39107)=200_OK(body=True) rc=0
+[remote-srs domain+suffix (hit=domain)] PASS http_hits=1 cache=['DOMAIN,localhost', 'DOMAIN-SUFFIX,other-remote.invalid'] localhost=EMPTY_BODY(body=False,hits=0) 127.0.0.1=200_OK(body=True,hits=1) rc=0
+[remote-srs domain+suffix (hit=suffix)] PASS http_hits=1 cache=['DOMAIN,other-remote.invalid', 'DOMAIN-SUFFIX,localhost'] localhost=EMPTY_BODY(body=False,hits=0) 127.0.0.1=200_OK(body=True,hits=1) rc=0
+[remote-srs domain+suffix AND port+port_range] PASS http_hits=1 cache=['AND,((OR,((DOMAIN,other-remote.invalid),(DOMAIN-SUFFIX,localhost))),(OR,((DST-PORT,1),(DST-PORT,39107-39107))))'] both=EMPTY_BODY(body=False) dom_only=200_OK(body=True) port_only=200_OK(body=True) rc=0
+================ sing-box-v0.2.0-linux-amd64-musl ================
+[route domain+domain_suffix (hit=domain)] PASS localhost=EMPTY_BODY(body=False,hits=0) 127.0.0.1=200_OK(body=True,hits=1) rc=0
+[route domain+domain_suffix (hit=suffix)] PASS localhost=EMPTY_BODY(body=False,hits=0) 127.0.0.1=200_OK(body=True,hits=1) rc=0
+[route port+port_range] PASS port(42539)=EMPTY_BODY(body=False,hits=0) range(44267:44268->44267)=EMPTY_BODY(body=False,hits=0) allowed(43611)=200_OK(body=True,hits=1) rc=0
+[route cross-category AND] PASS both(localhost:42539)=EMPTY_BODY(body=False) dom_only(localhost:43611)=200_OK(body=True) port_only(127.0.0.1:42539)=200_OK(body=True) rc=0
+[remote-srs domain+suffix (hit=domain)] PASS http_hits=1 cache=['DOMAIN,localhost', 'DOMAIN-SUFFIX,other-remote.invalid'] localhost=EMPTY_BODY(body=False,hits=0) 127.0.0.1=200_OK(body=True,hits=1) rc=0
+[remote-srs domain+suffix (hit=suffix)] PASS http_hits=1 cache=['DOMAIN,other-remote.invalid', 'DOMAIN-SUFFIX,localhost'] localhost=EMPTY_BODY(body=False,hits=0) 127.0.0.1=200_OK(body=True,hits=1) rc=0
+[remote-srs domain+suffix AND port+port_range] PASS http_hits=1 cache=['AND,((OR,((DOMAIN,other-remote.invalid),(DOMAIN-SUFFIX,localhost))),(OR,((DST-PORT,1),(DST-PORT,42539-42539))))'] both=EMPTY_BODY(body=False) dom_only=200_OK(body=True) port_only=200_OK(body=True) rc=0
+OVERALL_LIVE_P1_1_REVERIFY=PASS
+```
+
+---
+
+### 3. Release Tarball (`f1ec4e06`) & 4 Binaries Check (**PASS**)
+- Verified [singbox-rust-v0.2.0-linux-release.tar.gz](file:///home/hatch/workspace/singbox-rust/package/singbox-rust-v0.2.0-linux-release.tar.gz) and [SHA256SUMS](file:///home/hatch/workspace/singbox-rust/package/SHA256SUMS) (all 4 binaries rebuilt `15:12`–`15:43` UTC against a single Concord snapshot `HEAD=62ba5f98e7de41dc517dc0166fa4b15f241a26c4`, `git diff | sha256sum = d575ca0b7e5762753083bc0c12583421dd18f942e81f6493b6cfd0ecee3a3c56`, resolving `P2-1`):
+```text
+f1ec4e064e5e862f59b6b6f5a0d4a92f93ec8132aa7669107ba197ff3b306cf4  singbox-rust-v0.2.0-linux-release.tar.gz
+singbox-rust-v0.2.0-linux-release.tar.gz: OK
+
+6ee40078fdefca422e4ab57b5a2126e6dcfdfcc954caa343fff0809359d6f8e6  sing-box-v0.2.0-linux-amd64-glibc: OK (755, 40319744 B, 15:12:24 UTC, stripped, INTERP=1, NEEDED=5)
+d5540fef6cd0a203f06a959c133a1c4c52c5a14b397ba549e32d81c468c7fc5a  sing-box-v0.2.0-linux-amd64-musl:  OK (755, 41216776 B, 15:22:18 UTC, static-pie stripped, INTERP=0, NEEDED=0, jemalloc: narenas:1,dirty_decay_ms:0,muzzy_decay_ms:0,tcache:false)
+ed54eab5838ab161d16ac077cce28a07a18191dd6cf488eb72dce8d647c2d46e  sing-box-v0.2.0-linux-arm64-glibc: OK (755, 34624816 B, 15:31:53 UTC, stripped, INTERP=1, NEEDED=5)
+a889e5da300324c9de06e6966619735f8a3eab6026a312cf4a356723c895baf7  sing-box-v0.2.0-linux-arm64-musl:  OK (755, 33990560 B, 15:43:21 UTC, statically linked stripped, INTERP=0, NEEDED=0, jemalloc: narenas:1,dirty_decay_ms:0,muzzy_decay_ms:0,tcache:false, LG_PAGE : 12)
+```
+- Extracted tarball verified: `755` dir modes, `644` docs (`LICENSE`, `README.md`, `SPEC.md`, `SHA256SUMS`) identical to repo root, `examples/` identical, extracted `sha256sum -c SHA256SUMS` 4/4 OK, 7/7 `examples/*.json` pass `check --json`, and `P3-1` duplicate endpoint tag emits only `conflict` on both rebuilt `amd64` binaries.

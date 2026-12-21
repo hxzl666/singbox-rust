@@ -1,0 +1,18 @@
+Completed the `v0.2.1` specification (spec-only, zero code changes):
+
+- **Full specification**: [SPEC-v021.md](file:///home/hatch/workspace/singbox-rust/reports-v021/SPEC-v021.md)
+- **Summary addendum appended**: [SPEC.md](file:///home/hatch/workspace/singbox-rust/SPEC.md#L705-L724) (Section 9)
+
+### Key Audit Findings & Decisions Documented
+1. **Concord Runtime Already Implements Full Wire Semantics (Read-Only, Zero Engine Edits Needed)**:
+   - `x_padding_bytes` / `extra.xPaddingBytes` -> Concord `x-padding-bytes` (default `"100-1000"`): applied on client requests across all modes (`concord/crates/transport/src/xhttp/request.rs:138-163`), and on VLESS server inbound for request padding validation (`dispatch.rs:154-162`, `400 Bad Request`), response padding (`parse.rs:537-563`), and `stream-up` keepalives (`dispatch.rs:395-429`).
+   - `sc_max_each_post_bytes` / `extra.scMaxEachPostBytes` -> Concord `sc-max-each-post-bytes` (default `"1000000"`): enforced on client `packet-up` POST chunking (`mod.rs:282`, `packet_up.rs:179-188`) and server `packet-up` payload/body cap (`parse.rs:463-499`, `dispatch.rs:102-104,215-221`, `413 Payload Too Large`).
+   - `sc_min_posts_interval_ms` / `extra.scMinPostsIntervalMs` -> Concord `sc-min-posts-interval-ms` (default `"30"` ms): enforced on client `packet-up` POST spacing (`packet_up.rs:112-126`, woken immediately on shutdown flush). Client-only in XHTTP; on VLESS server inbound it is accepted and strictly range-validated for drop-in config compatibility, omitted from Concord `xhttp-config`, and recorded as an informational notice in `TranslatedConfig.notices`.
+2. **Frontend Gaps & Edge-Case Guards Specified (`crates/singbox-config/src/tls_transport.rs`)**:
+   - Accept both top-level `snake_case` and `extra` `camelCase` on client outbounds (`vless`/`vmess`/`trojan`) and VLESS server inbounds (plus pre-consume the 3 snake_case keys on non-VLESS server inbounds for clean `engine_unsupported` on `type`).
+   - Accept JSON non-negative integers, single-integer strings, `"min-max"` range strings, or absent/`null`/`""` (unchanged Concord defaults).
+   - Enforce field-level `ErrorCode::InvalidValue` with exact JSONPath, including two audit-discovered guards: `min >= 1` on `sc_max_each_post_bytes` (prevents `"0-N"` drawing `0` and stalling `PacketUp::poll_write`) and `max >= 1` on server `x_padding_bytes` (prevents `0`/`"0-0"` from making `padding::is_valid` reject all requests).
+   - **Dual-form policy**: Validate both sides independently; identical normalized ranges pass (deduplicated); differing normalized ranges fail closed with `ErrorCode::Conflict` at `$.<scope>.transport.extra.<camelKey>` (consistent with `transport.headers` vs `transport.extra.headers`).
+3. **Acceptance Tests & Packaging (`0.2.1`)**:
+   - Specified `V021-T1`–`V021-T7`: `check` PASS for `snake_case` and `extra` `camelCase` (inbound + outbound), invalid-value JSONPath / conflict / absent-default tests, wire-level unit tests (padding length in range + server `400`, POST chunk `<= max` + server `413`, timing-tolerant POST interval), and live loopback VLESS-XHTTP client -> server multi-chunk data transfer.
+   - Specified version bump to `0.2.1` across workspace/CLI/scripts/README, 4 release binaries `package/sing-box-v0.2.1-linux-{amd64,arm64}-{glibc,musl}`, `SHA256SUMS`, and `package/singbox-rust-v0.2.1-linux-release.tar.gz` (`.sha256`).

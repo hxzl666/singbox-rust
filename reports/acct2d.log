@@ -1,0 +1,29 @@
+root agent idle; waiting for 1 background task(s) to finish
+Installing `gcc-aarch64-linux-gnu`, `g++-aarch64-linux-gnu`, and `binutils-aarch64-linux-gnu` (wiped from `/usr/bin` on runtime restart) before starting the `arm64-glibc` release build. Waiting for installation to complete.
+Restored `aarch64-linux-gnu-{gcc,g++,ar}` (Ubuntu 13.3.0) and started the `arm64-glibc` release build (`aarch64-unknown-linux-gnu`, `CARGO_PROFILE_RELEASE_LTO=thin`, `CARGO_BUILD_JOBS=1` due to host memory pressure). Waiting for completion.
+`arm64-glibc` build (`task-40`) is actively compiling `boring-sys` (`aarch64-linux-gnu-g++` in `crypto/`); continuing to wait for completion.
+`sing-box-v0.1.0-linux-arm64-glibc` built, verified (`755`, `34,297,120` bytes, SHA256 `b2a9313d90f2c13b92b5a16bfb4e8f9784e7efd6975bd0ed397a7d70b1b46994`, ELF aarch64 dynamic glibc stripped), and appended to [REPORT.md](file:///home/hatch/workspace/singbox-rust/reports/REPORT.md). Next: `arm64-musl` static release build (`aarch64-unknown-linux-musl`, `--features jemalloc`, `JEMALLOC_SYS_WITH_LG_PAGE=12`) is now running in the background (`task-54`).
+`arm64-musl` build (`task-54`) is progressing cleanly through dependencies (`rustls`, `kem`, `aho-corasick`); continuing to wait for completion.
+`boring-sys` bindgen needed `--sysroot=.../aarch64-linux-musl` so `clang` reads musl headers instead of host `/usr/include`. Resumed the `arm64-musl` build (`task-67`) with `BINDGEN_EXTRA_CLANG_ARGS` set; waiting for completion.
+`arm64-musl` build (`task-67`) is in the final crates (`sing-box`, `tikv-jemallocator`, `concord-*`); continuing to wait for completion.
+`sing-box-v0.1.0-linux-arm64-musl` built and verified (`755`, `33,580,936` bytes, SHA256 `1bc9c4ab656481dd7528983b20556908f147ad0dc7b19038217db06eb60db169`, ELF aarch64 static stripped, `INTERP_COUNT=0`, `NEEDED_COUNT=0`, `--with-lg-page=12`), and appended to [REPORT.md](file:///home/hatch/workspace/singbox-rust/reports/REPORT.md). Next: packaging `package/singbox-rust-v0.1.0-linux-release.tar.gz` with all 4 binaries, `examples/`, `README.md`, `SPEC.md`, and `SHA256SUMS` (`task-79`). Waiting for completion.
+Repackaging `package/singbox-rust-v0.1.0-linux-release.tar.gz` with normalized `0755`/`0644` permissions and running final verification across all 4 binaries and checksums (`task-83`). Waiting for completion.
+Step 4 (release builds) and packaging are complete for `singbox-rust` v0.1.0, with all verbatim evidence and the `UNVERIFIED` scope appended to [REPORT.md](file:///home/hatch/workspace/singbox-rust/reports/REPORT.md).
+
+### Release Matrix (`package/`)
+- [sing-box-v0.1.0-linux-amd64-glibc](file:///home/hatch/workspace/singbox-rust/package/sing-box-v0.1.0-linux-amd64-glibc): `755`, `39,830,848` B, SHA256 `cb68ba7d72f1b88bdf80741ebb9c365c522ce99b151f9149a1627911fffb501a` — ELF 64-bit x86-64 dynamic glibc (`/lib64/ld-linux-x86-64.so.2`), stripped (`INTERP_COUNT=1`, `NEEDED_COUNT=5`); host smoke PASS.
+- [sing-box-v0.1.0-linux-amd64-musl](file:///home/hatch/workspace/singbox-rust/package/sing-box-v0.1.0-linux-amd64-musl): `755`, `40,725,256` B, SHA256 `1199608e46932f816c1fc43942fdd3e8045557ba16a0e74c9111b65d898c02c9` — ELF 64-bit x86-64 static-pie musl + `jemalloc`, stripped (`INTERP_COUNT=0`, `NEEDED_COUNT=0`); host smoke PASS.
+- [sing-box-v0.1.0-linux-arm64-glibc](file:///home/hatch/workspace/singbox-rust/package/sing-box-v0.1.0-linux-arm64-glibc): `755`, `34,297,120` B, SHA256 `b2a9313d90f2c13b92b5a16bfb4e8f9784e7efd6975bd0ed397a7d70b1b46994` — ELF 64-bit ARM aarch64 dynamic glibc (`/lib/ld-linux-aarch64.so.1`), stripped (`INTERP_COUNT=1`, `NEEDED_COUNT=5`).
+- [sing-box-v0.1.0-linux-arm64-musl](file:///home/hatch/workspace/singbox-rust/package/sing-box-v0.1.0-linux-arm64-musl): `755`, `33,580,936` B, SHA256 `1bc9c4ab656481dd7528983b20556908f147ad0dc7b19038217db06eb60db169` — ELF 64-bit ARM aarch64 static musl + `jemalloc` (`--with-lg-page=12` confirmed in build log, `narenas:1,dirty_decay_ms:0,muzzy_decay_ms:0,tcache:false` embedded), stripped (`INTERP_COUNT=0`, `NEEDED_COUNT=0`).
+
+### Package Artifacts
+- [SHA256SUMS](file:///home/hatch/workspace/singbox-rust/package/SHA256SUMS): `644`, `398` B — `sha256sum -c SHA256SUMS` passes 4/4 both in `package/` and after tarball extraction.
+- [singbox-rust-v0.1.0-linux-release.tar.gz](file:///home/hatch/workspace/singbox-rust/package/singbox-rust-v0.1.0-linux-release.tar.gz): `644`, `64,113,646` B, SHA256 `b55dfccf9db27d9abf3e15265bcf6a831d279f66f4a41055832c4c0e08a76173` ([singbox-rust-v0.1.0-linux-release.tar.gz.sha256](file:///home/hatch/workspace/singbox-rust/package/singbox-rust-v0.1.0-linux-release.tar.gz.sha256)) — contains `singbox-rust-v0.1.0/` with all 4 binaries (`0755`), `SHA256SUMS`, `README.md`, `SPEC.md`, and all 5 `examples/*.json` (`0644`).
+
+### Explicitly Unverified (`UNVERIFIED`)
+Recorded in [REPORT.md](file:///home/hatch/workspace/singbox-rust/reports/REPORT.md#L163-L176):
+1. Live remote proxy server wire interoperability (Xray / sing-box / Hysteria2 / TUIC / WireGuard / Shadowsocks / VLESS Vision / REALITY / XHTTP / ML-KEM-768 / multiplex).
+2. Live kernel TUN / TProxy / Redirect / FakeIP DNS hijacking on physical OpenWrt ARM64 routers or privileged Linux hosts.
+3. Native ARM64 execution of `sing-box-v0.1.0-linux-arm64-{glibc,musl}` on real `aarch64` hardware (host is `x86_64`).
+4. 24h–72h RSS memory / soak stability under production traffic.
+5. Independent verifier (`acct3`) and Hermes MoA review.

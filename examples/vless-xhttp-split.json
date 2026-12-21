@@ -1,0 +1,85 @@
+{
+  "log": {
+    "level": "info"
+  },
+  "inbounds": [
+    {
+      "type": "socks",
+      "tag": "socks-in",
+      "listen": "127.0.0.1",
+      "listen_port": 10808
+    }
+  ],
+  "outbounds": [
+    {
+      "type": "vless",
+      "tag": "vless-xhttp-split",
+      "server": "198.51.100.20",
+      "server_port": 443,
+      "uuid": "22222222-3333-4444-5555-666666666666",
+      "tls": {
+        "enabled": true,
+        "server_name": "up.example.com",
+        "alpn": [
+          "h2"
+        ],
+        "utls": {
+          "enabled": true,
+          "fingerprint": "chrome"
+        }
+      },
+      "transport": {
+        "type": "xhttp",
+        "mode": "stream-up",
+        "path": "/xhttp-up",
+        "host": "up.example.com",
+        "headers": {
+          "User-Agent": "singbox-rust-example"
+        },
+        "extra": {
+          "noGRPCHeader": false,
+          "xPaddingBytes": "100-1000",
+          "scMaxEachPostBytes": 1000000,
+          "scMinPostsIntervalMs": 30,
+          "xmux": {
+            "maxConcurrency": "16-32",
+            "maxConnections": 0,
+            "cMaxReuseTimes": 0,
+            "hMaxRequestTimes": "600-900",
+            "hMaxReusableSecs": "1800-3000",
+            "hKeepAlivePeriod": 0
+          },
+          "downloadSettings": {
+            "server": "198.51.100.21",
+            "server_port": 443,
+            "path": "/xhttp-down",
+            "host": "down.example.com",
+            "tls": {
+              "enabled": true,
+              "server_name": "down.example.com",
+              "alpn": [
+                "h2"
+              ],
+              "utls": {
+                "enabled": true,
+                "fingerprint": "chrome"
+              },
+              "reality": {
+                "enabled": true,
+                "public_key": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE",
+                "short_id": "a1b2c3d4"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "type": "direct",
+      "tag": "direct"
+    }
+  ],
+  "route": {
+    "final": "vless-xhttp-split"
+  }
+}

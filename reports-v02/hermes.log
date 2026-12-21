@@ -1,0 +1,12 @@
+Reviewed v0.2 and wrote `/home/hatch/workspace/singbox-rust/reports-v02/HERMES.md`.
+
+**Verdict: SHIP WITH NOTES — P0: 0, P1: 0, P2: 3, P3: 4**
+
+P2 findings:
+- **P2-1** ShadowTLS v2 inbound accepts missing/empty `password` (`inbounds.rs:1520-1556`); outbound rejects it (`outbounds.rs:2975-2982`). Probe: inbound `check` rc=0, outbound rc=1.
+- **P2-2** Server TLS ECH silently dropped when REALITY is enabled (`tls_transport.rs:945-952` returns after `reality-config`). Probed with vmess REALITY+ECH and no cert: `check` passes rc=0, which proves `ech-key` was not emitted (otherwise Concord skips the listener on missing cert).
+- **P2-3** `.srs` decoder bounds compressed/inflated input but not decoded output: domain-trie traversal can emit O(n²) path strings and IPSet ranges amplify up to 32/128 CIDRs per range (`srs.rs:463-713`), bypassing the 256 MiB anti-zip-bomb budget.
+
+P3: disabled TLS sub-object fields silently ignored (probes rc=0), `.srs` trailing bytes accepted (probe rc=0), plus re-confirmed open `VERIFY.md` P3-3 (`dns.rs` logical FakeIP domain `AND`ing) and P3-2 (port TOCTOU/hardcoded build paths).
+
+Verified: 42/42 tests pass, 4/4 binaries plus tarball pass `sha256sum -c`, tailscale fails closed at `$.endpoints[0]` as disclosed, and Tailscale/MASQUE `UNVERIFIED` disclosures are honest.

@@ -1,0 +1,260 @@
+=== [1/4] Building x86_64-unknown-linux-gnu (amd64-glibc) ===
+   Compiling concord-platform v0.1.0 (/home/hatch/workspace/concord-openclash/src/concord/crates/platform)
+   Compiling concord-config v0.1.0 (/home/hatch/workspace/concord-openclash/src/concord/crates/config)
+   Compiling concord-tls v0.1.0 (/home/hatch/workspace/concord-openclash/src/concord/crates/tls)
+   Compiling concord-netstack v0.1.0 (/home/hatch/workspace/concord-openclash/src/concord/crates/netstack)
+   Compiling concord-net v0.1.0 (/home/hatch/workspace/concord-openclash/src/concord/crates/net)
+   Compiling concord-transport v0.1.0 (/home/hatch/workspace/concord-openclash/src/concord/crates/transport)
+warning: concord-tsnet@0.1.0: the Tailscale library was not built: no Go toolchain (go on PATH, or GO)
+warning: concord-tsnet@0.1.0: once that is fixed, `touch crates/tsnet/build.rs`
+   Compiling concord-tsnet v0.1.0 (/home/hatch/workspace/concord-openclash/src/concord/crates/tsnet)
+   Compiling concord-download v0.1.0 (/home/hatch/workspace/concord-openclash/src/concord/crates/download)
+   Compiling concord-proxy v0.1.0 (/home/hatch/workspace/concord-openclash/src/concord/crates/proxy)
+   Compiling concord-rules v0.1.0 (/home/hatch/workspace/concord-openclash/src/concord/crates/rules)
+   Compiling concord-dns v0.1.0 (/home/hatch/workspace/concord-openclash/src/concord/crates/dns)
+   Compiling concord-mitm v0.1.0 (/home/hatch/workspace/concord-openclash/src/concord/crates/mitm)
+   Compiling concord-group v0.1.0 (/home/hatch/workspace/concord-openclash/src/concord/crates/group)
+   Compiling concord-tunnel v0.1.0 (/home/hatch/workspace/concord-openclash/src/concord/crates/tunnel)
+   Compiling concord-mesh v0.1.0 (/home/hatch/workspace/concord-openclash/src/concord/crates/mesh)
+warning: method `is_closing` is never used
+   --> /home/hatch/workspace/concord-openclash/src/concord/crates/mesh/src/slot_view.rs:199:19
+    |
+114 | impl SlotPhase {
+    | -------------- method in this implementation
+...
+199 |     pub(crate) fn is_closing(&self) -> bool {
+    |                   ^^^^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: `concord-mesh` (lib) generated 1 warning
+   Compiling concord-tun v0.1.0 (/home/hatch/workspace/concord-openclash/src/concord/crates/tun)
+   Compiling concord-inbound v0.1.0 (/home/hatch/workspace/concord-openclash/src/concord/crates/inbound)
+   Compiling sing-box v0.2.2 (/home/hatch/workspace/singbox-rust/bins/sing-box)
+   Compiling singbox-config v0.2.2 (/home/hatch/workspace/singbox-rust/crates/singbox-config)
+   Compiling concord-engine v0.1.0 (/home/hatch/workspace/concord-openclash/src/concord/crates/engine)
+   Compiling concord-api v0.1.0 (/home/hatch/workspace/concord-openclash/src/concord/crates/api)
+   Compiling concord-controller v0.1.0 (/home/hatch/workspace/concord-openclash/src/concord/crates/controller)
+    Finished `release` profile [optimized] target(s) in 19m 46s
+/home/hatch/workspace/singbox-rust/package/sing-box-v0.2.2-linux-amd64-glibc: ELF 64-bit LSB pie executable, x86-64, version 1 (SYSV), dynamically linked, interpreter /lib64/ld-linux-x86-64.so.2, for GNU/Linux 3.2.0, BuildID[sha1]=c46f8a36d2491195b4dfd1287b3ed517a73fb474, stripped
+=== [2/4] Building x86_64-unknown-linux-musl (amd64-musl, static + jemalloc) ===
+   Compiling concord-platform v0.1.0 (/home/hatch/workspace/concord-openclash/src/concord/crates/platform)
+warning: use of deprecated type alias `libc::time_t`: This type is changed to 64-bit in musl 1.2.0, we'll follow that change in the future release. See #1848 for more info.
+  --> /home/hatch/workspace/concord-openclash/src/concord/vendor/boring/src/asn1.rs:29:27
+   |
+29 | use libc::{c_int, c_long, time_t};
+   |                           ^^^^^^
+   |
+   = note: `#[warn(deprecated)]` on by default
+
+warning: use of deprecated type alias `libc::time_t`: This type is changed to 64-bit in musl 1.2.0, we'll follow that change in the future release. See #1848 for more info.
+   --> /home/hatch/workspace/concord-openclash/src/concord/vendor/boring/src/asn1.rs:356:28
+    |
+356 |     pub fn from_unix(time: time_t) -> Result<Asn1Time, ErrorStack> {
+    |                            ^^^^^^
+
+warning: use of deprecated type alias `libc::time_t`: This type is changed to 64-bit in musl 1.2.0, we'll follow that change in the future release. See #1848 for more info.
+ --> /home/hatch/workspace/concord-openclash/src/concord/vendor/boring/src/x509/verify.rs:3:36
+  |
+3 | use libc::{c_int, c_uint, c_ulong, time_t};
+  |                                    ^^^^^^
+
+warning: use of deprecated type alias `libc::time_t`: This type is changed to 64-bit in musl 1.2.0, we'll follow that change in the future release. See #1848 for more info.
+   --> /home/hatch/workspace/concord-openclash/src/concord/vendor/boring/src/x509/verify.rs:177:38
+    |
+177 |     pub fn set_time(&mut self, time: time_t) {
+    |                                      ^^^^^^
+
+warning: `boring` (lib) generated 4 warnings
+   Compiling concord-config v0.1.0 (/home/hatch/workspace/concord-openclash/src/concord/crates/config)
+   Compiling concord-tls v0.1.0 (/home/hatch/workspace/concord-openclash/src/concord/crates/tls)
+   Compiling concord-netstack v0.1.0 (/home/hatch/workspace/concord-openclash/src/concord/crates/netstack)
+warning: dropping unsupported crate type `cdylib` for target `x86_64-unknown-linux-musl`
+
+warning: `gotatun` (lib) generated 1 warning
+   Compiling concord-net v0.1.0 (/home/hatch/workspace/concord-openclash/src/concord/crates/net)
+   Compiling concord-transport v0.1.0 (/home/hatch/workspace/concord-openclash/src/concord/crates/transport)
+warning: concord-tsnet@0.1.0: the Tailscale library was not built: no Go toolchain (go on PATH, or GO)
+warning: concord-tsnet@0.1.0: once that is fixed, `touch crates/tsnet/build.rs`
+   Compiling concord-tsnet v0.1.0 (/home/hatch/workspace/concord-openclash/src/concord/crates/tsnet)
+   Compiling concord-download v0.1.0 (/home/hatch/workspace/concord-openclash/src/concord/crates/download)
+   Compiling concord-rules v0.1.0 (/home/hatch/workspace/concord-openclash/src/concord/crates/rules)
+   Compiling concord-proxy v0.1.0 (/home/hatch/workspace/concord-openclash/src/concord/crates/proxy)
+warning: `tun-rs` (lib) generated 1 warning (1 duplicate)
+   Compiling concord-dns v0.1.0 (/home/hatch/workspace/concord-openclash/src/concord/crates/dns)
+   Compiling concord-mitm v0.1.0 (/home/hatch/workspace/concord-openclash/src/concord/crates/mitm)
+   Compiling concord-tun v0.1.0 (/home/hatch/workspace/concord-openclash/src/concord/crates/tun)
+   Compiling concord-group v0.1.0 (/home/hatch/workspace/concord-openclash/src/concord/crates/group)
+   Compiling concord-tunnel v0.1.0 (/home/hatch/workspace/concord-openclash/src/concord/crates/tunnel)
+   Compiling concord-mesh v0.1.0 (/home/hatch/workspace/concord-openclash/src/concord/crates/mesh)
+warning: method `is_closing` is never used
+   --> /home/hatch/workspace/concord-openclash/src/concord/crates/mesh/src/slot_view.rs:199:19
+    |
+114 | impl SlotPhase {
+    | -------------- method in this implementation
+...
+199 |     pub(crate) fn is_closing(&self) -> bool {
+    |                   ^^^^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: `concord-mesh` (lib) generated 1 warning
+   Compiling concord-inbound v0.1.0 (/home/hatch/workspace/concord-openclash/src/concord/crates/inbound)
+   Compiling concord-engine v0.1.0 (/home/hatch/workspace/concord-openclash/src/concord/crates/engine)
+   Compiling sing-box v0.2.2 (/home/hatch/workspace/singbox-rust/bins/sing-box)
+   Compiling singbox-config v0.2.2 (/home/hatch/workspace/singbox-rust/crates/singbox-config)
+   Compiling concord-api v0.1.0 (/home/hatch/workspace/concord-openclash/src/concord/crates/api)
+   Compiling concord-controller v0.1.0 (/home/hatch/workspace/concord-openclash/src/concord/crates/controller)
+    Finished `release` profile [optimized] target(s) in 25m 20s
+/home/hatch/workspace/singbox-rust/package/sing-box-v0.2.2-linux-amd64-musl: ELF 64-bit LSB pie executable, x86-64, version 1 (SYSV), static-pie linked, BuildID[sha1]=b36d2ffa803fc3d78770eb131eee4ece6393b076, stripped
+=== [3/4] Building aarch64-unknown-linux-gnu (arm64-glibc) ===
+   Compiling concord-platform v0.1.0 (/home/hatch/workspace/concord-openclash/src/concord/crates/platform)
+   Compiling concord-config v0.1.0 (/home/hatch/workspace/concord-openclash/src/concord/crates/config)
+   Compiling concord-tls v0.1.0 (/home/hatch/workspace/concord-openclash/src/concord/crates/tls)
+   Compiling concord-netstack v0.1.0 (/home/hatch/workspace/concord-openclash/src/concord/crates/netstack)
+   Compiling concord-net v0.1.0 (/home/hatch/workspace/concord-openclash/src/concord/crates/net)
+   Compiling concord-transport v0.1.0 (/home/hatch/workspace/concord-openclash/src/concord/crates/transport)
+warning: concord-tsnet@0.1.0: the Tailscale library was not built: no Go toolchain (go on PATH, or GO)
+warning: concord-tsnet@0.1.0: once that is fixed, `touch crates/tsnet/build.rs`
+   Compiling concord-tsnet v0.1.0 (/home/hatch/workspace/concord-openclash/src/concord/crates/tsnet)
+   Compiling concord-download v0.1.0 (/home/hatch/workspace/concord-openclash/src/concord/crates/download)
+   Compiling concord-rules v0.1.0 (/home/hatch/workspace/concord-openclash/src/concord/crates/rules)
+   Compiling concord-proxy v0.1.0 (/home/hatch/workspace/concord-openclash/src/concord/crates/proxy)
+   Compiling concord-dns v0.1.0 (/home/hatch/workspace/concord-openclash/src/concord/crates/dns)
+   Compiling concord-mitm v0.1.0 (/home/hatch/workspace/concord-openclash/src/concord/crates/mitm)
+   Compiling concord-tun v0.1.0 (/home/hatch/workspace/concord-openclash/src/concord/crates/tun)
+   Compiling concord-group v0.1.0 (/home/hatch/workspace/concord-openclash/src/concord/crates/group)
+   Compiling concord-tunnel v0.1.0 (/home/hatch/workspace/concord-openclash/src/concord/crates/tunnel)
+   Compiling concord-mesh v0.1.0 (/home/hatch/workspace/concord-openclash/src/concord/crates/mesh)
+warning: method `is_closing` is never used
+   --> /home/hatch/workspace/concord-openclash/src/concord/crates/mesh/src/slot_view.rs:199:19
+    |
+114 | impl SlotPhase {
+    | -------------- method in this implementation
+...
+199 |     pub(crate) fn is_closing(&self) -> bool {
+    |                   ^^^^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+=== [3/4] Building aarch64-unknown-linux-gnu (arm64-glibc) ===
+    Blocking waiting for file lock on package cache
+    Blocking waiting for file lock on package cache
+    Blocking waiting for file lock on package cache
+   Compiling concord-proxy v0.1.0 (/home/hatch/workspace/concord-openclash/src/concord/crates/proxy)
+warning: concord-tsnet@0.1.0: the Tailscale library was not built: no Go toolchain (go on PATH, or GO)
+warning: concord-tsnet@0.1.0: once that is fixed, `touch crates/tsnet/build.rs`
+   Compiling concord-inbound v0.1.0 (/home/hatch/workspace/concord-openclash/src/concord/crates/inbound)
+   Compiling sing-box v0.2.2 (/home/hatch/workspace/singbox-rust/bins/sing-box)
+   Compiling concord-group v0.1.0 (/home/hatch/workspace/concord-openclash/src/concord/crates/group)
+   Compiling concord-tunnel v0.1.0 (/home/hatch/workspace/concord-openclash/src/concord/crates/tunnel)
+   Compiling concord-mesh v0.1.0 (/home/hatch/workspace/concord-openclash/src/concord/crates/mesh)
+warning: method `is_closing` is never used
+   --> /home/hatch/workspace/concord-openclash/src/concord/crates/mesh/src/slot_view.rs:199:19
+    |
+114 | impl SlotPhase {
+    | -------------- method in this implementation
+...
+199 |     pub(crate) fn is_closing(&self) -> bool {
+    |                   ^^^^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: `concord-mesh` (lib) generated 1 warning
+   Compiling concord-engine v0.1.0 (/home/hatch/workspace/concord-openclash/src/concord/crates/engine)
+   Compiling concord-api v0.1.0 (/home/hatch/workspace/concord-openclash/src/concord/crates/api)
+   Compiling concord-controller v0.1.0 (/home/hatch/workspace/concord-openclash/src/concord/crates/controller)
+   Compiling singbox-config v0.2.2 (/home/hatch/workspace/singbox-rust/crates/singbox-config)
+error: linker `aarch64-linux-gnu-gcc` not found
+  |
+  = note: No such file or directory (os error 2)
+
+error: could not compile `sing-box` (bin "sing-box") due to 1 previous error
+=== [4/4] Building aarch64-unknown-linux-musl (arm64-musl, static + jemalloc + LG_PAGE=12) ===
+   Compiling concord-platform v0.1.0 (/home/hatch/workspace/concord-openclash/src/concord/crates/platform)
+warning: use of deprecated type alias `libc::time_t`: This type is changed to 64-bit in musl 1.2.0, we'll follow that change in the future release. See #1848 for more info.
+  --> /home/hatch/workspace/concord-openclash/src/concord/vendor/boring/src/asn1.rs:29:27
+   |
+29 | use libc::{c_int, c_long, time_t};
+   |                           ^^^^^^
+   |
+   = note: `#[warn(deprecated)]` on by default
+
+warning: use of deprecated type alias `libc::time_t`: This type is changed to 64-bit in musl 1.2.0, we'll follow that change in the future release. See #1848 for more info.
+   --> /home/hatch/workspace/concord-openclash/src/concord/vendor/boring/src/asn1.rs:356:28
+    |
+356 |     pub fn from_unix(time: time_t) -> Result<Asn1Time, ErrorStack> {
+    |                            ^^^^^^
+
+warning: use of deprecated type alias `libc::time_t`: This type is changed to 64-bit in musl 1.2.0, we'll follow that change in the future release. See #1848 for more info.
+ --> /home/hatch/workspace/concord-openclash/src/concord/vendor/boring/src/x509/verify.rs:3:36
+  |
+3 | use libc::{c_int, c_uint, c_ulong, time_t};
+  |                                    ^^^^^^
+
+warning: use of deprecated type alias `libc::time_t`: This type is changed to 64-bit in musl 1.2.0, we'll follow that change in the future release. See #1848 for more info.
+   --> /home/hatch/workspace/concord-openclash/src/concord/vendor/boring/src/x509/verify.rs:177:38
+    |
+177 |     pub fn set_time(&mut self, time: time_t) {
+    |                                      ^^^^^^
+
+warning: `boring` (lib) generated 4 warnings
+   Compiling concord-config v0.1.0 (/home/hatch/workspace/concord-openclash/src/concord/crates/config)
+   Compiling concord-tls v0.1.0 (/home/hatch/workspace/concord-openclash/src/concord/crates/tls)
+   Compiling concord-netstack v0.1.0 (/home/hatch/workspace/concord-openclash/src/concord/crates/netstack)
+warning: dropping unsupported crate type `cdylib` for target `aarch64-unknown-linux-musl`
+
+warning: `gotatun` (lib) generated 1 warning
+   Compiling concord-net v0.1.0 (/home/hatch/workspace/concord-openclash/src/concord/crates/net)
+   Compiling concord-transport v0.1.0 (/home/hatch/workspace/concord-openclash/src/concord/crates/transport)
+warning: concord-tsnet@0.1.0: the Tailscale library was not built: no Go toolchain (go on PATH, or GO)
+warning: concord-tsnet@0.1.0: once that is fixed, `touch crates/tsnet/build.rs`
+   Compiling concord-tsnet v0.1.0 (/home/hatch/workspace/concord-openclash/src/concord/crates/tsnet)
+   Compiling concord-download v0.1.0 (/home/hatch/workspace/concord-openclash/src/concord/crates/download)
+   Compiling concord-rules v0.1.0 (/home/hatch/workspace/concord-openclash/src/concord/crates/rules)
+   Compiling concord-proxy v0.1.0 (/home/hatch/workspace/concord-openclash/src/concord/crates/proxy)
+warning: `tun-rs` (lib) generated 1 warning (1 duplicate)
+   Compiling concord-dns v0.1.0 (/home/hatch/workspace/concord-openclash/src/concord/crates/dns)
+   Compiling concord-mitm v0.1.0 (/home/hatch/workspace/concord-openclash/src/concord/crates/mitm)
+   Compiling concord-group v0.1.0 (/home/hatch/workspace/concord-openclash/src/concord/crates/group)
+   Compiling concord-tunnel v0.1.0 (/home/hatch/workspace/concord-openclash/src/concord/crates/tunnel)
+   Compiling concord-mesh v0.1.0 (/home/hatch/workspace/concord-openclash/src/concord/crates/mesh)
+warning: method `is_closing` is never used
+   --> /home/hatch/workspace/concord-openclash/src/concord/crates/mesh/src/slot_view.rs:199:19
+    |
+114 | impl SlotPhase {
+    | -------------- method in this implementation
+...
+199 |     pub(crate) fn is_closing(&self) -> bool {
+    |                   ^^^^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: `concord-mesh` (lib) generated 1 warning
+   Compiling concord-tun v0.1.0 (/home/hatch/workspace/concord-openclash/src/concord/crates/tun)
+   Compiling concord-inbound v0.1.0 (/home/hatch/workspace/concord-openclash/src/concord/crates/inbound)
+   Compiling concord-engine v0.1.0 (/home/hatch/workspace/concord-openclash/src/concord/crates/engine)
+   Compiling sing-box v0.2.2 (/home/hatch/workspace/singbox-rust/bins/sing-box)
+   Compiling singbox-config v0.2.2 (/home/hatch/workspace/singbox-rust/crates/singbox-config)
+   Compiling concord-api v0.1.0 (/home/hatch/workspace/concord-openclash/src/concord/crates/api)
+   Compiling concord-controller v0.1.0 (/home/hatch/workspace/concord-openclash/src/concord/crates/controller)
+    Finished `release` profile [optimized] target(s) in 11m 45s
+/home/hatch/workspace/singbox-rust/package/sing-box-v0.2.2-linux-arm64-musl: ELF 64-bit LSB executable, ARM aarch64, version 1 (SYSV), statically linked, stripped
+=== [3/4] Building aarch64-unknown-linux-gnu (arm64-glibc) ===
+warning: concord-tsnet@0.1.0: the Tailscale library was not built: no Go toolchain (go on PATH, or GO)
+warning: concord-tsnet@0.1.0: once that is fixed, `touch crates/tsnet/build.rs`
+warning: method `is_closing` is never used
+   --> /home/hatch/workspace/concord-openclash/src/concord/crates/mesh/src/slot_view.rs:199:19
+    |
+114 | impl SlotPhase {
+    | -------------- method in this implementation
+...
+199 |     pub(crate) fn is_closing(&self) -> bool {
+    |                   ^^^^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: `concord-mesh` (lib) generated 1 warning
+   Compiling sing-box v0.2.2 (/home/hatch/workspace/singbox-rust/bins/sing-box)
+    Finished `release` profile [optimized] target(s) in 4m 56s
+/home/hatch/workspace/singbox-rust/package/sing-box-v0.2.2-linux-arm64-glibc: ELF 64-bit LSB pie executable, ARM aarch64, version 1 (SYSV), dynamically linked, interpreter /lib/ld-linux-aarch64.so.1, BuildID[sha1]=77b4f70d69a3cff523955819d96a9c4058d02f20, for GNU/Linux 3.7.0, stripped

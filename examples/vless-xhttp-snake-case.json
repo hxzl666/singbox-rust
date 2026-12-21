@@ -1,0 +1,49 @@
+{
+  "log": {
+    "level": "info"
+  },
+  "inbounds": [
+    {
+      "type": "socks",
+      "tag": "socks-in",
+      "listen": "127.0.0.1",
+      "listen_port": 10808
+    }
+  ],
+  "outbounds": [
+    {
+      "type": "vless",
+      "tag": "vless-xhttp-extended",
+      "server": "198.51.100.30",
+      "server_port": 443,
+      "uuid": "22222222-3333-4444-5555-666666666666",
+      "tls": {
+        "enabled": true,
+        "server_name": "xh.example.com",
+        "alpn": [
+          "h2"
+        ],
+        "utls": {
+          "enabled": true,
+          "fingerprint": "chrome"
+        }
+      },
+      "transport": {
+        "type": "xhttp",
+        "mode": "packet-up",
+        "path": "/xhttp",
+        "host": "xh.example.com",
+        "x_padding_bytes": "100-1000",
+        "sc_max_each_post_bytes": 1000000,
+        "sc_min_posts_interval_ms": 30
+      }
+    },
+    {
+      "type": "direct",
+      "tag": "direct"
+    }
+  ],
+  "route": {
+    "final": "vless-xhttp-extended"
+  }
+}

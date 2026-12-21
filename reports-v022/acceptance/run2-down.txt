@@ -1,0 +1,18 @@
+== direct control leak listener (127.0.0.1:18081):
+OVPN-E2E-OK peer=127.0.0.1:33506 path=/direct-control
+curl_exit=0
+== singbox mixed:
+LISTEN 0      0          127.0.0.1:17890      0.0.0.0:*    users:(("sing-box",pid=37134,fd=10))
+== curl via socks to tunnel IP (expect FAIL):
+curl_exit=56
+== curl via socks to 127.0.0.1:18081 leak listener (expect FAIL):
+curl_exit=56
+== responder log:
+(none)
+== leak listener hits:
+HIT peer=127.0.0.1 path=/direct-control
+== singbox log:
+2026-12-19 18:38:23 [INFO] mixed mixed-in proxy listening at: 127.0.0.1:17890
+2026-12-19 18:38:23 [INFO] sing-box started
+2026-12-19 18:38:24 [WARNING] [TCP] dial ovpn (match Match/) 127.0.0.1:36750 --> 10.8.0.1:18080 error: make OpenVPN handshake: Connection refused (os error 111)
+2026-12-19 18:38:24 [WARNING] [TCP] dial ovpn (match Match/) 127.0.0.1:36760 --> 127.0.0.1:18081 error: make OpenVPN handshake: Connection refused (os error 111)

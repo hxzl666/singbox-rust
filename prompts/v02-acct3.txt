@@ -1,0 +1,1 @@
+You are independent verifier (acct3). Verify ~/workspace/singbox-rust v0.2 against SPEC.md v0.2. Do NOT trust reports-v02/REPORT.md; run your own checks: cargo test, prod-shape config check, loopback serve tests, .srs fixture, 4 binaries file/sha256, tarball contents. Write reports-v02/VERIFY.md with PASS/FAIL per item, P0-P3, verbatim evidence. English. Do not fix code.

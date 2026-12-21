@@ -1,0 +1,2 @@
+{"outbounds":[{"type":"vless","tag":"v","server":"1.2.3.4","server_port":443,"uuid":"bf000d23-0752-40b4-affe-68f7707a9661",
+ "tls":{"enabled":false,"insecure":true,"ech":{"enabled":true,"config":"AAAA"},"utls":{"enabled":true,"fingerprint":"chrome"}}}]}

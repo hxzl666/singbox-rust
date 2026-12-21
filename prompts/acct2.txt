@@ -1,0 +1,8 @@
+You are builder (acct2, Gemini). Implement v0.1 MVP per ~/workspace/singbox-rust/SPEC.md in ~/workspace/singbox-rust/. Create reports/REPORT.md FIRST and append after each step (crash-safe).
+Reuse Victor's Concord engine at ~/workspace/concord-openclash/src/concord as path dependency / vendored workspace member - read its bins/ and crates/config, crates/engine APIs first. Do NOT copy GPL sing-box-extended or tachyon code; clean-room translation layer only.
+Deliver: Rust binary sing-box (run/check/version/format), sing-box JSON -> Concord config translation for SPEC subset, Xray extensions (Vision, REALITY, XHTTP modes, VLESS encryption, uTLS, mux) mapping or explicit JSON-path errors.
+Tests: cargo test, config check examples (examples/*.json), socks+http inbound -> direct smoke script, clash API selector smoke.
+Build matrix 4 binaries: x86_64 glibc, x86_64 musl static, arm64 glibc, arm64 musl static. Check installed rust targets and cross linkers; install targets via rustup if needed. Package tarball in package/ with binaries, examples, README, SPEC, SHA256SUMS.
+Be honest: anything not implemented = explicit error + listed UNVERIFIED in REPORT.md. Quote verbatim evidence lines for claims. English prompts/code.
+
+RESUME NOTE: previous run was killed by runtime restart during Step 2. Check existing files/reports, continue from checkpoint, do not redo completed work.

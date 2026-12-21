@@ -1,0 +1,193 @@
+{
+  "log": {
+    "level": "info",
+    "timestamp": true
+  },
+  "dns": {
+    "servers": [
+      {
+        "tag": "alidns",
+        "type": "udp",
+        "server": "223.5.5.5",
+        "server_port": 53
+      },
+      {
+        "tag": "cf-doh",
+        "type": "https",
+        "server": "1.1.1.1",
+        "server_port": 443,
+        "path": "/dns-query",
+        "detour": "proxy"
+      }
+    ],
+    "final": "cf-doh"
+  },
+  "inbounds": [
+    {
+      "type": "mixed",
+      "tag": "mixed-in",
+      "listen": "127.0.0.1",
+      "listen_port": 7890
+    }
+  ],
+  "endpoints": [
+    {
+      "type": "wireguard",
+      "tag": "wg-ep",
+      "address": [
+        "10.10.0.2/32",
+        "fd00:10::2/128"
+      ],
+      "private_key": "MzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzM=",
+      "mtu": 1280,
+      "peers": [
+        {
+          "address": "198.51.100.10",
+          "port": 51820,
+          "public_key": "REREREREREREREREREREREREREREREREREREREREREQ=",
+          "allowed_ips": [
+            "0.0.0.0/0",
+            "::/0"
+          ]
+        }
+      ]
+    }
+  ],
+  "outbounds": [
+    {
+      "type": "selector",
+      "tag": "proxy",
+      "outbounds": [
+        "anytls-out",
+        "naive-h3",
+        "ss-via-stls",
+        "mieru-out",
+        "snell-out",
+        "wg-ep",
+        "direct"
+      ],
+      "default": "anytls-out"
+    },
+    {
+      "type": "anytls",
+      "tag": "anytls-out",
+      "server": "198.51.100.1",
+      "server_port": 443,
+      "password": "CHANGE_ME_ANYTLS",
+      "idle_session_check_interval": "30s",
+      "idle_session_timeout": "60s",
+      "min_idle_session": 2,
+      "tls": {
+        "enabled": true,
+        "server_name": "anytls.example.com",
+        "utls": {
+          "enabled": true,
+          "fingerprint": "chrome"
+        }
+      }
+    },
+    {
+      "type": "naive",
+      "tag": "naive-h3",
+      "server": "198.51.100.2",
+      "server_port": 443,
+      "username": "alice",
+      "password": "CHANGE_ME_NAIVE",
+      "quic": true,
+      "quic_congestion_control": "bbr",
+      "udp_over_tcp": {
+        "enabled": true,
+        "version": 2
+      },
+      "tls": {
+        "enabled": true,
+        "server_name": "naive.example.com"
+      }
+    },
+    {
+      "type": "shadowtls",
+      "tag": "stls-v3",
+      "server": "198.51.100.3",
+      "server_port": 443,
+      "version": 3,
+      "password": "CHANGE_ME_STLS",
+      "tls": {
+        "enabled": true,
+        "server_name": "www.microsoft.com",
+        "utls": {
+          "enabled": true,
+          "fingerprint": "chrome"
+        }
+      }
+    },
+    {
+      "type": "shadowsocks",
+      "tag": "ss-via-stls",
+      "method": "aes-128-gcm",
+      "password": "CHANGE_ME_SS",
+      "detour": "stls-v3"
+    },
+    {
+      "type": "mieru",
+      "tag": "mieru-out",
+      "server": "198.51.100.4",
+      "port_range": "20000:20010",
+      "transport": "UDP",
+      "username": "muser",
+      "password": "CHANGE_ME_MIERU",
+      "multiplexing": "MULTIPLEXING_MIDDLE"
+    },
+    {
+      "type": "snell",
+      "tag": "snell-out",
+      "server": "198.51.100.5",
+      "server_port": 6160,
+      "psk": "CHANGE_ME_SNELL",
+      "version": 4,
+      "obfs": {
+        "mode": "tls",
+        "host": "bing.com"
+      }
+    },
+    {
+      "type": "direct",
+      "tag": "direct"
+    }
+  ],
+  "route": {
+    "default_domain_resolver": {
+      "server": "alidns",
+      "strategy": "ipv4_only"
+    },
+    "rule_set": [
+      {
+        "type": "remote",
+        "tag": "remote-ads",
+        "format": "binary",
+        "url": "https://rules.example.invalid/geosite-category-ads-all.srs",
+        "download_detour": "proxy",
+        "update_interval": "24h"
+      }
+    ],
+    "rules": [
+      {
+        "action": "sniff"
+      },
+      {
+        "protocol": "dns",
+        "action": "hijack-dns"
+      },
+      {
+        "rule_set": [
+          "remote-ads"
+        ],
+        "action": "reject"
+      },
+      {
+        "ip_is_private": true,
+        "outbound": "direct"
+      }
+    ],
+    "final": "proxy"
+  }
+}

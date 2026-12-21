@@ -1,0 +1,20 @@
+Independent verification (`acct3`) of `/home/hatch/workspace/singbox-rust` v0.1.0 against [SPEC.md](file:///home/hatch/workspace/singbox-rust/SPEC.md) is complete. No source or package files were modified. Full verbatim evidence is recorded in [VERIFY.md](file:///home/hatch/workspace/singbox-rust/reports/VERIFY.md).
+
+### Verdict: **`PASS WITH NOTES`** (**P0: 0, P1: 0, P2: 6, P3: 3**)
+
+### Check Summary
+- **Checksums & Tarball (`PASS`)**: `sha256sum -c` passed 4/4 on [SHA256SUMS](file:///home/hatch/workspace/singbox-rust/package/SHA256SUMS), `OK` on [singbox-rust-v0.1.0-linux-release.tar.gz.sha256](file:///home/hatch/workspace/singbox-rust/package/singbox-rust-v0.1.0-linux-release.tar.gz.sha256), and 4/4 `OK` after extracting the tarball.
+- **ELF Matrix (`PASS`)**: All 4 binaries are mode `0755`, no setuid bit, stripped (`NONE` `.symtab`). `amd64-glibc` and `arm64-glibc` are dynamically linked against `/lib64/ld-linux-x86-64.so.2` and `/lib/ld-linux-aarch64.so.1` (5 `NEEDED`). `amd64-musl` (`static-pie linked`) and `arm64-musl` (`statically linked`) both have **0 `INTERP`** and **0 `NEEDED`**, embed `narenas:1,dirty_decay_ms:0,muzzy_decay_ms:0,tcache:false`, and `arm64-musl` `tikv-jemalloc-sys` configure log confirms `--with-lg-page=12`.
+- **`amd64-musl` CLI & Live Smoke (`PASS`)**: `version`/`-V` match `SPEC.md` §3.2; all 5 `examples/*.json` pass `check` (text + `--json`); negative multi-error configs fail with exit `1` and exact JSONPath/error codes without leaking injected secret values; [smoke-test.sh](file:///home/hatch/workspace/singbox-rust/scripts/smoke-test.sh) passed (`T4`, `T5a–g`, `T6a–d`, exit `0`) on both `amd64-musl` and `amd64-glibc`.
+- **License Cleanliness (`PASS WITH NOTES`)**: Clean-room frontend is clean (zero `tachyon`/Go `sing-box`/`xray-rust` copied code or references). `Cargo.toml` and `README.md` disclose `GPL-3.0-or-later` inheritance from Concord, but no `LICENSE`/`COPYING` GPLv3 text file is present in the repo or release tarball (**P2**).
+
+### Key Findings (`P2` / `P3`)
+- **P2 (Silent-ignore edge cases reproduced on `amd64-musl check`, all returning exit `0`)**:
+  1. `tls.enabled: false` silently ignores `tls.ech.enabled: true` and `tls.utls.enabled: true` ([tls_transport.rs](file:///home/hatch/workspace/singbox-rust/crates/singbox-config/src/tls_transport.rs#L219-L390)).
+  2. Shadowsocks `v2ray-plugin` `plugin_opts` silently accepts arbitrary unknown `k=v` keys ([outbounds.rs](file:///home/hatch/workspace/singbox-rust/crates/singbox-config/src/outbounds.rs#L1058-L1078)).
+  3. `route.rules[]` `action: "sniff"` silently ignores match conditions and `outbound`, and cross-action fields are silently ignored on `route`/`reject` ([route.rs](file:///home/hatch/workspace/singbox-rust/crates/singbox-config/src/route.rs#L462-L510)).
+  4. `dns.servers[]` silently drops `detour` on `local`/`fakeip`/`rcode://`, and empty-matcher `dns.rules[]` silently emit nothing ([dns.rs](file:///home/hatch/workspace/singbox-rust/crates/singbox-config/src/dns.rs#L228-L266)).
+- **P2 (Packaging/Docs)**:
+  5. Missing `LICENSE`/`COPYING` (GPLv3 text) in workspace root and release tarball.
+  6. [README.md](file:///home/hatch/workspace/singbox-rust/README.md) (bundled in the release tarball) omits the `SPEC.md` §8.4 `UNVERIFIED` scope (live remote proxies, physical router TUN/TProxy/Redirect, native ARM64 execution, 24h–72h soak) and key engine caveats (`uTLS` BoringSSL non-REALITY approximation, `dns.disable_cache` rejection), whereas [REPORT.md](file:///home/hatch/workspace/singbox-rust/reports/REPORT.md) includes them.
+- **P3**: WireGuard extra CIDRs / `peers[]`+top-level silent precedence ([outbounds.rs](file:///home/hatch/workspace/singbox-rust/crates/singbox-config/src/outbounds.rs#L1540-L1700)); `CARGO_PROFILE_RELEASE_LTO=thin` override vs `SPEC.md` `lto = "fat"`; dirty Concord working tree without a saved pre-build diff hash.

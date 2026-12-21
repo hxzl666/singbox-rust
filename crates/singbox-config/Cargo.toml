@@ -1,0 +1,37 @@
+[package]
+name = "singbox-config"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+base64 = { workspace = true }
+concord-common = { workspace = true, features = ["io"] }
+concord-config = { workspace = true }
+concord-platform = { workspace = true }
+concord-proxy = { workspace = true, features = ["server"] }
+concord-tls = { workspace = true }
+concord-tsnet = { workspace = true }
+flate2 = { workspace = true }
+hex = { workspace = true }
+http = { workspace = true }
+indexmap = { workspace = true }
+percent-encoding = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+tokio = { workspace = true, features = ["rt"] }
+tokio-util = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+concord-transport = { workspace = true }
+futures-util = { workspace = true }
+rcgen = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["io-util", "macros", "rt-multi-thread", "sync", "time"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }

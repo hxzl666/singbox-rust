@@ -1,0 +1,33 @@
+root agent idle; waiting for 1 background task(s) to finish
+Fixed `P1-1` (same-family OR grouping for domain, port, and source_port matchers) in [srs.rs](file:///home/hatch/workspace/singbox-rust/crates/singbox-config/src/srs.rs) and [route.rs](file:///home/hatch/workspace/singbox-rust/crates/singbox-config/src/route.rs), fixed `P3-1` (spurious `unknown_field` diagnostics on duplicate tags) in [outbounds.rs](file:///home/hatch/workspace/singbox-rust/crates/singbox-config/src/outbounds.rs), and added unit, integration, and live smoke regression tests. Now running `cargo test --offline --workspace` and verifying the Concord snapshot before rebuilding the 4 release binaries.
+Fixed two test helper calls in [v02_matrix.rs](file:///home/hatch/workspace/singbox-rust/crates/singbox-config/tests/v02_matrix.rs); waiting for `cargo test --offline --workspace` to finish.
+All 42 workspace tests passed (4 `cli_tests`, 6 `srs::tests`, 18 `spec_matrix`, 14 `v02_matrix`). Now incrementally rebuilding all 4 release binaries (`amd64-glibc`, `amd64-musl`, `arm64-glibc`, `arm64-musl`) from a single Concord snapshot (`d575ca0b...`).
+Incremental rebuild is progressing: `amd64-glibc` finished and `amd64-musl` is currently in the thin-LTO link step for `sing-box`, followed by `arm64-glibc` and `arm64-musl`. Waiting for the remaining targets to complete.
+All live smoke tests (including `P1-1` route `domain+domain_suffix`, `port+port_range`, and remote `.srs` `domain+domain_suffix` regression checks) and the `P3-1` duplicate endpoint tag CLI check passed on both `amd64-glibc` and `amd64-musl`. Now finishing the tarball repackaging and checksum verification.
+Fixed `P1-1` and `P3-1` from [VERIFY.md](file:///home/hatch/workspace/singbox-rust/reports-v02/VERIFY.md), resolved `P2-1` via a clean 4-target incremental rebuild from a single unchanged Concord snapshot, added unit/integration/live regression tests, repackaged the release tarball and checksums, and updated [REPORT.md](file:///home/hatch/workspace/singbox-rust/reports-v02/REPORT.md).
+
+### Summary of Changes
+
+- **`P1-1` (Same-family matchers OR, not AND)**:
+  - [srs.rs](file:///home/hatch/workspace/singbox-rust/crates/singbox-config/src/srs.rs#L870-L975) (`default_rule_field_groups`): Grouped `domain`/`domain_suffix`/`domain_keyword`/`domain_regex` into one OR family, `source_port`/`source_port_range` into one OR family, and `port`/`port_range` into one OR family. Single non-inverted families emit flat classical lines (fixing remote `.srs` `domain`+`domain_suffix`), while distinct families continue to AND together.
+  - [route.rs](file:///home/hatch/workspace/singbox-rust/crates/singbox-config/src/route.rs#L1484-L1611) (`collect_common_match_exprs`): Combined `domain`/`domain_suffix`/`domain_keyword`/`domain_regex`, `port`/`port_range`, and `source_port`/`source_port_range` into single `OR` groups per family for `route.rules[]`, inline `rule_set`, and `format: "source"` rule-sets.
+- **`P3-1` (No spurious `unknown_field` on duplicate endpoint/outbound tags)**:
+  - [outbounds.rs](file:///home/hatch/workspace/singbox-rust/crates/singbox-config/src/outbounds.rs#L220-L227), [outbounds.rs](file:///home/hatch/workspace/singbox-rust/crates/singbox-config/src/outbounds.rs#L586-L594), [outbounds.rs](file:///home/hatch/workspace/singbox-rust/crates/singbox-config/src/outbounds.rs#L611-L619): Dropped `cur.finish(diags)` on early-return duplicate tag/tailscale conflict paths so only the `conflict` diagnostic is emitted.
+- **Regression Tests**:
+  - [srs.rs](file:///home/hatch/workspace/singbox-rust/crates/singbox-config/src/srs.rs#L1354-L1443): Added `p1_1_same_family_matchers_or_not_and_in_classical_srs` and tightened `roundtrip_srs_v3_classical_and_logical`.
+  - [v02_matrix.rs](file:///home/hatch/workspace/singbox-rust/crates/singbox-config/tests/v02_matrix.rs#L1479-L1669): Added `p1_1_regression_route_same_family_matchers_or_not_and`, `p1_1_regression_remote_srs_domain_and_suffix_classical_or`, and `p3_1_duplicate_endpoint_tag_no_spurious_unknown_field`, plus strengthened `t5_srs_binary_ruleset_v1_v2_v3_and_remote_modes`.
+  - [smoke-test.sh](file:///home/hatch/workspace/singbox-rust/scripts/smoke-test.sh): Added live loopback checks for `route` `domain+domain_suffix` reject (`localhost`), `port+port_range` reject (both single-port and range branches), and remote `.srs` with both `domain` and `domain_suffix` in trie `0x02` (verifying flat cache lines with no `AND,` and live rejection).
+
+### Verification & Release Artifacts
+
+- **Workspace tests**: `cargo test --offline --workspace` — **42/42 passed** (`cli_tests`: 4, `srs::tests`: 6, `spec_matrix`: 18, `v02_matrix`: 14).
+- **Live loopback smoke (`scripts/smoke-test.sh`)**: Passed on both rebuilt `amd64-glibc` and `amd64-musl` binaries (`T7`, `T8a–T8d`, `T9a`, `T9c`, `T10a`, `P1-1 route`, `T10b`; `T9b` Hysteria2 UDP data transfer remains sandbox-blocked with `EPERM`).
+- **P3-1 CLI check**: Both `amd64-glibc` and `amd64-musl` emit only `{"path":"$.endpoints[0].tag","code":"conflict","message":"duplicate outbound/endpoint tag \"dup\""}`.
+- **Concord read-only snapshot (`P2-1` resolved)**: `HEAD` `62ba5f98e7de41dc517dc0166fa4b15f241a26c4`, `git diff | sha256sum` identical before and after all 4 binary builds (`d575ca0b7e5762753083bc0c12583421dd18f942e81f6493b6cfd0ecee3a3c56`).
+- **Updated release checksums** ([SHA256SUMS](file:///home/hatch/workspace/singbox-rust/package/SHA256SUMS), [singbox-rust-v0.2.0-linux-release.tar.gz.sha256](file:///home/hatch/workspace/singbox-rust/package/singbox-rust-v0.2.0-linux-release.tar.gz.sha256)):
+  - `sing-box-v0.2.0-linux-amd64-glibc`: `6ee40078fdefca422e4ab57b5a2126e6dcfdfcc954caa343fff0809359d6f8e6` (`40,319,744` bytes)
+  - `sing-box-v0.2.0-linux-amd64-musl`: `d5540fef6cd0a203f06a959c133a1c4c52c5a14b397ba549e32d81c468c7fc5a` (`41,216,776` bytes, `INTERP=0`, `NEEDED=0`, jemalloc)
+  - `sing-box-v0.2.0-linux-arm64-glibc`: `ed54eab5838ab161d16ac077cce28a07a18191dd6cf488eb72dce8d647c2d46e` (`34,624,816` bytes)
+  - `sing-box-v0.2.0-linux-arm64-musl`: `a889e5da300324c9de06e6966619735f8a3eab6026a312cf4a356723c895baf7` (`33,990,560` bytes, `INTERP=0`, `NEEDED=0`, jemalloc `LG_PAGE=12`)
+  - `singbox-rust-v0.2.0-linux-release.tar.gz`: `f1ec4e064e5e862f59b6b6f5a0d4a92f93ec8132aa7669107ba197ff3b306cf4` (`64,900,406` bytes; extracted `sha256sum -c` 4/4 OK, extracted `examples/*.json` 7/7 OK).
+- Updated [REPORT.md](file:///home/hatch/workspace/singbox-rust/reports-v02/REPORT.md) (Checkpoint 9) and [acct2.md](file:///home/hatch/workspace/singbox-rust/reports-v02/acct2.md).

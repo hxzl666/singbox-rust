@@ -1,0 +1,10 @@
+Wrote `/home/hatch/workspace/singbox-rust/reports-v022/hermes-rereview.md`.
+
+Verdict: PASS — gate met, P0=0, P1=0, P2=0, P3=9.
+
+- All 3 prior P1s verified fixed in code: CLI/JSON/run notice surfacing (main.rs, runner.rs, cli_tests.rs), path confinement with documented threat model + path matrix (tls_transport.rs, tests), single-CA pinning + corrected hostname-binding disclosure (outbounds.rs, README/SPEC).
+- All 7 prior P2s verified fixed (route.final notice, acceptance/no-leak evidence + UNVERIFIED gaps, MD5/comp_lzo gating, IPv6/duplicate DNS, empty data_ciphers, server/credential validation, 25-test matrix + CLI tests).
+- All 6 prior P3s verified fixed.
+- No new regression/bypass found. Residual P3s are documentation/evidence-quality and hardening notes, notably: acceptance E2E ran on a pre-rework binary sha 3f98… while current binary is 73a3…; fixture `mkconfig.py` hard-codes `proto: "udp"` despite REPORT claiming TCP E2E; REPORT "pushed DNS/route proven" wording exceeds what was isolated; canonicalize→open swap window in `read_pem_file`; minor DNS duplicate/colon-edge/test-gap nits.
+
+No source code modified; cargo not run.

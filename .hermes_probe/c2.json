@@ -1,0 +1,3 @@
+{"inbounds":[{"type":"socks","tag":"s1","listen":"127.0.0.1","listen_port":10801}],
+ "outbounds":[{"type":"direct","tag":"direct"},{"type":"block","tag":"block"}],
+ "route":{"rules":[{"inbound":["s1"],"domain":["example.com"],"outbound":"block","action":"sniff"}],"final":"direct"}}
