@@ -1479,11 +1479,12 @@ impl OvpnOutbound {
         let client_session: [u8; 8] = rand::random();
         let next_pid = Arc::new(std::sync::atomic::AtomicU32::new(0));
         let ctrl_state = Arc::new(Mutex::new(OvpnCtrlState::default()));
+        // ACK 的 tls-auth replay pid 独立计数，不能占用控制消息 pid 序号
         let ack_ctx: OvpnAckCtx = (
             pkt_tx.clone(),
             client_session,
             self.wrap.clone(),
-            next_pid.clone(),
+            Arc::new(std::sync::atomic::AtomicU32::new(1_000_000)),
         );
         if self.tcp {
             let stream = tokio::time::timeout(
