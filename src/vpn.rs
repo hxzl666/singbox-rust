@@ -1438,11 +1438,11 @@ impl OvpnOutbound {
             for cert in parse_pem_certs_pub(ca)? {
                 let _ = roots.add(cert);
             }
-            rustls::ClientConfig::builder_with_provider(provider)
+            rustls::ClientConfig::builder_with_provider(provider.clone())
                 .with_protocol_versions(&[&rustls::version::TLS12, &rustls::version::TLS13])?
                 .with_root_certificates(roots)
         } else {
-            rustls::ClientConfig::builder_with_provider(provider)
+            rustls::ClientConfig::builder_with_provider(provider.clone())
                 .with_protocol_versions(&[&rustls::version::TLS12, &rustls::version::TLS13])?
                 .dangerous()
                 .with_custom_certificate_verifier(Arc::new(crate::quic_proto::InsecureVerifier))
