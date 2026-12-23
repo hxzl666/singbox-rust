@@ -2,7 +2,7 @@
 //!
 //! 入站转发经 crate::route::Router::route(inbound_tag, dest) 选 outbound 后 dial。
 //! 完成度说明：
-//! - Hysteria2：HTTP/3 auth（手写最小 H3/QPACK literal 编解码）、TCP stream、UDP datagram、
+//! - Hysteria2：HTTP/3 auth（QPACK 含 Huffman/静态表）、TCP stream、UDP datagram、
 //!   salamander obfs（自定义 UDP socket 包装）。salamander 细节（salt8 + BLAKE2b-256(password||salt)
 //!   循环 XOR）未经与上游 hysteria 互通验证；带宽字段仅映射为本地收发窗口提示，未实现 Brutal 拥塞。
 //! - TUIC v5：auth/Connect/Packet/Dissociate/Heartbeat。token 派生为
@@ -108,119 +108,34 @@ fn varint_encoded_len(n: u64) -> usize {
     }
 }
 
-// ---------- 最小 QPACK（literal 为主 + 常用静态表 indexed 解码） ----------
-
-fn qpack_put_int(out: &mut Vec<u8>, prefix_bits: u8, prefix_val: u8, mut value: u64) {
-    let max = (1u64 << prefix_bits) - 1;
-    if value < max {
-        out.push(prefix_val | value as u8);
-        return;
-    }
-    out.push(prefix_val | max as u8);
-    value -= max;
-    while value >= 128 {
-        out.push((value % 128) as u8 | 0x80);
-        value /= 128;
-    }
-    out.push(value as u8);
-}
-fn qpack_get_int(buf: &[u8], pos: &mut usize, prefix_bits: u8) -> Result<u64> {
-    if *pos >= buf.len() {
-        bail!("qpack truncated");
-    }
-    let max = (1u64 << prefix_bits) - 1;
-    let mut value = (buf[*pos] as u64) & max;
-    *pos += 1;
-    if value < max {
-        return Ok(value);
-    }
-    let mut shift = 0u32;
-    loop {
-        if *pos >= buf.len() {
-            bail!("qpack truncated int");
-        }
-        let b = buf[*pos];
-        *pos += 1;
-        value += ((b & 0x7f) as u64) << shift;
-        shift += 7;
-        if b & 0x80 == 0 {
-            break;
-        }
-    }
-    Ok(value)
-}
+// ---------- QPACK（RFC 9204，含 Huffman/静态表，动态表容量 0） ----------
+// 真实客户端（quic-go/sing-box）会 Huffman 编码字符串并引用静态表，
+// 手写 literal-only 解码会把 hysteria-auth 解析错位导致 auth 失败。
 fn qpack_encode(headers: &[(String, String)]) -> Vec<u8> {
-    let mut out = vec![0x00, 0x00]; // Required Insert Count=0, Delta Base=0
-    for (name, value) in headers {
-        // Literal Field Line With Literal Name: 001xxxxx
-        qpack_put_int(&mut out, 5, 0x20, name.len() as u64);
-        out.extend_from_slice(name.as_bytes());
-        qpack_put_int(&mut out, 7, 0x00, value.len() as u64);
-        out.extend_from_slice(value.as_bytes());
-    }
+    let mut enc = simoom_qpack::Encoder::new();
+    let fields: Vec<(&[u8], &[u8])> = headers
+        .iter()
+        .map(|(n, v)| (n.as_bytes(), v.as_bytes()))
+        .collect();
+    let mut out = Vec::new();
+    enc.encode(0, &fields, &mut out);
     out
 }
-fn qpack_static(idx: u64) -> Option<(&'static str, &'static str)> {
-    Some(match idx {
-        0 => (":authority", ""),
-        1 => (":path", "/"),
-        15 => (":method", "CONNECT"),
-        17 => (":method", "GET"),
-        20 => (":method", "POST"),
-        22 => (":scheme", "http"),
-        23 => (":scheme", "https"),
-        25 => (":status", "200"),
-        27 => (":status", "404"),
-        28 => (":status", "503"),
-        _ => return None,
-    })
-}
 fn qpack_decode(buf: &[u8]) -> Result<Vec<(String, String)>> {
-    let mut pos = 0usize;
-    let _ric = qpack_get_int(buf, &mut pos, 8)?;
-    let _base = qpack_get_int(buf, &mut pos, 7)?;
-    let mut out = Vec::new();
-    while pos < buf.len() {
-        let b = buf[pos];
-        if b & 0x80 != 0 {
-            // Indexed Field Line
-            let idx = qpack_get_int(buf, &mut pos, 6)?;
-            if let Some((n, v)) = qpack_static(idx) {
-                out.push((n.to_string(), v.to_string()));
-            }
-        } else if b & 0xe0 == 0x20 {
-            // Literal With Literal Name
-            let nlen = qpack_get_int(buf, &mut pos, 5)? as usize;
-            if pos + nlen > buf.len() {
-                bail!("qpack name truncated");
-            }
-            let name = String::from_utf8_lossy(&buf[pos..pos + nlen]).into_owned();
-            pos += nlen;
-            let vlen = qpack_get_int(buf, &mut pos, 7)? as usize;
-            if pos + vlen > buf.len() {
-                bail!("qpack value truncated");
-            }
-            let value = String::from_utf8_lossy(&buf[pos..pos + vlen]).into_owned();
-            pos += vlen;
-            out.push((name, value));
-        } else if b & 0xf0 == 0x50 || b & 0xf0 == 0x10 {
-            // Literal With Name Reference (static / post-base 近似按静态表)
-            let idx = qpack_get_int(buf, &mut pos, 4)?;
-            let name = qpack_static(idx)
-                .map(|(n, _)| n.to_string())
-                .unwrap_or_default();
-            let vlen = qpack_get_int(buf, &mut pos, 7)? as usize;
-            if pos + vlen > buf.len() {
-                bail!("qpack value truncated");
-            }
-            let value = String::from_utf8_lossy(&buf[pos..pos + vlen]).into_owned();
-            pos += vlen;
-            out.push((name, value));
-        } else {
-            bail!("unsupported qpack field line prefix {b:#x}");
-        }
+    let mut dec = simoom_qpack::Decoder::new(0, 0, 1 << 20);
+    match dec.decode(0, buf) {
+        Ok(simoom_qpack::Decoded::Fields(fields)) => Ok(fields
+            .into_iter()
+            .map(|f| {
+                (
+                    String::from_utf8_lossy(&f.name).into_owned(),
+                    String::from_utf8_lossy(&f.value).into_owned(),
+                )
+            })
+            .collect()),
+        Ok(simoom_qpack::Decoded::Blocked) => bail!("qpack blocked (dynamic table)"),
+        Err(e) => bail!("qpack decode: {e}"),
     }
-    Ok(out)
 }
 fn header_get<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
     headers
@@ -307,9 +222,30 @@ fn alpn_list(v: &Value, default: &str) -> Vec<Vec<u8>> {
     vec![default.as_bytes().to_vec()]
 }
 
+fn quic_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    // Go 客户端（hy2）只给 MLKEM+X25519 key_share 时，rustls 选 MLKEM 后
+    // 握手卡住不发 ServerHello；限制为经典组强制选 X25519/secp256/secp384。
+    let mut provider = rustls::crypto::ring::default_provider();
+    // 顺序关键：ring 默认 secp384r1 排 X25519 前，Go 客户端 key_share 只有
+    // MLKEM+X25519 时服务端发 HelloRetryRequest 要 secp384r1，quic-go 不处理
+    // QUIC 里的 HRR 只重传 Initial，握手死等。X25519 必须排最前直接选中。
+    provider.kx_groups.retain(|g| {
+        matches!(
+            g.name(),
+            rustls::NamedGroup::X25519
+        )
+    });
+    provider.kx_groups.sort_by_key(|g| match g.name() {
+        rustls::NamedGroup::X25519 => 0,
+        rustls::NamedGroup::secp256r1 => 1,
+        _ => 2,
+    });
+    Arc::new(provider)
+}
+
 fn client_config(v: &Value, default_alpn: &str) -> Result<quinn::ClientConfig> {
     let insecure = tls_obj(v).map(|t| core::b(t, "insecure")).unwrap_or(false);
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = quic_provider();
     let mut cfg = if insecure {
         rustls::ClientConfig::builder_with_provider(provider)
             .with_protocol_versions(&[&rustls::version::TLS13])?
@@ -412,7 +348,7 @@ fn server_config(v: &Value, default_alpn: &str) -> Result<quinn::ServerConfig> {
             (vec![cert], key)
         }
     };
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = quic_provider();
     let mut cfg = rustls::ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .with_no_client_auth()
@@ -765,7 +701,10 @@ impl quinn::AsyncUdpSocket for FallbackUdpSocket {
                 self.send_on_peer(&peer_sock, transmit)
             }
             // 与 quinn-udp::UdpSocketState::send 语义一致：非 WouldBlock UDP 发送错误（如 EMSGSIZE）不致命
-            Err(_) => Ok(()),
+            Err(e) => {
+                tracing::warn!("quic udp send error (swallowed): {e}");
+                Ok(())
+            }
         }
     }
     fn poll_recv(
@@ -847,6 +786,13 @@ fn make_endpoint(
     server_cfg: Option<quinn::ServerConfig>,
     obfs: Option<Vec<u8>>,
 ) -> Result<quinn::Endpoint> {
+    // 无 obfs 的服务端走 quinn 标准 socket：自定义 FallbackUdpSocket 与
+    // quic-go 客户端握手不兼容（ServerHello 后无 Handshake flight）
+    if obfs.is_none() {
+        if let Some(cfg) = server_cfg {
+            return Ok(quinn::Endpoint::server(cfg, bind)?);
+        }
+    }
     let runtime = quinn::default_runtime().ok_or_else(|| anyhow!("no quinn runtime"))?;
     let std_sock = bind_reuse_udp(bind, None)?;
     let local_addr = std_sock.local_addr()?;
@@ -1217,6 +1163,28 @@ async fn hy2_serve_conn(
             }
         });
     }
+    // H3 control stream + SETTINGS：声明 QPACK 动态表容量 0，
+    // 要求客户端只用静态表/literal（与本端解码能力一致）
+    {
+        let conn = conn.clone();
+        tokio::spawn(async move {
+            if let Ok(mut uni) = conn.open_uni().await {
+                let mut buf = Vec::new();
+                put_varint(&mut buf, 0x00); // control stream
+                let mut settings = Vec::new();
+                put_varint(&mut settings, 0x01); // QPACK_MAX_TABLE_CAPACITY
+                put_varint(&mut settings, 0);
+                put_varint(&mut settings, 0x07); // QPACK_BLOCKED_STREAMS
+                put_varint(&mut settings, 0);
+                put_varint(&mut settings, 0x06); // MAX_FIELD_SECTION_SIZE
+                put_varint(&mut settings, 1 << 20);
+                buf.extend_from_slice(&h3_frame(0x04, &settings));
+                let _ = uni.write_all(&buf).await;
+                // 保持 control stream 打开
+                std::future::pending::<()>().await;
+            }
+        });
+    }
     while let Ok((mut send, mut recv)) = conn.accept_bi().await {
         let passwords = passwords.clone();
         let tcp_dial = tcp_dial.clone();
@@ -1236,7 +1204,14 @@ async fn hy2_serve_conn(
                 if recv.read_exact(&mut payload).await.is_err() {
                     return;
                 }
-                let headers = qpack_decode(&payload).unwrap_or_default();
+                let headers = match qpack_decode(&payload) {
+                    Ok(h) => h,
+                    Err(e) => {
+                        tracing::warn!("hy2 auth qpack decode failed: {e}");
+                        Vec::new()
+                    }
+                };
+                tracing::debug!("hy2 auth headers: {headers:?}");
                 let path = header_get(&headers, ":path").unwrap_or("");
                 let auth = header_get(&headers, "hysteria-auth").unwrap_or("");
                 let ok = path == "/auth" && passwords.iter().any(|p| p == auth);
@@ -1314,13 +1289,10 @@ async fn hy2_serve_conn(
 // ---------- TUIC v5 ----------
 
 fn tuic_token(conn: &quinn::Connection, uuid: &[u8; 16], password: &str) -> [u8; 32] {
-    use hmac::{Hmac, Mac};
-    let mut exporter = [0u8; 32];
-    let _ = conn.export_keying_material(&mut exporter, b"EXPORTER-tuic", uuid);
-    let mut mac = Hmac::<sha2::Sha256>::new_from_slice(password.as_bytes()).unwrap();
-    mac.update(uuid);
-    mac.update(&exporter);
-    mac.finalize().into_bytes().into()
+    // TUIC v5 规范：TLS exporter，label=UUID 字节，context=原始密码
+    let mut token = [0u8; 32];
+    let _ = conn.export_keying_material(&mut token, uuid, password.as_bytes());
+    token
 }
 
 fn tuic_write_addr(out: &mut Vec<u8>, addr: &Addr) {
@@ -2740,7 +2712,7 @@ pub async fn serve_inbound(v: Value, router: Arc<crate::route::Router>) -> Resul
                 obfs_password(&v),
             )?;
             let (tcp_dial, udp_dial) = router_dialers(router, tag);
-            tokio::spawn(async move {
+            {
                 let passwords = Arc::new(passwords);
                 while let Some(incoming) = endpoint.accept().await {
                     let passwords = passwords.clone();
@@ -2752,7 +2724,7 @@ pub async fn serve_inbound(v: Value, router: Arc<crate::route::Router>) -> Resul
                         }
                     });
                 }
-            });
+            }
             Ok(Some(()))
         }
         "tuic" => {
@@ -2777,7 +2749,7 @@ pub async fn serve_inbound(v: Value, router: Arc<crate::route::Router>) -> Resul
             }
             let endpoint = make_endpoint(listen_addr(&v)?, Some(server_config(&v, "h3")?), None)?;
             let (tcp_dial, udp_dial) = router_dialers(router, tag);
-            tokio::spawn(async move {
+            {
                 let users = Arc::new(users);
                 while let Some(incoming) = endpoint.accept().await {
                     let users = users.clone();
@@ -2789,7 +2761,7 @@ pub async fn serve_inbound(v: Value, router: Arc<crate::route::Router>) -> Resul
                         }
                     });
                 }
-            });
+            }
             Ok(Some(()))
         }
         _ => Ok(None),
@@ -2902,6 +2874,15 @@ mod tests {
         ];
         let enc = qpack_encode(&headers);
         assert_eq!(qpack_decode(&enc).unwrap(), headers);
+        // Huffman 编码的真实客户端向量（RFC 7541: "www.example.com"）
+        let huff: Vec<u8> = vec![
+            0x00, 0x00, 0x50, 0x8c, 0xf1, 0xe3, 0xc2, 0xe5, 0xf2, 0x3a, 0x6b, 0xa0, 0xab, 0x90,
+            0xf4, 0xff,
+        ];
+        assert_eq!(
+            qpack_decode(&huff).unwrap(),
+            vec![(":authority".to_string(), "www.example.com".to_string())]
+        );
         for n in [0u64, 63, 64, 1025, 16383, 1 << 20] {
             let mut buf = Vec::new();
             put_varint(&mut buf, n);
@@ -2923,14 +2904,12 @@ mod tests {
     async fn hysteria2_loopback_tcp_udp() {
         let (tcp_echo, udp_echo) = echo_servers().await;
         let port = free_udp_port();
-        serve_inbound(
+        tokio::spawn(serve_inbound(
             serde_json::json!({"type":"hysteria2","tag":"hy2-in","listen":"127.0.0.1",
                 "listen_port":port,"password":"secret",
                 "obfs":{"type":"salamander","password":"obfs-pw"}}),
             test_router(),
-        )
-        .await
-        .unwrap();
+        ));
         tokio::time::sleep(Duration::from_millis(200)).await;
         let client = build_outbound(&serde_json::json!({"type":"hysteria2","tag":"hy2-out",
             "server":"127.0.0.1","server_port":port,"password":"secret",
@@ -2974,13 +2953,11 @@ mod tests {
         let (tcp_echo, udp_echo) = echo_servers().await;
         let port = free_udp_port();
         let uuid = "123e4567-e89b-12d3-a456-426614174000";
-        serve_inbound(
+        tokio::spawn(serve_inbound(
             serde_json::json!({"type":"tuic","tag":"tuic-in","listen":"127.0.0.1",
                 "listen_port":port,"users":[{"uuid":uuid,"password":"secret"}]}),
             test_router(),
-        )
-        .await
-        .unwrap();
+        ));
         tokio::time::sleep(Duration::from_millis(200)).await;
         let client = build_outbound(&serde_json::json!({"type":"tuic","tag":"tuic-out",
             "server":"127.0.0.1","server_port":port,"uuid":uuid,"password":"secret",
