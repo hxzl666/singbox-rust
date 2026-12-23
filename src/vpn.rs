@@ -1735,6 +1735,13 @@ impl OvpnOutbound {
                     bail!("openvpn server closed during key exchange");
                 }
                 buf.extend_from_slice(&tmp[..n]);
+                tracing::info!(
+                    "openvpn key exchange recv {} bytes total {} push={} auth_failed={}",
+                    n,
+                    buf.len(),
+                    buf.windows(10).any(|w| w == b"PUSH_REPLY"),
+                    buf.windows(11).any(|w| w == b"AUTH_FAILED")
+                );
                 if let Some(parsed) = parse_server_key_push(&buf) {
                     return Ok::<_, anyhow::Error>(parsed);
                 }
