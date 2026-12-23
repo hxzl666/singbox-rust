@@ -780,6 +780,13 @@ fn make_endpoint(
     server_cfg: Option<quinn::ServerConfig>,
     obfs: Option<Vec<u8>>,
 ) -> Result<quinn::Endpoint> {
+    // 无 obfs 的服务端走 quinn 标准 socket：自定义 FallbackUdpSocket 与
+    // quic-go 客户端握手不兼容（ServerHello 后无 Handshake flight）
+    if obfs.is_none() {
+        if let Some(cfg) = server_cfg {
+            return Ok(quinn::Endpoint::server(cfg, bind)?);
+        }
+    }
     let runtime = quinn::default_runtime().ok_or_else(|| anyhow!("no quinn runtime"))?;
     let std_sock = bind_reuse_udp(bind, None)?;
     let local_addr = std_sock.local_addr()?;
