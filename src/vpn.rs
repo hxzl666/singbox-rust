@@ -1476,7 +1476,8 @@ impl OvpnOutbound {
         // 统一包通道：UDP 直接发包；TCP 按 OpenVPN TCP 帧 [u16BE 长度][包] 收发
         let (pkt_tx, mut pkt_rx) = mpsc::channel::<Vec<u8>>(512);
         let (ctrl_in_tx, mut ctrl_in_rx) = mpsc::channel::<Vec<u8>>(64);
-        let (data_in_tx, data_in_rx) = mpsc::channel::<Vec<u8>>(256);
+        let (data_in_tx, mut data_in_rx) = mpsc::channel::<Vec<u8>>(256);
+        let tap_state = Arc::new(Mutex::new(TapState::default()));
         let data_keys: Arc<Mutex<Option<Arc<OvpnDataKeys>>>> = Arc::new(Mutex::new(None));
         let server_session = Arc::new(Mutex::new([0u8; 8]));
         let pending_acks = Arc::new(Mutex::new(Vec::<u32>::new()));
@@ -1816,16 +1817,153 @@ impl OvpnOutbound {
         let (out_tx, mut out_rx) = mpsc::channel::<Vec<u8>>(256);
         {
             let pkt_tx = pkt_tx.clone();
+            let tap_out = tap_state.clone();
             tokio::spawn(async move {
                 let mut pid: u32 = 1;
                 while let Some(ip_pkt) = out_rx.recv().await {
-                    let pkt = ovpn_data_encrypt(&keys, pid, &ip_pkt);
+                    let payload = {
+                        let st = tap_out.lock().await;
+                        if st.enabled && !ip_pkt.is_empty() && ip_pkt[0] >> 4 == 4 {
+                            let dst = st.gw_mac.unwrap_or([0xff; 6]);
+                            let mut f = Vec::with_capacity(14 + ip_pkt.len());
+                            f.extend_from_slice(&dst);
+                            f.extend_from_slice(&st.mac);
+                            f.extend_from_slice(&[0x08, 0x00]);
+                            f.extend_from_slice(&ip_pkt);
+                            f
+                        } else if st.enabled && ip_pkt.len() >= 14 {
+                            ip_pkt.clone() // 已是 ethernet 帧（ARP 回复）
+                        } else {
+                            ip_pkt.clone()
+                        }
+                    };
+                    let pkt = ovpn_data_encrypt(&keys, pid, &payload);
                     pid = pid.wrapping_add(1);
                     let _ = pkt_tx.send(pkt).await;
                 }
             });
         }
-        Ok(spawn_stack(vec![local_ip], self.mtu, data_in_rx, out_tx))
+        let mut local_ip = local_ip;
+        let (stack_in_tx, stack_in_rx) = mpsc::channel::<Vec<u8>>(256);
+        {
+            let tap_fwd = tap_state.clone();
+            let out_reply = out_tx.clone();
+            tokio::spawn(async move {
+                while let Some(frame) = data_in_rx.recv().await {
+                    let (enabled, mac, my_ip) = {
+                        let st = tap_fwd.lock().await;
+                        (st.enabled, st.mac, st.local_ip)
+                    };
+                    if !enabled {
+                        let _ = stack_in_tx.send(frame).await;
+                        continue;
+                    }
+                    if frame.len() < 14 {
+                        continue;
+                    }
+                    let ethertype = u16::from_be_bytes([frame[12], frame[13]]);
+                    match ethertype {
+                        0x0800 => {
+                            let ip = &frame[14..];
+                            if dhcp_parse(ip, &tap_fwd).await {
+                                continue;
+                            }
+                            let _ = stack_in_tx.send(ip.to_vec()).await;
+                        }
+                        0x0806 if frame.len() >= 42 => {
+                            let arp = &frame[14..42];
+                            let oper = u16::from_be_bytes([arp[6], arp[7]]);
+                            let sender_mac: [u8; 6] = arp[8..14].try_into().unwrap();
+                            let sender_ip = Ipv4Addr::new(arp[14], arp[15], arp[16], arp[17]);
+                            let target_ip = Ipv4Addr::new(arp[24], arp[25], arp[26], arp[27]);
+                            {
+                                let mut st = tap_fwd.lock().await;
+                                if Some(sender_ip) == st.gateway {
+                                    st.gw_mac = Some(sender_mac);
+                                }
+                            }
+                            if oper == 1 && Some(target_ip) == my_ip {
+                                let mut f = Vec::with_capacity(42);
+                                f.extend_from_slice(&sender_mac);
+                                f.extend_from_slice(&mac);
+                                f.extend_from_slice(&[0x08, 0x06]);
+                                let mut a = arp.to_vec();
+                                a[6] = 0;
+                                a[7] = 2;
+                                a[8..14].copy_from_slice(&mac);
+                                a[14..18].copy_from_slice(&target_ip.octets());
+                                a[18..24].copy_from_slice(&sender_mac);
+                                a[24..28].copy_from_slice(&sender_ip.octets());
+                                f.extend_from_slice(&a);
+                                let _ = out_reply.send(f).await;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            });
+        }
+        if parse_push_ifconfig(&push).is_none() {
+            // TAP 模式（SoftEther/VPN Gate）：DHCP 取址 + ARP 网关
+            let mac: [u8; 6] = {
+                let mut m = [0u8; 6];
+                m[0] = 0x02;
+                m[1..].copy_from_slice(&rand::random::<[u8; 5]>());
+                m
+            };
+            {
+                let mut st = tap_state.lock().await;
+                st.enabled = true;
+                st.mac = mac;
+            }
+            let xid: u32 = rand::random();
+            let mut offered = None;
+            for _ in 0..3 {
+                let _ = out_tx.send(dhcp_packet(mac, xid, 1, None, None)).await;
+                for _ in 0..50 {
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    if let Some(o) = tap_state.lock().await.dhcp_offer {
+                        offered = Some(o);
+                        break;
+                    }
+                }
+                if offered.is_some() {
+                    break;
+                }
+            }
+            let (ip, server_id, gateway) =
+                offered.ok_or_else(|| anyhow!("openvpn tap DHCP offer timeout"))?;
+            {
+                let mut st = tap_state.lock().await;
+                st.local_ip = Some(ip);
+                st.gateway = gateway;
+            }
+            let _ = out_tx
+                .send(dhcp_packet(mac, xid, 3, Some(ip), Some(server_id)))
+                .await;
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            if let Some(gw) = gateway {
+                for _ in 0..3 {
+                    let mut f = Vec::with_capacity(42);
+                    f.extend_from_slice(&[0xff; 6]);
+                    f.extend_from_slice(&mac);
+                    f.extend_from_slice(&[0x08, 0x06]);
+                    f.extend_from_slice(&[0, 1, 0x08, 0x00, 6, 4, 0, 1]);
+                    f.extend_from_slice(&mac);
+                    f.extend_from_slice(&ip.octets());
+                    f.extend_from_slice(&[0; 6]);
+                    f.extend_from_slice(&gw.octets());
+                    let _ = out_tx.send(f).await;
+                    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                    if tap_state.lock().await.gw_mac.is_some() {
+                        break;
+                    }
+                }
+            }
+            local_ip = IpAddr::V4(ip);
+            tracing::info!("openvpn tap dhcp ip={ip} gateway={gateway:?}");
+        }
+        Ok(spawn_stack(vec![local_ip], self.mtu, stack_in_rx, out_tx))
     }
     async fn stack(&self) -> Result<StackHandle> {
         let mut guard = self.stack.lock().await;
@@ -1836,6 +1974,112 @@ impl OvpnOutbound {
         *guard = Some(s.clone());
         Ok(s)
     }
+}
+
+
+#[derive(Default)]
+struct TapState {
+    enabled: bool,
+    mac: [u8; 6],
+    gw_mac: Option<[u8; 6]>,
+    local_ip: Option<Ipv4Addr>,
+    gateway: Option<Ipv4Addr>,
+    dhcp_offer: Option<(Ipv4Addr, Ipv4Addr, Option<Ipv4Addr>)>,
+}
+
+fn dhcp_packet(mac: [u8; 6], xid: u32, msg_type: u8, requested: Option<Ipv4Addr>, server: Option<Ipv4Addr>) -> Vec<u8> {
+    let mut bootp = vec![0u8; 236];
+    bootp[0] = 1;
+    bootp[1] = 1;
+    bootp[2] = 6;
+    bootp[4..8].copy_from_slice(&xid.to_be_bytes());
+    bootp[10] = 0x80; // broadcast flag
+    if let Some(ip) = requested {
+        bootp[12..16].copy_from_slice(&ip.octets());
+    }
+    bootp[28..34].copy_from_slice(&mac);
+    let mut opts = vec![99, 130, 83, 99, 53, 1, msg_type, 55, 4, 1, 3, 6, 15];
+    if let Some(ip) = requested {
+        opts.extend_from_slice(&[50, 4]);
+        opts.extend_from_slice(&ip.octets());
+    }
+    if let Some(srv) = server {
+        opts.extend_from_slice(&[54, 4]);
+        opts.extend_from_slice(&srv.octets());
+    }
+    opts.push(255);
+    bootp.extend_from_slice(&opts);
+    let udp_len = 8 + bootp.len();
+    let mut pkt = Vec::with_capacity(20 + udp_len);
+    pkt.push(0x45);
+    pkt.push(0);
+    pkt.extend_from_slice(&((20 + udp_len) as u16).to_be_bytes());
+    pkt.extend_from_slice(&[0, 0, 0x40, 0x00, 64, 17, 0, 0]);
+    pkt.extend_from_slice(&[0, 0, 0, 0]);
+    pkt.extend_from_slice(&[255, 255, 255, 255]);
+    let csum = ip_checksum(&pkt[..20]);
+    pkt[10..12].copy_from_slice(&csum.to_be_bytes());
+    pkt.extend_from_slice(&68u16.to_be_bytes());
+    pkt.extend_from_slice(&67u16.to_be_bytes());
+    pkt.extend_from_slice(&(udp_len as u16).to_be_bytes());
+    pkt.extend_from_slice(&[0, 0]);
+    pkt.extend_from_slice(&bootp);
+    pkt
+}
+
+fn ip_checksum(hdr: &[u8]) -> u16 {
+    let mut sum: u32 = 0;
+    for i in (0..hdr.len()).step_by(2) {
+        sum += u16::from_be_bytes([hdr[i], hdr[i + 1]]) as u32;
+    }
+    while sum >> 16 != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    !(sum as u16)
+}
+
+async fn dhcp_parse(ip: &[u8], tap: &Arc<Mutex<TapState>>) -> bool {
+    if ip.len() < 28 || ip[0] >> 4 != 4 || ip[9] != 17 {
+        return false;
+    }
+    let ihl = (ip[0] & 0x0f) as usize * 4;
+    if ip.len() < ihl + 8 {
+        return false;
+    }
+    let dst_port = u16::from_be_bytes([ip[ihl + 2], ip[ihl + 3]]);
+    if dst_port != 68 {
+        return false;
+    }
+    let bootp = &ip[ihl + 8..];
+    if bootp.len() < 240 || bootp[0] != 2 {
+        return true;
+    }
+    let yiaddr = Ipv4Addr::new(bootp[16], bootp[17], bootp[18], bootp[19]);
+    let mut server_id = Ipv4Addr::new(bootp[20], bootp[21], bootp[22], bootp[23]);
+    let mut gateway = None;
+    let mut i = 240;
+    while i + 1 < bootp.len() {
+        let code = bootp[i];
+        if code == 255 {
+            break;
+        }
+        if code == 0 {
+            i += 1;
+            continue;
+        }
+        let len = bootp[i + 1] as usize;
+        let val = &bootp[i + 2..(i + 2 + len).min(bootp.len())];
+        match code {
+            54 if val.len() == 4 => server_id = Ipv4Addr::new(val[0], val[1], val[2], val[3]),
+            3 if val.len() >= 4 => gateway = Some(Ipv4Addr::new(val[0], val[1], val[2], val[3])),
+            _ => {}
+        }
+        i += 2 + len;
+    }
+    if yiaddr != Ipv4Addr::UNSPECIFIED {
+        tap.lock().await.dhcp_offer = Some((yiaddr, server_id, gateway));
+    }
+    true
 }
 
 fn parse_server_key_push(buf: &[u8]) -> Option<([u8; 32], [u8; 32], String)> {
