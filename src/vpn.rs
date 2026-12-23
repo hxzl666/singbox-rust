@@ -1706,8 +1706,9 @@ impl OvpnOutbound {
         }
         let client_r1: [u8; 32] = rand::random();
         let client_r2: [u8; 32] = rand::random();
-        let proto_name = if self.tcp { "TCPv4-client" } else { "UDPv4" };
-        let options = format!("V4,dev-type tun,link-mtu 1542,tun-mtu 1500,proto {proto_name},cipher {},auth {},key-method 2,tls-client", self.cipher, self.auth);
+        let proto_name = if self.tcp { "TCPv4_CLIENT" } else { "UDPv4" };
+        let keysize = if self.cipher.contains("128") { 128 } else { 256 };
+        let options = format!("V4,dev-type tun,link-mtu 1559,tun-mtu 1500,proto {proto_name},cipher {},auth {},keysize {keysize},key-method 2,tls-client", self.cipher, self.auth);
         let mut key_msg = Vec::new();
         key_msg.extend_from_slice(&0u32.to_be_bytes());
         key_msg.push(2); // key method
