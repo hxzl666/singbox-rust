@@ -8,8 +8,7 @@
 //! auth over hand-written minimal h2).
 //! Explicitly unsupported (errors, never faked): VLESS flow
 //! xtls-rprx-vision and VLESS encryption, Trojan/AnyTLS/VLESS UDP,
-//! ShadowTLS (v1/v2/v3 handshake + record framing not implemented),
-//! Snell, Mieru, Naive server, AnyTLS multi-stream session reuse.
+//! Naive server, AnyTLS multi-stream session reuse.
 //! Router: crate::route::Router::route(inbound_tag,&Addr)->OutboundRef.
 
 use crate::core::*;
@@ -526,11 +525,6 @@ pub fn build_outbound(v: &Value) -> Result<Option<OutboundRef>> {
             username: s(v, "username").unwrap_or("").to_string(),
             password: s(v, "password").unwrap_or("").to_string(),
         }))),
-        "shadowtls" => Err(anyhow!(
-            "shadowtls unsupported in this kernel (handshake/record framing not implemented)"
-        )),
-        "snell" => Err(anyhow!("snell unsupported in this kernel")),
-        "mieru" => Err(anyhow!("mieru unsupported in this kernel")),
         _ => Ok(None),
     }
 }
@@ -679,11 +673,6 @@ pub async fn serve_inbound(v: Value, router: Arc<crate::route::Router>) -> Resul
     let kind = kind_of(&v);
     match kind.as_str() {
         "vless" | "trojan" | "anytls" => {}
-        "shadowtls" => {
-            return Err(anyhow!(
-                "shadowtls inbound unsupported in this kernel (not implemented)"
-            ))
-        }
         _ => return Ok(None),
     }
     let listener = TcpListener::bind(listen_addr(&v)?).await?;
@@ -708,5 +697,22 @@ pub async fn serve_inbound(v: Value, router: Arc<crate::route::Router>) -> Resul
                 tracing::debug!("{kind} inbound conn ended: {e}");
             }
         });
+    }
+}
+
+/// Handle one already-accepted stream as a vless/trojan/anytls inbound
+/// connection (used for shadowtls inbound `detour` injection). Applies the
+/// inbound's tls/transport wrapping first, like serve_inbound does.
+pub async fn handle_stream(
+    v: &Value,
+    stream: BoxStream,
+    router: Arc<crate::route::Router>,
+) -> Result<()> {
+    let stream = accept_wire(stream, v).await?;
+    match kind_of(v).as_str() {
+        "vless" => handle_vless(stream, &tag_of(v), user_uuids(v)?, router).await,
+        "trojan" => handle_trojan(stream, &tag_of(v), user_passwords(v), router).await,
+        "anytls" => handle_anytls(stream, &tag_of(v), user_passwords(v), router).await,
+        other => Err(anyhow!("handle_stream unsupported inbound type: {other}")),
     }
 }

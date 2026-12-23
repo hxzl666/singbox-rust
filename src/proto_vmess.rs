@@ -695,6 +695,32 @@ pub async fn serve_inbound(v: Value, router: Arc<crate::route::Router>) -> Resul
     }
 }
 
+
+/// Handle one already-accepted stream as a vmess inbound connection
+/// (used for shadowtls inbound `detour` injection).
+pub async fn handle_stream(
+    v: &Value,
+    stream: BoxStream,
+    router: Arc<crate::route::Router>,
+) -> Result<()> {
+    let mut uuids = Vec::new();
+    if let Some(x) = s(v, "uuid") {
+        uuids.push(parse_uuid(x)?);
+    }
+    for user in arr(v, "users") {
+        if let Some(x) = s(user, "uuid") {
+            uuids.push(parse_uuid(x)?);
+        }
+    }
+    if uuids.is_empty() {
+        return Err(anyhow!("vmess inbound: no users"));
+    }
+    let mut stream = stream;
+    stream = tls_server(stream, &v.get("tls").cloned().unwrap_or(Value::Null)).await?;
+    stream = wrap_server(stream, &v.get("transport").cloned().unwrap_or(Value::Null)).await?;
+    handle_vmess(stream, &tag_of(v), uuids, router).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

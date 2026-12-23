@@ -393,6 +393,7 @@ fn now_secs() -> u64 {
 
 struct SsOutbound {
     cfg: SsConfig,
+    detour: Option<OutboundRef>,
 }
 #[async_trait]
 impl Outbound for SsOutbound {
@@ -403,8 +404,16 @@ impl Outbound for SsOutbound {
         "shadowsocks"
     }
     async fn dial_tcp(&self, dest: &Addr) -> Result<BoxStream> {
-        let addr = self.cfg.server.resolve().await?;
-        let wire = Box::pin(TcpStream::connect(addr).await?) as BoxStream;
+        // sing-box `detour`: dial the SS server through another outbound
+        // (typically shadowtls, which ignores the destination and dials
+        // its own server). Without detour, plain TCP to the SS server.
+        let wire = match &self.detour {
+            Some(d) => d.dial_tcp(&self.cfg.server).await?,
+            None => {
+                let addr = self.cfg.server.resolve().await?;
+                Box::pin(TcpStream::connect(addr).await?) as BoxStream
+            }
+        };
         let kl = self.cfg.cipher.key_len();
         let mut salt = vec![0u8; kl];
         rand::thread_rng().fill_bytes(&mut salt);
@@ -453,6 +462,11 @@ impl Outbound for SsOutbound {
         }
     }
     async fn dial_udp(&self, _dest: &Addr) -> Result<Box<dyn UdpSession>> {
+        if self.detour.is_some() {
+            return Err(anyhow!(
+                "shadowsocks UDP over detour unsupported (shadowtls is TCP-only)"
+            ));
+        }
         if self.cfg.is2022 {
             return Err(anyhow!(
                 "shadowsocks 2022 UDP unsupported in this kernel (TCP only)"
@@ -576,12 +590,38 @@ fn config_from_value(v: &Value, need_server: bool) -> Result<SsConfig> {
     })
 }
 
-pub fn build_outbound(v: &Value) -> Result<Option<OutboundRef>> {
+pub fn build_outbound(v: &Value, reg: &Registry) -> Result<Option<OutboundRef>> {
     if kind_of(v) != "shadowsocks" {
         return Ok(None);
     }
-    let cfg = config_from_value(v, true)?;
-    Ok(Some(Arc::new(SsOutbound { cfg })))
+    let detour = match s(v, "detour").filter(|x| !x.is_empty()) {
+        Some(tag) => Some(reg.get(tag).map_err(|_| {
+            anyhow!("shadowsocks outbound {}: detour outbound not found: {tag}", tag_of(v))
+        })?),
+        None => None,
+    };
+    // With detour, sing-box allows omitting server/server_port (the detour
+    // outbound dials its own server); use a placeholder destination then.
+    let cfg = if detour.is_some() && s(v, "server").is_none() {
+        let mut v2 = v.clone();
+        v2["server"] = Value::String("0.0.0.0".into());
+        v2["server_port"] = Value::from(0);
+        config_from_value(&v2, true)?
+    } else {
+        config_from_value(v, true)?
+    };
+    Ok(Some(Arc::new(SsOutbound { cfg, detour })))
+}
+
+/// Handle one already-accepted stream as a shadowsocks inbound connection
+/// (used for shadowtls inbound `detour` injection).
+pub async fn handle_stream(
+    v: &Value,
+    stream: BoxStream,
+    router: Arc<crate::route::Router>,
+) -> Result<()> {
+    let cfg = config_from_value(v, false)?;
+    handle_tcp_conn(stream, cfg, router, tag_of(v)).await
 }
 
 async fn handle_tcp_conn(
