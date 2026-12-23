@@ -1043,10 +1043,13 @@ fn ovpn_prf(secret: &[u8], label: &str, seed: &[u8], out_len: usize) -> Vec<u8> 
 
 struct OvpnDataKeys {
     send_key: [u8; 32],
+    send_hmac: [u8; 64],
     send_iv: [u8; 8],
     recv_key: [u8; 32],
+    recv_hmac: [u8; 64],
     recv_iv: [u8; 8],
     peer_id: u32,
+    cbc: bool,
 }
 fn ovpn_derive_keys(
     pre_master: &[u8; 48],
@@ -1072,15 +1075,69 @@ fn ovpn_derive_keys(
     recv_key.copy_from_slice(&keys[104..136]);
     let mut recv_iv = [0u8; 8];
     recv_iv.copy_from_slice(&keys[200..208]);
+    let mut send_hmac = [0u8; 64];
+    send_hmac.copy_from_slice(&keys[32..96]);
+    let mut recv_hmac = [0u8; 64];
+    recv_hmac.copy_from_slice(&keys[136..200]);
     OvpnDataKeys {
         send_key,
+        send_hmac,
         send_iv,
         recv_key,
+        recv_hmac,
         recv_iv,
         peer_id: 0,
+        cbc: false,
+    }
+}
+fn ovpn_cbc_xform(key: &[u8], iv: &[u8; 16], data: &mut [u8], encrypt: bool) {
+    use aes::cipher::{BlockDecrypt, BlockEncrypt, KeyInit};
+    let cipher = aes::Aes128::new_from_slice(&key[..16]).unwrap();
+    let mut prev = *iv;
+    for chunk in data.chunks_mut(16) {
+        if chunk.len() < 16 {
+            break;
+        }
+        let mut block = aes::Block::clone_from_slice(chunk);
+        if encrypt {
+            for i in 0..16 {
+                block[i] ^= prev[i];
+            }
+            cipher.encrypt_block(&mut block);
+            prev.copy_from_slice(&block);
+            chunk.copy_from_slice(&block);
+        } else {
+            let ct = *chunk.first_chunk::<16>().unwrap();
+            cipher.decrypt_block(&mut block);
+            for i in 0..16 {
+                block[i] ^= prev[i];
+            }
+            prev = ct;
+            chunk.copy_from_slice(&block);
+        }
     }
 }
 fn ovpn_data_encrypt(keys: &OvpnDataKeys, packet_id: u32, ip_pkt: &[u8]) -> Vec<u8> {
+    if keys.cbc {
+        // P_DATA_V1 CBC: [opcode 6<<3][HMAC-SHA1 20B][packet_id][IV 16B][AES-128-CBC]
+        use hmac::{Hmac, Mac};
+        let iv: [u8; 16] = rand::random();
+        let pad = 16 - (ip_pkt.len() % 16);
+        let mut plain = ip_pkt.to_vec();
+        plain.extend(std::iter::repeat_n(pad as u8, pad));
+        ovpn_cbc_xform(&keys.send_key, &iv, &mut plain, true);
+        let mut body = Vec::new();
+        body.extend_from_slice(&packet_id.to_be_bytes());
+        body.extend_from_slice(&iv);
+        body.extend_from_slice(&plain);
+        let mut mac = <Hmac<sha1::Sha1> as Mac>::new_from_slice(&keys.send_hmac).unwrap();
+        mac.update(&body);
+        let tag = mac.finalize().into_bytes();
+        let mut out = vec![6 << 3];
+        out.extend_from_slice(&tag);
+        out.extend_from_slice(&body);
+        return out;
+    }
     use aes_gcm::aead::{Aead, Payload};
     use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
     let mut header = vec![OVPN_P_DATA_V2 << 3];
@@ -1106,6 +1163,31 @@ fn ovpn_data_encrypt(keys: &OvpnDataKeys, packet_id: u32, ip_pkt: &[u8]) -> Vec<
     out
 }
 fn ovpn_data_decrypt(keys: &OvpnDataKeys, packet: &[u8]) -> Result<Vec<u8>> {
+    if keys.cbc {
+        use hmac::{Hmac, Mac};
+        // [opcode][HMAC 20B][packet_id 4B][IV 16B][ct]
+        if packet.len() < 1 + 20 + 4 + 16 + 16 {
+            bail!("cbc data packet too short");
+        }
+        let tag = &packet[1..21];
+        let body = &packet[21..];
+        let mut mac = <Hmac<sha1::Sha1> as Mac>::new_from_slice(&keys.recv_hmac).unwrap();
+        mac.update(body);
+        mac.verify_slice(tag)
+            .map_err(|_| anyhow!("openvpn cbc HMAC mismatch"))?;
+        let iv: [u8; 16] = body[4..20].try_into().unwrap();
+        let mut plain = body[20..].to_vec();
+        if plain.len() % 16 != 0 {
+            bail!("cbc ct not block aligned");
+        }
+        ovpn_cbc_xform(&keys.recv_key, &iv, &mut plain, false);
+        let pad = *plain.last().unwrap_or(&0) as usize;
+        if pad == 0 || pad > 16 || pad > plain.len() {
+            bail!("cbc bad padding");
+        }
+        plain.truncate(plain.len() - pad);
+        return Ok(plain);
+    }
     use aes_gcm::aead::{Aead, Payload};
     use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
     // P_DATA_V2: [opcode][peer_id 3B][packet_id 4B][ct]; P_DATA_V1: [opcode][packet_id 4B][ct]
@@ -1145,6 +1227,8 @@ struct OvpnOutbound {
     cert_pem: Option<String>,
     key_pem: Option<String>,
     server_name: Option<String>,
+    cipher: String,
+    auth: String,
     tcp: bool,
     mtu: usize,
     stack: Mutex<Option<StackHandle>>,
@@ -1559,7 +1643,7 @@ impl OvpnOutbound {
         let client_r1: [u8; 32] = rand::random();
         let client_r2: [u8; 32] = rand::random();
         let proto_name = if self.tcp { "TCPv4-client" } else { "UDPv4" };
-        let options = format!("V4,dev-type tun,link-mtu 1542,tun-mtu 1500,proto {proto_name},cipher AES-256-GCM,auth SHA256,key-method 2,tls-client");
+        let options = format!("V4,dev-type tun,link-mtu 1542,tun-mtu 1500,proto {proto_name},cipher {},auth {},key-method 2,tls-client", self.cipher, self.auth);
         let mut key_msg = Vec::new();
         key_msg.extend_from_slice(&0u32.to_be_bytes());
         key_msg.push(2); // key method
@@ -1610,6 +1694,9 @@ impl OvpnOutbound {
         if let Some(pid) = parse_push_peer_id(&push) {
             keys.peer_id = pid;
         }
+        keys.cbc = self.cipher.to_ascii_uppercase().contains("CBC")
+            || push.to_ascii_uppercase().contains("CIPHER AES-128-CBC")
+            || push.to_ascii_uppercase().contains("CIPHER AES-256-CBC");
         let keys = Arc::new(keys);
         *data_keys.lock().await = Some(keys.clone());
         // 保持 TLS 连接存活（控制通道 ping/renegotiation 未实现）
@@ -1778,6 +1865,8 @@ fn parse_openvpn(v: &Value) -> Result<OutboundRef> {
         ca_pem,
         cert_pem,
         key_pem,
+        cipher: core::s(v, "cipher").unwrap_or("AES-256-GCM").to_string(),
+        auth: core::s(v, "auth").unwrap_or("SHA256").to_string(),
         server_name: ["server_name", "tls_server_name", "verify_x509_name"]
             .iter()
             .find_map(|k| core::s(v, k))
