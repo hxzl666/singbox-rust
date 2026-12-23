@@ -1385,6 +1385,7 @@ version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "aab41826031698d6ffcd9cff78ef56ef998e39dc7e5067cdfebe373842d4723b"
 dependencies = [
+ "getrandom 0.4.4",
  "phc",
 ]
 
@@ -1425,6 +1426,7 @@ checksum = "44dc769b75f93afdddd8c7fa12d685292ddeff1e66f7f0f3a234cf1818afe892"
 dependencies = [
  "base64ct",
  "ctutils",
+ "getrandom 0.4.4",
 ]
 
 [[package]]
@@ -2209,11 +2211,12 @@ checksum = "3a219298ac11a56ea9a6d2120044824d6f01aeb034955e7af7bc16858527deea"
 
 [[package]]
 name = "singbox-native"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "aes 0.8.4",
  "aes-gcm 0.10.3",
  "anyhow",
+ "argon2",
  "async-trait",
  "base64 0.22.1",
  "blake2 0.10.6",
@@ -2228,6 +2231,7 @@ dependencies = [
  "hmac 0.12.1",
  "libc",
  "md5 0.7.0",
+ "ml-kem",
  "p256",
  "psiphon-rust",
  "quinn",
@@ -2235,6 +2239,7 @@ dependencies = [
  "rcgen",
  "regex",
  "rustls",
+ "rustls-webpki",
  "serde",
  "serde_json",
  "sha1 0.10.7",

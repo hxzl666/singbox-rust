@@ -1863,7 +1863,7 @@ impl Outbound for PsiphonOutbound {
             .await
             .map_err(|e| anyhow!("psiphon udpgw resolve {dest}: {e}"))?;
         let session = self.session().await?;
-        let stream = session
+        let stream = session.session
             .open_direct_tcpip(DEFAULT_UDPGW_INTERCEPT_HOST, DEFAULT_UDPGW_INTERCEPT_PORT)
             .await
             .map_err(|e| anyhow!("psiphon udpgw direct-tcpip: {e}"))?;
