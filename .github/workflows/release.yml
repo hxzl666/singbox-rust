@@ -38,7 +38,7 @@ jobs:
           # Both darwin targets build in one macOS job (a second macOS
           # job gets cancelled in the arm64 runner queue).
           - target: x86_64-apple-darwin
-            os: macos-latest
+            os: macos-14
             cross: false
     steps:
       - uses: actions/checkout@v4
