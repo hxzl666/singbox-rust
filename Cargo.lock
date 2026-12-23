@@ -2210,6 +2210,21 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3a219298ac11a56ea9a6d2120044824d6f01aeb034955e7af7bc16858527deea"
 
 [[package]]
+name = "simoom-hpack"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "32d5c31551a5a0b588ba822c23c4031187aa9adcb2ffaeaa4d4bbdfcf2e76312"
+
+[[package]]
+name = "simoom-qpack"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "405a0ab968a4b3320a87b82a44fc2063b2b02e93e968e6659baa66b86e20160f"
+dependencies = [
+ "simoom-hpack",
+]
+
+[[package]]
 name = "singbox-native"
 version = "0.4.1"
 dependencies = [
@@ -2244,6 +2259,7 @@ dependencies = [
  "serde_json",
  "sha1 0.10.7",
  "sha2 0.10.9",
+ "simoom-qpack",
  "smoltcp",
  "tokio",
  "tokio-rustls",
