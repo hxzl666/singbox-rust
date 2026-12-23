@@ -2215,6 +2215,7 @@ dependencies = [
  "hmac 0.12.1",
  "libc",
  "md5 0.7.0",
+ "ml-kem",
  "psiphon-rust",
  "quinn",
  "rand 0.8.8",
