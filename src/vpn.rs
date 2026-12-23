@@ -1349,6 +1349,18 @@ impl rustls::client::ResolvesClientCert for OvpnCertResolver {
     }
 }
 
+#[derive(Default)]
+struct OvpnCtrlState {
+    next_expected: u32,
+    buffer: std::collections::BTreeMap<u32, Vec<u8>>,
+}
+type OvpnAckCtx = (
+    mpsc::Sender<Vec<u8>>,
+    [u8; 8],
+    OvpnTlsWrap,
+    Arc<std::sync::atomic::AtomicU32>,
+);
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_ovpn_packet(
     packet: &[u8],
@@ -1359,6 +1371,8 @@ async fn handle_ovpn_packet(
     data_keys: &Arc<Mutex<Option<Arc<OvpnDataKeys>>>>,
     ctrl_in_tx: &mpsc::Sender<Vec<u8>>,
     data_in_tx: &mpsc::Sender<Vec<u8>>,
+    ctrl_state: &Arc<Mutex<OvpnCtrlState>>,
+    ack_ctx: &OvpnAckCtx,
 ) {
     if packet.is_empty() {
         return;
@@ -1408,8 +1422,46 @@ async fn handle_ovpn_packet(
     let pid = u32::from_be_bytes(plain[pos..pos + 4].try_into().unwrap());
     pos += 4;
     pending_acks.lock().await.push(pid);
+    // 立即纯 ACK，避免服务器重传控制包导致 TLS 收到重复 flight
+    {
+        let (pkt_tx, client_session, wrap, next_pid) = ack_ctx;
+        let ack_pid = next_pid.fetch_add(1, Ordering::Relaxed);
+        let mut ack_pkt = vec![OVPN_P_ACK_V1 << 3];
+        ack_pkt.extend_from_slice(client_session);
+        ack_pkt.push(1);
+        ack_pkt.extend_from_slice(&pid.to_be_bytes());
+        ack_pkt.extend_from_slice(&remote_session);
+        let wrapped = wrap.wrap(ack_pid, &ack_pkt);
+        let _ = pkt_tx.send(wrapped).await;
+    }
     if opcode == OVPN_P_CONTROL_V1 && pos < plain.len() {
-        let _ = ctrl_in_tx.send(plain[pos..].to_vec()).await;
+        // 去重 + 按 pid 重排后才喂 TLS
+        let mut ready = Vec::new();
+        {
+            let mut st = ctrl_state.lock().await;
+            if pid >= st.next_expected {
+                st.buffer.entry(pid).or_insert_with(|| plain[pos..].to_vec());
+            }
+            loop {
+                let expected = st.next_expected;
+                match st.buffer.remove(&expected) {
+                    Some(payload) => {
+                        ready.push(payload);
+                        st.next_expected += 1;
+                    }
+                    None => break,
+                }
+            }
+        }
+        for payload in ready {
+            let _ = ctrl_in_tx.send(payload).await;
+        }
+    } else if opcode == OVPN_P_CONTROL_HARD_RESET_SERVER_V2 {
+        // hard reset 占 pid 0，推进期望序号
+        let mut st = ctrl_state.lock().await;
+        if st.next_expected == 0 {
+            st.next_expected = 1;
+        }
     }
 }
 
@@ -1424,6 +1476,15 @@ impl OvpnOutbound {
         let server_session = Arc::new(Mutex::new([0u8; 8]));
         let pending_acks = Arc::new(Mutex::new(Vec::<u32>::new()));
         let unacked = Arc::new(Mutex::new(HashMap::<u32, Vec<u8>>::new()));
+        let client_session: [u8; 8] = rand::random();
+        let next_pid = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let ctrl_state = Arc::new(Mutex::new(OvpnCtrlState::default()));
+        let ack_ctx: OvpnAckCtx = (
+            pkt_tx.clone(),
+            client_session,
+            self.wrap.clone(),
+            next_pid.clone(),
+        );
         if self.tcp {
             let stream = tokio::time::timeout(
                 Duration::from_secs(15),
@@ -1452,6 +1513,8 @@ impl OvpnOutbound {
                 unacked.clone(),
                 data_keys.clone(),
             );
+            let ctrl_state = ctrl_state.clone();
+            let ack_ctx = ack_ctx.clone();
             tokio::spawn(async move {
                 loop {
                     let mut len_buf = [0u8; 2];
@@ -1465,6 +1528,7 @@ impl OvpnOutbound {
                     }
                     handle_ovpn_packet(
                         &packet, &wrap, &ss, &pa, &ua, &dk, &ctrl_in_tx, &data_in_tx,
+                        &ctrl_state, &ack_ctx,
                     )
                     .await;
                 }
@@ -1485,6 +1549,8 @@ impl OvpnOutbound {
                 unacked.clone(),
                 data_keys.clone(),
             );
+            let ctrl_state = ctrl_state.clone();
+            let ack_ctx = ack_ctx.clone();
             tokio::spawn(async move {
                 let mut buf = vec![0u8; 65536];
                 loop {
@@ -1494,14 +1560,12 @@ impl OvpnOutbound {
                     };
                     handle_ovpn_packet(
                         &buf[..n], &wrap, &ss, &pa, &ua, &dk, &ctrl_in_tx, &data_in_tx,
+                        &ctrl_state, &ack_ctx,
                     )
                     .await;
                 }
             });
         }
-        let client_session: [u8; 8] = rand::random();
-        let next_pid = Arc::new(std::sync::atomic::AtomicU32::new(0));
-
         // 控制包发送闭包
         let send_control = {
             let pkt_tx = pkt_tx.clone();
