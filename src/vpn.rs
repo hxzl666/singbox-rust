@@ -1584,10 +1584,15 @@ impl OvpnOutbound {
                 let unacked = unacked.clone();
                 async move {
                     let pid = next_pid.fetch_add(1, Ordering::Relaxed);
-                    let acks: Vec<u32> = {
+                    let mut acks: Vec<u32> = {
                         let mut g = pending_acks.lock().await;
                         std::mem::take(&mut *g)
                     };
+                    acks.sort_unstable();
+                    acks.dedup();
+                    if acks.len() > 8 {
+                        acks = acks.split_off(acks.len() - 8);
+                    }
                     let mut pkt = vec![opcode << 3];
                     pkt.extend_from_slice(&client_session);
                     pkt.push(acks.len() as u8);
@@ -1663,7 +1668,7 @@ impl OvpnOutbound {
                 anchors.push(anchor);
             }
             rustls::ClientConfig::builder_with_provider(provider.clone())
-                .with_protocol_versions(&[&rustls::version::TLS12])?
+                .with_protocol_versions(&[&rustls::version::TLS12, &rustls::version::TLS13])?
                 .dangerous()
                 .with_custom_certificate_verifier(Arc::new(OvpnServerVerifier {
                     anchors,
@@ -1672,7 +1677,7 @@ impl OvpnOutbound {
                 }))
         } else {
             rustls::ClientConfig::builder_with_provider(provider.clone())
-                .with_protocol_versions(&[&rustls::version::TLS12])?
+                .with_protocol_versions(&[&rustls::version::TLS12, &rustls::version::TLS13])?
                 .dangerous()
                 .with_custom_certificate_verifier(Arc::new(crate::quic_proto::InsecureVerifier))
         };
