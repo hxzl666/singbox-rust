@@ -1144,6 +1144,7 @@ struct OvpnOutbound {
     ca_pem: Option<String>,
     cert_pem: Option<String>,
     key_pem: Option<String>,
+    server_name: Option<String>,
     tcp: bool,
     mtu: usize,
     stack: Mutex<Option<StackHandle>>,
@@ -1174,6 +1175,77 @@ fn parse_pem_private_key(pem: &str) -> Result<rustls::pki_types::PrivateKeyDer<'
         }
     }
     bail!("no PEM private key found")
+}
+
+/// OpenVPN 默认只验 CA 链（remote-cert-tls），不验主机名（除非
+/// verify-x509-name）。rustls 默认验名会对 IP 节点误拒，故自定义：
+/// webpki 验链，名称仅在配置 server_name 时验。
+#[derive(Debug)]
+struct OvpnServerVerifier {
+    anchors: Vec<rustls::pki_types::TrustAnchor<'static>>,
+    verify_name: Option<String>,
+    provider: Arc<rustls::crypto::CryptoProvider>,
+}
+impl rustls::client::danger::ServerCertVerifier for OvpnServerVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &rustls::pki_types::CertificateDer<'_>,
+        intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        _server_name: &rustls::pki_types::ServerName<'_>,
+        _ocsp: &[u8],
+        now: rustls::pki_types::UnixTime,
+    ) -> std::result::Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        let ee = webpki::EndEntityCert::try_from(end_entity)
+            .map_err(|e| rustls::Error::InvalidCertificate(rustls::CertificateError::Other(rustls::OtherError(Arc::new(e)))))?;
+        ee.verify_for_usage(
+            self.provider.signature_verification_algorithms.all,
+            &self.anchors,
+            intermediates,
+            now,
+            webpki::KeyUsage::server_auth(),
+            None,
+            None,
+        )
+        .map_err(|e| rustls::Error::InvalidCertificate(rustls::CertificateError::Other(rustls::OtherError(Arc::new(e)))))?;
+        if let Some(name) = &self.verify_name {
+            let sn = rustls::pki_types::ServerName::try_from(name.clone())
+                .map_err(|_| rustls::Error::General("openvpn server_name invalid".into()))?;
+            ee.verify_is_valid_for_subject_name(&sn)
+                .map_err(|e| rustls::Error::InvalidCertificate(rustls::CertificateError::Other(rustls::OtherError(Arc::new(e)))))?;
+        }
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
+    }
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
 }
 
 /// OpenVPN 池的客户端证书常为旧版 X.509，rustls with_client_auth_cert 的
@@ -1434,13 +1506,21 @@ impl OvpnOutbound {
         // TLS client（CA 给了则验，否则 insecure 兜底并在注释标明）
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let tls_builder = if let Some(ca) = &self.ca_pem {
-            let mut roots = rustls::RootCertStore::empty();
+            let mut anchors = Vec::new();
             for cert in parse_pem_certs_pub(ca)? {
-                let _ = roots.add(cert);
+                let anchor = webpki::anchor_from_trusted_cert(&cert)
+                    .map_err(|e| anyhow!("openvpn CA cert: {e:?}"))?
+                    .to_owned();
+                anchors.push(anchor);
             }
             rustls::ClientConfig::builder_with_provider(provider.clone())
                 .with_protocol_versions(&[&rustls::version::TLS12, &rustls::version::TLS13])?
-                .with_root_certificates(roots)
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(OvpnServerVerifier {
+                    anchors,
+                    verify_name: self.server_name.clone(),
+                    provider: provider.clone(),
+                }))
         } else {
             rustls::ClientConfig::builder_with_provider(provider.clone())
                 .with_protocol_versions(&[&rustls::version::TLS12, &rustls::version::TLS13])?
@@ -1698,6 +1778,10 @@ fn parse_openvpn(v: &Value) -> Result<OutboundRef> {
         ca_pem,
         cert_pem,
         key_pem,
+        server_name: ["server_name", "tls_server_name", "verify_x509_name"]
+            .iter()
+            .find_map(|k| core::s(v, k))
+            .map(|s| s.to_string()),
         tcp,
         mtu: core::u(v, "mtu").unwrap_or(1400) as usize,
         stack: Mutex::new(None),
