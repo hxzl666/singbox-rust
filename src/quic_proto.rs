@@ -222,9 +222,24 @@ fn alpn_list(v: &Value, default: &str) -> Vec<Vec<u8>> {
     vec![default.as_bytes().to_vec()]
 }
 
+fn quic_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    // Go 客户端（hy2）只给 MLKEM+X25519 key_share 时，rustls 选 MLKEM 后
+    // 握手卡住不发 ServerHello；限制为经典组强制选 X25519/secp256/secp384。
+    let mut provider = rustls::crypto::ring::default_provider();
+    provider.kx_groups.retain(|g| {
+        matches!(
+            g.name(),
+            rustls::NamedGroup::X25519
+                | rustls::NamedGroup::secp256r1
+                | rustls::NamedGroup::secp384r1
+        )
+    });
+    Arc::new(provider)
+}
+
 fn client_config(v: &Value, default_alpn: &str) -> Result<quinn::ClientConfig> {
     let insecure = tls_obj(v).map(|t| core::b(t, "insecure")).unwrap_or(false);
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = quic_provider();
     let mut cfg = if insecure {
         rustls::ClientConfig::builder_with_provider(provider)
             .with_protocol_versions(&[&rustls::version::TLS13])?
@@ -327,7 +342,7 @@ fn server_config(v: &Value, default_alpn: &str) -> Result<quinn::ServerConfig> {
             (vec![cert], key)
         }
     };
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = quic_provider();
     let mut cfg = rustls::ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .with_no_client_auth()
