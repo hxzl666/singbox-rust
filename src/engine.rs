@@ -244,6 +244,17 @@ pub fn check(cfg: &Value) -> Result<Vec<String>> {
                     ));
                 }
             }
+            _ if v
+                .get("tls")
+                .and_then(|t| t.get("reality"))
+                .map(|r| crate::core::b(r, "enabled"))
+                .unwrap_or(false) =>
+            {
+                return Err(anyhow!(
+                    "inbound {}: REALITY server unsupported in this kernel (client also unsupported)",
+                    tag_of(v)
+                ));
+            }
             "snell" => crate::proto_snell::validate_inbound(v)?,
             "mieru" => crate::proto_mieru::validate_inbound(v)?,
             _ => {}

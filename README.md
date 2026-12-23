@@ -45,7 +45,7 @@ binary .srs rule sets, remote http/https rule sets.
 - snell v6, mieru traffic_pattern, vless XUDP / multiplex,
   shadowsocks 2022 multi-user, v2ray-plugin mux/quic
 - vision 0x02 direct splice (received 0x02 errors explicitly)
-- REALITY / ECH client (rustls cannot forge ClientHello)
+- REALITY client and server / ECH (rustls cannot forge ClientHello; `check` rejects reality inbounds)
 - process/wifi/network_type route matchers (no metadata source),
   dns.rules, rule_set download_detour
 - Upstream interop not yet verified for: shadowtls/snell/mieru

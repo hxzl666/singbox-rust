@@ -680,7 +680,10 @@ impl quinn::AsyncUdpSocket for FallbackUdpSocket {
                 self.send_on_peer(&peer_sock, transmit)
             }
             // 与 quinn-udp::UdpSocketState::send 语义一致：非 WouldBlock UDP 发送错误（如 EMSGSIZE）不致命
-            Err(_) => Ok(()),
+            Err(e) => {
+                tracing::warn!("quic udp send error (swallowed): {e}");
+                Ok(())
+            }
         }
     }
     fn poll_recv(
@@ -1173,7 +1176,14 @@ async fn hy2_serve_conn(
                 if recv.read_exact(&mut payload).await.is_err() {
                     return;
                 }
-                let headers = qpack_decode(&payload).unwrap_or_default();
+                let headers = match qpack_decode(&payload) {
+                    Ok(h) => h,
+                    Err(e) => {
+                        tracing::warn!("hy2 auth qpack decode failed: {e}");
+                        Vec::new()
+                    }
+                };
+                tracing::debug!("hy2 auth headers: {headers:?}");
                 let path = header_get(&headers, ":path").unwrap_or("");
                 let auth = header_get(&headers, "hysteria-auth").unwrap_or("");
                 let ok = path == "/auth" && passwords.iter().any(|p| p == auth);
