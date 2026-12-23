@@ -1514,7 +1514,7 @@ impl OvpnOutbound {
                 anchors.push(anchor);
             }
             rustls::ClientConfig::builder_with_provider(provider.clone())
-                .with_protocol_versions(&[&rustls::version::TLS12, &rustls::version::TLS13])?
+                .with_protocol_versions(&[&rustls::version::TLS12])?
                 .dangerous()
                 .with_custom_certificate_verifier(Arc::new(OvpnServerVerifier {
                     anchors,
@@ -1523,7 +1523,7 @@ impl OvpnOutbound {
                 }))
         } else {
             rustls::ClientConfig::builder_with_provider(provider.clone())
-                .with_protocol_versions(&[&rustls::version::TLS12, &rustls::version::TLS13])?
+                .with_protocol_versions(&[&rustls::version::TLS12])?
                 .dangerous()
                 .with_custom_certificate_verifier(Arc::new(crate::quic_proto::InsecureVerifier))
         };
