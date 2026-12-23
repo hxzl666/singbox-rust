@@ -1251,13 +1251,10 @@ async fn hy2_serve_conn(
 // ---------- TUIC v5 ----------
 
 fn tuic_token(conn: &quinn::Connection, uuid: &[u8; 16], password: &str) -> [u8; 32] {
-    use hmac::{Hmac, Mac};
-    let mut exporter = [0u8; 32];
-    let _ = conn.export_keying_material(&mut exporter, b"EXPORTER-tuic", uuid);
-    let mut mac = Hmac::<sha2::Sha256>::new_from_slice(password.as_bytes()).unwrap();
-    mac.update(uuid);
-    mac.update(&exporter);
-    mac.finalize().into_bytes().into()
+    // TUIC v5 规范：TLS exporter，label=UUID 字节，context=原始密码
+    let mut token = [0u8; 32];
+    let _ = conn.export_keying_material(&mut token, uuid, password.as_bytes());
+    token
 }
 
 fn tuic_write_addr(out: &mut Vec<u8>, addr: &Addr) {
@@ -2677,7 +2674,7 @@ pub async fn serve_inbound(v: Value, router: Arc<crate::route::Router>) -> Resul
                 obfs_password(&v),
             )?;
             let (tcp_dial, udp_dial) = router_dialers(router, tag);
-            tokio::spawn(async move {
+            {
                 let passwords = Arc::new(passwords);
                 while let Some(incoming) = endpoint.accept().await {
                     let passwords = passwords.clone();
@@ -2689,7 +2686,7 @@ pub async fn serve_inbound(v: Value, router: Arc<crate::route::Router>) -> Resul
                         }
                     });
                 }
-            });
+            }
             Ok(Some(()))
         }
         "tuic" => {
@@ -2714,7 +2711,7 @@ pub async fn serve_inbound(v: Value, router: Arc<crate::route::Router>) -> Resul
             }
             let endpoint = make_endpoint(listen_addr(&v)?, Some(server_config(&v, "h3")?), None)?;
             let (tcp_dial, udp_dial) = router_dialers(router, tag);
-            tokio::spawn(async move {
+            {
                 let users = Arc::new(users);
                 while let Some(incoming) = endpoint.accept().await {
                     let users = users.clone();
@@ -2726,7 +2723,7 @@ pub async fn serve_inbound(v: Value, router: Arc<crate::route::Router>) -> Resul
                         }
                     });
                 }
-            });
+            }
             Ok(Some(()))
         }
         _ => Ok(None),
@@ -2869,14 +2866,12 @@ mod tests {
     async fn hysteria2_loopback_tcp_udp() {
         let (tcp_echo, udp_echo) = echo_servers().await;
         let port = free_udp_port();
-        serve_inbound(
+        tokio::spawn(serve_inbound(
             serde_json::json!({"type":"hysteria2","tag":"hy2-in","listen":"127.0.0.1",
                 "listen_port":port,"password":"secret",
                 "obfs":{"type":"salamander","password":"obfs-pw"}}),
             test_router(),
-        )
-        .await
-        .unwrap();
+        ));
         tokio::time::sleep(Duration::from_millis(200)).await;
         let client = build_outbound(&serde_json::json!({"type":"hysteria2","tag":"hy2-out",
             "server":"127.0.0.1","server_port":port,"password":"secret",
@@ -2920,13 +2915,11 @@ mod tests {
         let (tcp_echo, udp_echo) = echo_servers().await;
         let port = free_udp_port();
         let uuid = "123e4567-e89b-12d3-a456-426614174000";
-        serve_inbound(
+        tokio::spawn(serve_inbound(
             serde_json::json!({"type":"tuic","tag":"tuic-in","listen":"127.0.0.1",
                 "listen_port":port,"users":[{"uuid":uuid,"password":"secret"}]}),
             test_router(),
-        )
-        .await
-        .unwrap();
+        ));
         tokio::time::sleep(Duration::from_millis(200)).await;
         let client = build_outbound(&serde_json::json!({"type":"tuic","tag":"tuic-out",
             "server":"127.0.0.1","server_port":port,"uuid":uuid,"password":"secret",
