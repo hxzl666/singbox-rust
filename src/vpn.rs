@@ -1719,7 +1719,7 @@ impl OvpnOutbound {
         let client_r2: [u8; 32] = rand::random();
         let proto_name = if self.tcp { "TCPv4_CLIENT" } else { "UDPv4" };
         let keysize = if self.cipher.contains("128") { 128 } else { 256 };
-        let options = format!("V4,dev-type tun,link-mtu 1550,tun-mtu 1500,proto {proto_name},cipher {},auth {},keysize {keysize},key-method 2,tls-client", self.cipher, self.auth);
+        let options = format!("V4,dev-type tap,link-mtu 1550,tun-mtu 1500,proto {proto_name},cipher {},auth {},keysize {keysize},key-method 2,tls-client", self.cipher, self.auth);
         let mut key_msg = Vec::new();
         key_msg.extend_from_slice(&0u32.to_be_bytes());
         key_msg.push(2); // key method
@@ -1736,7 +1736,7 @@ impl OvpnOutbound {
         key_msg.extend_from_slice(self.password.as_bytes());
         key_msg.push(0);
         let peer_info = format!(
-            "IV_VER=singbox-rust\nIV_PROTO={}\nIV_CIPHERS={}\n",
+            "IV_VER=2.5.11\nIV_PLAT=linux\nIV_PROTO={}\nIV_CIPHERS={}\nIV_TCPNL=1\n",
             (1 << 1) | (1 << 2) | (1 << 4),
             self.cipher
         );
