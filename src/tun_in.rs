@@ -503,7 +503,7 @@ fn create_tun(name: &str, mtu: u32) -> Result<std::os::unix::io::RawFd> {
     req.name[..copy].copy_from_slice(&name_bytes[..copy]);
     req.flags = (libc::IFF_TUN | libc::IFF_NO_PI) as i16;
     const TUNSETIFF: libc::c_ulong = 0x400454ca;
-    let rc = unsafe { libc::ioctl(fd, TUNSETIFF, &mut req as *mut Ifreq) };
+    let rc = unsafe { libc::ioctl(fd, TUNSETIFF as _, &mut req as *mut Ifreq) };
     if rc < 0 {
         let e = std::io::Error::last_os_error();
         unsafe { libc::close(fd) };
@@ -848,7 +848,7 @@ fn recvmsg_origdst(
         msg.msg_iov = &mut iov;
         msg.msg_iovlen = 1;
         msg.msg_control = cmsg_buf.as_mut_ptr() as *mut libc::c_void;
-        msg.msg_controllen = cmsg_buf.len();
+        msg.msg_controllen = cmsg_buf.len() as _;
         let n = libc::recvmsg(fd, &mut msg, 0);
         if n < 0 {
             return None;
