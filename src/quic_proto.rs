@@ -233,8 +233,6 @@ fn quic_provider() -> Arc<rustls::crypto::CryptoProvider> {
         matches!(
             g.name(),
             rustls::NamedGroup::X25519
-                | rustls::NamedGroup::secp256r1
-                | rustls::NamedGroup::secp384r1
         )
     });
     provider.kx_groups.sort_by_key(|g| match g.name() {
