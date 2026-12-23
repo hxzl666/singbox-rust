@@ -1126,12 +1126,13 @@ fn ovpn_data_encrypt(keys: &OvpnDataKeys, packet_id: u32, ip_pkt: &[u8]) -> Vec<
         // P_DATA_V1 CBC: [opcode 6<<3][HMAC-SHA1 20B][packet_id][IV 16B][AES-128-CBC]
         use hmac::{Hmac, Mac};
         let iv: [u8; 16] = rand::random();
-        let pad = 16 - (ip_pkt.len() % 16);
-        let mut plain = ip_pkt.to_vec();
+        let mut plain = Vec::with_capacity(4 + ip_pkt.len() + 16);
+        plain.extend_from_slice(&packet_id.to_be_bytes());
+        plain.extend_from_slice(ip_pkt);
+        let pad = 16 - (plain.len() % 16);
         plain.extend(std::iter::repeat_n(pad as u8, pad));
         ovpn_cbc_xform(&keys.send_key, &iv, &mut plain, true);
         let mut body = Vec::new();
-        body.extend_from_slice(&packet_id.to_be_bytes());
         body.extend_from_slice(&iv);
         body.extend_from_slice(&plain);
         let mut mac = <Hmac<sha1::Sha1> as Mac>::new_from_slice(&keys.send_hmac[..20]).unwrap();
@@ -1169,8 +1170,8 @@ fn ovpn_data_encrypt(keys: &OvpnDataKeys, packet_id: u32, ip_pkt: &[u8]) -> Vec<
 fn ovpn_data_decrypt(keys: &OvpnDataKeys, packet: &[u8]) -> Result<Vec<u8>> {
     if keys.cbc {
         use hmac::{Hmac, Mac};
-        // [opcode][HMAC 20B][packet_id 4B][IV 16B][ct]
-        if packet.len() < 1 + 20 + 4 + 16 + 16 {
+        // [opcode][HMAC 20B][IV 16B][ct(pid+payload)]
+        if packet.len() < 1 + 20 + 16 + 16 {
             bail!("cbc data packet too short");
         }
         let tag = &packet[1..21];
@@ -1179,8 +1180,8 @@ fn ovpn_data_decrypt(keys: &OvpnDataKeys, packet: &[u8]) -> Result<Vec<u8>> {
         mac.update(body);
         mac.verify_slice(tag)
             .map_err(|_| anyhow!("openvpn cbc HMAC mismatch"))?;
-        let iv: [u8; 16] = body[4..20].try_into().unwrap();
-        let mut plain = body[20..].to_vec();
+        let iv: [u8; 16] = body[0..16].try_into().unwrap();
+        let mut plain = body[16..].to_vec();
         if plain.len() % 16 != 0 {
             bail!("cbc ct not block aligned");
         }
@@ -1190,7 +1191,10 @@ fn ovpn_data_decrypt(keys: &OvpnDataKeys, packet: &[u8]) -> Result<Vec<u8>> {
             bail!("cbc bad padding");
         }
         plain.truncate(plain.len() - pad);
-        return Ok(plain);
+        if plain.len() < 4 {
+            bail!("cbc plain too short");
+        }
+        return Ok(plain[4..].to_vec());
     }
     use aes_gcm::aead::{Aead, Payload};
     use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
