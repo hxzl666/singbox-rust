@@ -1176,6 +1176,23 @@ fn parse_pem_private_key(pem: &str) -> Result<rustls::pki_types::PrivateKeyDer<'
     bail!("no PEM private key found")
 }
 
+/// OpenVPN 池的客户端证书常为旧版 X.509，rustls with_client_auth_cert 的
+/// 版本校验会拒绝；自定义 resolver 直接提供证书链，不做本地版本校验。
+#[derive(Debug)]
+struct OvpnCertResolver(Arc<rustls::sign::CertifiedKey>);
+impl rustls::client::ResolvesClientCert for OvpnCertResolver {
+    fn resolve(
+        &self,
+        _root_hint_subjects: &[&[u8]],
+        _sigschemes: &[rustls::SignatureScheme],
+    ) -> Option<Arc<rustls::sign::CertifiedKey>> {
+        Some(self.0.clone())
+    }
+    fn has_certs(&self) -> bool {
+        true
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_ovpn_packet(
     packet: &[u8],
@@ -1431,12 +1448,17 @@ impl OvpnOutbound {
                 .with_custom_certificate_verifier(Arc::new(crate::quic_proto::InsecureVerifier))
         };
         let tls_cfg = match (&self.cert_pem, &self.key_pem) {
-            (Some(cert), Some(key)) => tls_builder
-                .with_client_auth_cert(
+            (Some(cert), Some(key)) => {
+                let signing_key = provider
+                    .key_provider
+                    .load_private_key(parse_pem_private_key(key)?)
+                    .map_err(|e| anyhow!("openvpn client key: {e}"))?;
+                let certified = Arc::new(rustls::sign::CertifiedKey::new(
                     parse_pem_certs_pub(cert)?,
-                    parse_pem_private_key(key)?,
-                )
-                .map_err(|e| anyhow!("openvpn client cert: {e}"))?,
+                    signing_key,
+                ));
+                tls_builder.with_client_cert_resolver(Arc::new(OvpnCertResolver(certified)))
+            }
             _ => tls_builder.with_no_client_auth(),
         };
         let connector = tokio_rustls::TlsConnector::from(Arc::new(tls_cfg));
@@ -1655,8 +1677,8 @@ fn parse_openvpn(v: &Value) -> Result<OutboundRef> {
         None
     };
     let ca_pem = read_pem(&["ca", "ca_path"]);
-    let cert_pem = read_pem(&["cert", "certificate", "cert_path", "certificate_path"]);
-    let key_pem = read_pem(&["key", "private_key", "key_path", "private_key_path"]);
+    let cert_pem = read_pem(&["cert", "certificate", "client_cert", "cert_path", "certificate_path", "client_cert_path"]);
+    let key_pem = read_pem(&["key", "private_key", "client_key", "key_path", "private_key_path", "client_key_path"]);
     let proto = ["protocol", "proto", "network", "transport"]
         .iter()
         .find_map(|k| core::s(v, k))
