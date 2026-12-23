@@ -1,0 +1,1 @@
+{"inbounds":[{"listen":"127.0.0.1","listen_port":2080,"tag":"in","type":"mixed"}],"log":{"level":"info"},"outbounds":[{"tag":"direct","type":"direct"},{"tag":"block","type":"block"},{"egress_region":"US","tag":"psi-us","type":"psiphon"},{"egress_region":"DE","protocols":["TLS-OSSH","OSSH"],"tag":"psi-de","type":"psiphon"}],"route":{"final":"direct"}}

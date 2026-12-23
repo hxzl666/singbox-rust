@@ -1,0 +1,897 @@
+//! Basic sing-box compatible outbounds:
+//! `direct`, `block`, `dns`, `selector`, `urltest`, `socks` (SOCKS5 RFC 1928/1929),
+//! and `http` (HTTP CONNECT).
+
+use crate::core::*;
+use anyhow::{anyhow, Result};
+use async_trait::async_trait;
+use base64::{engine::general_purpose::STANDARD, Engine};
+use futures::future::join_all;
+use serde_json::Value;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpStream, UdpSocket};
+
+/// Build one of the basic outbounds (`direct`, `block`, `dns`, `selector`,
+/// `urltest`, `socks`, `http`). Returns `Ok(None)` for other outbound types.
+pub fn build(v: &Value, reg: &Registry) -> Result<Option<OutboundRef>> {
+    let kind = kind_of(v);
+    let tag = tag_of(v);
+    match kind.as_str() {
+        "direct" => Ok(Some(Arc::new(Direct { tag }))),
+        "block" => Ok(Some(Arc::new(Block { tag }))),
+        "dns" => Ok(Some(Arc::new(DnsOutbound { tag }))),
+        "selector" => Ok(Some(Arc::new(Selector::from_config(v, reg)?))),
+        "urltest" => Ok(Some(Arc::new(UrlTest::from_config(v, reg)?))),
+        "socks" => Ok(Some(Arc::new(SocksOutbound::from_config(v)?))),
+        "http" => Ok(Some(Arc::new(HttpOutbound::from_config(v)?))),
+        _ => Ok(None),
+    }
+}
+
+// ============================================================================
+// Direct
+// ============================================================================
+
+struct Direct {
+    tag: String,
+}
+
+struct DirectUdpSession {
+    sock: UdpSocket,
+}
+
+#[async_trait]
+impl UdpSession for DirectUdpSession {
+    async fn send(&self, dest: &Addr, data: &[u8]) -> Result<()> {
+        let target = dest.resolve().await?;
+        self.sock.send_to(data, target).await?;
+        Ok(())
+    }
+
+    async fn recv(&self) -> Result<(Addr, Vec<u8>)> {
+        let mut buf = vec![0u8; 65535];
+        let (n, src) = self.sock.recv_from(&mut buf).await?;
+        buf.truncate(n);
+        Ok((Addr::Socket(src), buf))
+    }
+}
+
+#[async_trait]
+impl Outbound for Direct {
+    fn tag(&self) -> &str {
+        &self.tag
+    }
+    fn kind(&self) -> &str {
+        "direct"
+    }
+    async fn dial_tcp(&self, dest: &Addr) -> Result<BoxStream> {
+        let addr = dest.resolve().await?;
+        let stream = TcpStream::connect(addr).await?;
+        Ok(Box::pin(stream))
+    }
+    async fn dial_udp(&self, dest: &Addr) -> Result<Box<dyn UdpSession>> {
+        let target = dest.resolve().await?;
+        let bind_addr = match target {
+            SocketAddr::V4(_) => "0.0.0.0:0",
+            SocketAddr::V6(_) => "[::]:0",
+        };
+        let sock = UdpSocket::bind(bind_addr).await?;
+        Ok(Box::new(DirectUdpSession { sock }))
+    }
+}
+
+// ============================================================================
+// Block
+// ============================================================================
+
+struct Block {
+    tag: String,
+}
+
+#[async_trait]
+impl Outbound for Block {
+    fn tag(&self) -> &str {
+        &self.tag
+    }
+    fn kind(&self) -> &str {
+        "block"
+    }
+    async fn dial_tcp(&self, dest: &Addr) -> Result<BoxStream> {
+        Err(anyhow!("blocked by outbound '{}' (tcp -> {dest})", self.tag))
+    }
+    async fn dial_udp(&self, dest: &Addr) -> Result<Box<dyn UdpSession>> {
+        Err(anyhow!("blocked by outbound '{}' (udp -> {dest})", self.tag))
+    }
+}
+
+// ============================================================================
+// DNS outbound
+// ============================================================================
+
+struct DnsOutbound {
+    tag: String,
+}
+
+#[async_trait]
+impl Outbound for DnsOutbound {
+    fn tag(&self) -> &str {
+        &self.tag
+    }
+    fn kind(&self) -> &str {
+        "dns"
+    }
+    async fn dial_tcp(&self, _dest: &Addr) -> Result<BoxStream> {
+        Err(anyhow!(
+            "dns outbound '{}' requires DNS hijack context and does not support direct TCP dialing",
+            self.tag
+        ))
+    }
+    async fn dial_udp(&self, _dest: &Addr) -> Result<Box<dyn UdpSession>> {
+        Err(anyhow!(
+            "dns outbound '{}' requires DNS hijack context and does not support direct UDP dialing",
+            self.tag
+        ))
+    }
+}
+
+// ============================================================================
+// Selector
+// ============================================================================
+
+pub struct Selector {
+    tag: String,
+    members: Vec<(String, OutboundRef)>,
+    selected: Mutex<usize>,
+}
+
+impl Selector {
+    fn from_config(v: &Value, reg: &Registry) -> Result<Self> {
+        let tag = tag_of(v);
+        let members = resolve_group_members(v, reg, &tag)?;
+        let default_idx = if let Some(def) = s(v, "default") {
+            members
+                .iter()
+                .position(|(t, _)| t == def)
+                .ok_or_else(|| anyhow!("selector '{tag}': default outbound '{def}' not in outbounds"))?
+        } else {
+            0
+        };
+        Ok(Self {
+            tag,
+            members,
+            selected: Mutex::new(default_idx),
+        })
+    }
+
+    pub fn select(&self, tag: &str) -> Result<()> {
+        let idx = self
+            .members
+            .iter()
+            .position(|(t, _)| t == tag)
+            .ok_or_else(|| anyhow!("selector '{}': outbound '{tag}' not found", self.tag))?;
+        *self.selected.lock().unwrap() = idx;
+        Ok(())
+    }
+
+    pub fn selected_tag(&self) -> String {
+        let idx = *self.selected.lock().unwrap();
+        self.members[idx].0.clone()
+    }
+
+    fn current(&self) -> OutboundRef {
+        let idx = *self.selected.lock().unwrap();
+        self.members[idx].1.clone()
+    }
+}
+
+#[async_trait]
+impl Outbound for Selector {
+    fn tag(&self) -> &str {
+        &self.tag
+    }
+    fn kind(&self) -> &str {
+        "selector"
+    }
+    async fn dial_tcp(&self, dest: &Addr) -> Result<BoxStream> {
+        let ob = self.current();
+        ob.dial_tcp(dest).await
+    }
+    async fn dial_udp(&self, dest: &Addr) -> Result<Box<dyn UdpSession>> {
+        let ob = self.current();
+        ob.dial_udp(dest).await
+    }
+}
+
+// ============================================================================
+// URLTest
+// ============================================================================
+
+struct UrlTest {
+    tag: String,
+    members: Vec<(String, OutboundRef)>,
+    probe_addr: Addr,
+    interval: Duration,
+    tolerance: Duration,
+    state: Mutex<(Option<Instant>, usize)>,
+}
+
+impl UrlTest {
+    fn from_config(v: &Value, reg: &Registry) -> Result<Self> {
+        let tag = tag_of(v);
+        let members = resolve_group_members(v, reg, &tag)?;
+        let url = s(v, "url").unwrap_or("https://www.gstatic.com/generate_204");
+        let probe_addr = parse_url_addr(url)?;
+        let interval = match s(v, "interval") {
+            Some(dur_s) if !dur_s.is_empty() => parse_duration(dur_s)?,
+            _ => Duration::from_secs(180),
+        };
+        let tolerance_ms = u(v, "tolerance").unwrap_or(50);
+        Ok(Self {
+            tag,
+            members,
+            probe_addr,
+            interval,
+            tolerance: Duration::from_millis(tolerance_ms),
+            state: Mutex::new((None, 0)),
+        })
+    }
+
+    async fn pick(&self) -> OutboundRef {
+        let (was_probed, need_probe, cur_idx) = {
+            let g = self.state.lock().unwrap();
+            let need = match g.0 {
+                None => true,
+                Some(t) => t.elapsed() >= self.interval,
+            };
+            (g.0.is_some(), need, g.1)
+        };
+        if !need_probe {
+            return self.members[cur_idx].1.clone();
+        }
+
+        // Probe all members concurrently without holding the mutex across await.
+        let probe_futs: Vec<_> = self
+            .members
+            .iter()
+            .enumerate()
+            .map(|(i, (_, ob))| {
+                let ob = ob.clone();
+                let target = self.probe_addr.clone();
+                async move {
+                    let start = Instant::now();
+                    let res =
+                        tokio::time::timeout(Duration::from_secs(5), ob.dial_tcp(&target)).await;
+                    match res {
+                        Ok(Ok(_stream)) => Some((i, start.elapsed())),
+                        _ => None,
+                    }
+                }
+            })
+            .collect();
+
+        let results = join_all(probe_futs).await;
+        let mut best: Option<(usize, Duration)> = None;
+        let mut cur_lat: Option<Duration> = None;
+
+        for item in results.into_iter().flatten() {
+            if item.0 == cur_idx {
+                cur_lat = Some(item.1);
+            }
+            match best {
+                None => best = Some(item),
+                Some((_, best_d)) if item.1 < best_d => best = Some(item),
+                _ => {}
+            }
+        }
+
+        let chosen = match best {
+            None => cur_idx,
+            Some((best_idx, best_lat)) => {
+                if was_probed {
+                    if let Some(cl) = cur_lat {
+                        if cl.saturating_sub(best_lat) <= self.tolerance {
+                            cur_idx
+                        } else {
+                            best_idx
+                        }
+                    } else {
+                        best_idx
+                    }
+                } else {
+                    best_idx
+                }
+            }
+        };
+
+        {
+            let mut g = self.state.lock().unwrap();
+            *g = (Some(Instant::now()), chosen);
+        }
+        self.members[chosen].1.clone()
+    }
+}
+
+#[async_trait]
+impl Outbound for UrlTest {
+    fn tag(&self) -> &str {
+        &self.tag
+    }
+    fn kind(&self) -> &str {
+        "urltest"
+    }
+    async fn dial_tcp(&self, dest: &Addr) -> Result<BoxStream> {
+        let ob = self.pick().await;
+        ob.dial_tcp(dest).await
+    }
+    async fn dial_udp(&self, dest: &Addr) -> Result<Box<dyn UdpSession>> {
+        let ob = self.pick().await;
+        ob.dial_udp(dest).await
+    }
+}
+
+// ============================================================================
+// SOCKS5 Outbound (RFC 1928 / RFC 1929)
+// ============================================================================
+
+struct SocksOutbound {
+    tag: String,
+    server: Addr,
+    auth: Option<(String, String)>,
+}
+
+impl SocksOutbound {
+    fn from_config(v: &Value) -> Result<Self> {
+        let tag = tag_of(v);
+        let server = server_addr(v)?;
+        if let Some(ver) = v.get("version") {
+            let ok = match ver {
+                Value::Null => true,
+                Value::String(s) => s == "5",
+                Value::Number(n) => n.as_u64() == Some(5),
+                _ => false,
+            };
+            if !ok {
+                return Err(anyhow!(
+                    "socks outbound '{tag}': unsupported socks version {ver} (only version 5 is supported)"
+                ));
+            }
+        }
+        let auth = s(v, "username")
+            .filter(|u| !u.is_empty())
+            .map(|u| (u.to_string(), s(v, "password").unwrap_or("").to_string()));
+        Ok(Self { tag, server, auth })
+    }
+
+    async fn handshake(&self, stream: &mut TcpStream) -> Result<()> {
+        if self.auth.is_some() {
+            // Offer no-auth first, then RFC 1929 username/password.
+            stream.write_all(&[0x05, 0x02, 0x00, 0x02]).await?;
+        } else {
+            stream.write_all(&[0x05, 0x01, 0x00]).await?;
+        }
+        let mut resp = [0u8; 2];
+        stream.read_exact(&mut resp).await?;
+        if resp[0] != 0x05 {
+            return Err(anyhow!("socks5 server returned invalid version {}", resp[0]));
+        }
+        match resp[1] {
+            0x00 => Ok(()),
+            0x02 => {
+                let (user, pass) = self
+                    .auth
+                    .as_ref()
+                    .ok_or_else(|| anyhow!("socks5 server required auth but none configured"))?;
+                if user.len() > 255 || pass.len() > 255 {
+                    return Err(anyhow!("socks5 username/password exceeds 255 bytes"));
+                }
+                let mut buf = Vec::with_capacity(3 + user.len() + pass.len());
+                buf.push(0x01); // RFC 1929 version
+                buf.push(user.len() as u8);
+                buf.extend_from_slice(user.as_bytes());
+                buf.push(pass.len() as u8);
+                buf.extend_from_slice(pass.as_bytes());
+                stream.write_all(&buf).await?;
+
+                let mut auth_resp = [0u8; 2];
+                stream.read_exact(&mut auth_resp).await?;
+                if auth_resp[0] != 0x01 || auth_resp[1] != 0x00 {
+                    return Err(anyhow!(
+                        "socks5 username/password auth failed (ver={}, status={})",
+                        auth_resp[0],
+                        auth_resp[1]
+                    ));
+                }
+                Ok(())
+            }
+            0xFF => Err(anyhow!("socks5 server rejected all offered auth methods")),
+            other => Err(anyhow!("socks5 server chose unsupported auth method 0x{other:02x}")),
+        }
+    }
+}
+
+struct SocksUdpSession {
+    sock: UdpSocket,
+    relay: SocketAddr,
+    _ctrl: TcpStream, // Kept alive for the lifetime of the UDP association.
+}
+
+#[async_trait]
+impl UdpSession for SocksUdpSession {
+    async fn send(&self, dest: &Addr, data: &[u8]) -> Result<()> {
+        let addr_bytes = dest.encode_socks();
+        let mut pkt = Vec::with_capacity(3 + addr_bytes.len() + data.len());
+        pkt.extend_from_slice(&[0x00, 0x00, 0x00]); // RSV(2) + FRAG(1=0)
+        pkt.extend_from_slice(&addr_bytes);
+        pkt.extend_from_slice(data);
+        self.sock.send_to(&pkt, self.relay).await?;
+        Ok(())
+    }
+
+    async fn recv(&self) -> Result<(Addr, Vec<u8>)> {
+        let mut buf = vec![0u8; 65535];
+        loop {
+            let (n, _from) = self.sock.recv_from(&mut buf).await?;
+            if n < 4 {
+                continue;
+            }
+            if buf[2] != 0x00 {
+                // Fragmented SOCKS5 UDP datagrams are not supported; skip.
+                continue;
+            }
+            let (src, consumed) = match parse_socks_addr_slice(&buf[3..n]) {
+                Ok(v) => v,
+                Err(_) => continue,
+            };
+            let payload = buf[3 + consumed..n].to_vec();
+            return Ok((src, payload));
+        }
+    }
+}
+
+#[async_trait]
+impl Outbound for SocksOutbound {
+    fn tag(&self) -> &str {
+        &self.tag
+    }
+    fn kind(&self) -> &str {
+        "socks"
+    }
+    async fn dial_tcp(&self, dest: &Addr) -> Result<BoxStream> {
+        let srv = self.server.resolve().await?;
+        let mut stream = TcpStream::connect(srv).await?;
+        self.handshake(&mut stream).await?;
+
+        let mut req = Vec::with_capacity(3 + 32);
+        req.extend_from_slice(&[0x05, 0x01, 0x00]); // VER=5, CMD=CONNECT, RSV=0
+        req.extend_from_slice(&dest.encode_socks());
+        stream.write_all(&req).await?;
+
+        let mut hdr = [0u8; 3];
+        stream.read_exact(&mut hdr).await?;
+        if hdr[0] != 0x05 {
+            return Err(anyhow!("socks5 reply invalid version {}", hdr[0]));
+        }
+        if hdr[1] != 0x00 {
+            return Err(anyhow!("socks5 CONNECT failed with REP=0x{:02x}", hdr[1]));
+        }
+        let _bnd = read_socks_addr(&mut stream).await?;
+        Ok(Box::pin(stream))
+    }
+
+    async fn dial_udp(&self, _dest: &Addr) -> Result<Box<dyn UdpSession>> {
+        let srv = self.server.resolve().await?;
+        let mut ctrl = TcpStream::connect(srv).await?;
+        self.handshake(&mut ctrl).await?;
+
+        // VER=5, CMD=3 (UDP ASSOCIATE), RSV=0, ATYP=1, 0.0.0.0:0
+        let req = [0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0];
+        ctrl.write_all(&req).await?;
+
+        let mut hdr = [0u8; 3];
+        ctrl.read_exact(&mut hdr).await?;
+        if hdr[0] != 0x05 {
+            return Err(anyhow!("socks5 UDP ASSOCIATE reply invalid version {}", hdr[0]));
+        }
+        if hdr[1] != 0x00 {
+            return Err(anyhow!(
+                "socks5 UDP ASSOCIATE failed with REP=0x{:02x}",
+                hdr[1]
+            ));
+        }
+        let bnd = read_socks_addr(&mut ctrl).await?;
+        let mut relay = bnd.resolve().await?;
+        if relay.ip().is_unspecified() {
+            relay.set_ip(srv.ip());
+        }
+        let bind_addr = match relay {
+            SocketAddr::V4(_) => "0.0.0.0:0",
+            SocketAddr::V6(_) => "[::]:0",
+        };
+        let sock = UdpSocket::bind(bind_addr).await?;
+        Ok(Box::new(SocksUdpSession {
+            sock,
+            relay,
+            _ctrl: ctrl,
+        }))
+    }
+}
+
+// ============================================================================
+// HTTP CONNECT Outbound
+// ============================================================================
+
+struct HttpOutbound {
+    tag: String,
+    server: Addr,
+    auth: Option<(String, String)>,
+}
+
+impl HttpOutbound {
+    fn from_config(v: &Value) -> Result<Self> {
+        let tag = tag_of(v);
+        let server = server_addr(v)?;
+        let auth = s(v, "username")
+            .filter(|u| !u.is_empty())
+            .map(|u| (u.to_string(), s(v, "password").unwrap_or("").to_string()));
+        Ok(Self { tag, server, auth })
+    }
+}
+
+#[async_trait]
+impl Outbound for HttpOutbound {
+    fn tag(&self) -> &str {
+        &self.tag
+    }
+    fn kind(&self) -> &str {
+        "http"
+    }
+    async fn dial_tcp(&self, dest: &Addr) -> Result<BoxStream> {
+        let srv = self.server.resolve().await?;
+        let mut stream = TcpStream::connect(srv).await?;
+
+        let authority = format_authority(dest);
+        let mut req = format!(
+            "CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\nProxy-Connection: Keep-Alive\r\n"
+        );
+        if let Some((user, pass)) = &self.auth {
+            let token = STANDARD.encode(format!("{user}:{pass}"));
+            req.push_str(&format!("Proxy-Authorization: Basic {token}\r\n"));
+        }
+        req.push_str("\r\n");
+        stream.write_all(req.as_bytes()).await?;
+        stream.flush().await?;
+
+        // Read response header byte-by-byte until "\r\n\r\n" so we never
+        // consume tunnelled body bytes.
+        let mut hdr = Vec::with_capacity(256);
+        let mut byte = [0u8; 1];
+        const MAX_HDR: usize = 65536;
+        loop {
+            let n = stream.read(&mut byte).await?;
+            if n == 0 {
+                return Err(anyhow!("http CONNECT: unexpected EOF reading response header"));
+            }
+            hdr.push(byte[0]);
+            if hdr.len() >= 4 && &hdr[hdr.len() - 4..] == b"\r\n\r\n" {
+                break;
+            }
+            if hdr.len() >= MAX_HDR {
+                return Err(anyhow!("http CONNECT: response header too large"));
+            }
+        }
+
+        let text = String::from_utf8_lossy(&hdr);
+        let status_line = text.split("\r\n").next().unwrap_or("").trim();
+        let code = status_line.split_whitespace().nth(1).unwrap_or("");
+        if code != "200" {
+            return Err(anyhow!("http CONNECT failed: {status_line}"));
+        }
+        Ok(Box::pin(stream))
+    }
+}
+
+// ============================================================================
+// Helpers
+// ============================================================================
+
+fn resolve_group_members(
+    v: &Value,
+    reg: &Registry,
+    group_tag: &str,
+) -> Result<Vec<(String, OutboundRef)>> {
+    let items = arr(v, "outbounds");
+    if items.is_empty() {
+        return Err(anyhow!("group outbound '{group_tag}': missing outbounds"));
+    }
+    let mut members = Vec::with_capacity(items.len());
+    for item in items {
+        let t = item
+            .as_str()
+            .ok_or_else(|| anyhow!("group outbound '{group_tag}': outbound tag must be string"))?;
+        let ob = reg.get(t)?;
+        members.push((t.to_string(), ob));
+    }
+    Ok(members)
+}
+
+fn format_authority(dest: &Addr) -> String {
+    match dest {
+        Addr::Socket(SocketAddr::V6(s)) => format!("[{}]:{}", s.ip(), s.port()),
+        Addr::Socket(SocketAddr::V4(s)) => format!("{}:{}", s.ip(), s.port()),
+        Addr::Domain(h, p) => {
+            if h.contains(':') && !h.starts_with('[') {
+                format!("[{h}]:{p}")
+            } else {
+                format!("{h}:{p}")
+            }
+        }
+    }
+}
+
+fn parse_socks_addr_slice(buf: &[u8]) -> Result<(Addr, usize)> {
+    if buf.is_empty() {
+        return Err(anyhow!("empty socks address"));
+    }
+    match buf[0] {
+        1 => {
+            if buf.len() < 1 + 4 + 2 {
+                return Err(anyhow!("truncated ipv4 socks address"));
+            }
+            let ip: [u8; 4] = buf[1..5].try_into().unwrap();
+            let port = u16::from_be_bytes([buf[5], buf[6]]);
+            Ok((Addr::Socket(SocketAddr::from((ip, port))), 7))
+        }
+        3 => {
+            if buf.len() < 2 {
+                return Err(anyhow!("truncated domain socks address"));
+            }
+            let len = buf[1] as usize;
+            if buf.len() < 2 + len + 2 {
+                return Err(anyhow!("truncated domain socks address body"));
+            }
+            let host = String::from_utf8(buf[2..2 + len].to_vec())?;
+            let port = u16::from_be_bytes([buf[2 + len], buf[2 + len + 1]]);
+            Ok((Addr::Domain(host, port), 2 + len + 2))
+        }
+        4 => {
+            if buf.len() < 1 + 16 + 2 {
+                return Err(anyhow!("truncated ipv6 socks address"));
+            }
+            let ip: [u8; 16] = buf[1..17].try_into().unwrap();
+            let port = u16::from_be_bytes([buf[17], buf[18]]);
+            Ok((Addr::Socket(SocketAddr::from((ip, port))), 19))
+        }
+        atyp => Err(anyhow!("unknown socks atyp {atyp}")),
+    }
+}
+
+fn parse_url_addr(url: &str) -> Result<Addr> {
+    let (default_port, rest) = if let Some(r) = url.strip_prefix("https://") {
+        (443u16, r)
+    } else if let Some(r) = url.strip_prefix("http://") {
+        (80u16, r)
+    } else {
+        (80u16, url)
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() {
+        return Err(anyhow!("invalid probe url: {url}"));
+    }
+    let (host, port) = if let Some(after_open) = authority.strip_prefix('[') {
+        let close = after_open
+            .find(']')
+            .ok_or_else(|| anyhow!("invalid ipv6 in url: {url}"))?;
+        let host = &after_open[..close];
+        let tail = &after_open[close + 1..];
+        let port = if let Some(p_str) = tail.strip_prefix(':') {
+            p_str.parse::<u16>()?
+        } else if tail.is_empty() {
+            default_port
+        } else {
+            return Err(anyhow!("invalid ipv6 authority in url: {url}"));
+        };
+        (host, port)
+    } else if let Some(colon) = authority.rfind(':') {
+        let host = &authority[..colon];
+        let port = authority[colon + 1..].parse::<u16>()?;
+        (host, port)
+    } else {
+        (authority, default_port)
+    };
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        Ok(Addr::Socket(SocketAddr::new(ip, port)))
+    } else {
+        Ok(Addr::Domain(host.to_string(), port))
+    }
+}
+
+/// Parse Go/sing-box style duration strings like `"3m"`, `"10s"`, `"1h30m"`, `"500ms"`.
+fn parse_duration(input: &str) -> Result<Duration> {
+    let s = input.trim();
+    if s.is_empty() {
+        return Err(anyhow!("empty duration"));
+    }
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    let mut total_ms: u64 = 0;
+    while i < bytes.len() {
+        let num_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == num_start {
+            return Err(anyhow!("invalid duration '{input}'"));
+        }
+        let val: u64 = s[num_start..i].parse()?;
+        let unit_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+            i += 1;
+        }
+        let unit = &s[unit_start..i];
+        let mult_ms: u64 = match unit {
+            "ms" => 1,
+            "s" => 1_000,
+            "m" => 60_000,
+            "h" => 3_600_000,
+            "d" => 86_400_000,
+            _ => return Err(anyhow!("unknown duration unit '{unit}' in '{input}'")),
+        };
+        total_ms = total_ms
+            .checked_add(val.saturating_mul(mult_ms))
+            .ok_or_else(|| anyhow!("duration overflow '{input}'"))?;
+    }
+    Ok(Duration::from_millis(total_ms))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::route::Router;
+    use serde_json::json;
+    use tokio::net::TcpListener;
+
+    #[test]
+    fn test_parse_duration_and_url() {
+        assert_eq!(parse_duration("3m").unwrap(), Duration::from_secs(180));
+        assert_eq!(parse_duration("10s").unwrap(), Duration::from_secs(10));
+        assert_eq!(parse_duration("1h30m").unwrap(), Duration::from_secs(5400));
+        assert_eq!(parse_duration("250ms").unwrap(), Duration::from_millis(250));
+        assert_eq!(
+            parse_url_addr("https://www.gstatic.com/generate_204").unwrap(),
+            Addr::Domain("www.gstatic.com".into(), 443)
+        );
+        assert_eq!(
+            parse_url_addr("http://[::1]:8080/test").unwrap(),
+            Addr::Socket("[::1]:8080".parse().unwrap())
+        );
+    }
+
+    #[tokio::test]
+    async fn test_selector_default_and_switch() {
+        let mut reg = Registry::default();
+        let d = build(&json!({"type": "direct", "tag": "direct"}), &reg)
+            .unwrap()
+            .unwrap();
+        let b = build(&json!({"type": "block", "tag": "block"}), &reg)
+            .unwrap()
+            .unwrap();
+        reg.order.push("direct".into());
+        reg.outbounds.insert("direct".into(), d);
+        reg.order.push("block".into());
+        reg.outbounds.insert("block".into(), b);
+
+        let sel_cfg = json!({
+            "type": "selector",
+            "tag": "proxy",
+            "outbounds": ["direct", "block"],
+            "default": "block"
+        });
+        let sel = Selector::from_config(&sel_cfg, &reg).unwrap();
+        assert_eq!(sel.selected_tag(), "block");
+        // Currently selected is block -> dial should fail.
+        let dest = Addr::Socket("127.0.0.1:9".parse().unwrap());
+        assert!(sel.dial_tcp(&dest).await.is_err());
+
+        sel.select("direct").unwrap();
+        assert_eq!(sel.selected_tag(), "direct");
+        assert!(sel.select("nonexistent").is_err());
+    }
+
+    #[tokio::test]
+    async fn test_socks_and_http_outbound_loopback() {
+        // Start a TCP echo server.
+        let echo_ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let echo_addr = echo_ln.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = echo_ln.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    loop {
+                        match s.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                if s.write_all(&buf[..n]).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        // Reserve a free port for mixed inbound.
+        let tmp_ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_port = tmp_ln.local_addr().unwrap().port();
+        drop(tmp_ln);
+
+        let mut reg = Registry::default();
+        let direct = build(&json!({"type": "direct", "tag": "direct"}), &reg)
+            .unwrap()
+            .unwrap();
+        reg.order.push("direct".into());
+        reg.outbounds.insert("direct".into(), direct);
+        let router = Arc::new(Router::new(&json!({}), reg.clone()).unwrap());
+
+        let inbound_cfg = json!({
+            "type": "mixed",
+            "tag": "mixed-in",
+            "listen": "127.0.0.1",
+            "listen_port": proxy_port,
+            "users": [{"username": "u1", "password": "p1"}]
+        });
+        tokio::spawn(async move {
+            let _ = crate::inbound_local::serve(inbound_cfg, router).await;
+        });
+
+        // Wait briefly for listener startup.
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        let socks_ob = build(
+            &json!({
+                "type": "socks",
+                "tag": "s-out",
+                "server": "127.0.0.1",
+                "server_port": proxy_port,
+                "version": "5",
+                "username": "u1",
+                "password": "p1"
+            }),
+            &reg,
+        )
+        .unwrap()
+        .unwrap();
+
+        let mut s_stream = socks_ob.dial_tcp(&Addr::Socket(echo_addr)).await.unwrap();
+        s_stream.write_all(b"hello socks").await.unwrap();
+        let mut buf = [0u8; 11];
+        s_stream.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"hello socks");
+
+        let http_ob = build(
+            &json!({
+                "type": "http",
+                "tag": "h-out",
+                "server": "127.0.0.1",
+                "server_port": proxy_port,
+                "username": "u1",
+                "password": "p1"
+            }),
+            &reg,
+        )
+        .unwrap()
+        .unwrap();
+
+        let mut h_stream = http_ob.dial_tcp(&Addr::Socket(echo_addr)).await.unwrap();
+        h_stream.write_all(b"hello http!").await.unwrap();
+        let mut buf2 = [0u8; 11];
+        h_stream.read_exact(&mut buf2).await.unwrap();
+        assert_eq!(&buf2, b"hello http!");
+    }
+}
