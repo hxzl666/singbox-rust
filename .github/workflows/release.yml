@@ -35,10 +35,10 @@ jobs:
           - target: x86_64-pc-windows-msvc
             os: windows-latest
             cross: false
-          # Both darwin targets cross-build via cargo-zigbuild on Linux
-          # (macOS runner queue capacity cancels queued mac jobs).
+          # Both darwin targets build in one macOS job (a second macOS
+          # job gets cancelled in the arm64 runner queue).
           - target: x86_64-apple-darwin
-            os: ubuntu-latest
+            os: macos-latest
             cross: false
     steps:
       - uses: actions/checkout@v4
@@ -58,9 +58,8 @@ jobs:
           set -euo pipefail
           if [[ "${{ matrix.target }}" == *"apple-darwin"* ]]; then
             rustup target add aarch64-apple-darwin
-            pip install --quiet cargo-zigbuild ziglang
-            cargo zigbuild --release --locked --target x86_64-apple-darwin
-            cargo zigbuild --release --locked --target aarch64-apple-darwin
+            cargo build --release --locked --target x86_64-apple-darwin
+            cargo build --release --locked --target aarch64-apple-darwin
           else
             cargo build --release --locked --target ${{ matrix.target }}
           fi
