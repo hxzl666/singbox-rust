@@ -226,6 +226,9 @@ fn quic_provider() -> Arc<rustls::crypto::CryptoProvider> {
     // Go 客户端（hy2）只给 MLKEM+X25519 key_share 时，rustls 选 MLKEM 后
     // 握手卡住不发 ServerHello；限制为经典组强制选 X25519/secp256/secp384。
     let mut provider = rustls::crypto::ring::default_provider();
+    // 顺序关键：ring 默认 secp384r1 排 X25519 前，Go 客户端 key_share 只有
+    // MLKEM+X25519 时服务端发 HelloRetryRequest 要 secp384r1，quic-go 不处理
+    // QUIC 里的 HRR 只重传 Initial，握手死等。X25519 必须排最前直接选中。
     provider.kx_groups.retain(|g| {
         matches!(
             g.name(),
@@ -233,6 +236,11 @@ fn quic_provider() -> Arc<rustls::crypto::CryptoProvider> {
                 | rustls::NamedGroup::secp256r1
                 | rustls::NamedGroup::secp384r1
         )
+    });
+    provider.kx_groups.sort_by_key(|g| match g.name() {
+        rustls::NamedGroup::X25519 => 0,
+        rustls::NamedGroup::secp256r1 => 1,
+        _ => 2,
     });
     Arc::new(provider)
 }
