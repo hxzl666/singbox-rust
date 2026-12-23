@@ -2,6 +2,7 @@ use crate::core::*;
 use crate::route::Router;
 use anyhow::{anyhow, Result};
 use serde_json::Value;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 pub struct Engine {
@@ -11,6 +12,9 @@ pub struct Engine {
 }
 
 const GROUP_KINDS: &[&str] = &["selector", "urltest"];
+/// Outbound types that honour the sing-box `detour` dial field in this
+/// kernel. `detour` on any other type is an explicit error, never ignored.
+const DETOUR_KINDS: &[&str] = &["shadowsocks", "shadowtls", "snell", "mieru"];
 
 impl Engine {
     pub fn new(cfg: &Value) -> Result<Self> {
@@ -26,24 +30,46 @@ impl Engine {
             reg.order.push("direct".into());
             reg.outbounds.insert("direct".into(), ob);
         }
-        for pass in 0..2 {
-            for v in &all {
-                let kind = kind_of(v);
-                let is_group = GROUP_KINDS.contains(&kind.as_str());
-                if (pass == 0) == is_group {
-                    continue;
-                }
+        // Build in dependency order: a detour target (or group member)
+        // must exist before the outbound that references it. sing-box
+        // configs commonly list the inner outbound before its shadowtls
+        // detour, so config order alone is not enough.
+        let mut pending: Vec<&Value> = all.clone();
+        loop {
+            let mut progressed = false;
+            let mut next: Vec<&Value> = Vec::new();
+            for v in pending {
                 let tag = tag_of(v);
                 if tag.is_empty() {
                     return Err(anyhow!("outbound missing tag: {v}"));
                 }
                 if reg.outbounds.contains_key(&tag) {
+                    progressed = true;
+                    continue;
+                }
+                let deps_ready = outbound_deps(v)
+                    .iter()
+                    .all(|d| reg.outbounds.contains_key(d));
+                if !deps_ready {
+                    next.push(v);
                     continue;
                 }
                 let ob = build_outbound(v, &reg)?;
                 reg.order.push(tag.clone());
                 reg.outbounds.insert(tag, ob);
+                progressed = true;
             }
+            if next.is_empty() {
+                break;
+            }
+            if !progressed {
+                let tags: Vec<String> = next.iter().map(|v| tag_of(v)).collect();
+                return Err(anyhow!(
+                    "outbound dependency cycle or missing detour/group member: {}",
+                    tags.join(", ")
+                ));
+            }
+            pending = next;
         }
         let router = Arc::new(Router::new(cfg, reg.clone())?);
         let inbounds = arr(cfg, "inbounds").into_iter().cloned().collect();
@@ -54,10 +80,34 @@ impl Engine {
         if self.inbounds.is_empty() {
             return Err(anyhow!("no inbounds configured"));
         }
+        // Inbounds that are only a shadowtls detour target and carry no
+        // listen_port of their own are not spawned as listeners; the
+        // shadowtls inbound injects extracted streams into them.
+        let detour_targets: Vec<String> = self
+            .inbounds
+            .iter()
+            .filter(|v| kind_of(v) == "shadowtls")
+            .filter_map(|v| s(v, "detour").map(|x| x.to_string()))
+            .collect();
+        let inbounds_by_tag: Arc<HashMap<String, Value>> = Arc::new(
+            self.inbounds
+                .iter()
+                .map(|v| (tag_of(v), v.clone()))
+                .collect(),
+        );
         let mut handles = Vec::new();
         for v in self.inbounds.clone() {
+            if detour_targets.contains(&tag_of(&v)) && u(&v, "listen_port").is_none() {
+                continue;
+            }
             let router = self.router.clone();
-            handles.push(tokio::spawn(async move { serve_inbound(v, router).await }));
+            let by_tag = inbounds_by_tag.clone();
+            handles.push(tokio::spawn(async move {
+                serve_inbound(v, router, by_tag).await
+            }));
+        }
+        if handles.is_empty() {
+            return Err(anyhow!("no listenable inbounds configured"));
         }
         for h in handles {
             h.await??;
@@ -66,11 +116,45 @@ impl Engine {
     }
 }
 
+/// Tags an outbound needs built before itself: its `detour` target and,
+/// for selector/urltest groups, its members.
+fn outbound_deps(v: &Value) -> Vec<String> {
+    let mut deps = Vec::new();
+    if let Some(d) = s(v, "detour").filter(|x| !x.is_empty()) {
+        deps.push(d.to_string());
+    }
+    if GROUP_KINDS.contains(&kind_of(v).as_str()) {
+        for m in arr(v, "outbounds") {
+            if let Some(t) = m.as_str() {
+                deps.push(t.to_string());
+            }
+        }
+    }
+    deps
+}
+
 fn build_outbound(v: &Value, reg: &Registry) -> Result<OutboundRef> {
+    let kind = kind_of(v);
+    if s(v, "detour").filter(|x| !x.is_empty()).is_some()
+        && !DETOUR_KINDS.contains(&kind.as_str())
+    {
+        return Err(anyhow!(
+            "detour unsupported for outbound type {kind} in this kernel"
+        ));
+    }
     if let Some(o) = crate::outbound_basic::build(v, reg)? {
         return Ok(o);
     }
-    if let Some(o) = crate::proto_ss::build_outbound(v)? {
+    if let Some(o) = crate::proto_ss::build_outbound(v, reg)? {
+        return Ok(o);
+    }
+    if let Some(o) = crate::proto_shadowtls::build_outbound(v, reg)? {
+        return Ok(o);
+    }
+    if let Some(o) = crate::proto_snell::build_outbound(v, reg)? {
+        return Ok(o);
+    }
+    if let Some(o) = crate::proto_mieru::build_outbound(v, reg)? {
         return Ok(o);
     }
     if let Some(o) = crate::proto_vless_trojan::build_outbound(v)? {
@@ -88,10 +172,43 @@ fn build_outbound(v: &Value, reg: &Registry) -> Result<OutboundRef> {
     Err(anyhow!("unsupported outbound type: {}", kind_of(v)))
 }
 
-async fn serve_inbound(v: Value, router: Arc<Router>) -> Result<()> {
+/// Inject an extracted stream into an inner inbound (shadowtls detour).
+fn inject_stream(
+    v: Value,
+    stream: BoxStream,
+    router: Arc<Router>,
+) -> futures::future::BoxFuture<'static, Result<()>> {
+    Box::pin(async move {
+        match kind_of(&v).as_str() {
+            "shadowsocks" => crate::proto_ss::handle_stream(&v, stream, router).await,
+            "vmess" => crate::proto_vmess::handle_stream(&v, stream, router).await,
+            "vless" | "trojan" | "anytls" => {
+                crate::proto_vless_trojan::handle_stream(&v, stream, router).await
+            }
+            "snell" => crate::proto_snell::handle_stream(&v, stream, router).await,
+            "mieru" => crate::proto_mieru::handle_stream(&v, stream, router).await,
+            other => Err(anyhow!(
+                "shadowtls detour into inbound type {other} unsupported in this kernel"
+            )),
+        }
+    })
+}
+
+async fn serve_inbound(
+    v: Value,
+    router: Arc<Router>,
+    inbounds_by_tag: Arc<HashMap<String, Value>>,
+) -> Result<()> {
     match kind_of(&v).as_str() {
         "socks" | "http" | "mixed" => crate::inbound_local::serve(v, router).await,
         "shadowsocks" => crate::proto_ss::serve_inbound(v, router).await,
+        "shadowtls" => {
+            let inject: crate::proto_shadowtls::InjectFn =
+                Arc::new(|v, stream, router| inject_stream(v, stream, router));
+            crate::proto_shadowtls::serve_inbound(v, router, inbounds_by_tag, inject).await
+        }
+        "snell" => crate::proto_snell::serve_inbound(v, router).await,
+        "mieru" => crate::proto_mieru::serve_inbound(v, router).await,
         "vmess" => crate::proto_vmess::serve_inbound(v, router).await.map(|_| ()),
         "tun" | "tproxy" | "redirect" => {
             crate::tun_in::serve_inbound(v, router).await.map(|_| ())
@@ -114,7 +231,23 @@ pub fn check(cfg: &Value) -> Result<Vec<String>> {
         let ob = eng.registry.get(tag)?;
         lines.push(format!("outbound {} ({})", ob.tag(), ob.kind()));
     }
+    let inbound_tags: Vec<String> = arr(cfg, "inbounds").iter().map(|v| tag_of(v)).collect();
     for v in arr(cfg, "inbounds") {
+        match kind_of(v).as_str() {
+            "shadowtls" => {
+                crate::proto_shadowtls::validate_inbound(v)?;
+                let detour = s(v, "detour").unwrap_or("");
+                if !inbound_tags.iter().any(|t| t == detour) {
+                    return Err(anyhow!(
+                        "shadowtls inbound {}: detour inbound not found: {detour}",
+                        tag_of(v)
+                    ));
+                }
+            }
+            "snell" => crate::proto_snell::validate_inbound(v)?,
+            "mieru" => crate::proto_mieru::validate_inbound(v)?,
+            _ => {}
+        }
         lines.push(format!("inbound {} ({})", tag_of(v), kind_of(v)));
     }
     Ok(lines)

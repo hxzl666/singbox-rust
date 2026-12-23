@@ -1,0 +1,2162 @@
+//! Snell v1-v5 proxy protocol (outbound + inbound), implemented from public
+//! Snell / OpenSnell / sing-box protocol documentation.
+//!
+//! Implemented scope:
+//! - Versions 1, 2, 3, 4, 5 (default 4); version 6 and v6 fields (`userkey`,
+//!   `mode`) return explicit unsupported errors (traffic shaping not implemented).
+//! - KDF: Argon2id (t=3, m=8 KiB, p=1, out=32)[:key_len] using per-direction
+//!   stream salt (32B for v1/v2 ChaCha20-Poly1305; 16B for v3/v4/v5 AES-128-GCM).
+//! - Framing: v1-v3 Shadowsocks-AEAD-style length+payload chunks (max 0x3FFF,
+//!   zero-length chunk `AEAD(0u16) || AEAD(&[])` as EOF/reuse marker);
+//!   v4/v5 7-byte header `[0x04,0,0,pad_len_be,payload_len_be]` + padding +
+//!   payload with `swapPadding` interleaving (first frame pad 0x100..=0x1FF,
+//!   subsequent frames 0..=64; zero payload_len frame as EOF/reuse marker).
+//! - Request commands: `0x01` CONNECT, `0x05` PING (replies zero-length frame
+//!   and continues reading next header), `0x06` CONNECT-reuse (server supports
+//!   sequential reuse requests on one stream), `0x07` UDP-over-TCP (v3-v5 only;
+//!   v1/v2 `dial_udp` returns explicit error).
+//! - Multi-user inbound via `psk` and/or `users[{name, psk}]` with trial
+//!   decryption of the first encrypted frame header; silent close on auth failure.
+//! - Outbound `detour` (TCP dial via another outbound) and inbound
+//!   `handle_stream` (for ShadowTLS detour stream injection).
+//! - Obfs (`obfs_mode`: `""`/`"none"`, `"http"` v1-v5, `"tls"` v1-v3 only;
+//!   `obfs_host` default `"bing.com"`).
+//!
+//! Honest limits / unverified interop:
+//! - Client `reuse=true` sends command `0x06` (CONNECT-reuse), but does not
+//!   maintain a client-side TCP connection pool (each `dial_tcp` opens a new
+//!   TCP connection). Server supports sequential reuse requests on one stream.
+//! - v4/v5 `swapPadding` interleave index rule (`swap(padding[i], payload_ct[2*i])`)
+//!   follows the public OpenSnell protocol reference; upstream Surge/Snell
+//!   binary interop is unverified.
+//! - v1-v3 zero-length chunk EOF/reuse marker (`AEAD(0u16) || AEAD(&[])`)
+//!   interop with upstream binaries is unverified.
+//! - `obfs_mode` `"http"` and `"tls"` replicate simple-obfs wire shape only
+//!   (simple-obfs TLS ticket authentication is not replicated); upstream
+//!   interop is unverified.
+
+use crate::core::*;
+use crate::transport::{bridged, PrefixStream};
+use aes_gcm::aead::{Aead, KeyInit};
+use anyhow::{anyhow, Result};
+use argon2::{Algorithm, Argon2, Params, Version};
+use async_trait::async_trait;
+use base64::{engine::general_purpose::STANDARD, Engine};
+use rand::{Rng, RngCore};
+use serde_json::Value;
+use sha1::{Digest, Sha1};
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{mpsc, Mutex};
+
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+const AEAD_TAG_LEN: usize = 16;
+const MAX_PAYLOAD_LEN: usize = 0x3FFF;
+const MAX_PAD_LEN: usize = 8192;
+const MAX_HTTP_HEAD: usize = 8192;
+const MAX_TLS_RECORD_LEN: usize = 16384 + 2048;
+const MAX_UDP_DATAGRAM_LEN: usize = 65535;
+const MAX_UDP_SESSIONS: usize = 256;
+
+const CMD_CONNECT: u8 = 0x01;
+const CMD_PING: u8 = 0x05;
+const CMD_CONNECT_REUSE: u8 = 0x06;
+const CMD_UDP_OVER_TCP: u8 = 0x07;
+
+const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+
+// ============================================================================
+// Configuration
+// ============================================================================
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ObfsMode {
+    None,
+    Http,
+    Tls,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NetworkMode {
+    Both,
+    Tcp,
+    Udp,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SnellCipher {
+    ChaCha20Poly1305,
+    Aes128Gcm,
+}
+
+impl SnellCipher {
+    fn for_version(version: u8) -> Self {
+        match version {
+            1 | 2 => SnellCipher::ChaCha20Poly1305,
+            _ => SnellCipher::Aes128Gcm,
+        }
+    }
+
+    fn key_len(self) -> usize {
+        match self {
+            SnellCipher::ChaCha20Poly1305 => 32,
+            SnellCipher::Aes128Gcm => 16,
+        }
+    }
+
+    fn salt_len(self) -> usize {
+        self.key_len()
+    }
+
+    fn encrypt(self, key: &[u8], nonce_ctr: u64, plain: &[u8]) -> Result<Vec<u8>> {
+        let mut nonce = [0u8; 12];
+        nonce[..8].copy_from_slice(&nonce_ctr.to_le_bytes());
+        let res = match self {
+            SnellCipher::ChaCha20Poly1305 => chacha20poly1305::ChaCha20Poly1305::new_from_slice(key)
+                .map_err(|e| anyhow!("snell chacha init: {e}"))?
+                .encrypt(chacha20poly1305::Nonce::from_slice(&nonce), plain),
+            SnellCipher::Aes128Gcm => aes_gcm::Aes128Gcm::new_from_slice(key)
+                .map_err(|e| anyhow!("snell aes128 init: {e}"))?
+                .encrypt(aes_gcm::Nonce::from_slice(&nonce), plain),
+        };
+        res.map_err(|e| anyhow!("snell aead encrypt: {e}"))
+    }
+
+    fn decrypt(self, key: &[u8], nonce_ctr: u64, ciphertext: &[u8]) -> Result<Vec<u8>> {
+        let mut nonce = [0u8; 12];
+        nonce[..8].copy_from_slice(&nonce_ctr.to_le_bytes());
+        let res = match self {
+            SnellCipher::ChaCha20Poly1305 => chacha20poly1305::ChaCha20Poly1305::new_from_slice(key)
+                .map_err(|e| anyhow!("snell chacha init: {e}"))?
+                .decrypt(chacha20poly1305::Nonce::from_slice(&nonce), ciphertext),
+            SnellCipher::Aes128Gcm => aes_gcm::Aes128Gcm::new_from_slice(key)
+                .map_err(|e| anyhow!("snell aes128 init: {e}"))?
+                .decrypt(aes_gcm::Nonce::from_slice(&nonce), ciphertext),
+        };
+        res.map_err(|_| anyhow!("snell aead decrypt failed"))
+    }
+}
+
+#[derive(Clone)]
+struct SnellOutboundCfg {
+    tag: String,
+    server: Addr,
+    psk: String,
+    version: u8,
+    obfs_mode: ObfsMode,
+    obfs_host: String,
+    reuse: bool,
+    network: NetworkMode,
+}
+
+#[derive(Clone)]
+struct SnellInboundCfg {
+    tag: String,
+    psks: Vec<String>,
+    version: u8,
+    obfs_mode: ObfsMode,
+    #[allow(dead_code)] // validated for config compat; server obfs does not need host
+    obfs_host: String,
+    network: NetworkMode,
+}
+
+fn reject_v6_fields(v: &Value) -> Result<()> {
+    if v.get("userkey").filter(|x| !x.is_null()).is_some() {
+        return Err(anyhow!(
+            "snell field 'userkey' (v6) unsupported in this kernel"
+        ));
+    }
+    if v.get("mode").filter(|x| !x.is_null()).is_some() {
+        return Err(anyhow!(
+            "snell field 'mode' (v6) unsupported in this kernel"
+        ));
+    }
+    Ok(())
+}
+
+fn parse_version(v: &Value) -> Result<u8> {
+    let ver = match v.get("version") {
+        None | Some(Value::Null) => 4,
+        Some(x) => x
+            .as_u64()
+            .ok_or_else(|| anyhow!("snell: invalid 'version' value: {x}"))?,
+    };
+    if ver == 6 {
+        return Err(anyhow!(
+            "snell version 6 unsupported in this kernel (traffic shaping not implemented)"
+        ));
+    }
+    if ver == 0 || ver > 6 {
+        return Err(anyhow!(
+            "snell: unsupported 'version' {ver} (supported: 1..=5)"
+        ));
+    }
+    Ok(ver as u8)
+}
+
+fn parse_obfs(v: &Value, version: u8) -> Result<(ObfsMode, String)> {
+    let mode_str = match v.get("obfs_mode") {
+        None | Some(Value::Null) => "",
+        Some(x) => x
+            .as_str()
+            .ok_or_else(|| anyhow!("snell: invalid 'obfs_mode' value: {x}"))?,
+    };
+    let mode = match mode_str {
+        "" | "none" => ObfsMode::None,
+        "http" => ObfsMode::Http,
+        "tls" => {
+            if version >= 4 {
+                return Err(anyhow!(
+                    "snell: 'obfs_mode' \"tls\" is only supported for versions 1-3 (got version {version})"
+                ));
+            }
+            ObfsMode::Tls
+        }
+        other => {
+            return Err(anyhow!(
+                "snell: unsupported 'obfs_mode' \"{other}\" (expected \"\", \"none\", \"http\", or \"tls\")"
+            ))
+        }
+    };
+    let host = s(v, "obfs_host")
+        .filter(|x| !x.is_empty())
+        .unwrap_or("bing.com")
+        .to_string();
+    if host.len() > 255 {
+        return Err(anyhow!("snell: 'obfs_host' exceeds 255 bytes"));
+    }
+    Ok((mode, host))
+}
+
+fn parse_network(v: &Value) -> Result<NetworkMode> {
+    match v.get("network") {
+        None | Some(Value::Null) => Ok(NetworkMode::Both),
+        Some(x) => match x.as_str() {
+            Some("") => Ok(NetworkMode::Both),
+            Some("tcp") => Ok(NetworkMode::Tcp),
+            Some("udp") => Ok(NetworkMode::Udp),
+            _ => Err(anyhow!(
+                "snell: unsupported 'network' value {x} (expected \"\", \"tcp\", or \"udp\")"
+            )),
+        },
+    }
+}
+
+fn parse_outbound_cfg(v: &Value, has_detour: bool) -> Result<SnellOutboundCfg> {
+    reject_v6_fields(v)?;
+    let version = parse_version(v)?;
+    let (obfs_mode, obfs_host) = parse_obfs(v, version)?;
+    let network = parse_network(v)?;
+    let psk = s(v, "psk")
+        .filter(|x| !x.is_empty())
+        .ok_or_else(|| anyhow!("snell outbound: missing required field 'psk'"))?
+        .to_string();
+    let server = if has_detour && s(v, "server").is_none() {
+        Addr::Socket(SocketAddr::from(([0, 0, 0, 0], 0)))
+    } else {
+        server_addr(v)?
+    };
+    let reuse = b(v, "reuse");
+    Ok(SnellOutboundCfg {
+        tag: tag_of(v),
+        server,
+        psk,
+        version,
+        obfs_mode,
+        obfs_host,
+        reuse,
+        network,
+    })
+}
+
+fn parse_inbound_cfg(v: &Value) -> Result<SnellInboundCfg> {
+    reject_v6_fields(v)?;
+    let version = parse_version(v)?;
+    let (obfs_mode, obfs_host) = parse_obfs(v, version)?;
+    let network = parse_network(v)?;
+
+    if let Some(listen) = s(v, "listen").filter(|x| !x.is_empty()) {
+        listen
+            .parse::<IpAddr>()
+            .map_err(|_| anyhow!("snell inbound: invalid 'listen' address \"{listen}\""))?;
+    }
+    if let Some(port_val) = v.get("listen_port").filter(|x| !x.is_null()) {
+        let port = port_val
+            .as_u64()
+            .ok_or_else(|| anyhow!("snell inbound: invalid 'listen_port' {port_val}"))?;
+        if port == 0 || port > 65535 {
+            return Err(anyhow!(
+                "snell inbound: 'listen_port' {port} out of range 1..=65535"
+            ));
+        }
+    }
+
+    let mut psks = Vec::new();
+    if let Some(p) = s(v, "psk").filter(|x| !x.is_empty()) {
+        psks.push(p.to_string());
+    }
+    if let Some(users_val) = v.get("users").filter(|x| !x.is_null()) {
+        let list = users_val
+            .as_array()
+            .ok_or_else(|| anyhow!("snell inbound: 'users' must be an array"))?;
+        for (i, item) in list.iter().enumerate() {
+            let p = s(item, "psk")
+                .filter(|x| !x.is_empty())
+                .ok_or_else(|| anyhow!("snell inbound: users[{i}] missing required field 'psk'"))?;
+            if !psks.iter().any(|existing| existing == p) {
+                psks.push(p.to_string());
+            }
+        }
+    }
+    if psks.is_empty() {
+        return Err(anyhow!(
+            "snell inbound: missing required 'psk' (or non-empty 'users' with 'psk')"
+        ));
+    }
+
+    Ok(SnellInboundCfg {
+        tag: tag_of(v),
+        psks,
+        version,
+        obfs_mode,
+        obfs_host,
+        network,
+    })
+}
+
+// ============================================================================
+// KDF & Framing
+// ============================================================================
+
+/// Argon2id(psk_utf8, salt, t=3, m=8 KiB, p=1, out_len=32)[:key_len]
+fn derive_key(psk: &str, salt: &[u8], version: u8) -> Result<Vec<u8>> {
+    let key_len = SnellCipher::for_version(version).key_len();
+    let params = Params::new(8, 3, 1, Some(32))
+        .map_err(|e| anyhow!("snell argon2 params error: {e}"))?;
+    let a2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
+    let mut out = [0u8; 32];
+    a2.hash_password_into(psk.as_bytes(), salt, &mut out)
+        .map_err(|e| anyhow!("snell argon2 kdf error: {e}"))?;
+    Ok(out[..key_len].to_vec())
+}
+
+/// v4/v5 padding interleave (`swapPadding`), involution applied on both send
+/// and receive: for `i` in `0..padding.len()` while `2*i < payload_ct.len()`,
+/// swap `padding[i]` and `payload_ct[2*i]`.
+fn swap_padding(padding: &mut [u8], payload_ct: &mut [u8]) {
+    for i in 0..padding.len() {
+        let j = 2 * i;
+        if j >= payload_ct.len() {
+            break;
+        }
+        std::mem::swap(&mut padding[i], &mut payload_ct[j]);
+    }
+}
+
+async fn read_exact_or_eof<R: AsyncRead + Unpin>(r: &mut R, buf: &mut [u8]) -> Result<bool> {
+    let mut got = 0;
+    while got < buf.len() {
+        let n = r.read(&mut buf[got..]).await?;
+        if n == 0 {
+            if got == 0 {
+                return Ok(false);
+            }
+            return Err(anyhow!(
+                "snell: unexpected EOF after {got}/{} bytes",
+                buf.len()
+            ));
+        }
+        got += n;
+    }
+    Ok(true)
+}
+
+struct SnellFrameReader<R> {
+    inner: R,
+    version: u8,
+    cipher: SnellCipher,
+    key: Vec<u8>,
+    nonce: u64,
+}
+
+impl<R: AsyncRead + Unpin> SnellFrameReader<R> {
+    fn new(inner: R, version: u8, cipher: SnellCipher, key: Vec<u8>) -> Self {
+        Self {
+            inner,
+            version,
+            cipher,
+            key,
+            nonce: 0,
+        }
+    }
+
+    fn next_nonce(&mut self) -> Result<u64> {
+        let n = self.nonce;
+        self.nonce = self
+            .nonce
+            .checked_add(1)
+            .ok_or_else(|| anyhow!("snell: rx nonce overflow"))?;
+        Ok(n)
+    }
+
+    /// Returns:
+    /// - `Ok(None)`: clean underlying stream EOF at frame boundary
+    /// - `Ok(Some(vec![]))`: zero-length Snell frame (EOF / reuse marker)
+    /// - `Ok(Some(data))`: non-empty decrypted payload
+    async fn read_frame(&mut self) -> Result<Option<Vec<u8>>> {
+        if self.version <= 3 {
+            let mut enc_len = [0u8; 2 + AEAD_TAG_LEN];
+            if !read_exact_or_eof(&mut self.inner, &mut enc_len).await? {
+                return Ok(None);
+            }
+            let n0 = self.next_nonce()?;
+            let len_plain = self.cipher.decrypt(&self.key, n0, &enc_len)?;
+            if len_plain.len() != 2 {
+                return Err(anyhow!("snell v1-3: invalid length block"));
+            }
+            let payload_len = u16::from_be_bytes([len_plain[0], len_plain[1]]) as usize;
+            if payload_len > MAX_PAYLOAD_LEN {
+                return Err(anyhow!(
+                    "snell v1-3: payload length {payload_len} exceeds max {MAX_PAYLOAD_LEN}"
+                ));
+            }
+            let mut enc_payload = vec![0u8; payload_len + AEAD_TAG_LEN];
+            self.inner.read_exact(&mut enc_payload).await?;
+            let n1 = self.next_nonce()?;
+            let plain = self.cipher.decrypt(&self.key, n1, &enc_payload)?;
+            Ok(Some(plain))
+        } else {
+            let mut enc_hdr = [0u8; 7 + AEAD_TAG_LEN];
+            if !read_exact_or_eof(&mut self.inner, &mut enc_hdr).await? {
+                return Ok(None);
+            }
+            let n0 = self.next_nonce()?;
+            let hdr = self.cipher.decrypt(&self.key, n0, &enc_hdr)?;
+            let (pad_len, payload_len) = parse_v4_header(&hdr)?;
+
+            let mut padding = vec![0u8; pad_len];
+            if pad_len > 0 {
+                self.inner.read_exact(&mut padding).await?;
+            }
+            let mut payload_ct = vec![0u8; payload_len + AEAD_TAG_LEN];
+            self.inner.read_exact(&mut payload_ct).await?;
+            swap_padding(&mut padding, &mut payload_ct);
+
+            let n1 = self.next_nonce()?;
+            let plain = self.cipher.decrypt(&self.key, n1, &payload_ct)?;
+            Ok(Some(plain))
+        }
+    }
+}
+
+fn parse_v4_header(hdr: &[u8]) -> Result<(usize, usize)> {
+    if hdr.len() != 7 {
+        return Err(anyhow!("snell v4+: invalid header length {}", hdr.len()));
+    }
+    if hdr[0] != 0x04 || hdr[1] != 0x00 || hdr[2] != 0x00 {
+        return Err(anyhow!(
+            "snell v4+: bad header magic [{:#x}, {:#x}, {:#x}]",
+            hdr[0],
+            hdr[1],
+            hdr[2]
+        ));
+    }
+    let pad_len = u16::from_be_bytes([hdr[3], hdr[4]]) as usize;
+    let payload_len = u16::from_be_bytes([hdr[5], hdr[6]]) as usize;
+    if pad_len > MAX_PAD_LEN {
+        return Err(anyhow!(
+            "snell v4+: pad_len {pad_len} exceeds max {MAX_PAD_LEN}"
+        ));
+    }
+    if payload_len > MAX_PAYLOAD_LEN {
+        return Err(anyhow!(
+            "snell v4+: payload_len {payload_len} exceeds max {MAX_PAYLOAD_LEN}"
+        ));
+    }
+    Ok((pad_len, payload_len))
+}
+
+struct SnellFrameWriter<W> {
+    inner: W,
+    version: u8,
+    cipher: SnellCipher,
+    key: Vec<u8>,
+    nonce: u64,
+    salt: Option<Vec<u8>>,
+    first_frame: bool,
+}
+
+impl<W: AsyncWrite + Unpin> SnellFrameWriter<W> {
+    fn new(inner: W, version: u8, cipher: SnellCipher, key: Vec<u8>, salt: Vec<u8>) -> Self {
+        Self {
+            inner,
+            version,
+            cipher,
+            key,
+            nonce: 0,
+            salt: Some(salt),
+            first_frame: true,
+        }
+    }
+
+    fn next_nonce(&mut self) -> Result<u64> {
+        let n = self.nonce;
+        self.nonce = self
+            .nonce
+            .checked_add(1)
+            .ok_or_else(|| anyhow!("snell: tx nonce overflow"))?;
+        Ok(n)
+    }
+
+    async fn write_frame(&mut self, data: &[u8]) -> Result<()> {
+        if data.len() > MAX_PAYLOAD_LEN {
+            return Err(anyhow!(
+                "snell: frame payload {} exceeds max {MAX_PAYLOAD_LEN}",
+                data.len()
+            ));
+        }
+        let mut wire_buf = Vec::with_capacity(
+            self.salt.as_ref().map_or(0, |s| s.len()) + 64 + data.len(),
+        );
+        if let Some(salt) = self.salt.take() {
+            wire_buf.extend_from_slice(&salt);
+        }
+
+        if self.version <= 3 {
+            let n0 = self.next_nonce()?;
+            let enc_len = self
+                .cipher
+                .encrypt(&self.key, n0, &(data.len() as u16).to_be_bytes())?;
+            let n1 = self.next_nonce()?;
+            let enc_payload = self.cipher.encrypt(&self.key, n1, data)?;
+            wire_buf.extend_from_slice(&enc_len);
+            wire_buf.extend_from_slice(&enc_payload);
+        } else {
+            let pad_len: usize = {
+                let mut rng = rand::thread_rng();
+                if self.first_frame {
+                    self.first_frame = false;
+                    rng.gen_range(0x100usize..=0x1FFusize)
+                } else {
+                    rng.gen_range(0usize..=64usize)
+                }
+            };
+            let pad_be = (pad_len as u16).to_be_bytes();
+            let pay_be = (data.len() as u16).to_be_bytes();
+            let hdr = [0x04, 0x00, 0x00, pad_be[0], pad_be[1], pay_be[0], pay_be[1]];
+            let n0 = self.next_nonce()?;
+            let enc_hdr = self.cipher.encrypt(&self.key, n0, &hdr)?;
+            let mut padding = vec![0u8; pad_len];
+            if pad_len > 0 {
+                rand::thread_rng().fill_bytes(&mut padding);
+            }
+            let n1 = self.next_nonce()?;
+            let mut payload_ct = self.cipher.encrypt(&self.key, n1, data)?;
+            swap_padding(&mut padding, &mut payload_ct);
+
+            wire_buf.extend_from_slice(&enc_hdr);
+            wire_buf.extend_from_slice(&padding);
+            wire_buf.extend_from_slice(&payload_ct);
+        }
+
+        self.inner.write_all(&wire_buf).await?;
+        self.inner.flush().await?;
+        Ok(())
+    }
+
+    async fn write_bytes(&mut self, mut data: &[u8]) -> Result<()> {
+        while !data.is_empty() {
+            let take = data.len().min(MAX_PAYLOAD_LEN);
+            self.write_frame(&data[..take]).await?;
+            data = &data[take..];
+        }
+        Ok(())
+    }
+
+    async fn write_eof_frame(&mut self) -> Result<()> {
+        self.write_frame(&[]).await
+    }
+
+    async fn shutdown(&mut self) -> Result<()> {
+        self.inner.shutdown().await?;
+        Ok(())
+    }
+}
+
+/// Byte-stream reader over Snell frames (for UDP-over-TCP datagram parsing).
+struct SnellByteReader<R> {
+    frames: SnellFrameReader<R>,
+    buf: Vec<u8>,
+    pos: usize,
+}
+
+impl<R: AsyncRead + Unpin> SnellByteReader<R> {
+    fn new(frames: SnellFrameReader<R>, initial: Vec<u8>) -> Self {
+        Self {
+            frames,
+            buf: initial,
+            pos: 0,
+        }
+    }
+
+    async fn fill(&mut self) -> Result<bool> {
+        self.buf.clear();
+        self.pos = 0;
+        match self.frames.read_frame().await? {
+            None => Ok(false),
+            Some(f) if f.is_empty() => Ok(false),
+            Some(f) => {
+                self.buf = f;
+                Ok(true)
+            }
+        }
+    }
+
+    async fn read_exact_or_eof(&mut self, out: &mut [u8]) -> Result<bool> {
+        let mut filled = 0;
+        while filled < out.len() {
+            if self.pos < self.buf.len() {
+                let take = (out.len() - filled).min(self.buf.len() - self.pos);
+                out[filled..filled + take].copy_from_slice(&self.buf[self.pos..self.pos + take]);
+                self.pos += take;
+                filled += take;
+            } else if !self.fill().await? {
+                if filled == 0 {
+                    return Ok(false);
+                }
+                return Err(anyhow!(
+                    "snell: unexpected EOF mid-datagram ({filled}/{})",
+                    out.len()
+                ));
+            }
+        }
+        Ok(true)
+    }
+
+    async fn read_exact(&mut self, out: &mut [u8]) -> Result<()> {
+        if !self.read_exact_or_eof(out).await? {
+            return Err(anyhow!("snell: unexpected EOF"));
+        }
+        Ok(())
+    }
+}
+
+// ============================================================================
+// Obfs Layer (simple-obfs HTTP & TLS)
+// ============================================================================
+
+async fn read_http_head_buffered<R: AsyncRead + Unpin>(r: &mut R) -> Result<(String, Vec<u8>)> {
+    let mut buf = Vec::with_capacity(512);
+    let mut tmp = [0u8; 1024];
+    loop {
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            let head_end = pos + 4;
+            let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
+            let leftover = buf[head_end..].to_vec();
+            return Ok((head, leftover));
+        }
+        if buf.len() >= MAX_HTTP_HEAD {
+            return Err(anyhow!("snell obfs http: header exceeds {MAX_HTTP_HEAD} bytes"));
+        }
+        let max_read = (MAX_HTTP_HEAD - buf.len()).min(tmp.len());
+        let n = r.read(&mut tmp[..max_read]).await?;
+        if n == 0 {
+            return Err(anyhow!("snell obfs http: unexpected EOF reading header"));
+        }
+        buf.extend_from_slice(&tmp[..n]);
+    }
+}
+
+async fn obfs_http_client(mut wire: BoxStream, host: &str) -> Result<BoxStream> {
+    let mut key_raw = [0u8; 16];
+    rand::thread_rng().fill_bytes(&mut key_raw);
+    let key_b64 = STANDARD.encode(key_raw);
+    let req = format!(
+        "GET / HTTP/1.1\r\nHost: {host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key_b64}\r\n\r\n"
+    );
+    wire.write_all(req.as_bytes()).await?;
+    wire.flush().await?;
+
+    // Strip the server's HTTP 101 response head lazily on the read path so
+    // pipelined client salt + request header can proceed immediately without
+    // deadlocking against servers that delay 101 until first payload.
+    Ok(bridged(move |far| async move {
+        let (mut wire_r, mut wire_w) = tokio::io::split(wire);
+        let (mut far_r, mut far_w) = tokio::io::split(far);
+        let c2s = async move {
+            let _ = tokio::io::copy(&mut far_r, &mut wire_w).await;
+            let _ = wire_w.shutdown().await;
+        };
+        let s2c = async move {
+            match read_http_head_buffered(&mut wire_r).await {
+                Ok((head, leftover)) => {
+                    if !head.starts_with("HTTP/") {
+                        tracing::debug!("snell obfs http client: invalid response line");
+                        let _ = far_w.shutdown().await;
+                        return;
+                    }
+                    if !leftover.is_empty() && far_w.write_all(&leftover).await.is_err() {
+                        return;
+                    }
+                    let _ = tokio::io::copy(&mut wire_r, &mut far_w).await;
+                    let _ = far_w.shutdown().await;
+                }
+                Err(e) => {
+                    tracing::debug!("snell obfs http client response read error: {e}");
+                    let _ = far_w.shutdown().await;
+                }
+            }
+        };
+        tokio::join!(c2s, s2c);
+    }))
+}
+
+async fn obfs_http_server(mut wire: BoxStream) -> Result<BoxStream> {
+    let (head, leftover) = read_http_head_buffered(&mut wire).await?;
+    let mut ws_key: Option<String> = None;
+    for line in head.lines().skip(1) {
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("sec-websocket-key") {
+                let val = v.trim();
+                if !val.is_empty() {
+                    ws_key = Some(val.to_string());
+                }
+            }
+        }
+    }
+    let resp = if let Some(key) = ws_key {
+        let mut h = Sha1::new();
+        h.update(key.as_bytes());
+        h.update(WS_GUID.as_bytes());
+        let accept = STANDARD.encode(h.finalize());
+        format!(
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+        )
+    } else {
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n"
+            .to_string()
+    };
+    wire.write_all(resp.as_bytes()).await?;
+    wire.flush().await?;
+    Ok(PrefixStream::new(leftover, wire))
+}
+
+fn build_fake_client_hello(sni: &str) -> Vec<u8> {
+    let sni_bytes = sni.as_bytes();
+    let mut rng = rand::thread_rng();
+    let mut random = [0u8; 32];
+    rng.fill_bytes(&mut random);
+    let mut session_id = [0u8; 32];
+    rng.fill_bytes(&mut session_id);
+
+    // SNI extension (type 0x0000)
+    let mut sni_ext = Vec::with_capacity(9 + sni_bytes.len());
+    sni_ext.extend_from_slice(&[0x00, 0x00]); // ext type: server_name
+    sni_ext.extend_from_slice(&((sni_bytes.len() + 5) as u16).to_be_bytes());
+    sni_ext.extend_from_slice(&((sni_bytes.len() + 3) as u16).to_be_bytes());
+    sni_ext.push(0x00); // host_name
+    sni_ext.extend_from_slice(&(sni_bytes.len() as u16).to_be_bytes());
+    sni_ext.extend_from_slice(sni_bytes);
+
+    let ciphers: &[u8] = &[
+        0xC0, 0x2F, // TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256
+        0xC0, 0x30, // TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384
+        0xCC, 0xA9, // TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256
+        0xCC, 0xA8, // TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256
+    ];
+
+    let mut body = Vec::with_capacity(128 + sni_ext.len());
+    body.extend_from_slice(&[0x03, 0x03]); // TLS 1.2
+    body.extend_from_slice(&random);
+    body.push(32); // session_id len
+    body.extend_from_slice(&session_id);
+    body.extend_from_slice(&(ciphers.len() as u16).to_be_bytes());
+    body.extend_from_slice(ciphers);
+    body.extend_from_slice(&[0x01, 0x00]); // compression: null
+    body.extend_from_slice(&(sni_ext.len() as u16).to_be_bytes());
+    body.extend_from_slice(&sni_ext);
+
+    let hs_len = body.len();
+    let mut hs = Vec::with_capacity(4 + hs_len);
+    hs.push(0x01); // HandshakeType::ClientHello
+    hs.push(((hs_len >> 16) & 0xFF) as u8);
+    hs.push(((hs_len >> 8) & 0xFF) as u8);
+    hs.push((hs_len & 0xFF) as u8);
+    hs.extend_from_slice(&body);
+
+    let mut record = Vec::with_capacity(5 + hs.len());
+    record.extend_from_slice(&[0x16, 0x03, 0x01]); // Handshake, TLS 1.0 record ver
+    record.extend_from_slice(&(hs.len() as u16).to_be_bytes());
+    record.extend_from_slice(&hs);
+    record
+}
+
+fn build_fake_server_flight() -> Vec<u8> {
+    let mut rng = rand::thread_rng();
+    let mut random = [0u8; 32];
+    rng.fill_bytes(&mut random);
+    let mut session_id = [0u8; 32];
+    rng.fill_bytes(&mut session_id);
+
+    let mut sh_body = Vec::with_capacity(72);
+    sh_body.extend_from_slice(&[0x03, 0x03]); // TLS 1.2
+    sh_body.extend_from_slice(&random);
+    sh_body.push(32);
+    sh_body.extend_from_slice(&session_id);
+    sh_body.extend_from_slice(&[0xC0, 0x2F]); // chosen cipher
+    sh_body.push(0x00); // compression: null
+    sh_body.extend_from_slice(&[0x00, 0x00]); // extensions len = 0
+
+    let sh_len = sh_body.len();
+    let mut out = Vec::with_capacity(5 + 4 + sh_len + 6 + 5 + 40);
+
+    // 1. ServerHello record (0x16 0x0303)
+    out.extend_from_slice(&[0x16, 0x03, 0x03]);
+    out.extend_from_slice(&((4 + sh_len) as u16).to_be_bytes());
+    out.push(0x02); // HandshakeType::ServerHello
+    out.push(((sh_len >> 16) & 0xFF) as u8);
+    out.push(((sh_len >> 8) & 0xFF) as u8);
+    out.push((sh_len & 0xFF) as u8);
+    out.extend_from_slice(&sh_body);
+
+    // 2. ChangeCipherSpec record (0x14 0x0303)
+    out.extend_from_slice(&[0x14, 0x03, 0x03, 0x00, 0x01, 0x01]);
+
+    // 3. AppData Finished-looking record (0x17 0x0303, 40 random bytes)
+    let mut fin = [0u8; 40];
+    rng.fill_bytes(&mut fin);
+    out.extend_from_slice(&[0x17, 0x03, 0x03, 0x00, 40]);
+    out.extend_from_slice(&fin);
+    out
+}
+
+async fn read_tls_record<R: AsyncRead + Unpin>(r: &mut R) -> Result<Option<(u8, Vec<u8>)>> {
+    let mut hdr = [0u8; 5];
+    if !read_exact_or_eof(r, &mut hdr).await? {
+        return Ok(None);
+    }
+    let content_type = hdr[0];
+    let len = u16::from_be_bytes([hdr[3], hdr[4]]) as usize;
+    if len > MAX_TLS_RECORD_LEN {
+        return Err(anyhow!(
+            "snell obfs tls: record length {len} exceeds max {MAX_TLS_RECORD_LEN}"
+        ));
+    }
+    let mut payload = vec![0u8; len];
+    r.read_exact(&mut payload).await?;
+    Ok(Some((content_type, payload)))
+}
+
+fn tls_appdata_bridge(wire: BoxStream) -> BoxStream {
+    bridged(move |far| async move {
+        let (mut wire_r, mut wire_w) = tokio::io::split(wire);
+        let (mut far_r, mut far_w) = tokio::io::split(far);
+        let write_task = async move {
+            let mut buf = vec![0u8; 16384];
+            loop {
+                match far_r.read(&mut buf).await {
+                    Ok(0) => {
+                        let _ = wire_w.shutdown().await;
+                        break;
+                    }
+                    Ok(n) => {
+                        let len_be = (n as u16).to_be_bytes();
+                        let mut rec = Vec::with_capacity(5 + n);
+                        rec.extend_from_slice(&[0x17, 0x03, 0x03, len_be[0], len_be[1]]);
+                        rec.extend_from_slice(&buf[..n]);
+                        if wire_w.write_all(&rec).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        };
+        let read_task = async move {
+            loop {
+                match read_tls_record(&mut wire_r).await {
+                    Ok(None) => {
+                        let _ = far_w.shutdown().await;
+                        break;
+                    }
+                    Ok(Some((0x15, _))) => {
+                        // TLS Alert -> treat as clean EOF
+                        let _ = far_w.shutdown().await;
+                        break;
+                    }
+                    Ok(Some((0x17, data))) => {
+                        if far_w.write_all(&data).await.is_err() {
+                            break;
+                        }
+                    }
+                    Ok(Some((ct, _))) => {
+                        tracing::debug!("snell obfs tls: unexpected record type {ct:#x}");
+                        let _ = far_w.shutdown().await;
+                        break;
+                    }
+                    Err(e) => {
+                        tracing::debug!("snell obfs tls read error: {e}");
+                        let _ = far_w.shutdown().await;
+                        break;
+                    }
+                }
+            }
+        };
+        tokio::join!(write_task, read_task);
+    })
+}
+
+async fn obfs_tls_client(mut wire: BoxStream, sni: &str) -> Result<BoxStream> {
+    let ch = build_fake_client_hello(sni);
+    wire.write_all(&ch).await?;
+    wire.flush().await?;
+
+    // Expect ServerHello (0x16), ChangeCipherSpec (0x14), AppData Finished (0x17)
+    for expected in [0x16u8, 0x14u8, 0x17u8] {
+        let Some((ct, _)) = read_tls_record(&mut wire).await? else {
+            return Err(anyhow!("snell obfs tls client: EOF during handshake"));
+        };
+        if ct != expected {
+            return Err(anyhow!(
+                "snell obfs tls client: expected record {expected:#x}, got {ct:#x}"
+            ));
+        }
+    }
+    Ok(tls_appdata_bridge(wire))
+}
+
+async fn obfs_tls_server(mut wire: BoxStream) -> Result<BoxStream> {
+    let Some((ct, body)) = read_tls_record(&mut wire).await? else {
+        return Err(anyhow!("snell obfs tls server: EOF reading ClientHello"));
+    };
+    if ct != 0x16 || body.len() < 42 || body[0] != 0x01 {
+        return Err(anyhow!("snell obfs tls server: invalid ClientHello record"));
+    }
+    let flight = build_fake_server_flight();
+    wire.write_all(&flight).await?;
+    wire.flush().await?;
+    Ok(tls_appdata_bridge(wire))
+}
+
+async fn apply_obfs_client(wire: BoxStream, mode: ObfsMode, host: &str) -> Result<BoxStream> {
+    match mode {
+        ObfsMode::None => Ok(wire),
+        ObfsMode::Http => obfs_http_client(wire, host).await,
+        ObfsMode::Tls => obfs_tls_client(wire, host).await,
+    }
+}
+
+async fn apply_obfs_server(wire: BoxStream, mode: ObfsMode) -> Result<BoxStream> {
+    match mode {
+        ObfsMode::None => Ok(wire),
+        ObfsMode::Http => obfs_http_server(wire).await,
+        ObfsMode::Tls => obfs_tls_server(wire).await,
+    }
+}
+
+// ============================================================================
+// Snell Request Header & UDP Datagram Encoding
+// ============================================================================
+
+fn parse_host_port(host: String, port: u16) -> Addr {
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        Addr::Socket(SocketAddr::new(ip, port))
+    } else {
+        Addr::Domain(host, port)
+    }
+}
+
+fn encode_connect_header(cmd: u8, dest: &Addr) -> Result<Vec<u8>> {
+    let host = dest.host();
+    if host.is_empty() || host.len() > 255 {
+        return Err(anyhow!("snell: invalid destination host length {}", host.len()));
+    }
+    let mut out = Vec::with_capacity(6 + host.len());
+    out.push(0x01); // request header version
+    out.push(cmd);
+    out.push(0x00); // client_id_len = 0
+    out.push(host.len() as u8);
+    out.extend_from_slice(host.as_bytes());
+    out.extend_from_slice(&dest.port().to_be_bytes());
+    Ok(out)
+}
+
+fn encode_udp_header() -> [u8; 3] {
+    [0x01, CMD_UDP_OVER_TCP, 0x00]
+}
+
+#[derive(Debug)]
+enum SnellReq {
+    Connect { dest: Addr, reuse: bool },
+    Ping,
+    UdpOverTcp,
+}
+
+async fn ensure_bytes<R: AsyncRead + Unpin>(
+    frames: &mut SnellFrameReader<R>,
+    buf: &mut Vec<u8>,
+    needed: usize,
+    allow_eof_if_empty: bool,
+) -> Result<bool> {
+    while buf.len() < needed {
+        match frames.read_frame().await? {
+            None => {
+                if allow_eof_if_empty && buf.is_empty() {
+                    return Ok(false);
+                }
+                return Err(anyhow!("snell: unexpected EOF reading request header"));
+            }
+            Some(f) if f.is_empty() => {
+                if allow_eof_if_empty && buf.is_empty() {
+                    // Ignore stray zero-length marker between requests.
+                    continue;
+                }
+                return Err(anyhow!("snell: zero-length frame mid-request header"));
+            }
+            Some(f) => {
+                if buf.len() + f.len() > MAX_PAYLOAD_LEN * 2 {
+                    return Err(anyhow!("snell: request header buffer overflow"));
+                }
+                buf.extend_from_slice(&f);
+            }
+        }
+    }
+    Ok(true)
+}
+
+async fn read_request_header<R: AsyncRead + Unpin>(
+    frames: &mut SnellFrameReader<R>,
+    buf: &mut Vec<u8>,
+) -> Result<Option<SnellReq>> {
+    if !ensure_bytes(frames, buf, 3, true).await? {
+        return Ok(None);
+    }
+    let ver = buf[0];
+    if ver != 0x01 {
+        return Err(anyhow!("snell: unsupported request header version {ver:#x}"));
+    }
+    let cmd = buf[1];
+    let client_id_len = buf[2] as usize;
+    let after_cid = 3 + client_id_len;
+    ensure_bytes(frames, buf, after_cid, false).await?;
+
+    match cmd {
+        CMD_PING => {
+            buf.drain(..after_cid);
+            Ok(Some(SnellReq::Ping))
+        }
+        CMD_UDP_OVER_TCP => {
+            buf.drain(..after_cid);
+            Ok(Some(SnellReq::UdpOverTcp))
+        }
+        CMD_CONNECT | CMD_CONNECT_REUSE => {
+            ensure_bytes(frames, buf, after_cid + 1, false).await?;
+            let host_len = buf[after_cid] as usize;
+            if host_len == 0 {
+                return Err(anyhow!("snell: empty destination host"));
+            }
+            let total = after_cid + 1 + host_len + 2;
+            ensure_bytes(frames, buf, total, false).await?;
+            let host = String::from_utf8(buf[after_cid + 1..after_cid + 1 + host_len].to_vec())
+                .map_err(|_| anyhow!("snell: invalid utf-8 destination host"))?;
+            let port = u16::from_be_bytes([buf[total - 2], buf[total - 1]]);
+            buf.drain(..total);
+            Ok(Some(SnellReq::Connect {
+                dest: parse_host_port(host, port),
+                reuse: cmd == CMD_CONNECT_REUSE,
+            }))
+        }
+        other => Err(anyhow!("snell: unknown request command {other:#x}")),
+    }
+}
+
+fn encode_udp_datagram(addr: &Addr, data: &[u8]) -> Result<Vec<u8>> {
+    let host = addr.host();
+    if host.is_empty() || host.len() > 255 {
+        return Err(anyhow!("snell udp: invalid host length {}", host.len()));
+    }
+    if data.len() > MAX_UDP_DATAGRAM_LEN {
+        return Err(anyhow!(
+            "snell udp: datagram length {} exceeds max {MAX_UDP_DATAGRAM_LEN}",
+            data.len()
+        ));
+    }
+    let mut out = Vec::with_capacity(1 + host.len() + 2 + 2 + data.len());
+    out.push(host.len() as u8);
+    out.extend_from_slice(host.as_bytes());
+    out.extend_from_slice(&addr.port().to_be_bytes());
+    out.extend_from_slice(&(data.len() as u16).to_be_bytes());
+    out.extend_from_slice(data);
+    Ok(out)
+}
+
+async fn read_udp_datagram<R: AsyncRead + Unpin>(
+    reader: &mut SnellByteReader<R>,
+) -> Result<Option<(Addr, Vec<u8>)>> {
+    let mut hlen_buf = [0u8; 1];
+    if !reader.read_exact_or_eof(&mut hlen_buf).await? {
+        return Ok(None);
+    }
+    let hlen = hlen_buf[0] as usize;
+    if hlen == 0 {
+        return Err(anyhow!("snell udp: empty host"));
+    }
+    let mut host_bytes = vec![0u8; hlen];
+    reader.read_exact(&mut host_bytes).await?;
+    let host = String::from_utf8(host_bytes)
+        .map_err(|_| anyhow!("snell udp: invalid utf-8 host"))?;
+    let mut port_and_len = [0u8; 4];
+    reader.read_exact(&mut port_and_len).await?;
+    let port = u16::from_be_bytes([port_and_len[0], port_and_len[1]]);
+    let dlen = u16::from_be_bytes([port_and_len[2], port_and_len[3]]) as usize;
+    let mut data = vec![0u8; dlen];
+    if dlen > 0 {
+        reader.read_exact(&mut data).await?;
+    }
+    Ok(Some((parse_host_port(host, port), data)))
+}
+
+// ============================================================================
+// Outbound
+// ============================================================================
+
+struct SnellOutbound {
+    cfg: SnellOutboundCfg,
+    detour: Option<OutboundRef>,
+}
+
+impl SnellOutbound {
+    async fn dial_transport(&self) -> Result<BoxStream> {
+        let raw: BoxStream = match &self.detour {
+            Some(d) => d.dial_tcp(&self.cfg.server).await?,
+            None => {
+                let sa = self.cfg.server.resolve().await?;
+                Box::pin(TcpStream::connect(sa).await?)
+            }
+        };
+        apply_obfs_client(raw, self.cfg.obfs_mode, &self.cfg.obfs_host).await
+    }
+
+    async fn open_snell_channel(
+        &self,
+        first_header: &[u8],
+    ) -> Result<(
+        tokio::io::ReadHalf<BoxStream>,
+        SnellFrameWriter<tokio::io::WriteHalf<BoxStream>>,
+    )> {
+        let wire = self.dial_transport().await?;
+        let (wire_r, wire_w) = tokio::io::split(wire);
+        let cipher = SnellCipher::for_version(self.cfg.version);
+        let mut client_salt = vec![0u8; cipher.salt_len()];
+        rand::thread_rng().fill_bytes(&mut client_salt);
+        let enc_key = derive_key(&self.cfg.psk, &client_salt, self.cfg.version)?;
+        let mut snell_w =
+            SnellFrameWriter::new(wire_w, self.cfg.version, cipher, enc_key, client_salt);
+        snell_w.write_frame(first_header).await?;
+        Ok((wire_r, snell_w))
+    }
+}
+
+struct SnellUdpSession {
+    writer: Mutex<SnellFrameWriter<tokio::io::WriteHalf<BoxStream>>>,
+    rx: Mutex<mpsc::Receiver<(Addr, Vec<u8>)>>,
+    reader_task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for SnellUdpSession {
+    fn drop(&mut self) {
+        self.reader_task.abort();
+    }
+}
+
+#[async_trait]
+impl UdpSession for SnellUdpSession {
+    async fn send(&self, dest: &Addr, data: &[u8]) -> Result<()> {
+        let encoded = encode_udp_datagram(dest, data)?;
+        let mut w = self.writer.lock().await;
+        w.write_bytes(&encoded).await
+    }
+
+    async fn recv(&self) -> Result<(Addr, Vec<u8>)> {
+        let mut rx = self.rx.lock().await;
+        rx.recv()
+            .await
+            .ok_or_else(|| anyhow!("snell udp session closed"))
+    }
+}
+
+#[async_trait]
+impl Outbound for SnellOutbound {
+    fn tag(&self) -> &str {
+        &self.cfg.tag
+    }
+
+    fn kind(&self) -> &str {
+        "snell"
+    }
+
+    async fn dial_tcp(&self, dest: &Addr) -> Result<BoxStream> {
+        if self.cfg.network == NetworkMode::Udp {
+            return Err(anyhow!(
+                "snell outbound '{}': tcp disabled by network=\"udp\"",
+                self.cfg.tag
+            ));
+        }
+        let cmd = if self.cfg.reuse {
+            CMD_CONNECT_REUSE
+        } else {
+            CMD_CONNECT
+        };
+        let hdr = encode_connect_header(cmd, dest)?;
+        let (mut wire_r, mut snell_w) = tokio::time::timeout(
+            HANDSHAKE_TIMEOUT,
+            self.open_snell_channel(&hdr),
+        )
+        .await
+        .map_err(|_| anyhow!("snell outbound '{}': handshake timed out", self.cfg.tag))??;
+
+        let version = self.cfg.version;
+        let cipher = SnellCipher::for_version(version);
+        let salt_len = cipher.salt_len();
+        let psk = self.cfg.psk.clone();
+
+        Ok(bridged(move |far| async move {
+            let (mut far_r, mut far_w) = tokio::io::split(far);
+            let write_task = async move {
+                let mut buf = vec![0u8; MAX_PAYLOAD_LEN];
+                loop {
+                    match far_r.read(&mut buf).await {
+                        Ok(0) => {
+                            let _ = snell_w.write_eof_frame().await;
+                            let _ = snell_w.shutdown().await;
+                            break;
+                        }
+                        Ok(n) => {
+                            if let Err(e) = snell_w.write_frame(&buf[..n]).await {
+                                tracing::debug!("snell client write error: {e}");
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+            };
+            let read_task = async move {
+                let mut server_salt = vec![0u8; salt_len];
+                if let Err(e) = wire_r.read_exact(&mut server_salt).await {
+                    tracing::debug!("snell client salt read failed: {e}");
+                    let _ = far_w.shutdown().await;
+                    return false;
+                }
+                let dec_key = match derive_key(&psk, &server_salt, version) {
+                    Ok(k) => k,
+                    Err(e) => {
+                        tracing::debug!("snell client kdf error: {e}");
+                        let _ = far_w.shutdown().await;
+                        return false;
+                    }
+                };
+                let mut snell_r = SnellFrameReader::new(wire_r, version, cipher, dec_key);
+                loop {
+                    match snell_r.read_frame().await {
+                        Ok(Some(plain)) if plain.is_empty() => {
+                            let _ = far_w.shutdown().await;
+                            return true;
+                        }
+                        Ok(Some(plain)) => {
+                            if far_w.write_all(&plain).await.is_err() {
+                                return false;
+                            }
+                        }
+                        Ok(None) => {
+                            let _ = far_w.shutdown().await;
+                            return true;
+                        }
+                        Err(e) => {
+                            tracing::debug!("snell client frame read error: {e}");
+                            let _ = far_w.shutdown().await;
+                            return false;
+                        }
+                    }
+                }
+            };
+
+            tokio::pin!(write_task);
+            tokio::pin!(read_task);
+            let mut write_done = false;
+            let mut read_done = false;
+            while !(write_done && read_done) {
+                tokio::select! {
+                    _ = &mut write_task, if !write_done => {
+                        write_done = true;
+                    }
+                    ok = &mut read_task, if !read_done => {
+                        read_done = true;
+                        if !ok {
+                            break;
+                        }
+                    }
+                }
+            }
+        }))
+    }
+
+    async fn dial_udp(&self, _dest: &Addr) -> Result<Box<dyn UdpSession>> {
+        if self.cfg.version <= 2 {
+            return Err(anyhow!(
+                "snell outbound '{}': UDP unsupported in version {} (requires v3-v5)",
+                self.cfg.tag,
+                self.cfg.version
+            ));
+        }
+        if self.cfg.network == NetworkMode::Tcp {
+            return Err(anyhow!(
+                "snell outbound '{}': udp disabled by network=\"tcp\"",
+                self.cfg.tag
+            ));
+        }
+        let hdr = encode_udp_header();
+        let (mut wire_r, snell_w) = tokio::time::timeout(
+            HANDSHAKE_TIMEOUT,
+            self.open_snell_channel(&hdr),
+        )
+        .await
+        .map_err(|_| anyhow!("snell outbound '{}': udp handshake timed out", self.cfg.tag))??;
+
+        let version = self.cfg.version;
+        let cipher = SnellCipher::for_version(version);
+        let salt_len = cipher.salt_len();
+        let psk = self.cfg.psk.clone();
+
+        let (tx, rx) = mpsc::channel(256);
+        let reader_task = tokio::spawn(async move {
+            let mut server_salt = vec![0u8; salt_len];
+            if wire_r.read_exact(&mut server_salt).await.is_err() {
+                return;
+            }
+            let Ok(dec_key) = derive_key(&psk, &server_salt, version) else {
+                return;
+            };
+            let frames = SnellFrameReader::new(wire_r, version, cipher, dec_key);
+            let mut reader = SnellByteReader::new(frames, Vec::new());
+            while let Ok(Some(pkt)) = read_udp_datagram(&mut reader).await {
+                if tx.send(pkt).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        Ok(Box::new(SnellUdpSession {
+            writer: Mutex::new(snell_w),
+            rx: Mutex::new(rx),
+            reader_task,
+        }))
+    }
+}
+
+pub fn build_outbound(v: &Value, reg: &Registry) -> Result<Option<OutboundRef>> {
+    if kind_of(v) != "snell" {
+        return Ok(None);
+    }
+    let detour = match s(v, "detour").filter(|x| !x.is_empty()) {
+        Some(tag) => Some(reg.get(tag).map_err(|_| {
+            anyhow!(
+                "snell outbound {}: detour outbound not found: {tag}",
+                tag_of(v)
+            )
+        })?),
+        None => None,
+    };
+    let cfg = parse_outbound_cfg(v, detour.is_some())?;
+    Ok(Some(Arc::new(SnellOutbound { cfg, detour })))
+}
+
+// ============================================================================
+// Inbound
+// ============================================================================
+
+pub fn validate_inbound(v: &Value) -> Result<()> {
+    let _ = parse_inbound_cfg(v)?;
+    Ok(())
+}
+
+pub async fn serve_inbound(v: Value, router: Arc<crate::route::Router>) -> Result<()> {
+    let cfg = Arc::new(parse_inbound_cfg(&v)?);
+    let listen = s(&v, "listen").filter(|x| !x.is_empty()).unwrap_or("0.0.0.0");
+    let port = u(&v, "listen_port")
+        .ok_or_else(|| anyhow!("snell inbound: missing required field 'listen_port'"))?
+        as u16;
+    let bind: SocketAddr = format!("{listen}:{port}").parse()?;
+    let listener = TcpListener::bind(bind).await?;
+    loop {
+        let (tcp, _peer) = listener.accept().await?;
+        let cfg = cfg.clone();
+        let router = router.clone();
+        tokio::spawn(async move {
+            let wire: BoxStream = Box::pin(tcp);
+            if let Err(e) = handle_conn(wire, cfg, router).await {
+                tracing::debug!("snell inbound conn ended: {e}");
+            }
+        });
+    }
+}
+
+pub async fn handle_stream(
+    v: &Value,
+    stream: BoxStream,
+    router: Arc<crate::route::Router>,
+) -> Result<()> {
+    let cfg = Arc::new(parse_inbound_cfg(v)?);
+    handle_conn(stream, cfg, router).await
+}
+
+fn trial_decrypt_first_header(
+    psks: &[String],
+    client_salt: &[u8],
+    first_hdr_ct: &[u8],
+    version: u8,
+    cipher: SnellCipher,
+) -> Option<(String, Vec<u8>)> {
+    for psk in psks {
+        let Ok(dec_key) = derive_key(psk, client_salt, version) else {
+            continue;
+        };
+        let Ok(plain) = cipher.decrypt(&dec_key, 0, first_hdr_ct) else {
+            continue;
+        };
+        let valid = if version <= 3 {
+            plain.len() == 2
+                && (u16::from_be_bytes([plain[0], plain[1]]) as usize) <= MAX_PAYLOAD_LEN
+        } else {
+            parse_v4_header(&plain).is_ok()
+        };
+        if valid {
+            return Some((psk.clone(), dec_key));
+        }
+    }
+    None
+}
+
+async fn server_handshake(
+    wire: BoxStream,
+    cfg: &SnellInboundCfg,
+) -> Result<(
+    SnellFrameReader<tokio::io::ReadHalf<BoxStream>>,
+    SnellFrameWriter<tokio::io::WriteHalf<BoxStream>>,
+    Vec<u8>,
+    Option<SnellReq>,
+)> {
+    let mut wire = apply_obfs_server(wire, cfg.obfs_mode).await?;
+    let cipher = SnellCipher::for_version(cfg.version);
+    let salt_len = cipher.salt_len();
+
+    let mut client_salt = vec![0u8; salt_len];
+    wire.read_exact(&mut client_salt).await?;
+
+    let hdr_ct_len = if cfg.version <= 3 {
+        2 + AEAD_TAG_LEN
+    } else {
+        7 + AEAD_TAG_LEN
+    };
+    let mut first_hdr_ct = vec![0u8; hdr_ct_len];
+    wire.read_exact(&mut first_hdr_ct).await?;
+
+    let (winning_psk, dec_key) = trial_decrypt_first_header(
+        &cfg.psks,
+        &client_salt,
+        &first_hdr_ct,
+        cfg.version,
+        cipher,
+    )
+    .ok_or_else(|| anyhow!("snell inbound: authentication failed (no matching psk)"))?;
+
+    let mut server_salt = vec![0u8; salt_len];
+    rand::thread_rng().fill_bytes(&mut server_salt);
+    let enc_key = derive_key(&winning_psk, &server_salt, cfg.version)?;
+
+    let wire = PrefixStream::new(first_hdr_ct, wire);
+    let (wire_r, wire_w) = tokio::io::split(wire);
+    let mut snell_r = SnellFrameReader::new(wire_r, cfg.version, cipher, dec_key);
+    let snell_w = SnellFrameWriter::new(wire_w, cfg.version, cipher, enc_key, server_salt);
+
+    let mut buf = Vec::new();
+    let first_req = read_request_header(&mut snell_r, &mut buf).await?;
+    Ok((snell_r, snell_w, buf, first_req))
+}
+
+async fn handle_conn(
+    wire: BoxStream,
+    cfg: Arc<SnellInboundCfg>,
+    router: Arc<crate::route::Router>,
+) -> Result<()> {
+    let (mut snell_r, mut snell_w, mut buf, first_req) =
+        tokio::time::timeout(HANDSHAKE_TIMEOUT, server_handshake(wire, &cfg))
+            .await
+            .map_err(|_| anyhow!("snell inbound: handshake timed out"))??;
+
+    let mut next_req = first_req;
+    loop {
+        let Some(req) = next_req else {
+            return Ok(());
+        };
+        match req {
+            SnellReq::Ping => {
+                snell_w.write_eof_frame().await?;
+                next_req = read_request_header(&mut snell_r, &mut buf).await?;
+            }
+            SnellReq::Connect { dest, reuse: false } => {
+                if cfg.network == NetworkMode::Udp {
+                    return Err(anyhow!(
+                        "snell inbound '{}': tcp disabled by network=\"udp\"",
+                        cfg.tag
+                    ));
+                }
+                let deframed = bridged(move |far| async move {
+                    let (mut far_r, mut far_w) = tokio::io::split(far);
+                    let u2c = async move {
+                        let mut tmp = vec![0u8; MAX_PAYLOAD_LEN];
+                        loop {
+                            match far_r.read(&mut tmp).await {
+                                Ok(0) => {
+                                    let _ = snell_w.write_eof_frame().await;
+                                    let _ = snell_w.shutdown().await;
+                                    break;
+                                }
+                                Ok(n) => {
+                                    if snell_w.write_frame(&tmp[..n]).await.is_err() {
+                                        break;
+                                    }
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                    };
+                    let c2u = async move {
+                        loop {
+                            match snell_r.read_frame().await {
+                                Ok(Some(plain)) if plain.is_empty() => {
+                                    let _ = far_w.shutdown().await;
+                                    break;
+                                }
+                                Ok(Some(plain)) => {
+                                    if far_w.write_all(&plain).await.is_err() {
+                                        break;
+                                    }
+                                }
+                                Ok(None) | Err(_) => {
+                                    let _ = far_w.shutdown().await;
+                                    break;
+                                }
+                            }
+                        }
+                    };
+                    tokio::join!(u2c, c2u);
+                });
+                let stream = PrefixStream::new(buf, deframed);
+                return crate::proto_ss::route_and_copy(&router, &cfg.tag, &dest, stream).await;
+            }
+            SnellReq::Connect { dest, reuse: true } => {
+                if cfg.network == NetworkMode::Udp {
+                    return Err(anyhow!(
+                        "snell inbound '{}': tcp disabled by network=\"udp\"",
+                        cfg.tag
+                    ));
+                }
+                let keep_going =
+                    handle_reuse_connect(&router, &cfg.tag, &dest, &mut snell_r, &mut snell_w, &mut buf)
+                        .await?;
+                if !keep_going {
+                    return Ok(());
+                }
+                next_req = read_request_header(&mut snell_r, &mut buf).await?;
+            }
+            SnellReq::UdpOverTcp => {
+                if cfg.version <= 2 {
+                    return Err(anyhow!(
+                        "snell inbound '{}': UDP unsupported in version {}",
+                        cfg.tag,
+                        cfg.version
+                    ));
+                }
+                if cfg.network == NetworkMode::Tcp {
+                    return Err(anyhow!(
+                        "snell inbound '{}': udp disabled by network=\"tcp\"",
+                        cfg.tag
+                    ));
+                }
+                return handle_udp_over_tcp(snell_r, snell_w, buf, router, cfg.tag.clone()).await;
+            }
+        }
+    }
+}
+
+/// Proxies one logical CONNECT-reuse stream while retaining ownership of the
+/// underlying Snell frame reader and writer. Returns `Ok(true)` if the Snell
+/// wire remains open and synchronized for subsequent requests.
+async fn handle_reuse_connect(
+    router: &crate::route::Router,
+    inbound_tag: &str,
+    dest: &Addr,
+    snell_r: &mut SnellFrameReader<tokio::io::ReadHalf<BoxStream>>,
+    snell_w: &mut SnellFrameWriter<tokio::io::WriteHalf<BoxStream>>,
+    buf: &mut Vec<u8>,
+) -> Result<bool> {
+    let outbound = router.route(inbound_tag, dest).await?;
+    let upstream = outbound.dial_tcp(dest).await?;
+    let (mut up_r, mut up_w) = tokio::io::split(upstream);
+
+    let initial = std::mem::take(buf);
+
+    let c2u = async {
+        let mut up_closed = false;
+        if !initial.is_empty() && up_w.write_all(&initial).await.is_err() {
+            up_closed = true;
+        }
+        loop {
+            match snell_r.read_frame().await? {
+                None => return Ok::<bool, anyhow::Error>(false),
+                Some(frame) if frame.is_empty() => {
+                    let _ = up_w.shutdown().await;
+                    return Ok(true);
+                }
+                Some(frame) => {
+                    if !up_closed && up_w.write_all(&frame).await.is_err() {
+                        up_closed = true;
+                    }
+                }
+            }
+        }
+    };
+
+    let u2c = async {
+        let mut tmp = vec![0u8; MAX_PAYLOAD_LEN];
+        loop {
+            match up_r.read(&mut tmp).await {
+                Ok(0) => {
+                    snell_w.write_eof_frame().await?;
+                    return Ok::<(), anyhow::Error>(());
+                }
+                Ok(n) => {
+                    snell_w.write_frame(&tmp[..n]).await?;
+                }
+                Err(_) => {
+                    let _ = snell_w.write_eof_frame().await;
+                    return Ok(());
+                }
+            }
+        }
+    };
+
+    let (c2u_res, u2c_res) = tokio::join!(c2u, u2c);
+    u2c_res?;
+    c2u_res
+}
+
+async fn handle_udp_over_tcp(
+    snell_r: SnellFrameReader<tokio::io::ReadHalf<BoxStream>>,
+    mut snell_w: SnellFrameWriter<tokio::io::WriteHalf<BoxStream>>,
+    initial: Vec<u8>,
+    router: Arc<crate::route::Router>,
+    inbound_tag: String,
+) -> Result<()> {
+    let mut reader = SnellByteReader::new(snell_r, initial);
+    let (reply_tx, mut reply_rx) = mpsc::channel::<Vec<u8>>(256);
+
+    let writer_task = tokio::spawn(async move {
+        while let Some(encoded) = reply_rx.recv().await {
+            if snell_w.write_bytes(&encoded).await.is_err() {
+                break;
+            }
+        }
+        let _ = snell_w.write_eof_frame().await;
+        let _ = snell_w.shutdown().await;
+    });
+
+    let mut sessions: HashMap<String, Arc<dyn UdpSession>> = HashMap::new();
+    let mut reply_tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+
+    let res: Result<()> = async {
+        while let Some((dest, data)) = read_udp_datagram(&mut reader).await? {
+            let key = dest.to_string();
+            let sess = if let Some(existing) = sessions.get(&key) {
+                existing.clone()
+            } else {
+                if sessions.len() >= MAX_UDP_SESSIONS {
+                    return Err(anyhow!("snell udp: max cached sessions exceeded"));
+                }
+                let ob = router.route(&inbound_tag, &dest).await?;
+                let s: Arc<dyn UdpSession> = Arc::from(ob.dial_udp(&dest).await?);
+                sessions.insert(key, s.clone());
+
+                let s_recv = s.clone();
+                let tx = reply_tx.clone();
+                reply_tasks.push(tokio::spawn(async move {
+                    while let Ok((src, rdata)) = s_recv.recv().await {
+                        if let Ok(encoded) = encode_udp_datagram(&src, &rdata) {
+                            if tx.send(encoded).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }));
+                s
+            };
+            if let Err(e) = sess.send(&dest, &data).await {
+                tracing::debug!("snell udp forward error to {dest}: {e}");
+            }
+        }
+        Ok(())
+    }
+    .await;
+
+    for t in reply_tasks {
+        t.abort();
+    }
+    drop(reply_tx);
+    let _ = writer_task.await;
+    res
+}
+
+// ============================================================================
+// Tests
+// ============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    async fn free_tcp_port() -> u16 {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        l.local_addr().unwrap().port()
+    }
+
+
+    /// In-memory UDP echo outbound: lets UDP-over-TCP framing be tested
+    /// even where the sandbox blocks real UDP sendto (EPERM).
+    struct EchoUdpOutbound;
+    struct EchoUdpSession {
+        tx: tokio::sync::mpsc::Sender<(Addr, Vec<u8>)>,
+        rx: tokio::sync::Mutex<tokio::sync::mpsc::Receiver<(Addr, Vec<u8>)>>,
+    }
+    #[async_trait::async_trait]
+    impl UdpSession for EchoUdpSession {
+        async fn send(&self, dest: &Addr, data: &[u8]) -> Result<()> {
+            self.tx
+                .send((dest.clone(), data.to_vec()))
+                .await
+                .map_err(|_| anyhow!("echo udp session closed"))
+        }
+        async fn recv(&self) -> Result<(Addr, Vec<u8>)> {
+            self.rx
+                .lock()
+                .await
+                .recv()
+                .await
+                .ok_or_else(|| anyhow!("echo udp session closed"))
+        }
+    }
+    #[async_trait::async_trait]
+    impl Outbound for EchoUdpOutbound {
+        fn tag(&self) -> &str {
+            "echo-udp"
+        }
+        fn kind(&self) -> &str {
+            "echo-udp"
+        }
+        async fn dial_tcp(&self, _dest: &Addr) -> Result<BoxStream> {
+            Err(anyhow!("echo-udp outbound: TCP unsupported"))
+        }
+        async fn dial_udp(&self, _dest: &Addr) -> Result<Box<dyn UdpSession>> {
+            let (tx, rx) = tokio::sync::mpsc::channel(64);
+            Ok(Box::new(EchoUdpSession {
+                tx,
+                rx: tokio::sync::Mutex::new(rx),
+            }))
+        }
+    }
+    fn echo_udp_router() -> Arc<crate::route::Router> {
+        let mut reg = Registry::default();
+        reg.order.push("echo-udp".into());
+        reg.outbounds
+            .insert("echo-udp".into(), Arc::new(EchoUdpOutbound));
+        Arc::new(crate::route::Router::new(&json!({}), reg).unwrap())
+    }
+
+    fn direct_router() -> Arc<crate::route::Router> {
+        let mut reg = Registry::default();
+        let direct = crate::outbound_basic::build(&json!({"type": "direct", "tag": "direct"}), &reg)
+            .unwrap()
+            .unwrap();
+        reg.order.push("direct".into());
+        reg.outbounds.insert("direct".into(), direct);
+        Arc::new(crate::route::Router::new(&json!({}), reg).unwrap())
+    }
+
+    async fn spawn_tcp_echo() -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let (mut r, mut w) = s.split();
+                    let _ = tokio::io::copy(&mut r, &mut w).await;
+                    let _ = w.shutdown().await;
+                });
+            }
+        });
+        addr
+    }
+
+    async fn wait_port_ready(port: u16) {
+        for _ in 0..50 {
+            if TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    async fn run_echo_case(
+        version: u8,
+        obfs_mode: &str,
+        payload: &[u8],
+    ) {
+        let echo_addr = spawn_tcp_echo().await;
+        let snell_port = free_tcp_port().await;
+        let router = direct_router();
+
+        let in_cfg = json!({
+            "type": "snell",
+            "tag": "snell-in",
+            "listen": "127.0.0.1",
+            "listen_port": snell_port,
+            "psk": "test-secret-psk-1234",
+            "version": version,
+            "obfs_mode": obfs_mode,
+            "obfs_host": "example.com"
+        });
+        validate_inbound(&in_cfg).unwrap();
+        let server_task = tokio::spawn(serve_inbound(in_cfg, router));
+        wait_port_ready(snell_port).await;
+
+        let out_cfg = json!({
+            "type": "snell",
+            "tag": "snell-out",
+            "server": "127.0.0.1",
+            "server_port": snell_port,
+            "psk": "test-secret-psk-1234",
+            "version": version,
+            "obfs_mode": obfs_mode,
+            "obfs_host": "example.com"
+        });
+        let reg = Registry::default();
+        let ob = build_outbound(&out_cfg, &reg).unwrap().unwrap();
+
+        let result = tokio::time::timeout(Duration::from_secs(10), async {
+            let mut stream = ob.dial_tcp(&Addr::Socket(echo_addr)).await.unwrap();
+            stream.write_all(payload).await.unwrap();
+            stream.shutdown().await.unwrap();
+            let mut got = Vec::new();
+            stream.read_to_end(&mut got).await.unwrap();
+            got
+        })
+        .await
+        .expect("echo timed out");
+
+        assert_eq!(result, payload);
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn loopback_echo_v1() {
+        run_echo_case(1, "", b"hello snell v1!").await;
+    }
+
+    #[tokio::test]
+    async fn loopback_echo_v2() {
+        run_echo_case(2, "", b"hello snell v2!").await;
+    }
+
+    #[tokio::test]
+    async fn loopback_echo_v3() {
+        run_echo_case(3, "", b"hello snell v3!").await;
+    }
+
+    #[tokio::test]
+    async fn loopback_echo_v4_50kb() {
+        let mut data = vec![0u8; 50 * 1024];
+        for (i, b) in data.iter_mut().enumerate() {
+            *b = (i.wrapping_mul(31) ^ (i >> 5)) as u8;
+        }
+        run_echo_case(4, "", &data).await;
+    }
+
+    #[tokio::test]
+    async fn loopback_echo_v5() {
+        run_echo_case(5, "", b"hello snell v5 with aes-128-gcm and swapPadding!").await;
+    }
+
+    #[tokio::test]
+    async fn obfs_http_v4_echo() {
+        run_echo_case(4, "http", b"hello snell v4 over http obfs!").await;
+    }
+
+    #[tokio::test]
+    async fn obfs_tls_v3_echo() {
+        run_echo_case(3, "tls", b"hello snell v3 over tls obfs!").await;
+    }
+
+    #[tokio::test]
+    async fn wrong_psk_rejected() {
+        let echo_addr = spawn_tcp_echo().await;
+        let snell_port = free_tcp_port().await;
+        let router = direct_router();
+
+        let in_cfg = json!({
+            "type": "snell",
+            "tag": "snell-in",
+            "listen": "127.0.0.1",
+            "listen_port": snell_port,
+            "psk": "correct-psk",
+            "version": 4
+        });
+        let server_task = tokio::spawn(serve_inbound(in_cfg, router));
+        wait_port_ready(snell_port).await;
+
+        let out_cfg = json!({
+            "type": "snell",
+            "tag": "snell-out",
+            "server": "127.0.0.1",
+            "server_port": snell_port,
+            "psk": "wrong-psk",
+            "version": 4
+        });
+        let ob = build_outbound(&out_cfg, &Registry::default()).unwrap().unwrap();
+
+        let mut stream = tokio::time::timeout(
+            Duration::from_secs(10),
+            ob.dial_tcp(&Addr::Socket(echo_addr)),
+        )
+        .await
+        .expect("dial timed out")
+        .expect("tcp dial should succeed before server rejects psk");
+
+        let _ = stream.write_all(b"secret").await;
+        let mut buf = [0u8; 6];
+        let read_res = tokio::time::timeout(Duration::from_secs(10), stream.read_exact(&mut buf)).await;
+        match read_res {
+            Ok(Ok(_)) => panic!("expected failure/close with wrong psk, but read echoed bytes"),
+            Ok(Err(_)) | Err(_) => {}
+        }
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn udp_v4_echo() {
+        // Destination is served by the in-memory echo-udp outbound, so
+        // this exercises UDP-over-TCP framing without real UDP sockets.
+        let udp_addr: SocketAddr = "127.0.0.1:5353".parse().unwrap();
+        let snell_port = free_tcp_port().await;
+        let router = echo_udp_router();
+        let in_cfg = json!({
+            "type": "snell",
+            "tag": "snell-in",
+            "listen": "127.0.0.1",
+            "listen_port": snell_port,
+            "psk": "udp-test-psk",
+            "version": 4
+        });
+        let server_task = tokio::spawn(serve_inbound(in_cfg, router));
+        wait_port_ready(snell_port).await;
+
+        let out_cfg = json!({
+            "type": "snell",
+            "tag": "snell-out",
+            "server": "127.0.0.1",
+            "server_port": snell_port,
+            "psk": "udp-test-psk",
+            "version": 4
+        });
+        let ob = build_outbound(&out_cfg, &Registry::default()).unwrap().unwrap();
+
+        let (src, data) = tokio::time::timeout(Duration::from_secs(10), async {
+            let dest = Addr::Socket(udp_addr);
+            let sess = ob.dial_udp(&dest).await.unwrap();
+            sess.send(&dest, b"snell-udp-ping-123").await.unwrap();
+            sess.recv().await.unwrap()
+        })
+        .await
+        .expect("udp echo timed out");
+
+        assert_eq!(src, Addr::Socket(udp_addr));
+        assert_eq!(data, b"snell-udp-ping-123");
+
+        // Also verify v1/v2 dial_udp returns explicit error.
+        let v2_out = build_outbound(
+            &json!({
+                "type": "snell",
+                "tag": "snell-v2",
+                "server": "127.0.0.1",
+                "server_port": snell_port,
+                "psk": "udp-test-psk",
+                "version": 2
+            }),
+            &Registry::default(),
+        )
+        .unwrap()
+        .unwrap();
+        let err = v2_out
+            .dial_udp(&Addr::Socket(udp_addr))
+            .await
+            .err()
+            .expect("v2 dial_udp must fail");
+        assert!(err.to_string().contains("UDP unsupported"));
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn multi_user_and_reuse_ping() {
+        let echo_addr = spawn_tcp_echo().await;
+        let snell_port = free_tcp_port().await;
+        let router = direct_router();
+
+        let in_cfg = json!({
+            "type": "snell",
+            "tag": "snell-in",
+            "listen": "127.0.0.1",
+            "listen_port": snell_port,
+            "users": [
+                {"name": "alice", "psk": "alice-psk"},
+                {"name": "bob", "psk": "bob-psk"}
+            ],
+            "version": 4
+        });
+        validate_inbound(&in_cfg).unwrap();
+        let server_task = tokio::spawn(serve_inbound(in_cfg, router));
+        wait_port_ready(snell_port).await;
+
+        // Open a single raw Snell v4 stream as "bob", send PING, then two
+        // sequential CMD_CONNECT_REUSE requests.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let tcp = TcpStream::connect(("127.0.0.1", snell_port)).await.unwrap();
+            let (mut wire_r, wire_w) = tokio::io::split(Box::pin(tcp) as BoxStream);
+            let cipher = SnellCipher::for_version(4);
+            let mut client_salt = vec![0u8; cipher.salt_len()];
+            rand::thread_rng().fill_bytes(&mut client_salt);
+            let enc_key = derive_key("bob-psk", &client_salt, 4).unwrap();
+            let mut w = SnellFrameWriter::new(wire_w, 4, cipher, enc_key, client_salt);
+
+            // 1. PING
+            w.write_frame(&[0x01, CMD_PING, 0x00]).await.unwrap();
+            let mut server_salt = vec![0u8; cipher.salt_len()];
+            wire_r.read_exact(&mut server_salt).await.unwrap();
+            let dec_key = derive_key("bob-psk", &server_salt, 4).unwrap();
+            let mut r = SnellFrameReader::new(wire_r, 4, cipher, dec_key);
+            let pong = r.read_frame().await.unwrap().unwrap();
+            assert!(pong.is_empty(), "PING reply must be zero-length frame");
+
+            // 2. Sequential reuse requests
+            for msg in [b"first-reuse-req".as_slice(), b"second-reuse-req".as_slice()] {
+                let hdr = encode_connect_header(CMD_CONNECT_REUSE, &Addr::Socket(echo_addr)).unwrap();
+                w.write_frame(&hdr).await.unwrap();
+                w.write_frame(msg).await.unwrap();
+                w.write_eof_frame().await.unwrap();
+
+                let mut got = Vec::new();
+                loop {
+                    let f = r.read_frame().await.unwrap().unwrap();
+                    if f.is_empty() {
+                        break;
+                    }
+                    got.extend_from_slice(&f);
+                }
+                assert_eq!(got, msg);
+            }
+        })
+        .await
+        .expect("reuse+ping timed out");
+
+        server_task.abort();
+    }
+
+    #[test]
+    fn validate_config_errors() {
+        let reg = Registry::default();
+
+        // Version 6 explicit error
+        let e = build_outbound(
+            &json!({"type":"snell","tag":"s","server":"1.2.3.4","server_port":443,"psk":"k","version":6}),
+            &reg,
+        )
+        .err()
+        .unwrap();
+        assert!(e.to_string().contains("snell version 6 unsupported"));
+
+        let e = validate_inbound(&json!({"type":"snell","tag":"s","psk":"k","version":6}))
+            .unwrap_err();
+        assert!(e.to_string().contains("snell version 6 unsupported"));
+
+        // TLS obfs with v4/v5 error
+        let e = build_outbound(
+            &json!({"type":"snell","tag":"s","server":"1.2.3.4","server_port":443,"psk":"k","version":4,"obfs_mode":"tls"}),
+            &reg,
+        )
+        .err()
+        .unwrap();
+        assert!(e.to_string().contains("obfs_mode"));
+
+        let e = validate_inbound(
+            &json!({"type":"snell","tag":"s","psk":"k","version":5,"obfs_mode":"tls"}),
+        )
+        .unwrap_err();
+        assert!(e.to_string().contains("obfs_mode"));
+
+        // Missing psk
+        let e = build_outbound(
+            &json!({"type":"snell","tag":"s","server":"1.2.3.4","server_port":443,"version":4}),
+            &reg,
+        )
+        .err()
+        .unwrap();
+        assert!(e.to_string().contains("psk"));
+
+        let e = validate_inbound(&json!({"type":"snell","tag":"s","version":4})).unwrap_err();
+        assert!(e.to_string().contains("psk"));
+
+        // v6 fields userkey/mode rejected
+        assert!(validate_inbound(&json!({"type":"snell","psk":"k","userkey":"u"})).is_err());
+        assert!(validate_inbound(&json!({"type":"snell","psk":"k","mode":"a"})).is_err());
+
+        // Version 0 and 7 rejected
+        assert!(validate_inbound(&json!({"type":"snell","psk":"k","version":0})).is_err());
+        assert!(validate_inbound(&json!({"type":"snell","psk":"k","version":7})).is_err());
+
+        // Non-snell outbound returns Ok(None)
+        assert!(build_outbound(&json!({"type":"direct","tag":"d"}), &reg)
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn swap_padding_is_involution() {
+        for (pad_len, ct_len) in [(0, 16), (5, 16), (300, 16), (300, 100), (64, 500)] {
+            let orig_pad: Vec<u8> = (0..pad_len).map(|i| (i * 7 + 1) as u8).collect();
+            let orig_ct: Vec<u8> = (0..ct_len).map(|i| (i * 13 + 5) as u8).collect();
+            let mut pad = orig_pad.clone();
+            let mut ct = orig_ct.clone();
+            swap_padding(&mut pad, &mut ct);
+            if pad_len > 0 && ct_len > 0 {
+                assert_ne!((&pad, &ct), (&orig_pad, &orig_ct));
+            }
+            swap_padding(&mut pad, &mut ct);
+            assert_eq!(pad, orig_pad);
+            assert_eq!(ct, orig_ct);
+        }
+    }
+}
