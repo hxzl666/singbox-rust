@@ -1,6 +1,7 @@
 pub mod core;
 pub mod dns;
 pub mod engine;
+pub mod generate;
 pub mod inbound_local;
 pub mod outbound_basic;
 pub mod proto_ss;

@@ -1,5 +1,17 @@
 //! Pure Rust DNS client supporting UDP (with TC->TCP fallback), TCP,
 //! DoT (TLS), DoH (HTTPS), system `local`, and `fakeip` pool allocation.
+//!
+//! Implemented:
+//! - `lookup()` / `lookup_with()` with strategy (`prefer_ipv4`/`prefer_ipv6`/`ipv4_only`/`ipv6_only`)
+//!   and optional server tag selection.
+//! - `exchange()` raw DNS wire forwarding for UDP/TCP/DoT/DoH, plus synthetic A/AAAA
+//!   response generation for `fakeip` and `local` (other qtypes return empty NOERROR).
+//! - `parse_dns_query()` safe RFC 1035 question parser shared with router DNS sniffing.
+//!
+//! NOT implemented / known limitations:
+//! - No DNS response cache layer (`disable_cache` option in route resolve is accepted as a no-op).
+//! - `dns.rules` DNS-level routing rules are not implemented (`exchange` uses the default server).
+//! - `fakeip` supports IPv4 (`inet4_range`) only; AAAA queries receive empty NOERROR.
 
 use crate::core::{arr, s, u};
 use anyhow::{anyhow, Result};
@@ -42,6 +54,7 @@ fn tls_client_config() -> Arc<ClientConfig> {
 pub struct DnsClient {
     servers: Vec<DnsServer>,
     default_idx: usize,
+    default_strategy: String,
 }
 
 struct DnsServer {
@@ -176,9 +189,16 @@ impl DnsClient {
                 .unwrap_or(0)
         };
 
+        let default_strategy = s(dns_cfg, "strategy")
+            .filter(|x| !x.is_empty())
+            .unwrap_or("prefer_ipv4")
+            .to_ascii_lowercase();
+        validate_strategy(&default_strategy)?;
+
         Ok(Self {
             servers,
             default_idx,
+            default_strategy,
         })
     }
 
@@ -189,23 +209,64 @@ impl DnsClient {
                 kind: ServerKind::Local,
             }],
             default_idx: 0,
+            default_strategy: "prefer_ipv4".into(),
         }
     }
 
+    pub fn default_strategy(&self) -> &str {
+        &self.default_strategy
+    }
+
     pub async fn lookup(&self, host: &str) -> Result<Vec<IpAddr>> {
+        self.lookup_with(host, None, &self.default_strategy).await
+    }
+
+    /// Resolve `host` using an optional specific server tag and DNS strategy
+    /// (`prefer_ipv4`, `prefer_ipv6`, `ipv4_only`, `ipv6_only`; empty uses client default).
+    pub async fn lookup_with(
+        &self,
+        host: &str,
+        server_tag: Option<&str>,
+        strategy: &str,
+    ) -> Result<Vec<IpAddr>> {
+        let strat = if strategy.is_empty() {
+            self.default_strategy.as_str()
+        } else {
+            strategy
+        };
+        validate_strategy(strat)?;
+
         if let Ok(ip) = host.parse::<IpAddr>() {
-            return Ok(vec![ip]);
+            return apply_strategy(vec![ip], strat, host);
+        }
+
+        if let Some(tag) = server_tag.filter(|t| !t.is_empty()) {
+            let sv = self
+                .servers
+                .iter()
+                .find(|sv| sv.tag == tag)
+                .ok_or_else(|| anyhow!("dns server '{tag}' not found"))?;
+            return sv.query_with_strategy(host, strat).await;
         }
 
         let primary = &self.servers[self.default_idx];
         if let ServerKind::FakeIp(pool) = &primary.kind {
+            if strat == "ipv6_only" {
+                return Err(anyhow!(
+                    "fakeip server '{}' does not support ipv6_only for {host}",
+                    primary.tag
+                ));
+            }
             let ip = pool.allocate(host)?;
             return Ok(vec![IpAddr::V4(ip)]);
         }
 
-        let mut last_err = match primary.query(host).await {
+        let mut last_err = match primary.query_with_strategy(host, strat).await {
             Ok(ips) if !ips.is_empty() => return Ok(ips),
-            Ok(_) => anyhow!("dns server '{}' returned no addresses for {host}", primary.tag),
+            Ok(_) => anyhow!(
+                "dns server '{}' returned no addresses for {host}",
+                primary.tag
+            ),
             Err(e) => e,
         };
 
@@ -213,7 +274,7 @@ impl DnsClient {
             if i == self.default_idx || matches!(sv.kind, ServerKind::FakeIp(_)) {
                 continue;
             }
-            match sv.query(host).await {
+            match sv.query_with_strategy(host, strat).await {
                 Ok(ips) if !ips.is_empty() => return Ok(ips),
                 Ok(_) => {
                     last_err = anyhow!("dns server '{}' returned no addresses for {host}", sv.tag);
@@ -225,6 +286,74 @@ impl DnsClient {
         }
 
         Err(last_err)
+    }
+
+    /// Forward a raw DNS query packet to the default DNS server and return the
+    /// raw DNS response wire bytes (preserving the query ID).
+    pub async fn exchange(&self, query: &[u8]) -> Result<Vec<u8>> {
+        if query.len() < 12 {
+            return Err(anyhow!("dns exchange: query too short ({} bytes)", query.len()));
+        }
+        let primary = &self.servers[self.default_idx];
+        match &primary.kind {
+            ServerKind::Udp { host, port } => {
+                let mut resp = query_udp(host, *port, query).await?;
+                if resp.len() >= 2 {
+                    resp[0] = query[0];
+                    resp[1] = query[1];
+                }
+                Ok(resp)
+            }
+            ServerKind::Tcp { host, port } => {
+                let mut resp = query_tcp(host, *port, query).await?;
+                if resp.len() >= 2 {
+                    resp[0] = query[0];
+                    resp[1] = query[1];
+                }
+                Ok(resp)
+            }
+            ServerKind::Tls { host, port } => {
+                let mut resp = query_tls(host, *port, query).await?;
+                if resp.len() >= 2 {
+                    resp[0] = query[0];
+                    resp[1] = query[1];
+                }
+                Ok(resp)
+            }
+            ServerKind::Https { host, port, path } => {
+                let mut resp = query_https(host, *port, path, query).await?;
+                if resp.len() >= 2 {
+                    resp[0] = query[0];
+                    resp[1] = query[1];
+                }
+                Ok(resp)
+            }
+            ServerKind::FakeIp(pool) => {
+                let (qname, qtype, _qclass, q_end) = parse_dns_query_details(query)?;
+                if qtype == QTYPE_A {
+                    let ip = pool.allocate(&qname)?;
+                    Ok(build_synthetic_response(query, q_end, &[IpAddr::V4(ip)], QTYPE_A))
+                } else {
+                    Ok(build_synthetic_response(query, q_end, &[], qtype))
+                }
+            }
+            ServerKind::Local => {
+                let (qname, qtype, _qclass, q_end) = parse_dns_query_details(query)?;
+                match qtype {
+                    QTYPE_A => {
+                        let ips = query_local(&qname).await?;
+                        let v4s: Vec<IpAddr> = ips.into_iter().filter(|ip| ip.is_ipv4()).collect();
+                        Ok(build_synthetic_response(query, q_end, &v4s, QTYPE_A))
+                    }
+                    QTYPE_AAAA => {
+                        let ips = query_local(&qname).await?;
+                        let v6s: Vec<IpAddr> = ips.into_iter().filter(|ip| ip.is_ipv6()).collect();
+                        Ok(build_synthetic_response(query, q_end, &v6s, QTYPE_AAAA))
+                    }
+                    _ => Ok(build_synthetic_response(query, q_end, &[], qtype)),
+                }
+            }
+        }
     }
 
     pub fn reverse_fakeip(&self, ip: IpAddr) -> Option<String> {
@@ -253,42 +382,70 @@ impl DnsClient {
 }
 
 impl DnsServer {
-    async fn query(&self, host: &str) -> Result<Vec<IpAddr>> {
+    async fn query_with_strategy(&self, host: &str, strategy: &str) -> Result<Vec<IpAddr>> {
         match &self.kind {
-            ServerKind::Local => query_local(host).await,
-            ServerKind::FakeIp(pool) => Ok(vec![IpAddr::V4(pool.allocate(host)?)]),
-            _ => {
-                // Query A and AAAA concurrently and deduplicate; AAAA errors are ignored
-                // as long as A succeeds.
-                let (a_res, aaaa_res) = tokio::join!(
-                    self.query_qtype(host, QTYPE_A),
-                    self.query_qtype(host, QTYPE_AAAA)
-                );
-                match a_res {
-                    Ok(mut ips) => {
-                        if let Ok(v6_ips) = aaaa_res {
-                            for ip in v6_ips {
+            ServerKind::Local => {
+                let ips = query_local(host).await?;
+                apply_strategy(ips, strategy, host)
+            }
+            ServerKind::FakeIp(pool) => {
+                if strategy == "ipv6_only" {
+                    return Err(anyhow!(
+                        "fakeip server '{}' does not support ipv6_only for {host}",
+                        self.tag
+                    ));
+                }
+                Ok(vec![IpAddr::V4(pool.allocate(host)?)])
+            }
+            _ => match strategy {
+                "ipv4_only" => {
+                    let ips = self.query_qtype(host, QTYPE_A).await?;
+                    apply_strategy(ips, strategy, host)
+                }
+                "ipv6_only" => {
+                    let ips = self.query_qtype(host, QTYPE_AAAA).await?;
+                    apply_strategy(ips, strategy, host)
+                }
+                _ => {
+                    // Query A and AAAA concurrently and deduplicate.
+                    let (a_res, aaaa_res) = tokio::join!(
+                        self.query_qtype(host, QTYPE_A),
+                        self.query_qtype(host, QTYPE_AAAA)
+                    );
+                    let mut ips = Vec::new();
+                    let mut first_err = None;
+                    match a_res {
+                        Ok(v4s) => {
+                            for ip in v4s {
                                 if !ips.contains(&ip) {
                                     ips.push(ip);
                                 }
                             }
                         }
-                        if ips.is_empty() {
-                            Err(anyhow!("no A/AAAA records for {host}"))
-                        } else {
-                            Ok(ips)
-                        }
+                        Err(e) => first_err = Some(e),
                     }
-                    Err(e) => {
-                        if let Ok(v6_ips) = aaaa_res {
-                            if !v6_ips.is_empty() {
-                                return Ok(v6_ips);
+                    match aaaa_res {
+                        Ok(v6s) => {
+                            for ip in v6s {
+                                if !ips.contains(&ip) {
+                                    ips.push(ip);
+                                }
                             }
                         }
-                        Err(e)
+                        Err(e) => {
+                            if first_err.is_none() {
+                                first_err = Some(e);
+                            }
+                        }
+                    }
+                    if ips.is_empty() {
+                        Err(first_err
+                            .unwrap_or_else(|| anyhow!("no A/AAAA records for {host}")))
+                    } else {
+                        apply_strategy(ips, strategy, host)
                     }
                 }
-            }
+            },
         }
     }
 
@@ -628,9 +785,179 @@ fn decode_chunked(mut data: &[u8]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+fn validate_strategy(strategy: &str) -> Result<()> {
+    match strategy {
+        "prefer_ipv4" | "prefer_ipv6" | "ipv4_only" | "ipv6_only" => Ok(()),
+        other => Err(anyhow!("unsupported dns strategy '{other}'")),
+    }
+}
+
+fn apply_strategy(ips: Vec<IpAddr>, strategy: &str, host: &str) -> Result<Vec<IpAddr>> {
+    let mut v4 = Vec::new();
+    let mut v6 = Vec::new();
+    for ip in ips {
+        match ip {
+            IpAddr::V4(_) => {
+                if !v4.contains(&ip) {
+                    v4.push(ip);
+                }
+            }
+            IpAddr::V6(_) => {
+                if !v6.contains(&ip) {
+                    v6.push(ip);
+                }
+            }
+        }
+    }
+    let out = match strategy {
+        "ipv4_only" => v4,
+        "ipv6_only" => v6,
+        "prefer_ipv6" => {
+            v6.extend(v4);
+            v6
+        }
+        _ => {
+            v4.extend(v6);
+            v4
+        }
+    };
+    if out.is_empty() {
+        Err(anyhow!("no addresses matching strategy '{strategy}' for {host}"))
+    } else {
+        Ok(out)
+    }
+}
+
 // ============================================================================
 // DNS Wire Format (RFC 1035)
 // ============================================================================
+
+/// Parse the first question `(qname, qtype)` from a raw DNS query packet.
+/// Bounds-checked for arbitrary/truncated inputs (never panics).
+pub fn parse_dns_query(buf: &[u8]) -> Result<(String, u16)> {
+    let (qname, qtype, _qclass, _q_end) = parse_dns_query_details(buf)?;
+    Ok((qname, qtype))
+}
+
+/// Internal variant returning `(qname, qtype, qclass, question_end_offset)`.
+pub(crate) fn parse_dns_query_details(buf: &[u8]) -> Result<(String, u16, u16, usize)> {
+    if buf.len() < 12 {
+        return Err(anyhow!("dns query too short ({} bytes)", buf.len()));
+    }
+    let flags = u16::from_be_bytes([buf[2], buf[3]]);
+    if (flags & 0x8000) != 0 {
+        return Err(anyhow!("dns packet is a response (QR=1), not a query"));
+    }
+    let opcode = (flags >> 11) & 0x0F;
+    if opcode != 0 {
+        return Err(anyhow!("dns query unsupported opcode {opcode}"));
+    }
+    let qdcount = u16::from_be_bytes([buf[4], buf[5]]);
+    if qdcount == 0 {
+        return Err(anyhow!("dns query has QDCOUNT=0"));
+    }
+    let (qname, pos) = read_dns_name(buf, 12)?;
+    if pos + 4 > buf.len() {
+        return Err(anyhow!("dns query truncated in question tail"));
+    }
+    let qtype = u16::from_be_bytes([buf[pos], buf[pos + 1]]);
+    let qclass = u16::from_be_bytes([buf[pos + 2], buf[pos + 3]]);
+    Ok((qname, qtype, qclass, pos + 4))
+}
+
+fn read_dns_name(buf: &[u8], start: usize) -> Result<(String, usize)> {
+    let mut labels: Vec<String> = Vec::new();
+    let mut pos = start;
+    let mut end_pos: Option<usize> = None;
+    let mut jumped = 0usize;
+    let mut steps = 0usize;
+    let mut total_len = 0usize;
+
+    loop {
+        if pos >= buf.len() {
+            return Err(anyhow!("dns name out of bounds"));
+        }
+        steps += 1;
+        if steps > 128 {
+            return Err(anyhow!("dns name too many labels"));
+        }
+        let len = buf[pos];
+        if len == 0 {
+            let final_pos = end_pos.unwrap_or(pos + 1);
+            return Ok((labels.join("."), final_pos));
+        }
+        if (len & 0xC0) == 0xC0 {
+            if pos + 1 >= buf.len() {
+                return Err(anyhow!("dns compression pointer truncated"));
+            }
+            let ptr = (((len & 0x3F) as usize) << 8) | (buf[pos + 1] as usize);
+            if ptr >= buf.len() {
+                return Err(anyhow!("dns compression pointer out of bounds"));
+            }
+            if end_pos.is_none() {
+                end_pos = Some(pos + 2);
+            }
+            jumped += 1;
+            if jumped > 16 {
+                return Err(anyhow!("dns compression pointer loop"));
+            }
+            pos = ptr;
+            continue;
+        }
+        if (len & 0xC0) != 0 {
+            return Err(anyhow!("dns invalid label prefix 0x{len:02x}"));
+        }
+        let llen = len as usize;
+        let label_start = pos + 1;
+        let label_end = label_start + llen;
+        if label_end > buf.len() {
+            return Err(anyhow!("dns label truncated"));
+        }
+        total_len += llen + 1;
+        if total_len > 255 {
+            return Err(anyhow!("dns name exceeds 255 bytes"));
+        }
+        let label = std::str::from_utf8(&buf[label_start..label_end])
+            .map_err(|_| anyhow!("dns label is not valid utf-8"))?;
+        labels.push(label.to_ascii_lowercase());
+        pos = label_end;
+    }
+}
+
+fn build_synthetic_response(query: &[u8], q_end: usize, ips: &[IpAddr], rtype: u16) -> Vec<u8> {
+    let mut resp = Vec::with_capacity(q_end + ips.len() * 28);
+    // Preserve query ID
+    resp.push(query[0]);
+    resp.push(query[1]);
+    // QR=1, Opcode=0, AA=0, TC=0, preserve RD
+    resp.push(0x80 | (query[2] & 0x01));
+    // RA=1, Z=0, RCODE=0 (NOERROR)
+    resp.push(0x80);
+    // QDCOUNT=1, ANCOUNT=ips.len(), NSCOUNT=0, ARCOUNT=0
+    resp.extend_from_slice(&1u16.to_be_bytes());
+    resp.extend_from_slice(&(ips.len() as u16).to_be_bytes());
+    resp.extend_from_slice(&0u16.to_be_bytes());
+    resp.extend_from_slice(&0u16.to_be_bytes());
+    // Copy first question verbatim
+    resp.extend_from_slice(&query[12..q_end]);
+    for ip in ips {
+        resp.extend_from_slice(&[0xC0, 0x0C]); // pointer to offset 12
+        resp.extend_from_slice(&rtype.to_be_bytes());
+        resp.extend_from_slice(&1u16.to_be_bytes()); // IN
+        resp.extend_from_slice(&60u32.to_be_bytes()); // TTL 60s
+        match ip {
+            IpAddr::V4(v4) => {
+                resp.extend_from_slice(&4u16.to_be_bytes());
+                resp.extend_from_slice(&v4.octets());
+            }
+            IpAddr::V6(v6) => {
+                resp.extend_from_slice(&16u16.to_be_bytes());
+                resp.extend_from_slice(&v6.octets());
+            }
+        }
+    }
+    resp
+}
 
 pub(crate) fn build_query(id: u16, host: &str, qtype: u16) -> Result<Vec<u8>> {
     let trimmed = host.trim_end_matches('.');
@@ -836,5 +1163,193 @@ mod tests {
     fn test_default_client_when_dns_missing() {
         let client = DnsClient::new(&json!({})).unwrap();
         assert!(!client.is_fakeip(IpAddr::V4(Ipv4Addr::new(198, 18, 0, 1))));
+    }
+
+    #[test]
+    fn test_parse_dns_query_and_truncation_safety() {
+        let q = build_query(0x4242, "Sub.Example.COM", QTYPE_AAAA).unwrap();
+        let (qname, qtype) = parse_dns_query(&q).unwrap();
+        assert_eq!(qname, "sub.example.com");
+        assert_eq!(qtype, QTYPE_AAAA);
+
+        // Arbitrary truncated prefixes must return Err and never panic.
+        for cut in 0..q.len() {
+            assert!(parse_dns_query(&q[..cut]).is_err());
+        }
+        // Compression pointer loop must return Err and never hang.
+        let mut loop_pkt = vec![0u8; 16];
+        loop_pkt[5] = 1; // QDCOUNT=1
+        loop_pkt[12] = 0xC0;
+        loop_pkt[13] = 0x0C;
+        assert!(parse_dns_query(&loop_pkt).is_err());
+    }
+
+    #[cfg(unix)]
+    fn bind_reuse_udp(addr: SocketAddr, peer: Option<SocketAddr>) -> std::io::Result<UdpSocket> {
+        use std::os::unix::io::FromRawFd;
+        let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0) };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let one: libc::c_int = 1;
+        unsafe {
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_REUSEADDR,
+                &one as *const _ as *const libc::c_void,
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_REUSEPORT,
+                &one as *const _ as *const libc::c_void,
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        }
+        let SocketAddr::V4(v4) = addr else {
+            unsafe { libc::close(fd) };
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "v4 only"));
+        };
+        let mut sa: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+        sa.sin_family = libc::AF_INET as libc::sa_family_t;
+        sa.sin_port = v4.port().to_be();
+        sa.sin_addr.s_addr = u32::from(*v4.ip()).to_be();
+        let rc = unsafe {
+            libc::bind(
+                fd,
+                &sa as *const _ as *const libc::sockaddr,
+                std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+            )
+        };
+        if rc < 0 {
+            let e = std::io::Error::last_os_error();
+            unsafe { libc::close(fd) };
+            return Err(e);
+        }
+        let std_sock = unsafe { std::net::UdpSocket::from_raw_fd(fd) };
+        std_sock.set_nonblocking(true)?;
+        if let Some(p) = peer {
+            std_sock.connect(p)?;
+        }
+        UdpSocket::from_std(std_sock)
+    }
+
+    async fn udp_stub_reply(sock: &UdpSocket, local: SocketAddr, data: &[u8], peer: SocketAddr) {
+        if let Err(e) = sock.send_to(data, peer).await {
+            if e.kind() == std::io::ErrorKind::PermissionDenied {
+                #[cfg(unix)]
+                if let Ok(reply) = bind_reuse_udp(local, Some(peer)) {
+                    let _ = reply.send(data).await;
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_exchange_udp_stub_and_lookup_with() {
+        #[cfg(unix)]
+        let sock = bind_reuse_udp("127.0.0.1:0".parse().unwrap(), None).unwrap();
+        #[cfg(not(unix))]
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let stub_addr = sock.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            loop {
+                let Ok((n, peer)) = sock.recv_from(&mut buf).await else {
+                    break;
+                };
+                let req = &buf[..n];
+                if let Ok((_qname, qtype, _qclass, q_end)) = parse_dns_query_details(req) {
+                    let resp = match qtype {
+                        QTYPE_A => build_synthetic_response(
+                            req,
+                            q_end,
+                            &[IpAddr::V4(Ipv4Addr::new(127, 0, 0, 42))],
+                            QTYPE_A,
+                        ),
+                        QTYPE_AAAA => build_synthetic_response(
+                            req,
+                            q_end,
+                            &[IpAddr::V6(Ipv6Addr::LOCALHOST)],
+                            QTYPE_AAAA,
+                        ),
+                        _ => build_synthetic_response(req, q_end, &[], qtype),
+                    };
+                    udp_stub_reply(&sock, stub_addr, &resp, peer).await;
+                }
+            }
+        });
+
+        let cfg = json!({
+            "dns": {
+                "servers": [
+                    {
+                        "type": "udp",
+                        "tag": "stub",
+                        "server": "127.0.0.1",
+                        "server_port": stub_addr.port()
+                    }
+                ],
+                "final": "stub"
+            }
+        });
+        let client = DnsClient::new(&cfg).unwrap();
+
+        // Raw exchange forwards to UDP stub and preserves query ID.
+        let q = build_query(0xBEEF, "hello.test", QTYPE_A).unwrap();
+        let resp = client.exchange(&q).await.unwrap();
+        assert_eq!(&resp[0..2], &[0xBE, 0xEF]);
+        let ips = parse_response(&resp).unwrap();
+        assert_eq!(ips, vec![IpAddr::V4(Ipv4Addr::new(127, 0, 0, 42))]);
+
+        // lookup_with strategies
+        let v4_only = client
+            .lookup_with("hello.test", Some("stub"), "ipv4_only")
+            .await
+            .unwrap();
+        assert_eq!(v4_only, vec![IpAddr::V4(Ipv4Addr::new(127, 0, 0, 42))]);
+
+        let v6_only = client
+            .lookup_with("hello.test", Some("stub"), "ipv6_only")
+            .await
+            .unwrap();
+        assert_eq!(v6_only, vec![IpAddr::V6(Ipv6Addr::LOCALHOST)]);
+
+        let pref_v6 = client
+            .lookup_with("hello.test", None, "prefer_ipv6")
+            .await
+            .unwrap();
+        assert_eq!(pref_v6[0], IpAddr::V6(Ipv6Addr::LOCALHOST));
+        assert_eq!(pref_v6[1], IpAddr::V4(Ipv4Addr::new(127, 0, 0, 42)));
+    }
+
+    #[tokio::test]
+    async fn test_exchange_fakeip_synthetic_response() {
+        let cfg = json!({
+            "dns": {
+                "servers": [
+                    { "type": "fakeip", "tag": "fake", "inet4_range": "198.18.0.0/15" }
+                ],
+                "final": "fake"
+            }
+        });
+        let client = DnsClient::new(&cfg).unwrap();
+        let q = build_query(0xCAFE, "fake.example.com", QTYPE_A).unwrap();
+        let resp = client.exchange(&q).await.unwrap();
+        assert_eq!(&resp[0..2], &[0xCA, 0xFE]);
+        let ips = parse_response(&resp).unwrap();
+        assert_eq!(ips, vec![IpAddr::V4(Ipv4Addr::new(198, 18, 0, 1))]);
+        assert_eq!(
+            client.reverse_fakeip(ips[0]).as_deref(),
+            Some("fake.example.com")
+        );
+
+        // AAAA query on fakeip returns empty NOERROR.
+        let q6 = build_query(0x1111, "fake.example.com", QTYPE_AAAA).unwrap();
+        let resp6 = client.exchange(&q6).await.unwrap();
+        assert_eq!(&resp6[0..2], &[0x11, 0x11]);
+        assert!(parse_response(&resp6).unwrap().is_empty());
     }
 }

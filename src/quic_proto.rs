@@ -7,8 +7,11 @@
 //!   循环 XOR）未经与上游 hysteria 互通验证；带宽字段仅映射为本地收发窗口提示，未实现 Brutal 拥塞。
 //! - TUIC v5：auth/Connect/Packet/Dissociate/Heartbeat。token 派生为
 //!   HMAC-SHA256(password, uuid || TLS exporter)，与上游 TUIC 的 exporter 用法可能不一致，未互通验证。
-//! - MASQUE：CONNECT-UDP over HTTP/3 extended connect 尽力实现（UDP datagram context_id=0）；
-//!   connect-ip 未实现，dial_tcp 返回明确错误。未与真实 MASQUE 服务器互通验证。
+//! - MASQUE：支持 CONNECT-UDP（RFC 9298）、connect-tcp（draft-ietf-httpbis-connect-tcp，
+//!   DATA=0x08 / FINAL_DATA=0x09 capsule over H3 DATA frame）与 connect-ip（RFC 9484，
+//!   ADDRESS_ASSIGN/ADDRESS_REQUEST/ROUTE_ADVERTISEMENT capsule + HTTP Datagram IP 包 +
+//!   复用 vpn::spawn_stack smoltcp 用户态 IP 栈）。以上均仅经本地 loopback 自测验证，
+//!   未与真实 MASQUE / Cloudflare WARP 服务器互通验证。
 
 use crate::core::{self, Addr, BoxStream, Outbound, OutboundRef, UdpSession};
 use anyhow::{anyhow, bail, Result};
@@ -78,6 +81,31 @@ async fn read_varint<R: AsyncRead + Unpin>(r: &mut R) -> Result<u64> {
         n = (n << 8) | r.read_u8().await? as u64;
     }
     Ok(n)
+}
+async fn read_varint_opt<R: AsyncRead + Unpin>(r: &mut R) -> Result<Option<u64>> {
+    let mut one = [0u8; 1];
+    let got = r.read(&mut one).await?;
+    if got == 0 {
+        return Ok(None);
+    }
+    let first = one[0];
+    let len = varint_len(first);
+    let mut n = (first & 0x3f) as u64;
+    for _ in 1..len {
+        n = (n << 8) | r.read_u8().await? as u64;
+    }
+    Ok(Some(n))
+}
+fn varint_encoded_len(n: u64) -> usize {
+    if n < 64 {
+        1
+    } else if n < 16384 {
+        2
+    } else if n < (1 << 30) {
+        4
+    } else {
+        8
+    }
 }
 
 // ---------- 最小 QPACK（literal 为主 + 常用静态表 indexed 解码） ----------
@@ -452,7 +480,8 @@ impl quinn::AsyncUdpSocket for ObfsSocket {
         meta: &mut [quinn::udp::RecvMeta],
     ) -> Poll<io::Result<usize>> {
         // 先收进临时缓冲再去混淆（每包多一次拷贝，换实现简单；兼容 GRO 多段）
-        let mut storage: Vec<Vec<u8>> = bufs.iter().map(|b| vec![0u8; b.len() + 8]).collect();
+        let extra = 8 * self.inner.max_receive_segments().max(1);
+        let mut storage: Vec<Vec<u8>> = bufs.iter().map(|b| vec![0u8; b.len() + extra]).collect();
         let mut slices: Vec<IoSliceMut<'_>> =
             storage.iter_mut().map(|s| IoSliceMut::new(s)).collect();
         match self.inner.poll_recv(cx, &mut slices, meta) {
@@ -499,6 +528,9 @@ impl quinn::AsyncUdpSocket for ObfsSocket {
     }
     fn may_fragment(&self) -> bool {
         self.inner.may_fragment()
+    }
+    fn max_receive_segments(&self) -> usize {
+        self.inner.max_receive_segments()
     }
 }
 
@@ -583,22 +615,86 @@ fn bind_reuse_udp(addr: SocketAddr, peer: Option<SocketAddr>) -> io::Result<std:
 
 /// 当未连接 UDP sendmsg/sendto 返回 EPERM（例如受限 seccomp 仅放行 connect+send 的环境）时，
 /// 透明回退为同本地端口复用的已连接 peer UDP socket，并统一在 poll_recv 中轮询收包。
+///
+/// 注意：必须直接持有 tokio::net::UdpSocket + quinn::udp::UdpSocketState 并调用
+/// `UdpSocketState::try_send`（而不是通过 `runtime.wrap_udp_socket` 包装），因为 quinn
+/// 默认的 `TokioRuntime::UdpSocket::try_send` 调用 `UdpSocketState::send` 会静默吞掉除
+/// `WouldBlock` 之外的所有错误（含 `EPERM`）并返回 `Ok(())`，导致回退永远不会被触发。
 #[derive(Debug)]
 struct FallbackUdpSocket {
-    inner: Arc<dyn quinn::AsyncUdpSocket>,
+    io: Arc<tokio::net::UdpSocket>,
+    udp_state: quinn::udp::UdpSocketState,
     local_addr: SocketAddr,
     handle: tokio::runtime::Handle,
     peers: std::sync::Mutex<HashMap<SocketAddr, Arc<tokio::net::UdpSocket>>>,
+    fallback_active: std::sync::atomic::AtomicBool,
+    blocked_peer: std::sync::Mutex<Option<Arc<tokio::net::UdpSocket>>>,
     rx_waker: std::sync::Mutex<Option<std::task::Waker>>,
 }
+
+#[derive(Debug)]
+struct FallbackUdpPoller {
+    sock: Arc<FallbackUdpSocket>,
+}
+
+impl quinn::UdpPoller for FallbackUdpPoller {
+    fn poll_writable(self: Pin<&mut Self>, cx: &mut Context) -> Poll<io::Result<()>> {
+        if let Some(peer) = self.sock.blocked_peer.lock().unwrap().clone() {
+            return match peer.poll_send_ready(cx) {
+                Poll::Ready(res) => {
+                    *self.sock.blocked_peer.lock().unwrap() = None;
+                    Poll::Ready(res)
+                }
+                Poll::Pending => Poll::Pending,
+            };
+        }
+        self.sock.io.poll_send_ready(cx)
+    }
+}
+
 impl FallbackUdpSocket {
-    fn send_on_peer(sock: &tokio::net::UdpSocket, transmit: &quinn::udp::Transmit) -> io::Result<()> {
+    fn send_on_peer(
+        &self,
+        sock: &Arc<tokio::net::UdpSocket>,
+        transmit: &quinn::udp::Transmit,
+    ) -> io::Result<()> {
         let seg_size = transmit
             .segment_size
             .filter(|&s| s > 0)
             .unwrap_or(transmit.contents.len().max(1));
         for chunk in transmit.contents.chunks(seg_size) {
-            sock.try_send(chunk)?;
+            // 直接对已连接 peer socket 做 send(2)，绕过 tokio readiness：
+            // 实测 from_std 注册的 peer socket 首次 try_send 返回 WouldBlock 后
+            // poll_send_ready 永不 Ready（writable readiness 不投递），导致 QUIC
+            // driver 永久等待。fd 本身是非阻塞的，send 返回 WouldBlock 才是真满。
+            #[cfg(unix)]
+            let send_res = {
+                use std::os::unix::io::AsRawFd;
+                let rc = unsafe {
+                    libc::send(
+                        sock.as_raw_fd(),
+                        chunk.as_ptr() as *const libc::c_void,
+                        chunk.len(),
+                        0,
+                    )
+                };
+                if rc < 0 {
+                    Err(io::Error::last_os_error())
+                } else {
+                    Ok(rc as usize)
+                }
+            };
+            #[cfg(not(unix))]
+            let send_res = sock.try_send(chunk);
+            match send_res {
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    *self.blocked_peer.lock().unwrap() = Some(sock.clone());
+                    return Err(e);
+                }
+                // 与 quinn-udp::UdpSocketState::send 一致：非 WouldBlock UDP 发送错误（如 MTU probe EMSGSIZE）不致命
+                Err(_) => return Ok(()),
+            }
         }
         Ok(())
     }
@@ -617,10 +713,31 @@ impl FallbackUdpSocket {
         }
         Ok(entry)
     }
+    fn poll_inner_recv(
+        &self,
+        cx: &mut Context,
+        bufs: &mut [IoSliceMut<'_>],
+        meta: &mut [quinn::udp::RecvMeta],
+    ) -> Poll<io::Result<usize>> {
+        loop {
+            match self.io.poll_recv_ready(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Ok(())) => {}
+            }
+            match self.io.try_io(tokio::io::Interest::READABLE, || {
+                self.udp_state.recv((&*self.io).into(), bufs, meta)
+            }) {
+                Ok(n) => return Poll::Ready(Ok(n)),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+                Err(e) => return Poll::Ready(Err(e)),
+            }
+        }
+    }
 }
 impl quinn::AsyncUdpSocket for FallbackUdpSocket {
     fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn quinn::UdpPoller>> {
-        self.inner.clone().create_io_poller()
+        Box::pin(FallbackUdpPoller { sock: self })
     }
     fn try_send(&self, transmit: &quinn::udp::Transmit) -> io::Result<()> {
         if let Some(peer_sock) = self
@@ -630,14 +747,25 @@ impl quinn::AsyncUdpSocket for FallbackUdpSocket {
             .get(&transmit.destination)
             .cloned()
         {
-            return Self::send_on_peer(&peer_sock, transmit);
+            return self.send_on_peer(&peer_sock, transmit);
         }
-        match self.inner.try_send(transmit) {
+        if self.fallback_active.load(Ordering::Relaxed) {
+            let peer_sock = self.get_or_create_peer(transmit.destination)?;
+            return self.send_on_peer(&peer_sock, transmit);
+        }
+        let res = self.io.try_io(tokio::io::Interest::WRITABLE, || {
+            self.udp_state.try_send((&*self.io).into(), transmit)
+        });
+        match res {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => Err(e),
             Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                self.fallback_active.store(true, Ordering::Relaxed);
                 let peer_sock = self.get_or_create_peer(transmit.destination)?;
-                Self::send_on_peer(&peer_sock, transmit)
+                self.send_on_peer(&peer_sock, transmit)
             }
-            other => other,
+            // 与 quinn-udp::UdpSocketState::send 语义一致：非 WouldBlock UDP 发送错误（如 EMSGSIZE）不致命
+            Err(_) => Ok(()),
         }
     }
     fn poll_recv(
@@ -648,7 +776,7 @@ impl quinn::AsyncUdpSocket for FallbackUdpSocket {
     ) -> Poll<io::Result<usize>> {
         // 先保存 waker 再读取 peers，避免与 try_send 插入新 peer socket 的唤醒竞态
         *self.rx_waker.lock().unwrap() = Some(cx.waker().clone());
-        if let Poll::Ready(res) = self.inner.poll_recv(cx, bufs, meta) {
+        if let Poll::Ready(res) = self.poll_inner_recv(cx, bufs, meta) {
             return Poll::Ready(res);
         }
         let peers: Vec<(SocketAddr, Arc<tokio::net::UdpSocket>)> = {
@@ -688,10 +816,20 @@ impl quinn::AsyncUdpSocket for FallbackUdpSocket {
         }
     }
     fn local_addr(&self) -> io::Result<SocketAddr> {
-        self.inner.local_addr()
+        self.io.local_addr()
     }
     fn may_fragment(&self) -> bool {
-        self.inner.may_fragment()
+        self.udp_state.may_fragment()
+    }
+    fn max_transmit_segments(&self) -> usize {
+        if self.fallback_active.load(Ordering::Relaxed) {
+            1
+        } else {
+            self.udp_state.max_gso_segments()
+        }
+    }
+    fn max_receive_segments(&self) -> usize {
+        self.udp_state.gro_segments()
     }
 }
 
@@ -712,12 +850,16 @@ fn make_endpoint(
     let runtime = quinn::default_runtime().ok_or_else(|| anyhow!("no quinn runtime"))?;
     let std_sock = bind_reuse_udp(bind, None)?;
     let local_addr = std_sock.local_addr()?;
-    let inner = runtime.wrap_udp_socket(std_sock)?;
+    let udp_state = quinn::udp::UdpSocketState::new((&std_sock).into())?;
+    let io = Arc::new(tokio::net::UdpSocket::from_std(std_sock)?);
     let base: Arc<dyn quinn::AsyncUdpSocket> = Arc::new(FallbackUdpSocket {
-        inner,
+        io,
+        udp_state,
         local_addr,
         handle: tokio::runtime::Handle::current(),
         peers: std::sync::Mutex::new(HashMap::new()),
+        fallback_active: std::sync::atomic::AtomicBool::new(false),
+        blocked_peer: std::sync::Mutex::new(None),
         rx_waker: std::sync::Mutex::new(None),
     });
     let socket: Arc<dyn quinn::AsyncUdpSocket> = match obfs {
@@ -1584,77 +1726,616 @@ async fn tuic_serve_conn(
     }
 }
 
-// ---------- MASQUE (CONNECT-UDP 尽力) ----------
+// ---------- MASQUE (CONNECT-UDP / connect-tcp / connect-ip) ----------
+// 注：以下实现均仅经本地 loopback 自测验证，未与真实 MASQUE / Cloudflare WARP 服务器互通验证。
+
+const CAPSULE_ADDRESS_ASSIGN: u64 = 0x01;
+const CAPSULE_ADDRESS_REQUEST: u64 = 0x02;
+const CAPSULE_ROUTE_ADVERTISEMENT: u64 = 0x03;
+const CAPSULE_DATA: u64 = 0x08;
+const CAPSULE_FINAL_DATA: u64 = 0x09;
+const MASQUE_MAX_TCP_CAPSULE: usize = 65_536; // 单 DATA capsule 上限 64 KiB
+const MASQUE_MAX_CAPSULE_LEN: usize = 1 << 20;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MasqueProtocol {
+    /// 缺省模式：dial_tcp 走 connect-tcp，dial_udp 走 connect-udp
+    Auto,
+    ConnectUdp,
+    ConnectTcp,
+    ConnectIp,
+}
+
+fn encode_capsule(ty: u64, payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(16 + payload.len());
+    put_varint(&mut out, ty);
+    put_varint(&mut out, payload.len() as u64);
+    out.extend_from_slice(payload);
+    out
+}
+
+/// 将单个 capsule 封装进 HTTP/3 DATA frame (type=0x00)
+fn h3_capsule_frame(ty: u64, payload: &[u8]) -> Vec<u8> {
+    h3_frame(0x00, &encode_capsule(ty, payload))
+}
+
+/// 流式 HTTP/3 DATA frame -> Capsule 解码器（支持 capsule 跨多个 H3 DATA 帧边界，以及单 DATA 帧含多 capsule）
+struct H3CapsuleReader<R> {
+    r: R,
+    data_rem: usize,
+    buf: Vec<u8>,
+}
+
+impl<R: AsyncRead + Unpin> H3CapsuleReader<R> {
+    fn new(r: R) -> Self {
+        Self {
+            r,
+            data_rem: 0,
+            buf: Vec::new(),
+        }
+    }
+
+    async fn next_capsule(&mut self) -> Result<Option<(u64, Vec<u8>)>> {
+        loop {
+            if let Some((ty, n1)) = get_varint(&self.buf) {
+                if let Some((len, n2)) = get_varint(&self.buf[n1..]) {
+                    let len = len as usize;
+                    if len > MASQUE_MAX_CAPSULE_LEN {
+                        bail!("masque capsule too large: {len}");
+                    }
+                    let total = n1 + n2 + len;
+                    if self.buf.len() >= total {
+                        let payload = self.buf[n1 + n2..total].to_vec();
+                        self.buf.drain(..total);
+                        return Ok(Some((ty, payload)));
+                    }
+                }
+            }
+            // 当前缓冲不足一个完整 capsule，从 H3 DATA 帧继续读入
+            while self.data_rem == 0 {
+                let Some(frame_ty) = read_varint_opt(&mut self.r).await? else {
+                    if self.buf.is_empty() {
+                        return Ok(None);
+                    }
+                    bail!("masque truncated capsule at stream EOF");
+                };
+                let frame_len = read_varint(&mut self.r).await? as usize;
+                if frame_len > MASQUE_MAX_CAPSULE_LEN {
+                    bail!("masque h3 frame too large: {frame_len}");
+                }
+                if frame_ty == 0x00 {
+                    self.data_rem = frame_len;
+                } else if frame_len > 0 {
+                    // 非 DATA 帧（如 GREASE/扩展帧）跳过
+                    let mut skip = frame_len;
+                    let mut tmp = [0u8; 4096];
+                    while skip > 0 {
+                        let chunk = skip.min(tmp.len());
+                        self.r.read_exact(&mut tmp[..chunk]).await?;
+                        skip -= chunk;
+                    }
+                }
+            }
+            let to_read = self.data_rem.min(16384);
+            let mut tmp = vec![0u8; to_read];
+            let n = self.r.read(&mut tmp).await?;
+            if n == 0 {
+                bail!("masque truncated h3 DATA frame at EOF");
+            }
+            self.buf.extend_from_slice(&tmp[..n]);
+            self.data_rem -= n;
+        }
+    }
+}
+
+/// RFC 9484 ADDRESS_ASSIGN (0x01) / ADDRESS_REQUEST (0x02) 条目
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct MasqueIpAddrEntry {
+    request_id: u64,
+    ip: std::net::IpAddr,
+    prefix_len: u8,
+}
+
+fn encode_masque_ip_entries(entries: &[MasqueIpAddrEntry]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for e in entries {
+        put_varint(&mut out, e.request_id);
+        match e.ip {
+            std::net::IpAddr::V4(v4) => {
+                out.push(4);
+                out.extend_from_slice(&v4.octets());
+            }
+            std::net::IpAddr::V6(v6) => {
+                out.push(6);
+                out.extend_from_slice(&v6.octets());
+            }
+        }
+        out.push(e.prefix_len);
+    }
+    out
+}
+
+fn decode_masque_ip_entries(buf: &[u8]) -> Result<Vec<MasqueIpAddrEntry>> {
+    let mut pos = 0usize;
+    let mut out = Vec::new();
+    while pos < buf.len() {
+        let (request_id, n) =
+            get_varint(&buf[pos..]).ok_or_else(|| anyhow!("masque ip entry truncated req_id"))?;
+        pos += n;
+        if pos >= buf.len() {
+            bail!("masque ip entry truncated version");
+        }
+        let ver = buf[pos];
+        pos += 1;
+        let (ip, max_prefix) = match ver {
+            4 => {
+                if pos + 5 > buf.len() {
+                    bail!("masque ipv4 entry truncated");
+                }
+                let oct: [u8; 4] = buf[pos..pos + 4].try_into().unwrap();
+                pos += 4;
+                (std::net::IpAddr::V4(std::net::Ipv4Addr::from(oct)), 32u8)
+            }
+            6 => {
+                if pos + 17 > buf.len() {
+                    bail!("masque ipv6 entry truncated");
+                }
+                let oct: [u8; 16] = buf[pos..pos + 16].try_into().unwrap();
+                pos += 16;
+                (std::net::IpAddr::V6(std::net::Ipv6Addr::from(oct)), 128u8)
+            }
+            _ => bail!("masque invalid ip version: {ver}"),
+        };
+        let prefix_len = buf[pos];
+        pos += 1;
+        if prefix_len > max_prefix {
+            bail!("masque invalid prefix_len {prefix_len} for ipv{ver}");
+        }
+        out.push(MasqueIpAddrEntry {
+            request_id,
+            ip,
+            prefix_len,
+        });
+    }
+    Ok(out)
+}
+
+/// RFC 9484 ROUTE_ADVERTISEMENT (0x03) 条目
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct MasqueRouteEntry {
+    start_ip: std::net::IpAddr,
+    end_ip: std::net::IpAddr,
+    ip_protocol: u8,
+}
+
+fn decode_masque_routes(buf: &[u8]) -> Result<Vec<MasqueRouteEntry>> {
+    let mut pos = 0usize;
+    let mut out = Vec::new();
+    while pos < buf.len() {
+        let ver = buf[pos];
+        pos += 1;
+        let (start_ip, end_ip) = match ver {
+            4 => {
+                if pos + 9 > buf.len() {
+                    bail!("masque ipv4 route truncated");
+                }
+                let s: [u8; 4] = buf[pos..pos + 4].try_into().unwrap();
+                let e: [u8; 4] = buf[pos + 4..pos + 8].try_into().unwrap();
+                pos += 8;
+                (
+                    std::net::IpAddr::V4(std::net::Ipv4Addr::from(s)),
+                    std::net::IpAddr::V4(std::net::Ipv4Addr::from(e)),
+                )
+            }
+            6 => {
+                if pos + 33 > buf.len() {
+                    bail!("masque ipv6 route truncated");
+                }
+                let s: [u8; 16] = buf[pos..pos + 16].try_into().unwrap();
+                let e: [u8; 16] = buf[pos + 16..pos + 32].try_into().unwrap();
+                pos += 32;
+                (
+                    std::net::IpAddr::V6(std::net::Ipv6Addr::from(s)),
+                    std::net::IpAddr::V6(std::net::Ipv6Addr::from(e)),
+                )
+            }
+            _ => bail!("masque invalid route ip version: {ver}"),
+        };
+        let ip_protocol = buf[pos];
+        pos += 1;
+        out.push(MasqueRouteEntry {
+            start_ip,
+            end_ip,
+            ip_protocol,
+        });
+    }
+    Ok(out)
+}
+
+/// 公共 HTTP/3 MASQUE 建连 + control stream SETTINGS + extended CONNECT
+async fn masque_open_connect(
+    server: &Addr,
+    sni: &str,
+    client_cfg: &quinn::ClientConfig,
+    protocol: &str,
+    path: String,
+) -> Result<(
+    quinn::Connection,
+    Option<quinn::SendStream>,
+    quinn::SendStream,
+    quinn::RecvStream,
+    u64,
+)> {
+    let addr = server.resolve().await?;
+    let bind: SocketAddr = if addr.is_ipv6() {
+        "[::]:0".parse().unwrap()
+    } else {
+        "0.0.0.0:0".parse().unwrap()
+    };
+    let endpoint = make_endpoint(bind, None, None)?;
+    let conn = endpoint
+        .connect_with(client_cfg.clone(), addr, sni)
+        .map_err(|e| anyhow!("masque connect: {e}"))?
+        .await
+        .map_err(|e| anyhow!("masque handshake: {e}"))?;
+    // 发送 H3 control stream SETTINGS：ENABLE_CONNECT_PROTOCOL(0x08)=1, H3_DATAGRAM(0x33)=1
+    // 保留 uni 发送端不提前 drop，避免关闭关键 control stream
+    let ctrl_uni = if let Ok(mut uni) = conn.open_uni().await {
+        let mut buf = Vec::new();
+        put_varint(&mut buf, 0x00);
+        let mut settings = Vec::new();
+        put_varint(&mut settings, 0x08);
+        put_varint(&mut settings, 1);
+        put_varint(&mut settings, 0x33);
+        put_varint(&mut settings, 1);
+        buf.extend_from_slice(&h3_frame(0x04, &settings));
+        let _ = uni.write_all(&buf).await;
+        Some(uni)
+    } else {
+        None
+    };
+    let (mut send, mut recv) = conn.open_bi().await?;
+    // RFC 9297 Section 2.1: Quarter Stream ID = client bidi stream_id / 4。
+    // 先打开 uni control stream (stream id 2) 不影响 client bidi 编号（0, 4, 8, ...），
+    // 此处直接按实际 bidi stream_id 计算，避免硬编码为 0。
+    let quarter_stream_id = u64::from(send.id()) / 4;
+    let headers = vec![
+        (":method".into(), "CONNECT".into()),
+        (":protocol".into(), protocol.into()),
+        (":scheme".into(), "https".into()),
+        (":authority".into(), sni.to_string()),
+        (":path".into(), path),
+        ("capsule-protocol".into(), "?1".into()),
+    ];
+    send.write_all(&h3_frame(0x01, &qpack_encode(&headers)))
+        .await?;
+    let resp = tokio::time::timeout(Duration::from_secs(10), h3_read_headers(&mut recv))
+        .await
+        .map_err(|_| anyhow!("masque {protocol} timeout"))??;
+    let status = header_get(&resp, ":status").unwrap_or("");
+    if !status.starts_with('2') {
+        bail!("masque {protocol} rejected: status {status}");
+    }
+    Ok((conn, ctrl_uni, send, recv, quarter_stream_id))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MasqueTcpShutdown {
+    Open,
+    FinalQueued,
+    Finishing,
+    Closed,
+}
+
+/// MASQUE connect-tcp (draft-ietf-httpbis-connect-tcp) 包装为 BoxStream。
+/// 读路径：后台任务从 H3 DATA 帧流式解 capsule，DATA(0x08) 投递给读取方，FINAL_DATA(0x09) 后 EOF，未知类型跳过；
+/// 写路径：直接 poll 写入 QUIC SendStream，每片 <=64KiB 封装 DATA capsule；poll_shutdown 发空 FINAL_DATA 后关闭写端。
+struct MasqueTcpStream {
+    send: quinn::SendStream,
+    write_buf: Vec<u8>,
+    write_pos: usize,
+    shutdown_state: MasqueTcpShutdown,
+    read_rx: mpsc::Receiver<io::Result<Vec<u8>>>,
+    read_buf: Vec<u8>,
+    read_pos: usize,
+    _ctrl: Option<quinn::SendStream>,
+    _conn: quinn::Connection,
+}
+
+impl MasqueTcpStream {
+    fn new(
+        conn: quinn::Connection,
+        ctrl: Option<quinn::SendStream>,
+        send: quinn::SendStream,
+        recv: quinn::RecvStream,
+    ) -> Self {
+        let (tx, rx) = mpsc::channel::<io::Result<Vec<u8>>>(64);
+        tokio::spawn(async move {
+            let mut reader = H3CapsuleReader::new(recv);
+            loop {
+                match reader.next_capsule().await {
+                    Ok(Some((CAPSULE_DATA, payload))) => {
+                        if !payload.is_empty() && tx.send(Ok(payload)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Ok(Some((CAPSULE_FINAL_DATA, payload))) => {
+                        if !payload.is_empty() {
+                            let _ = tx.send(Ok(payload)).await;
+                        }
+                        // FINAL_DATA 后结束读取，tx drop 令读侧看到 EOF
+                        break;
+                    }
+                    Ok(Some((_unknown, _))) => {
+                        // 未知 capsule 类型按规范跳过
+                    }
+                    Ok(None) => break,
+                    Err(e) => {
+                        let _ = tx.send(Err(io::Error::new(io::ErrorKind::Other, e))).await;
+                        break;
+                    }
+                }
+            }
+        });
+        Self {
+            send,
+            write_buf: Vec::new(),
+            write_pos: 0,
+            shutdown_state: MasqueTcpShutdown::Open,
+            read_rx: rx,
+            read_buf: Vec::new(),
+            read_pos: 0,
+            _ctrl: ctrl,
+            _conn: conn,
+        }
+    }
+
+    fn poll_drain_write_buf(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        while self.write_pos < self.write_buf.len() {
+            match tokio::io::AsyncWrite::poll_write(
+                Pin::new(&mut self.send),
+                cx,
+                &self.write_buf[self.write_pos..],
+            ) {
+                Poll::Ready(Ok(0)) => {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "masque connect-tcp write zero",
+                    )));
+                }
+                Poll::Ready(Ok(n)) => self.write_pos += n,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+        self.write_buf.clear();
+        self.write_pos = 0;
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl AsyncRead for MasqueTcpStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        while self.read_pos >= self.read_buf.len() {
+            self.read_buf.clear();
+            self.read_pos = 0;
+            match self.read_rx.poll_recv(cx) {
+                Poll::Ready(Some(Ok(data))) => {
+                    if !data.is_empty() {
+                        self.read_buf = data;
+                        break;
+                    }
+                }
+                Poll::Ready(Some(Err(e))) => return Poll::Ready(Err(e)),
+                Poll::Ready(None) => return Poll::Ready(Ok(())), // EOF
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+        let avail = self.read_buf.len() - self.read_pos;
+        let n = avail.min(buf.remaining());
+        buf.put_slice(&self.read_buf[self.read_pos..self.read_pos + n]);
+        self.read_pos += n;
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl AsyncWrite for MasqueTcpStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        if self.shutdown_state != MasqueTcpShutdown::Open {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "masque connect-tcp write closed",
+            )));
+        }
+        // 先排空上一帧（提供自然背压，避免无限积压或死锁）
+        if let Poll::Pending = self.poll_drain_write_buf(cx)? {
+            return Poll::Pending;
+        }
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        let take = buf.len().min(MASQUE_MAX_TCP_CAPSULE);
+        self.write_buf = h3_capsule_frame(CAPSULE_DATA, &buf[..take]);
+        self.write_pos = 0;
+        // 尽力立即写出；若底层 Pending，这 take 字节已完整落入单帧缓冲，下次写/flush/shutdown 继续排空
+        match self.poll_drain_write_buf(cx) {
+            Poll::Ready(Ok(())) | Poll::Pending => Poll::Ready(Ok(take)),
+            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+        }
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if let Poll::Pending = self.poll_drain_write_buf(cx)? {
+            return Poll::Pending;
+        }
+        Pin::new(&mut self.send).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.shutdown_state == MasqueTcpShutdown::Closed {
+            return Poll::Ready(Ok(()));
+        }
+        if let Poll::Pending = self.poll_drain_write_buf(cx)? {
+            return Poll::Pending;
+        }
+        if self.shutdown_state == MasqueTcpShutdown::Open {
+            self.write_buf = h3_capsule_frame(CAPSULE_FINAL_DATA, &[]);
+            self.write_pos = 0;
+            self.shutdown_state = MasqueTcpShutdown::FinalQueued;
+            if let Poll::Pending = self.poll_drain_write_buf(cx)? {
+                return Poll::Pending;
+            }
+        }
+        if self.shutdown_state == MasqueTcpShutdown::FinalQueued {
+            self.shutdown_state = MasqueTcpShutdown::Finishing;
+        }
+        match Pin::new(&mut self.send).poll_shutdown(cx) {
+            Poll::Ready(Ok(())) => {
+                self.shutdown_state = MasqueTcpShutdown::Closed;
+                Poll::Ready(Ok(()))
+            }
+            other => other,
+        }
+    }
+}
+
+/// 解析目标地址为 SocketAddr（connect-ip 使用 tokio::net::lookup_host，优先匹配隧道本端地址族）
+async fn resolve_for_tunnel(dest: &Addr, local_addrs: &[std::net::IpAddr]) -> Result<SocketAddr> {
+    match dest {
+        Addr::Socket(sa) => Ok(*sa),
+        Addr::Domain(h, p) => {
+            let has_v4 = local_addrs.iter().any(|ip| ip.is_ipv4());
+            let has_v6 = local_addrs.iter().any(|ip| ip.is_ipv6());
+            let mut first = None;
+            for sa in tokio::net::lookup_host((h.as_str(), *p)).await? {
+                if first.is_none() {
+                    first = Some(sa);
+                }
+                if (sa.is_ipv4() && has_v4) || (sa.is_ipv6() && has_v6) {
+                    return Ok(sa);
+                }
+            }
+            first.ok_or_else(|| anyhow!("masque connect-ip dns resolve failed: {h}"))
+        }
+    }
+}
+
+struct MasqueIpState {
+    conn: quinn::Connection,
+    stack: crate::vpn::StackHandle,
+    local_addrs: Vec<std::net::IpAddr>,
+    quarter_stream_id: u64,
+    mtu: usize,
+    closed: Arc<std::sync::atomic::AtomicBool>,
+}
+
+struct MasqueIpUdpSession {
+    state: Arc<MasqueIpState>,
+    inner: crate::vpn::StackUdpSession,
+}
+
+#[async_trait]
+impl UdpSession for MasqueIpUdpSession {
+    async fn send(&self, dest: &Addr, data: &[u8]) -> Result<()> {
+        if self.state.conn.close_reason().is_some()
+            || self.state.closed.load(Ordering::Relaxed)
+        {
+            bail!("masque connect-ip tunnel closed");
+        }
+        let sa = resolve_for_tunnel(dest, &self.state.local_addrs).await?;
+        let ip_hdr = if sa.is_ipv6() { 40usize } else { 20usize };
+        let ip_pkt_len = ip_hdr + 8 + data.len();
+        if ip_pkt_len > self.state.mtu {
+            bail!(
+                "masque connect-ip datagram ({ip_pkt_len}B) exceeds configured mtu ({}B)",
+                self.state.mtu
+            );
+        }
+        let dgram_hdr = varint_encoded_len(self.state.quarter_stream_id) + 1; // + context_id(0)
+        if let Some(max_dg) = self.state.conn.max_datagram_size() {
+            if dgram_hdr + ip_pkt_len > max_dg {
+                bail!(
+                    "masque connect-ip datagram ({}B) exceeds QUIC max_datagram_size ({max_dg}B)",
+                    dgram_hdr + ip_pkt_len
+                );
+            }
+        }
+        self.inner.send(&Addr::Socket(sa), data).await
+    }
+
+    async fn recv(&self) -> Result<(Addr, Vec<u8>)> {
+        self.inner.recv().await
+    }
+}
 
 struct MasqueOutbound {
     tag: String,
     server: Addr,
     sni: String,
     client_cfg: quinn::ClientConfig,
+    protocol: MasqueProtocol,
     path_template: Option<String>,
+    static_addrs: Vec<(std::net::IpAddr, u8)>,
+    mtu: usize,
+    ip_state: Mutex<Option<Arc<MasqueIpState>>>,
 }
-#[async_trait]
-impl Outbound for MasqueOutbound {
-    fn tag(&self) -> &str {
-        &self.tag
-    }
-    fn kind(&self) -> &str {
-        "masque"
-    }
-    async fn dial_tcp(&self, _dest: &Addr) -> Result<BoxStream> {
-        bail!("masque connect-ip/tcp not implemented (CONNECT-UDP only)")
-    }
-    async fn dial_udp(&self, dest: &Addr) -> Result<Box<dyn UdpSession>> {
-        let addr = self.server.resolve().await?;
-        let bind: SocketAddr = if addr.is_ipv6() {
-            "[::]:0".parse().unwrap()
-        } else {
-            "0.0.0.0:0".parse().unwrap()
-        };
-        let endpoint = make_endpoint(bind, None, None)?;
-        let conn = endpoint
-            .connect_with(self.client_cfg.clone(), addr, &self.sni)
-            .map_err(|e| anyhow!("masque connect: {e}"))?
-            .await
-            .map_err(|e| anyhow!("masque handshake: {e}"))?;
-        if let Ok(mut uni) = conn.open_uni().await {
-            let mut buf = Vec::new();
-            put_varint(&mut buf, 0x00);
-            // SETTINGS: ENABLE_CONNECT_PROTOCOL(0x08)=1, H3_DATAGRAM(0x33)=1
-            let mut settings = Vec::new();
-            put_varint(&mut settings, 0x08);
-            put_varint(&mut settings, 1);
-            put_varint(&mut settings, 0x33);
-            put_varint(&mut settings, 1);
-            buf.extend_from_slice(&h3_frame(0x04, &settings));
-            let _ = uni.write_all(&buf).await;
+
+impl MasqueOutbound {
+    fn expand_path(&self, protocol: &str, dest: Option<&Addr>) -> String {
+        match protocol {
+            "connect-udp" => {
+                let d = dest.expect("connect-udp requires dest");
+                match &self.path_template {
+                    Some(t) => t
+                        .replace("{target_host}", &d.host())
+                        .replace("{target_port}", &d.port().to_string()),
+                    None => format!("/.well-known/masque/udp/{}/{}/", d.host(), d.port()),
+                }
+            }
+            "connect-tcp" => {
+                let d = dest.expect("connect-tcp requires dest");
+                match &self.path_template {
+                    Some(t) => t
+                        .replace("{target_host}", &d.host())
+                        .replace("{target_port}", &d.port().to_string()),
+                    None => format!("/.well-known/masque/tcp/{}/{}/", d.host(), d.port()),
+                }
+            }
+            "connect-ip" => match &self.path_template {
+                Some(t) => t
+                    .replace("{target}", "*")
+                    .replace("{ipproto}", "*"),
+                None => "/.well-known/masque/ip/*/*/".to_string(),
+            },
+            _ => "/".to_string(),
         }
-        let (mut send, mut recv) = conn.open_bi().await?;
-        let path = match &self.path_template {
-            Some(t) => t
-                .replace("{target_host}", &dest.host())
-                .replace("{target_port}", &dest.port().to_string()),
-            None => format!("/.well-known/masque/udp/{}/{}/", dest.host(), dest.port()),
-        };
-        let headers = vec![
-            (":method".into(), "CONNECT".into()),
-            (":protocol".into(), "connect-udp".into()),
-            (":scheme".into(), "https".into()),
-            (":authority".into(), self.sni.clone()),
-            (":path".into(), path),
-            ("capsule-protocol".into(), "?1".into()),
-        ];
-        send.write_all(&h3_frame(0x01, &qpack_encode(&headers)))
-            .await?;
-        let resp = tokio::time::timeout(Duration::from_secs(10), h3_read_headers(&mut recv))
-            .await
-            .map_err(|_| anyhow!("masque connect timeout"))??;
-        let status = header_get(&resp, ":status").unwrap_or("");
-        if !status.starts_with('2') {
-            bail!("masque CONNECT-UDP rejected: status {status}");
-        }
-        // 保持 CONNECT stream 打开
+    }
+
+    async fn dial_connect_tcp(&self, dest: &Addr) -> Result<BoxStream> {
+        // dest 为域名时 dest.host() 直接保留域名，不预解析
+        let path = self.expand_path("connect-tcp", Some(dest));
+        let (conn, ctrl, send, recv, _qid) =
+            masque_open_connect(&self.server, &self.sni, &self.client_cfg, "connect-tcp", path)
+                .await?;
+        Ok(Box::pin(MasqueTcpStream::new(conn, ctrl, send, recv)))
+    }
+
+    async fn dial_connect_udp(&self, dest: &Addr) -> Result<Box<dyn UdpSession>> {
+        let path = self.expand_path("connect-udp", Some(dest));
+        let (conn, ctrl, send, mut recv, quarter_stream_id) =
+            masque_open_connect(&self.server, &self.sni, &self.client_cfg, "connect-udp", path)
+                .await?;
+        // 保持 CONNECT stream 与 H3 control stream 打开
         tokio::spawn(async move {
+            let _ctrl = ctrl;
             let _send = send;
             let mut buf = [0u8; 1024];
             loop {
@@ -1671,9 +2352,12 @@ impl Outbound for MasqueOutbound {
             tokio::spawn(async move {
                 while let Ok(dgram) = conn2.read_datagram().await {
                     // HTTP Datagram: quarter stream id varint + context id varint + payload
-                    let Some((_, n1)) = get_varint(&dgram) else {
+                    let Some((qid, n1)) = get_varint(&dgram) else {
                         continue;
                     };
+                    if qid != quarter_stream_id {
+                        continue;
+                    }
                     let Some((ctx, n2)) = get_varint(&dgram[n1..]) else {
                         continue;
                     };
@@ -1692,22 +2376,254 @@ impl Outbound for MasqueOutbound {
         }
         Ok(Box::new(MasqueUdpSession {
             conn,
+            quarter_stream_id,
             rx: Mutex::new(rx),
         }))
     }
+
+    /// 懒初始化并复用 connect-ip 隧道与 smoltcp 栈；连接断开后下次自动重建。
+    async fn ip_state(&self) -> Result<Arc<MasqueIpState>> {
+        let mut guard = self.ip_state.lock().await;
+        if let Some(st) = guard.as_ref() {
+            if st.conn.close_reason().is_none() && !st.closed.load(Ordering::Relaxed) {
+                return Ok(st.clone());
+            }
+        }
+        let path = self.expand_path("connect-ip", None);
+        let (conn, ctrl, mut send, recv, quarter_stream_id) =
+            masque_open_connect(&self.server, &self.sni, &self.client_cfg, "connect-ip", path)
+                .await?;
+        // 发送 ADDRESS_REQUEST (0x02) capsule：若配置了静态 ip/ipv6 则携带告知服务端，否则用 request_id=0 请求动态地址
+        let req_entries: Vec<MasqueIpAddrEntry> = if !self.static_addrs.is_empty() {
+            self.static_addrs
+                .iter()
+                .map(|&(ip, prefix_len)| MasqueIpAddrEntry {
+                    request_id: 0,
+                    ip,
+                    prefix_len,
+                })
+                .collect()
+        } else {
+            vec![
+                MasqueIpAddrEntry {
+                    request_id: 0,
+                    ip: std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
+                    prefix_len: 32,
+                },
+                MasqueIpAddrEntry {
+                    request_id: 0,
+                    ip: std::net::IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED),
+                    prefix_len: 128,
+                },
+            ]
+        };
+        send.write_all(&h3_capsule_frame(
+            CAPSULE_ADDRESS_REQUEST,
+            &encode_masque_ip_entries(&req_entries),
+        ))
+        .await?;
+
+        let mut cap_reader = H3CapsuleReader::new(recv);
+        // 地址选择策略：静态配置优先（若配置了 ip/ipv6 直接生效，不因服务端未下发 ADDRESS_ASSIGN 阻塞 5s）；
+        // 未配置静态地址时等待服务端 ADDRESS_ASSIGN（超时 5s），等不到有效地址则明确报错。
+        let local_addrs: Vec<std::net::IpAddr> = if !self.static_addrs.is_empty() {
+            self.static_addrs.iter().map(|(ip, _)| *ip).collect()
+        } else {
+            let assigned = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    match cap_reader.next_capsule().await? {
+                        Some((CAPSULE_ADDRESS_ASSIGN, payload)) => {
+                            let entries = decode_masque_ip_entries(&payload)?;
+                            let ips: Vec<std::net::IpAddr> = entries
+                                .into_iter()
+                                .map(|e| e.ip)
+                                .filter(|ip| !ip.is_unspecified())
+                                .collect();
+                            if !ips.is_empty() {
+                                return Ok::<Vec<std::net::IpAddr>, anyhow::Error>(ips);
+                            }
+                        }
+                        Some((CAPSULE_ROUTE_ADVERTISEMENT, payload)) => {
+                            let _ = decode_masque_routes(&payload);
+                        }
+                        Some((_unknown, _)) => {}
+                        None => bail!("masque connect-ip stream closed before ADDRESS_ASSIGN"),
+                    }
+                }
+            })
+            .await
+            .map_err(|_| {
+                anyhow!("masque connect-ip: timed out waiting for ADDRESS_ASSIGN (and no static ip/ipv6)")
+            })??;
+            assigned
+        };
+
+        let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (in_tx, in_rx) = mpsc::channel::<Vec<u8>>(256); // 隧道 -> smoltcp 栈 (IP包)
+        let (out_tx, mut out_rx) = mpsc::channel::<Vec<u8>>(256); // smoltcp 栈 -> 隧道 (IP包)
+        let stack = crate::vpn::spawn_stack(local_addrs.clone(), self.mtu, in_rx, out_tx);
+
+        // 后台持续消费后续 capsule 并保持 CONNECT / control 流存活
+        {
+            let closed = closed.clone();
+            tokio::spawn(async move {
+                let _ctrl = ctrl;
+                let _send = send;
+                loop {
+                    match cap_reader.next_capsule().await {
+                        Ok(Some((CAPSULE_ADDRESS_ASSIGN, payload))) => {
+                            let _ = decode_masque_ip_entries(&payload);
+                        }
+                        Ok(Some((CAPSULE_ROUTE_ADVERTISEMENT, payload))) => {
+                            let _ = decode_masque_routes(&payload);
+                        }
+                        Ok(Some(_)) => {}
+                        Ok(None) | Err(_) => {
+                            closed.store(true, Ordering::Relaxed);
+                            break;
+                        }
+                    }
+                }
+            });
+        }
+        // 后台收 HTTP Datagram -> 解出 IP 包送进 smoltcp 栈
+        {
+            let conn2 = conn.clone();
+            let closed = closed.clone();
+            tokio::spawn(async move {
+                while let Ok(dgram) = conn2.read_datagram().await {
+                    let Some((qid, n1)) = get_varint(&dgram) else {
+                        continue;
+                    };
+                    if qid != quarter_stream_id {
+                        continue;
+                    }
+                    let Some((ctx, n2)) = get_varint(&dgram[n1..]) else {
+                        continue;
+                    };
+                    if ctx != 0 {
+                        continue;
+                    }
+                    if in_tx.send(dgram[n1 + n2..].to_vec()).await.is_err() {
+                        break;
+                    }
+                }
+                closed.store(true, Ordering::Relaxed);
+            });
+        }
+        // 后台从 smoltcp 栈取 IP 包 -> 封装 HTTP Datagram 发送（超 MTU/QUIC 上限不静默截断）
+        {
+            let conn2 = conn.clone();
+            let closed = closed.clone();
+            let mtu = self.mtu;
+            tokio::spawn(async move {
+                while let Some(pkt) = out_rx.recv().await {
+                    if pkt.len() > mtu {
+                        tracing::warn!(
+                            "masque connect-ip: drop oversized IP packet ({}B > mtu {}B) without truncation",
+                            pkt.len(),
+                            mtu
+                        );
+                        continue;
+                    }
+                    let mut buf = Vec::with_capacity(varint_encoded_len(quarter_stream_id) + 1 + pkt.len());
+                    put_varint(&mut buf, quarter_stream_id);
+                    put_varint(&mut buf, 0); // context_id = 0
+                    buf.extend_from_slice(&pkt);
+                    if let Some(max_dg) = conn2.max_datagram_size() {
+                        if buf.len() > max_dg {
+                            tracing::warn!(
+                                "masque connect-ip: drop datagram ({}B > QUIC max {}B) without truncation",
+                                buf.len(),
+                                max_dg
+                            );
+                            continue;
+                        }
+                    }
+                    match conn2.send_datagram(bytes::Bytes::from(buf)) {
+                        Ok(()) => {}
+                        Err(quinn::SendDatagramError::TooLarge) => {
+                            tracing::warn!("masque connect-ip: send_datagram TooLarge, dropped without truncation");
+                        }
+                        Err(_) => {
+                            closed.store(true, Ordering::Relaxed);
+                            break;
+                        }
+                    }
+                }
+            });
+        }
+
+        let state = Arc::new(MasqueIpState {
+            conn,
+            stack,
+            local_addrs,
+            quarter_stream_id,
+            mtu: self.mtu,
+            closed,
+        });
+        *guard = Some(state.clone());
+        Ok(state)
+    }
 }
+
+#[async_trait]
+impl Outbound for MasqueOutbound {
+    fn tag(&self) -> &str {
+        &self.tag
+    }
+    fn kind(&self) -> &str {
+        "masque"
+    }
+    async fn dial_tcp(&self, dest: &Addr) -> Result<BoxStream> {
+        match self.protocol {
+            MasqueProtocol::ConnectUdp => {
+                bail!("masque protocol=connect-udp does not support TCP")
+            }
+            MasqueProtocol::Auto | MasqueProtocol::ConnectTcp => self.dial_connect_tcp(dest).await,
+            MasqueProtocol::ConnectIp => {
+                let st = self.ip_state().await?;
+                let sa = resolve_for_tunnel(dest, &st.local_addrs).await?;
+                st.stack.dial_tcp(sa).await
+            }
+        }
+    }
+    async fn dial_udp(&self, dest: &Addr) -> Result<Box<dyn UdpSession>> {
+        match self.protocol {
+            MasqueProtocol::ConnectTcp => {
+                bail!("masque protocol=connect-tcp does not support UDP")
+            }
+            MasqueProtocol::Auto | MasqueProtocol::ConnectUdp => self.dial_connect_udp(dest).await,
+            MasqueProtocol::ConnectIp => {
+                let st = self.ip_state().await?;
+                let _ = resolve_for_tunnel(dest, &st.local_addrs).await?;
+                let inner = st.stack.dial_udp().await?;
+                Ok(Box::new(MasqueIpUdpSession { state: st, inner }))
+            }
+        }
+    }
+}
+
 struct MasqueUdpSession {
     conn: quinn::Connection,
+    quarter_stream_id: u64,
     rx: Mutex<mpsc::Receiver<(Addr, Vec<u8>)>>,
 }
 #[async_trait]
 impl UdpSession for MasqueUdpSession {
     async fn send(&self, _dest: &Addr, data: &[u8]) -> Result<()> {
-        // quarter stream id 近似取 0（首个 bidi stream id 0），context id 0
-        let mut buf = Vec::new();
-        put_varint(&mut buf, 0);
+        let mut buf = Vec::with_capacity(varint_encoded_len(self.quarter_stream_id) + 1 + data.len());
+        put_varint(&mut buf, self.quarter_stream_id);
         put_varint(&mut buf, 0);
         buf.extend_from_slice(data);
+        if let Some(max_dg) = self.conn.max_datagram_size() {
+            if buf.len() > max_dg {
+                bail!(
+                    "masque connect-udp datagram ({}B) exceeds QUIC max_datagram_size ({max_dg}B)",
+                    buf.len()
+                );
+            }
+        }
         self.conn
             .send_datagram(bytes::Bytes::from(buf))
             .map_err(|e| anyhow!("masque udp send: {e}"))
@@ -1771,12 +2687,35 @@ pub fn build_outbound(v: &Value) -> Result<Option<OutboundRef>> {
             let sni = tls_str(v, "server_name")
                 .map(|s| s.to_string())
                 .unwrap_or_else(|| server.host());
+            let protocol = match core::s(v, "protocol") {
+                None => MasqueProtocol::Auto,
+                Some("connect-udp") => MasqueProtocol::ConnectUdp,
+                Some("connect-tcp") => MasqueProtocol::ConnectTcp,
+                Some("connect-ip") => MasqueProtocol::ConnectIp,
+                Some(other) => bail!("masque invalid protocol: {other}"),
+            };
+            let mut static_addrs = Vec::new();
+            for key in ["ip", "ipv6"] {
+                if let Some(s) = core::s(v, key) {
+                    let parsed = crate::vpn::parse_cidr(s)
+                        .ok_or_else(|| anyhow!("masque invalid {key}: {s}"))?;
+                    static_addrs.push(parsed);
+                }
+            }
+            let mtu = core::u(v, "mtu").unwrap_or(1280) as usize;
+            if mtu < 68 {
+                bail!("masque invalid mtu: {mtu}");
+            }
             Ok(Some(Arc::new(MasqueOutbound {
                 tag,
                 server,
                 sni,
                 client_cfg: client_config(v, "h3")?,
+                protocol,
                 path_template: core::s(v, "path").map(|s| s.to_string()),
+                static_addrs,
+                mtu,
+                ip_state: Mutex::new(None),
             })))
         }
         _ => Ok(None),
@@ -2069,5 +3008,526 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(data, b"ping");
+    }
+
+    /// 最小 loopback MASQUE 测试服务端：支持 connect-tcp / connect-udp / connect-ip
+    async fn spawn_mock_masque_server(
+        tcp_echo: SocketAddr,
+        udp_echo: SocketAddr,
+        seen_paths: Arc<Mutex<Vec<String>>>,
+    ) -> u16 {
+        let port = free_udp_port();
+        let endpoint = make_endpoint(
+            SocketAddr::from(([127, 0, 0, 1], port)),
+            Some(server_config(&serde_json::json!({}), "h3").unwrap()),
+            None,
+        )
+        .unwrap();
+        tokio::spawn(async move {
+            while let Some(incoming) = endpoint.accept().await {
+                let seen_paths = seen_paths.clone();
+                tokio::spawn(async move {
+                    let Ok(conn) = incoming.await else { return };
+                    // 消费客户端 uni control stream
+                    {
+                        let conn = conn.clone();
+                        tokio::spawn(async move {
+                            while let Ok(mut uni) = conn.accept_uni().await {
+                                tokio::spawn(async move {
+                                    let mut buf = [0u8; 4096];
+                                    loop {
+                                        match uni.read(&mut buf).await {
+                                            Ok(Some(_)) => continue,
+                                            _ => break,
+                                        }
+                                    }
+                                });
+                            }
+                        });
+                    }
+                    while let Ok((mut send, mut recv)) = conn.accept_bi().await {
+                        let conn = conn.clone();
+                        let seen_paths = seen_paths.clone();
+                        tokio::spawn(async move {
+                            let Ok(headers) = h3_read_headers(&mut recv).await else {
+                                return;
+                            };
+                            let method = header_get(&headers, ":method").unwrap_or("");
+                            let proto = header_get(&headers, ":protocol").unwrap_or("");
+                            let path = header_get(&headers, ":path").unwrap_or("").to_string();
+                            seen_paths.lock().await.push(path.clone());
+                            if method != "CONNECT" {
+                                let resp = h3_frame(
+                                    0x01,
+                                    &qpack_encode(&[(":status".into(), "405".into())]),
+                                );
+                                let _ = send.write_all(&resp).await;
+                                return;
+                            }
+                            let qid = u64::from(send.id()) / 4;
+                            let ok_resp = h3_frame(
+                                0x01,
+                                &qpack_encode(&[
+                                    (":status".into(), "200".into()),
+                                    ("capsule-protocol".into(), "?1".into()),
+                                ]),
+                            );
+                            match proto {
+                                "connect-tcp" => {
+                                    // 解析 /.well-known/masque/tcp/{host}/{port}/，若为域名桩则转给 tcp_echo
+                                    let target = path
+                                        .trim_matches('/')
+                                        .rsplit('/')
+                                        .take(2)
+                                        .collect::<Vec<_>>();
+                                    let dest = if target.len() == 2 {
+                                        let p = target[0].parse::<u16>().unwrap_or(tcp_echo.port());
+                                        if let Ok(ip) = target[1].parse::<std::net::IpAddr>() {
+                                            SocketAddr::new(ip, p)
+                                        } else {
+                                            tcp_echo
+                                        }
+                                    } else {
+                                        tcp_echo
+                                    };
+                                    let Ok(up) = tokio::net::TcpStream::connect(dest).await else {
+                                        return;
+                                    };
+                                    if send.write_all(&ok_resp).await.is_err() {
+                                        return;
+                                    }
+                                    // 注入一条未知 capsule (0x2a) 测试客户端跳过未知类型
+                                    let _ = send.write_all(&h3_capsule_frame(0x2a, b"ignored")).await;
+                                    let (mut up_r, mut up_w) = tokio::io::split(up);
+                                    let up_task = tokio::spawn(async move {
+                                        let mut cap_r = H3CapsuleReader::new(recv);
+                                        while let Ok(Some((ty, payload))) = cap_r.next_capsule().await {
+                                            match ty {
+                                                CAPSULE_DATA => {
+                                                    if !payload.is_empty()
+                                                        && up_w.write_all(&payload).await.is_err()
+                                                    {
+                                                        break;
+                                                    }
+                                                }
+                                                CAPSULE_FINAL_DATA => {
+                                                    if !payload.is_empty() {
+                                                        let _ = up_w.write_all(&payload).await;
+                                                    }
+                                                    let _ = up_w.shutdown().await;
+                                                    break;
+                                                }
+                                                _ => {}
+                                            }
+                                        }
+                                    });
+                                    let mut buf = vec![0u8; 16384];
+                                    loop {
+                                        match up_r.read(&mut buf).await {
+                                            Ok(0) | Err(_) => break,
+                                            Ok(n) => {
+                                                // 故意将单个 DATA capsule 拆到两帧 H3 DATA 中发送，验证跨帧流式解析
+                                                let cap = encode_capsule(CAPSULE_DATA, &buf[..n]);
+                                                let split = (cap.len() / 2).max(1);
+                                                let _ = send.write_all(&h3_frame(0x00, &cap[..split])).await;
+                                                if split < cap.len() {
+                                                    let _ = send.write_all(&h3_frame(0x00, &cap[split..])).await;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    let _ = send.write_all(&h3_capsule_frame(CAPSULE_FINAL_DATA, &[])).await;
+                                    let _ = send.finish();
+                                    let _ = up_task.await;
+                                }
+                                "connect-udp" => {
+                                    if send.write_all(&ok_resp).await.is_err() {
+                                        return;
+                                    }
+                                    let udp = DirectOutbound.dial_udp(&Addr::Socket(udp_echo)).await.unwrap();
+                                    let conn_dg = conn.clone();
+                                    let dg_task = tokio::spawn(async move {
+                                        while let Ok(dgram) = conn_dg.read_datagram().await {
+                                            let Some((got_qid, n1)) = get_varint(&dgram) else {
+                                                continue;
+                                            };
+                                            if got_qid != qid {
+                                                continue;
+                                            }
+                                            let Some((ctx, n2)) = get_varint(&dgram[n1..]) else {
+                                                continue;
+                                            };
+                                            if ctx != 0 {
+                                                continue;
+                                            }
+                                            if udp
+                                                .send(&Addr::Socket(udp_echo), &dgram[n1 + n2..])
+                                                .await
+                                                .is_ok()
+                                            {
+                                                if let Ok(Ok((_, reply))) = tokio::time::timeout(
+                                                    Duration::from_secs(5),
+                                                    udp.recv(),
+                                                )
+                                                .await
+                                                {
+                                                    let mut out = Vec::new();
+                                                    put_varint(&mut out, qid);
+                                                    put_varint(&mut out, 0);
+                                                    out.extend_from_slice(&reply);
+                                                    let _ = conn_dg.send_datagram(bytes::Bytes::from(out));
+                                                }
+                                            }
+                                        }
+                                    });
+                                    let _send = send;
+                                    let mut buf = [0u8; 1024];
+                                    while let Ok(Some(_)) = recv.read(&mut buf).await {}
+                                    dg_task.abort();
+                                }
+                                "connect-ip" => {
+                                    if send.write_all(&ok_resp).await.is_err() {
+                                        return;
+                                    }
+                                    // 下发 ADDRESS_ASSIGN: 10.99.0.2/32 + ROUTE_ADVERTISEMENT: 0.0.0.0-255.255.255.255
+                                    let assign = encode_masque_ip_entries(&[MasqueIpAddrEntry {
+                                        request_id: 0,
+                                        ip: "10.99.0.2".parse().unwrap(),
+                                        prefix_len: 32,
+                                    }]);
+                                    let _ = send
+                                        .write_all(&h3_capsule_frame(CAPSULE_ADDRESS_ASSIGN, &assign))
+                                        .await;
+                                    let mut route = vec![4u8];
+                                    route.extend_from_slice(&[0, 0, 0, 0]);
+                                    route.extend_from_slice(&[255, 255, 255, 255]);
+                                    route.push(0); // all protocols
+                                    let _ = send
+                                        .write_all(&h3_capsule_frame(CAPSULE_ROUTE_ADVERTISEMENT, &route))
+                                        .await;
+
+                                    // 服务端侧复用 vpn::spawn_stack（本端 10.99.0.1），同时提供 UDP:9090 与 TCP:8080 echo
+                                    let (in_tx, in_rx) = mpsc::channel::<Vec<u8>>(256);
+                                    let (out_tx, mut out_rx) = mpsc::channel::<Vec<u8>>(256);
+                                    let srv_stack = crate::vpn::spawn_stack(
+                                        vec!["10.99.0.1".parse().unwrap()],
+                                        1280,
+                                        in_rx,
+                                        out_tx,
+                                    );
+                                    // UDP:9090 echo
+                                    let udp_srv = srv_stack.bind_udp(9090).await.unwrap();
+                                    tokio::spawn(async move {
+                                        while let Ok((src, data)) = udp_srv.recv().await {
+                                            let _ = udp_srv.send(&src, &data).await;
+                                        }
+                                    });
+                                    // TCP:8080 echo
+                                    let mut tcp_rx = srv_stack.listen_tcp(8080).await.unwrap();
+                                    tokio::spawn(async move {
+                                        while let Some(s) = tcp_rx.recv().await {
+                                            tokio::spawn(async move {
+                                                let (mut r, mut w) = tokio::io::split(s);
+                                                let _ = tokio::io::copy(&mut r, &mut w).await;
+                                                let _ = w.shutdown().await;
+                                            });
+                                        }
+                                    });
+                                    // QUIC datagram -> 服务端 smoltcp 栈
+                                    let conn_rx = conn.clone();
+                                    let rx_task = tokio::spawn(async move {
+                                        while let Ok(dgram) = conn_rx.read_datagram().await {
+                                            let Some((got_qid, n1)) = get_varint(&dgram) else {
+                                                continue;
+                                            };
+                                            if got_qid != qid {
+                                                continue;
+                                            }
+                                            let Some((ctx, n2)) = get_varint(&dgram[n1..]) else {
+                                                continue;
+                                            };
+                                            if ctx != 0 {
+                                                continue;
+                                            }
+                                            if in_tx.send(dgram[n1 + n2..].to_vec()).await.is_err() {
+                                                break;
+                                            }
+                                        }
+                                    });
+                                    // 服务端 smoltcp 栈 -> QUIC datagram
+                                    let conn_tx = conn.clone();
+                                    let tx_task = tokio::spawn(async move {
+                                        while let Some(pkt) = out_rx.recv().await {
+                                            let mut out = Vec::with_capacity(8 + pkt.len());
+                                            put_varint(&mut out, qid);
+                                            put_varint(&mut out, 0);
+                                            out.extend_from_slice(&pkt);
+                                            if conn_tx.send_datagram(bytes::Bytes::from(out)).is_err() {
+                                                break;
+                                            }
+                                        }
+                                    });
+                                    // 持续读客户端发来的 capsule（如 ADDRESS_REQUEST）直到流关闭
+                                    let _send = send;
+                                    let mut cap_r = H3CapsuleReader::new(recv);
+                                    while let Ok(Some(_)) = cap_r.next_capsule().await {}
+                                    rx_task.abort();
+                                    tx_task.abort();
+                                }
+                                _ => {
+                                    let resp = h3_frame(
+                                        0x01,
+                                        &qpack_encode(&[(":status".into(), "400".into())]),
+                                    );
+                                    let _ = send.write_all(&resp).await;
+                                }
+                            }
+                        });
+                    }
+                });
+            }
+        });
+        port
+    }
+
+    #[tokio::test]
+    async fn masque_config_validation() {
+        // 非法 protocol 在 build 时报错
+        assert!(build_outbound(&serde_json::json!({
+            "type": "masque", "tag": "m-bad",
+            "server": "127.0.0.1", "server_port": 443,
+            "protocol": "connect-invalid"
+        }))
+        .is_err());
+
+        // 非法静态 ip 在 build 时报错
+        assert!(build_outbound(&serde_json::json!({
+            "type": "masque", "tag": "m-bad-ip",
+            "server": "127.0.0.1", "server_port": 443,
+            "protocol": "connect-ip", "ip": "not-an-ip"
+        }))
+        .is_err());
+
+        // protocol=connect-udp 时 dial_tcp 直接报错（不联网）
+        let udp_only = build_outbound(&serde_json::json!({
+            "type": "masque", "tag": "m-udp",
+            "server": "127.0.0.1", "server_port": 1,
+            "protocol": "connect-udp",
+            "tls": {"insecure": true}
+        }))
+        .unwrap()
+        .unwrap();
+        assert!(udp_only
+            .dial_tcp(&Addr::Socket("127.0.0.1:80".parse().unwrap()))
+            .await
+            .is_err());
+
+        // protocol=connect-tcp 时 dial_udp 直接报错（不联网）
+        let tcp_only = build_outbound(&serde_json::json!({
+            "type": "masque", "tag": "m-tcp",
+            "server": "127.0.0.1", "server_port": 1,
+            "protocol": "connect-tcp",
+            "tls": {"insecure": true}
+        }))
+        .unwrap()
+        .unwrap();
+        assert!(tcp_only
+            .dial_udp(&Addr::Socket("127.0.0.1:53".parse().unwrap()))
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn masque_capsule_streaming_and_ip_codecs() {
+        // 将两条 capsule 拆跨 3 个 H3 DATA 帧，中间夹一个未知 H3 帧 (type 0x21)
+        let mut raw_caps = encode_capsule(CAPSULE_DATA, b"hello ");
+        raw_caps.extend_from_slice(&encode_capsule(CAPSULE_FINAL_DATA, b"world"));
+        let mut wire = Vec::new();
+        wire.extend_from_slice(&h3_frame(0x00, &raw_caps[..3]));
+        wire.extend_from_slice(&h3_frame(0x21, b"grease"));
+        wire.extend_from_slice(&h3_frame(0x00, &raw_caps[3..9]));
+        wire.extend_from_slice(&h3_frame(0x00, &raw_caps[9..]));
+
+        let mut reader = H3CapsuleReader::new(std::io::Cursor::new(wire));
+        assert_eq!(
+            reader.next_capsule().await.unwrap(),
+            Some((CAPSULE_DATA, b"hello ".to_vec()))
+        );
+        assert_eq!(
+            reader.next_capsule().await.unwrap(),
+            Some((CAPSULE_FINAL_DATA, b"world".to_vec()))
+        );
+        assert_eq!(reader.next_capsule().await.unwrap(), None);
+
+        // ADDRESS_ASSIGN/ADDRESS_REQUEST 编解码往返
+        let entries = vec![
+            MasqueIpAddrEntry {
+                request_id: 0,
+                ip: "10.99.0.2".parse().unwrap(),
+                prefix_len: 32,
+            },
+            MasqueIpAddrEntry {
+                request_id: 7,
+                ip: "fd00::2".parse().unwrap(),
+                prefix_len: 128,
+            },
+        ];
+        let enc = encode_masque_ip_entries(&entries);
+        assert_eq!(decode_masque_ip_entries(&enc).unwrap(), entries);
+    }
+
+    #[tokio::test]
+    async fn masque_connect_tcp_loopback_echo_and_half_close() {
+        let (tcp_echo, udp_echo) = echo_servers().await;
+        let seen_paths = Arc::new(Mutex::new(Vec::new()));
+        let port = spawn_mock_masque_server(tcp_echo, udp_echo, seen_paths.clone()).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        // 缺省 protocol：dial_tcp 走 connect-tcp
+        let client = build_outbound(&serde_json::json!({
+            "type": "masque", "tag": "m-auto",
+            "server": "127.0.0.1", "server_port": port,
+            "tls": {"insecure": true, "server_name": "localhost"}
+        }))
+        .unwrap()
+        .unwrap();
+
+        let mut stream = tokio::time::timeout(
+            Duration::from_secs(10),
+            client.dial_tcp(&Addr::Socket(tcp_echo)),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        stream.write_all(b"hello masque-tcp").await.unwrap();
+        let mut buf = [0u8; 16];
+        tokio::time::timeout(Duration::from_secs(5), stream.read_exact(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf, b"hello masque-tcp");
+
+        // 大 payload (>64KiB) 验证自动分片为多 DATA capsule 且完整回显
+        let big: Vec<u8> = (0..80_000).map(|i| (i % 251) as u8).collect();
+        stream.write_all(&big).await.unwrap();
+        // 半关闭：发送 FINAL_DATA，服务端转发关闭后回发 FINAL_DATA，read_to_end 应不挂死且收全数据
+        stream.shutdown().await.unwrap();
+        let mut echoed = Vec::new();
+        tokio::time::timeout(Duration::from_secs(10), stream.read_to_end(&mut echoed))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(echoed, big);
+
+        // 域名目标不预解析，:path 应直接带原始域名
+        let mut domain_stream = tokio::time::timeout(
+            Duration::from_secs(10),
+            client.dial_tcp(&Addr::Domain("echo.example.test".into(), tcp_echo.port())),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        domain_stream.write_all(b"domain-ok").await.unwrap();
+        domain_stream.shutdown().await.unwrap();
+        let mut dom_echo = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), domain_stream.read_to_end(&mut dom_echo))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(dom_echo, b"domain-ok");
+        let paths = seen_paths.lock().await;
+        assert!(
+            paths.iter().any(|p| p.contains("/echo.example.test/")),
+            "expected domain in :path, got {paths:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn masque_connect_udp_loopback_echo() {
+        let (tcp_echo, udp_echo) = echo_servers().await;
+        let seen_paths = Arc::new(Mutex::new(Vec::new()));
+        let port = spawn_mock_masque_server(tcp_echo, udp_echo, seen_paths).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let client = build_outbound(&serde_json::json!({
+            "type": "masque", "tag": "m-udp",
+            "server": "127.0.0.1", "server_port": port,
+            "protocol": "connect-udp",
+            "tls": {"insecure": true, "server_name": "localhost"}
+        }))
+        .unwrap()
+        .unwrap();
+
+        let udp = tokio::time::timeout(
+            Duration::from_secs(10),
+            client.dial_udp(&Addr::Socket(udp_echo)),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        udp.send(&Addr::Socket(udp_echo), b"hello masque-udp")
+            .await
+            .unwrap();
+        let (_src, data) = tokio::time::timeout(Duration::from_secs(5), udp.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(data, b"hello masque-udp");
+    }
+
+    #[tokio::test]
+    async fn masque_connect_ip_loopback_udp_and_tcp() {
+        let (tcp_echo, udp_echo) = echo_servers().await;
+        let seen_paths = Arc::new(Mutex::new(Vec::new()));
+        let port = spawn_mock_masque_server(tcp_echo, udp_echo, seen_paths.clone()).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let client = build_outbound(&serde_json::json!({
+            "type": "masque", "tag": "m-ip",
+            "server": "127.0.0.1", "server_port": port,
+            "protocol": "connect-ip",
+            "mtu": 1280,
+            "tls": {"insecure": true, "server_name": "localhost"}
+        }))
+        .unwrap()
+        .unwrap();
+
+        // UDP echo over connect-ip（服务端经 ADDRESS_ASSIGN 分配 10.99.0.2/32，服务端栈在 10.99.0.1:9090 回显）
+        let udp_target = Addr::Socket("10.99.0.1:9090".parse().unwrap());
+        let udp = tokio::time::timeout(Duration::from_secs(10), client.dial_udp(&udp_target))
+            .await
+            .unwrap()
+            .unwrap();
+        udp.send(&udp_target, b"hello masque-ip-udp").await.unwrap();
+        let (src, data) = tokio::time::timeout(Duration::from_secs(5), udp.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(src, udp_target);
+        assert_eq!(data, b"hello masque-ip-udp");
+
+        // 超 MTU 的 datagram 应明确报错而不静默截断
+        let oversized = vec![0x55u8; 1300];
+        assert!(udp.send(&udp_target, &oversized).await.is_err());
+
+        // 同一个 MasqueOutbound 复用同一条 connect-ip 连接+栈跑 TCP echo (10.99.0.1:8080)
+        let tcp_target = Addr::Socket("10.99.0.1:8080".parse().unwrap());
+        let mut tcp = tokio::time::timeout(Duration::from_secs(10), client.dial_tcp(&tcp_target))
+            .await
+            .unwrap()
+            .unwrap();
+        tcp.write_all(b"hello masque-ip-tcp").await.unwrap();
+        let mut buf = [0u8; 19];
+        tokio::time::timeout(Duration::from_secs(5), tcp.read_exact(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf, b"hello masque-ip-tcp");
+
+        // 验证只建立了一次 connect-ip CONNECT（第二次 dial 复用了连接与栈）
+        let paths = seen_paths.lock().await;
+        assert_eq!(paths.len(), 1, "connect-ip should be reused, paths={paths:?}");
+        assert_eq!(paths[0], "/.well-known/masque/ip/*/*/");
     }
 }

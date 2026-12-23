@@ -1,16 +1,41 @@
 //! Local proxy inbounds: `socks` (SOCKS5 RFC 1928/1929), `http` (CONNECT +
 //! plain HTTP proxy), and `mixed` (first-byte peek dispatch).
+//!
+//! Implemented:
+//! - SOCKS5 CONNECT / HTTP CONNECT: calls `Router::route_decision()` with
+//!   `RouteContext` (`network="tcp"`, peer `source`); when `router.needs_sniff()`
+//!   is true, sends the success reply first and peeks the first client packet
+//!   (~300ms timeout, non-consuming `TcpStream::peek`) before routing.
+//! - Plain HTTP proxy: passes the buffered HTTP request headers as `sniff_payload`
+//!   to `Router::route_decision()` and dials the decision `dest`.
+//! - SOCKS5 UDP ASSOCIATE: routes each new destination via `route_decision()` with
+//!   `network="udp"`, `source`, and first datagram payload; `HijackDns` or
+//!   `outbound.kind() == "dns"` calls `DnsClient::exchange()` and encapsulates the
+//!   DNS reply back to the client (source addr = original dest) without inserting
+//!   into the UDP session table.
+//! - TCP DNS hijack (`HijackDns` or `outbound.kind() == "dns"` on SOCKS5/HTTP
+//!   CONNECT): loops over RFC 1035 2-byte length-prefixed TCP DNS queries regardless
+//!   of destination port.
+//!
+//! Limitations:
+//! - When `router.needs_sniff()` is true on SOCKS5/HTTP CONNECT, the proxy must
+//!   reply success before peeking client bytes, so a subsequent route reject or
+//!   upstream dial failure closes the tunnel rather than returning a pre-tunnel
+//!   SOCKS/HTTP error code (inherent to post-handshake sniffing).
 
 use crate::core::*;
-use crate::route::Router;
+use crate::route::{RouteContext, RouteDecision, Router};
 use anyhow::{anyhow, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
+
+const SNIFF_PEEK_TIMEOUT: Duration = Duration::from_millis(300);
 
 #[derive(Clone)]
 struct InboundCtx {
@@ -155,24 +180,67 @@ async fn handle_socks(mut stream: TcpStream, ctx: Arc<InboundCtx>) -> Result<()>
     match cmd {
         0x01 => {
             // CONNECT
-            let ob = match ctx.router.route(&ctx.tag, &dest).await {
-                Ok(o) => o,
-                Err(e) => {
-                    let _ = send_socks_reply(&mut stream, 0x01, None).await;
-                    return Err(e);
-                }
-            };
-            let mut upstream = match ob.dial_tcp(&dest).await {
-                Ok(s) => s,
-                Err(e) => {
-                    let _ = send_socks_reply(&mut stream, 0x01, None).await;
-                    return Err(e);
-                }
-            };
+            let peer = stream.peer_addr().ok();
             let bnd = stream.local_addr().ok().map(Addr::Socket);
-            send_socks_reply(&mut stream, 0x00, bnd.as_ref()).await?;
-            let _ = tokio::io::copy_bidirectional(&mut stream, &mut upstream).await?;
-            Ok(())
+            if ctx.router.needs_sniff() {
+                send_socks_reply(&mut stream, 0x00, bnd.as_ref()).await?;
+                let sniff_payload = peek_first_packet(&stream).await;
+                let rctx = RouteContext {
+                    network: "tcp".into(),
+                    source: peer,
+                    sniff_payload,
+                    dns_query_type: None,
+                };
+                match ctx.router.route_decision(&ctx.tag, &dest, &rctx).await? {
+                    RouteDecision::HijackDns { .. } => {
+                        return handle_tcp_dns_hijack(&mut stream, &[], &ctx.router).await;
+                    }
+                    RouteDecision::Outbound { outbound, dest: final_dest } => {
+                        if outbound.kind() == "dns" {
+                            return handle_tcp_dns_hijack(&mut stream, &[], &ctx.router).await;
+                        }
+                        let mut upstream = outbound.dial_tcp(&final_dest).await?;
+                        let _ = tokio::io::copy_bidirectional(&mut stream, &mut upstream).await?;
+                        Ok(())
+                    }
+                }
+            } else {
+                let rctx = RouteContext {
+                    network: "tcp".into(),
+                    source: peer,
+                    sniff_payload: None,
+                    dns_query_type: None,
+                };
+                let decision = match ctx.router.route_decision(&ctx.tag, &dest, &rctx).await {
+                    Ok(d) => d,
+                    Err(e) => {
+                        let _ = send_socks_reply(&mut stream, 0x01, None).await;
+                        return Err(e);
+                    }
+                };
+                match decision {
+                    RouteDecision::HijackDns { .. } => {
+                        send_socks_reply(&mut stream, 0x00, bnd.as_ref()).await?;
+                        handle_tcp_dns_hijack(&mut stream, &[], &ctx.router).await
+                    }
+                    RouteDecision::Outbound { outbound, dest: final_dest } => {
+                        if outbound.kind() == "dns" {
+                            send_socks_reply(&mut stream, 0x00, bnd.as_ref()).await?;
+                            return handle_tcp_dns_hijack(&mut stream, &[], &ctx.router).await;
+                        }
+                        let mut upstream = match outbound.dial_tcp(&final_dest).await {
+                            Ok(s) => s,
+                            Err(e) => {
+                                let _ = send_socks_reply(&mut stream, 0x01, None).await;
+                                return Err(e);
+                            }
+                        };
+                        send_socks_reply(&mut stream, 0x00, bnd.as_ref()).await?;
+                        let _ = tokio::io::copy_bidirectional(&mut stream, &mut upstream).await?;
+                        Ok(())
+                    }
+                }
+            }
         }
         0x03 => {
             // UDP ASSOCIATE
@@ -182,6 +250,56 @@ async fn handle_socks(mut stream: TcpStream, ctx: Arc<InboundCtx>) -> Result<()>
             let _ = send_socks_reply(&mut stream, 0x07, None).await;
             Err(anyhow!("socks5: unsupported command 0x{other:02x}"))
         }
+    }
+}
+
+async fn peek_first_packet(stream: &TcpStream) -> Option<Vec<u8>> {
+    let mut buf = vec![0u8; 4096];
+    match tokio::time::timeout(SNIFF_PEEK_TIMEOUT, stream.peek(&mut buf)).await {
+        Ok(Ok(n)) if n > 0 => {
+            buf.truncate(n);
+            Some(buf)
+        }
+        _ => None,
+    }
+}
+
+async fn handle_tcp_dns_hijack(
+    stream: &mut TcpStream,
+    prefix: &[u8],
+    router: &Router,
+) -> Result<()> {
+    let dns = router.dns_client();
+    let mut pending = prefix.to_vec();
+    let mut tmp = [0u8; 2048];
+    loop {
+        while pending.len() < 2 {
+            let n = stream.read(&mut tmp).await?;
+            if n == 0 {
+                return Ok(());
+            }
+            pending.extend_from_slice(&tmp[..n]);
+        }
+        let msg_len = u16::from_be_bytes([pending[0], pending[1]]) as usize;
+        if msg_len == 0 {
+            return Ok(());
+        }
+        while pending.len() < 2 + msg_len {
+            let n = stream.read(&mut tmp).await?;
+            if n == 0 {
+                return Ok(());
+            }
+            pending.extend_from_slice(&tmp[..n]);
+        }
+        let query = pending[2..2 + msg_len].to_vec();
+        pending.drain(..2 + msg_len);
+
+        let resp = dns.exchange(&query).await?;
+        let rlen = u16::try_from(resp.len())
+            .map_err(|_| anyhow!("dns tcp hijack response too large"))?;
+        stream.write_all(&rlen.to_be_bytes()).await?;
+        stream.write_all(&resp).await?;
+        stream.flush().await?;
     }
 }
 
@@ -197,13 +315,27 @@ async fn send_socks_reply(stream: &mut TcpStream, rep: u8, bnd: Option<&Addr>) -
     Ok(())
 }
 
+async fn udp_send_client(udp: &UdpSocket, data: &[u8], cli: SocketAddr) -> std::io::Result<()> {
+    match udp.send_to(data, cli).await {
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            // In restricted sandboxes where unconnected sendto() returns EPERM,
+            // connecting the dedicated per-association UDP socket to the client works.
+            udp.connect(cli).await?;
+            udp.send(data).await?;
+            Ok(())
+        }
+        Err(e) => Err(e),
+    }
+}
+
 async fn handle_socks_udp(mut ctrl: TcpStream, ctx: Arc<InboundCtx>) -> Result<()> {
     let udp = Arc::new(UdpSocket::bind(SocketAddr::new(ctx.listen_ip, 0)).await?);
     let local_udp = udp.local_addr()?;
     send_socks_reply(&mut ctrl, 0x00, Some(&Addr::Socket(local_udp))).await?;
 
     let client_addr: Arc<Mutex<Option<SocketAddr>>> = Arc::new(Mutex::new(None));
-    let mut sessions: HashMap<Addr, Arc<dyn UdpSession>> = HashMap::new();
+    let mut sessions: HashMap<Addr, (Arc<dyn UdpSession>, Addr)> = HashMap::new();
     let mut tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
     let mut ctrl_buf = [0u8; 64];
     let mut pkt_buf = vec![0u8; 65535];
@@ -237,25 +369,83 @@ async fn handle_socks_udp(mut ctrl: TcpStream, ctx: Arc<InboundCtx>) -> Result<(
                 };
                 let payload = &pkt_buf[3 + consumed..n];
 
-                let sess = if let Some(existing) = sessions.get(&dest) {
-                    existing.clone()
+                let (sess, send_dest) = if let Some((existing, target_dest)) = sessions.get(&dest) {
+                    (existing.clone(), target_dest.clone())
                 } else {
-                    let ob = match ctx.router.route(&ctx.tag, &dest).await {
-                        Ok(o) => o,
+                    let rctx = RouteContext {
+                        network: "udp".into(),
+                        source: Some(src_cli),
+                        sniff_payload: Some(payload.to_vec()),
+                        dns_query_type: None,
+                    };
+                    let decision = match ctx.router.route_decision(&ctx.tag, &dest, &rctx).await {
+                        Ok(d) => d,
                         Err(e) => {
                             tracing::warn!(dest = %dest, error = %e, "socks5 udp route failed");
                             continue;
                         }
                     };
-                    let sess_box = match ob.dial_udp(&dest).await {
+                    let (ob, final_dest) = match decision {
+                        RouteDecision::HijackDns { .. } => {
+                            let dns = ctx.router.dns_client();
+                            let query = payload.to_vec();
+                            let udp_w = udp.clone();
+                            let reply_src = dest.clone();
+                            tokio::spawn(async move {
+                                match dns.exchange(&query).await {
+                                    Ok(resp) => {
+                                        let addr_bytes = reply_src.encode_socks();
+                                        let mut out =
+                                            Vec::with_capacity(3 + addr_bytes.len() + resp.len());
+                                        out.extend_from_slice(&[0x00, 0x00, 0x00]);
+                                        out.extend_from_slice(&addr_bytes);
+                                        out.extend_from_slice(&resp);
+                                        let _ = udp_send_client(&udp_w, &out, src_cli).await;
+                                    }
+                                    Err(e) => {
+                                        tracing::warn!(dest = %reply_src, error = %e, "socks5 udp hijack-dns exchange failed");
+                                    }
+                                }
+                            });
+                            continue;
+                        }
+                        RouteDecision::Outbound { outbound, dest: fd } => {
+                            if outbound.kind() == "dns" {
+                                let dns = ctx.router.dns_client();
+                                let query = payload.to_vec();
+                                let udp_w = udp.clone();
+                                let reply_src = dest.clone();
+                                tokio::spawn(async move {
+                                    match dns.exchange(&query).await {
+                                        Ok(resp) => {
+                                            let addr_bytes = reply_src.encode_socks();
+                                            let mut out =
+                                                Vec::with_capacity(3 + addr_bytes.len() + resp.len());
+                                            out.extend_from_slice(&[0x00, 0x00, 0x00]);
+                                            out.extend_from_slice(&addr_bytes);
+                                            out.extend_from_slice(&resp);
+                                            let _ = udp_send_client(&udp_w, &out, src_cli).await;
+                                        }
+                                        Err(e) => {
+                                            tracing::warn!(dest = %reply_src, error = %e, "socks5 udp dns outbound exchange failed");
+                                        }
+                                    }
+                                });
+                                continue;
+                            }
+                            (outbound, fd)
+                        }
+                    };
+
+                    let sess_box = match ob.dial_udp(&final_dest).await {
                         Ok(s) => s,
                         Err(e) => {
-                            tracing::warn!(dest = %dest, error = %e, "socks5 udp dial_udp failed");
+                            tracing::warn!(dest = %final_dest, error = %e, "socks5 udp dial_udp failed");
                             continue;
                         }
                     };
                     let sess: Arc<dyn UdpSession> = Arc::from(sess_box);
-                    sessions.insert(dest.clone(), sess.clone());
+                    sessions.insert(dest.clone(), (sess.clone(), final_dest.clone()));
 
                     let sess_r = sess.clone();
                     let udp_w = udp.clone();
@@ -269,18 +459,18 @@ async fn handle_socks_udp(mut ctrl: TcpStream, ctx: Arc<InboundCtx>) -> Result<(
                                 out.extend_from_slice(&[0x00, 0x00, 0x00]);
                                 out.extend_from_slice(&addr_bytes);
                                 out.extend_from_slice(&data);
-                                if udp_w.send_to(&out, cli).await.is_err() {
+                                if udp_send_client(&udp_w, &out, cli).await.is_err() {
                                     break;
                                 }
                             }
                         }
                     });
                     tasks.push(handle);
-                    sess
+                    (sess, final_dest)
                 };
 
-                if let Err(e) = sess.send(&dest, payload).await {
-                    tracing::warn!(dest = %dest, error = %e, "socks5 udp send failed");
+                if let Err(e) = sess.send(&send_dest, payload).await {
+                    tracing::warn!(dest = %send_dest, error = %e, "socks5 udp send failed");
                     sessions.remove(&dest);
                 }
             }
@@ -350,6 +540,8 @@ async fn handle_http(mut stream: TcpStream, ctx: Arc<InboundCtx>) -> Result<()> 
         return Ok(());
     }
 
+    let peer = stream.peer_addr().ok();
+
     if method.eq_ignore_ascii_case("CONNECT") {
         let dest = match parse_host_port(target, None) {
             Ok(a) => a,
@@ -360,34 +552,91 @@ async fn handle_http(mut stream: TcpStream, ctx: Arc<InboundCtx>) -> Result<()> 
                 return Err(e);
             }
         };
-        let ob = match ctx.router.route(&ctx.tag, &dest).await {
-            Ok(o) => o,
-            Err(e) => {
-                let _ = stream
-                    .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
-                    .await;
-                return Err(e);
+        if ctx.router.needs_sniff() {
+            stream
+                .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                .await?;
+            stream.flush().await?;
+            let sniff_payload = if !leftover.is_empty() {
+                Some(leftover.to_vec())
+            } else {
+                peek_first_packet(&stream).await
+            };
+            let rctx = RouteContext {
+                network: "tcp".into(),
+                source: peer,
+                sniff_payload,
+                dns_query_type: None,
+            };
+            match ctx.router.route_decision(&ctx.tag, &dest, &rctx).await? {
+                RouteDecision::HijackDns { .. } => {
+                    return handle_tcp_dns_hijack(&mut stream, leftover, &ctx.router).await;
+                }
+                RouteDecision::Outbound { outbound, dest: final_dest } => {
+                    if outbound.kind() == "dns" {
+                        return handle_tcp_dns_hijack(&mut stream, leftover, &ctx.router).await;
+                    }
+                    let mut upstream = outbound.dial_tcp(&final_dest).await?;
+                    if !leftover.is_empty() {
+                        upstream.write_all(leftover).await?;
+                    }
+                    let _ = tokio::io::copy_bidirectional(&mut stream, &mut upstream).await?;
+                    Ok(())
+                }
             }
-        };
-        let mut upstream = match ob.dial_tcp(&dest).await {
-            Ok(s) => s,
-            Err(e) => {
-                let _ = stream
-                    .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
-                    .await;
-                return Err(e);
+        } else {
+            let rctx = RouteContext {
+                network: "tcp".into(),
+                source: peer,
+                sniff_payload: None,
+                dns_query_type: None,
+            };
+            let decision = match ctx.router.route_decision(&ctx.tag, &dest, &rctx).await {
+                Ok(d) => d,
+                Err(e) => {
+                    let _ = stream
+                        .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+                        .await;
+                    return Err(e);
+                }
+            };
+            match decision {
+                RouteDecision::HijackDns { .. } => {
+                    stream
+                        .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                        .await?;
+                    stream.flush().await?;
+                    handle_tcp_dns_hijack(&mut stream, leftover, &ctx.router).await
+                }
+                RouteDecision::Outbound { outbound, dest: final_dest } => {
+                    if outbound.kind() == "dns" {
+                        stream
+                            .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                            .await?;
+                        stream.flush().await?;
+                        return handle_tcp_dns_hijack(&mut stream, leftover, &ctx.router).await;
+                    }
+                    let mut upstream = match outbound.dial_tcp(&final_dest).await {
+                        Ok(s) => s,
+                        Err(e) => {
+                            let _ = stream
+                                .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+                                .await;
+                            return Err(e);
+                        }
+                    };
+                    stream
+                        .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                        .await?;
+                    stream.flush().await?;
+                    if !leftover.is_empty() {
+                        upstream.write_all(leftover).await?;
+                    }
+                    let _ = tokio::io::copy_bidirectional(&mut stream, &mut upstream).await?;
+                    Ok(())
+                }
             }
-        };
-
-        stream
-            .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-            .await?;
-        stream.flush().await?;
-        if !leftover.is_empty() {
-            upstream.write_all(leftover).await?;
         }
-        let _ = tokio::io::copy_bidirectional(&mut stream, &mut upstream).await?;
-        Ok(())
     } else {
         // Plain HTTP proxy request (absolute-form: http://host[:port]/path?query)
         let lower_target = target.to_ascii_lowercase();
@@ -430,8 +679,31 @@ async fn handle_http(mut stream: TcpStream, ctx: Arc<InboundCtx>) -> Result<()> 
             }
         };
 
-        let ob = match ctx.router.route(&ctx.tag, &dest).await {
-            Ok(o) => o,
+        let rctx = RouteContext {
+            network: "tcp".into(),
+            source: peer,
+            sniff_payload: Some(buf[..hdr_end + 4].to_vec()),
+            dns_query_type: None,
+        };
+        let (ob, final_dest) = match ctx.router.route_decision(&ctx.tag, &dest, &rctx).await {
+            Ok(RouteDecision::Outbound { outbound, dest: fd }) => {
+                if outbound.kind() == "dns" {
+                    let _ = stream
+                        .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+                        .await;
+                    return Err(anyhow!(
+                        "http plain proxy cannot forward to dns outbound '{}'",
+                        outbound.tag()
+                    ));
+                }
+                (outbound, fd)
+            }
+            Ok(RouteDecision::HijackDns { dest: fd }) => {
+                let _ = stream
+                    .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+                    .await;
+                return Err(anyhow!("http plain proxy cannot hijack-dns for {fd}"));
+            }
             Err(e) => {
                 let _ = stream
                     .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
@@ -439,7 +711,7 @@ async fn handle_http(mut stream: TcpStream, ctx: Arc<InboundCtx>) -> Result<()> 
                 return Err(e);
             }
         };
-        let mut upstream = match ob.dial_tcp(&dest).await {
+        let mut upstream = match ob.dial_tcp(&final_dest).await {
             Ok(s) => s,
             Err(e) => {
                 let _ = stream
@@ -728,5 +1000,208 @@ mod tests {
         let mut out = [0u8; 17];
         s.read_exact(&mut out).await.unwrap();
         assert_eq!(&out, b"ping-http-connect");
+    }
+
+    #[cfg(unix)]
+    fn bind_reuse_udp_test(addr: SocketAddr, peer: Option<SocketAddr>) -> std::io::Result<UdpSocket> {
+        use std::os::unix::io::FromRawFd;
+        let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0) };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let one: libc::c_int = 1;
+        unsafe {
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_REUSEADDR,
+                &one as *const _ as *const libc::c_void,
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_REUSEPORT,
+                &one as *const _ as *const libc::c_void,
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        }
+        let SocketAddr::V4(v4) = addr else {
+            unsafe { libc::close(fd) };
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "v4 only"));
+        };
+        let mut sa: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+        sa.sin_family = libc::AF_INET as libc::sa_family_t;
+        sa.sin_port = v4.port().to_be();
+        sa.sin_addr.s_addr = u32::from(*v4.ip()).to_be();
+        let rc = unsafe {
+            libc::bind(
+                fd,
+                &sa as *const _ as *const libc::sockaddr,
+                std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+            )
+        };
+        if rc < 0 {
+            let e = std::io::Error::last_os_error();
+            unsafe { libc::close(fd) };
+            return Err(e);
+        }
+        let std_sock = unsafe { std::net::UdpSocket::from_raw_fd(fd) };
+        std_sock.set_nonblocking(true)?;
+        if let Some(p) = peer {
+            std_sock.connect(p)?;
+        }
+        UdpSocket::from_std(std_sock)
+    }
+
+    #[tokio::test]
+    async fn test_socks5_udp_and_tcp_dns_hijack() {
+        // Local UDP DNS stub returning 10.20.30.40 for any A query
+        #[cfg(unix)]
+        let dns_sock = bind_reuse_udp_test("127.0.0.1:0".parse().unwrap(), None).unwrap();
+        #[cfg(not(unix))]
+        let dns_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let dns_local = dns_sock.local_addr().unwrap();
+        let dns_port = dns_local.port();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            loop {
+                let Ok((n, peer)) = dns_sock.recv_from(&mut buf).await else {
+                    break;
+                };
+                let req = &buf[..n];
+                if let Ok((_qname, _qtype, _qclass, q_end)) =
+                    crate::dns::parse_dns_query_details(req)
+                {
+                    let mut resp = Vec::new();
+                    resp.extend_from_slice(&req[0..2]);
+                    resp.extend_from_slice(&[0x81, 0x80]);
+                    resp.extend_from_slice(&1u16.to_be_bytes());
+                    resp.extend_from_slice(&1u16.to_be_bytes());
+                    resp.extend_from_slice(&[0, 0, 0, 0]);
+                    resp.extend_from_slice(&req[12..q_end]);
+                    resp.extend_from_slice(&[
+                        0xC0, 0x0C, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 10, 20, 30, 40,
+                    ]);
+                    if let Err(e) = dns_sock.send_to(&resp, peer).await {
+                        if e.kind() == std::io::ErrorKind::PermissionDenied {
+                            #[cfg(unix)]
+                            if let Ok(reply) = bind_reuse_udp_test(dns_local, Some(peer)) {
+                                let _ = reply.send(&resp).await;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        let mut reg = Registry::default();
+        for (kind, tag) in [("direct", "direct"), ("dns", "dns-out")] {
+            let ob = outbound_basic::build(&json!({"type": kind, "tag": tag}), &reg)
+                .unwrap()
+                .unwrap();
+            reg.order.push(tag.into());
+            reg.outbounds.insert(tag.into(), ob);
+        }
+        let cfg = json!({
+            "dns": {
+                "servers": [
+                    { "type": "udp", "tag": "stub", "server": "127.0.0.1", "server_port": dns_port }
+                ],
+                "final": "stub"
+            },
+            "route": {
+                "final": "direct",
+                "rules": [
+                    { "action": "sniff" },
+                    { "protocol": "dns", "outbound": "dns-out" },
+                    { "port": 5353, "action": "hijack-dns" }
+                ]
+            }
+        });
+        let router = Arc::new(Router::new(&cfg, reg).unwrap());
+        let port = reserve_port().await;
+        tokio::spawn(async move {
+            let _ = serve(
+                json!({
+                    "type": "socks",
+                    "tag": "socks-in",
+                    "listen": "127.0.0.1",
+                    "listen_port": port
+                }),
+                router,
+            )
+            .await;
+        });
+
+        // 1. SOCKS5 UDP ASSOCIATE -> DNS query to 8.8.8.8:53 hits sniff+protocol=dns -> dns-out
+        let mut ctrl = connect_retry(port).await;
+        ctrl.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+        let mut g_resp = [0u8; 2];
+        ctrl.read_exact(&mut g_resp).await.unwrap();
+        assert_eq!(g_resp, [0x05, 0x00]);
+
+        ctrl.write_all(&[0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+            .await
+            .unwrap();
+        let mut hdr = [0u8; 3];
+        ctrl.read_exact(&mut hdr).await.unwrap();
+        assert_eq!(hdr[1], 0x00);
+        let bnd = read_socks_addr(&mut ctrl).await.unwrap();
+        let relay = bnd.resolve().await.unwrap();
+
+        let cli_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        cli_udp.connect(relay).await.unwrap();
+        let dns_dest = Addr::Socket("8.8.8.8:53".parse().unwrap());
+        let query = crate::dns::build_query(0x7777, "hijack.test", 1).unwrap();
+        let mut pkt = vec![0x00, 0x00, 0x00];
+        pkt.extend_from_slice(&dns_dest.encode_socks());
+        pkt.extend_from_slice(&query);
+        cli_udp.send(&pkt).await.unwrap();
+
+        let mut rbuf = [0u8; 2048];
+        let n = tokio::time::timeout(Duration::from_secs(3), cli_udp.recv(&mut rbuf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&rbuf[0..3], &[0, 0, 0]);
+        let (src_addr, consumed) = parse_socks_addr_slice(&rbuf[3..n]).unwrap();
+        assert_eq!(src_addr, dns_dest);
+        let dns_resp = &rbuf[3 + consumed..n];
+        assert_eq!(&dns_resp[0..2], &[0x77, 0x77]);
+        let ips = crate::dns::parse_response(dns_resp).unwrap();
+        assert_eq!(
+            ips,
+            vec![IpAddr::V4(std::net::Ipv4Addr::new(10, 20, 30, 40))]
+        );
+
+        // 2. SOCKS5 CONNECT to non-53 port 5353 -> hijack-dns over TCP (length-prefixed)
+        let mut tcp = connect_retry(port).await;
+        tcp.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+        tcp.read_exact(&mut g_resp).await.unwrap();
+        let mut creq = vec![0x05, 0x01, 0x00];
+        creq.extend_from_slice(&Addr::Socket("8.8.8.8:5353".parse().unwrap()).encode_socks());
+        tcp.write_all(&creq).await.unwrap();
+        tcp.read_exact(&mut hdr).await.unwrap();
+        assert_eq!(hdr[1], 0x00);
+        let _ = read_socks_addr(&mut tcp).await.unwrap();
+
+        let q2 = crate::dns::build_query(0x8888, "tcp-hijack.test", 1).unwrap();
+        tcp.write_all(&(q2.len() as u16).to_be_bytes()).await.unwrap();
+        tcp.write_all(&q2).await.unwrap();
+        tcp.flush().await.unwrap();
+
+        let rlen = tokio::time::timeout(Duration::from_secs(3), tcp.read_u16())
+            .await
+            .unwrap()
+            .unwrap() as usize;
+        let mut resp2 = vec![0u8; rlen];
+        tcp.read_exact(&mut resp2).await.unwrap();
+        assert_eq!(&resp2[0..2], &[0x88, 0x88]);
+        let ips2 = crate::dns::parse_response(&resp2).unwrap();
+        assert_eq!(
+            ips2,
+            vec![IpAddr::V4(std::net::Ipv4Addr::new(10, 20, 30, 40))]
+        );
     }
 }

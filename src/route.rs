@@ -1,63 +1,183 @@
-//! sing-box compatible router: rule evaluation, CIDR matching, port ranges,
-//! and local/remote source JSON rule_sets.
+//! sing-box compatible router: rule evaluation, actions (`route`, `reject`,
+//! `sniff`, `resolve`, `hijack-dns`), logical rules, protocol sniffers, and
+//! `inline` / `local` / `remote` (`http`/`https`) `source` JSON & binary `.srs`
+//! rule_sets.
+//!
+//! Implemented:
+//! - `RouteContext`, `RouteDecision`, `Router::route_decision()`, `Router::needs_sniff()`,
+//!   `Router::dns_client()`, and backward-compatible `Router::route()` (returns explicit
+//!   error on `HijackDns` rather than faking).
+//! - Actions: `route` (default), `reject`, `sniff` (`sniffer`, `override_destination`),
+//!   `resolve` (`server`, `strategy`, `disable_cache`), `hijack-dns`, unknown -> warn+skip.
+//! - Protocol sniffers: TLS ClientHello SNI, HTTP request Host header, DNS query
+//!   qname + qtype, QUIC Initial long-header recognition (`protocol="quic"` only).
+//! - Matchers: `inbound`, `protocol`, `domain`, `domain_suffix`, `domain_keyword`,
+//!   `domain_regex`, `ip_cidr`, `ip_is_private`, `source_ip_cidr`, `source_ip_is_private`,
+//!   `port`, `port_range`, `source_port`, `source_port_range`, `network`, `query_type`,
+//!   `rule_set`, `invert`, recursive `logical` (`and`/`or`) rules in both route & rule_set.
+//! - Binary `.srs` (v1..=4, zlib, uvarint, IPSet, succinct domain trie with 12-candidate
+//!   layout backtracking, logical rules, bounds/count limits).
+//! - Remote `http://` & `https://` (rustls + webpki-roots, optional `tls.insecure`
+//!   extension for self-signed tests), redirects (301/302/307/308, max 5), chunked,
+//!   Content-Length, gzip, background `update_interval` refresh.
+//!
+//! NOT implemented / unverified (explicit errors or documented limitations, never faked):
+//! - Binary `.srs` domain succinct trie serialization layout (slice order / u64 endianness)
+//!   uses 12-candidate structural backtracking and has NOT been cross-verified against
+//!   official `sing-box` generated `.srs` files.
+//! - Binary `.srs` item 16 (`adguard_domain`) and item 21 (`network_interface_address`):
+//!   wire format unverified -> explicit parse error.
+//! - QUIC Initial packet decryption / SNI extraction from CRYPTO frames is NOT implemented
+//!   (QUIC sniffer only identifies long-header `protocol="quic"` with no domain).
+//! - `resolve`: `disable_cache` is accepted as a no-op (DnsClient has no cache layer);
+//!   on DNS resolution failure we log a warning and retain the original domain rather than
+//!   failing the route (minor divergence from official sing-box depending on error policy).
+//! - `remote` rule_set: `download_detour` returns an explicit unsupported error; ETag /
+//!   on-disk cache file is not implemented.
+//! - OS/device metadata matchers (`process_name`, `process_path`, `process_path_regex`,
+//!   `package_name`, `wifi_ssid`, `wifi_bssid`, `network_type`, `network_is_expensive`,
+//!   `network_is_constrained`, `default_interface_address`, etc.) never match.
 
 use crate::core::*;
-use anyhow::{anyhow, Result};
+use crate::dns::DnsClient;
+use anyhow::{anyhow, bail, Result};
+use flate2::read::{GzDecoder, ZlibDecoder};
+use regex::Regex;
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::{ClientConfig, ClientConnection, DigitallySignedStruct, RootCertStore, SignatureScheme};
 use serde_json::Value;
 use std::collections::HashMap;
-use std::io::{Read, Write};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpStream as StdTcpStream};
-use std::path::Path;
+use std::fmt;
+use std::io::{self, Read, Write};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream as StdTcpStream, ToSocketAddrs};
+use std::sync::{Arc, Condvar, Mutex, RwLock, Weak};
 use std::time::Duration;
+
+const MAX_DECOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
+const MAX_SRS_COUNT: usize = 4_000_000;
+const MAX_HTTP_BODY_BYTES: usize = 64 * 1024 * 1024;
+const MAX_HTTP_REDIRECTS: usize = 5;
+
+// ============================================================================
+// Public Routing Types
+// ============================================================================
+
+#[derive(Clone, Debug)]
+pub struct RouteContext {
+    pub network: String,
+    pub source: Option<SocketAddr>,
+    pub sniff_payload: Option<Vec<u8>>,
+    pub dns_query_type: Option<u16>,
+}
+
+impl Default for RouteContext {
+    fn default() -> Self {
+        Self {
+            network: "tcp".to_string(),
+            source: None,
+            sniff_payload: None,
+            dns_query_type: None,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub enum RouteDecision {
+    Outbound { outbound: OutboundRef, dest: Addr },
+    HijackDns { dest: Addr },
+}
+
+impl fmt::Debug for RouteDecision {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            RouteDecision::Outbound { outbound, dest } => f
+                .debug_struct("Outbound")
+                .field("tag", &outbound.tag())
+                .field("kind", &outbound.kind())
+                .field("dest", dest)
+                .finish(),
+            RouteDecision::HijackDns { dest } => {
+                f.debug_struct("HijackDns").field("dest", dest).finish()
+            }
+        }
+    }
+}
 
 pub struct Router {
     reg: Registry,
+    dns: Arc<DnsClient>,
     final_tag: Option<String>,
     rules: Vec<Rule>,
-    rule_sets: HashMap<String, Vec<RuleMatcher>>,
+    rule_sets: Arc<RwLock<HashMap<String, Vec<HeadlessRule>>>>,
+    bg_stop: Arc<(Mutex<bool>, Condvar)>,
+}
+
+impl Drop for Router {
+    fn drop(&mut self) {
+        let (lock, cv) = &*self.bg_stop;
+        if let Ok(mut stopped) = lock.lock() {
+            *stopped = true;
+            cv.notify_all();
+        }
+    }
 }
 
 struct Rule {
-    matcher: RuleMatcher,
+    matcher: HeadlessRule,
     action: RuleAction,
 }
 
 enum RuleAction {
     Route(String),
     Reject,
-    /// `sniff` / `resolve` are currently skipped because packet sniffing and
-    /// route-time DNS resolution are not wired into `Router::route`.
-    SkipSilent,
-    /// Unknown actions are skipped with a warning.
+    HijackDns,
+    Sniff {
+        sniffers: Vec<String>,
+        override_destination: bool,
+    },
+    Resolve {
+        server: Option<String>,
+        strategy: Option<String>,
+        #[allow(dead_code)]
+        disable_cache: bool,
+    },
+    /// Unknown actions are skipped with a warning at evaluation time.
     SkipWarn(String),
 }
 
-#[derive(Clone)]
-struct RuleMatcher {
-    inbound: Vec<String>,
-    domain: Vec<String>,
-    domain_suffix: Vec<String>,
-    domain_keyword: Vec<String>,
-    ip_cidr: Vec<Cidr>,
-    port: Vec<u16>,
-    port_range: Vec<(u16, u16)>,
-    network: Vec<String>,
-    rule_set: Vec<String>,
-    /// True when `process_name` or `process_path` is specified. Because this
-    /// router has no OS process metadata, any rule filtering by process never
-    /// matches.
-    has_process_filter: bool,
-    invert: bool,
+// ============================================================================
+// HeadlessRule & Matchers
+// ============================================================================
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LogicalMode {
+    And,
+    Or,
 }
 
-#[derive(Clone, Copy)]
-enum Cidr {
-    V4 { net: u32, mask: u32 },
-    V6 { net: u128, mask: u128 },
+#[derive(Clone, Debug)]
+enum HeadlessRule {
+    Default(DefaultRuleMatcher),
+    Logical {
+        mode: LogicalMode,
+        rules: Vec<HeadlessRule>,
+        invert: bool,
+    },
 }
 
-impl Cidr {
-    fn parse(s: &str) -> Result<Self> {
+#[derive(Clone, Default, Debug)]
+struct IpRangeList {
+    v4: Vec<(u32, u32)>,
+    v6: Vec<(u128, u128)>,
+}
+
+impl IpRangeList {
+    fn is_empty(&self) -> bool {
+        self.v4.is_empty() && self.v6.is_empty()
+    }
+
+    fn push_cidr(&mut self, s: &str) -> Result<()> {
         let s = s.trim();
         if let Some((ip_s, pfx_s)) = s.split_once('/') {
             let ip: IpAddr = ip_s
@@ -72,20 +192,18 @@ impl Cidr {
                         return Err(anyhow!("ipv4 cidr prefix > 32: '{s}'"));
                     }
                     let mask = if pfx == 0 { 0 } else { !0u32 << (32 - pfx) };
-                    Ok(Cidr::V4 {
-                        net: u32::from(v4) & mask,
-                        mask,
-                    })
+                    let net = u32::from(v4) & mask;
+                    let end = net | !mask;
+                    self.v4.push((net, end));
                 }
                 IpAddr::V6(v6) => {
                     if pfx > 128 {
                         return Err(anyhow!("ipv6 cidr prefix > 128: '{s}'"));
                     }
                     let mask = if pfx == 0 { 0 } else { !0u128 << (128 - pfx) };
-                    Ok(Cidr::V6 {
-                        net: u128::from(v6) & mask,
-                        mask,
-                    })
+                    let net = u128::from(v6) & mask;
+                    let end = net | !mask;
+                    self.v6.push((net, end));
                 }
             }
         } else {
@@ -93,58 +211,219 @@ impl Cidr {
                 .parse()
                 .map_err(|e| anyhow!("invalid cidr/ip '{s}': {e}"))?;
             match ip {
-                IpAddr::V4(v4) => Ok(Cidr::V4 {
-                    net: u32::from(v4),
-                    mask: !0u32,
-                }),
-                IpAddr::V6(v6) => Ok(Cidr::V6 {
-                    net: u128::from(v6),
-                    mask: !0u128,
-                }),
+                IpAddr::V4(v4) => {
+                    let v = u32::from(v4);
+                    self.v4.push((v, v));
+                }
+                IpAddr::V6(v6) => {
+                    let v = u128::from(v6);
+                    self.v6.push((v, v));
+                }
             }
         }
+        Ok(())
+    }
+
+    fn extend(&mut self, other: IpRangeList) {
+        self.v4.extend(other.v4);
+        self.v6.extend(other.v6);
     }
 
     fn contains(&self, ip: IpAddr) -> bool {
-        match (*self, ip) {
-            (Cidr::V4 { net, mask }, IpAddr::V4(v4)) => (u32::from(v4) & mask) == net,
-            (Cidr::V6 { net, mask }, IpAddr::V6(v6)) => (u128::from(v6) & mask) == net,
-            _ => false,
+        match ip {
+            IpAddr::V4(v4) => {
+                let n = u32::from(v4);
+                self.v4.iter().any(|&(lo, hi)| n >= lo && n <= hi)
+            }
+            IpAddr::V6(v6) => {
+                let n = u128::from(v6);
+                self.v6.iter().any(|&(lo, hi)| n >= lo && n <= hi)
+            }
         }
     }
 }
 
-impl RuleMatcher {
+#[derive(Clone, Default, Debug)]
+struct DefaultRuleMatcher {
+    inbound: Vec<String>,
+    protocol: Vec<String>,
+    domain: Vec<String>,
+    /// Normalized lowercase; leading `.` preserved if present (strict subdomain match).
+    domain_suffix: Vec<String>,
+    domain_keyword: Vec<String>,
+    domain_regex: Vec<Regex>,
+    domain_matcher: Option<DomainMatcher>,
+    ip_cidr: IpRangeList,
+    source_ip_cidr: IpRangeList,
+    ip_is_private: bool,
+    source_ip_is_private: bool,
+    port: Vec<u16>,
+    port_range: Vec<(u16, u16)>,
+    source_port: Vec<u16>,
+    source_port_range: Vec<(u16, u16)>,
+    network: Vec<String>,
+    query_type: Vec<u16>,
+    rule_set: Vec<String>,
+    /// True when any unsupported OS/device metadata filter is specified
+    /// (`process_name`, `process_path`, `package_name`, `wifi_ssid`, `wifi_bssid`,
+    /// `network_type`, `network_is_expensive`, `network_is_constrained`, etc.).
+    /// Because this router has no OS metadata, such rules never match.
+    has_unmatchable_filter: bool,
+    invert: bool,
+}
+
+struct EvalState<'a> {
+    inbound: &'a str,
+    network: String,
+    source: Option<SocketAddr>,
+    dest: Addr,
+    /// Preserved domain for matching even if `dest` is resolved to IP or DNS qname is sniffed.
+    domain_hint: Option<String>,
+    protocol: Option<String>,
+    dns_query_type: Option<u16>,
+}
+
+impl EvalState<'_> {
+    fn match_domain(&self) -> Option<String> {
+        match &self.dest {
+            Addr::Domain(h, _) => Some(h.trim_end_matches('.').to_ascii_lowercase()),
+            Addr::Socket(_) => self
+                .domain_hint
+                .as_ref()
+                .map(|h| h.trim_end_matches('.').to_ascii_lowercase()),
+        }
+    }
+
+    fn match_ip(&self) -> Option<IpAddr> {
+        match &self.dest {
+            Addr::Socket(sa) => Some(sa.ip()),
+            Addr::Domain(_, _) => None,
+        }
+    }
+}
+
+impl HeadlessRule {
+    fn from_value(v: &Value) -> Result<Self> {
+        match s(v, "type") {
+            Some("logical") => {
+                let mode = match s(v, "mode") {
+                    Some("and") => LogicalMode::And,
+                    Some("or") => LogicalMode::Or,
+                    Some(other) => return Err(anyhow!("invalid logical rule mode '{other}'")),
+                    None => return Err(anyhow!("logical rule missing mode")),
+                };
+                let mut rules = Vec::new();
+                for sub in arr(v, "rules") {
+                    rules.push(HeadlessRule::from_value(sub)?);
+                }
+                let invert = b(v, "invert");
+                Ok(HeadlessRule::Logical {
+                    mode,
+                    rules,
+                    invert,
+                })
+            }
+            None | Some("default") | Some("") => {
+                Ok(HeadlessRule::Default(DefaultRuleMatcher::from_value(v)?))
+            }
+            Some(other) => Err(anyhow!("unsupported rule type '{other}'")),
+        }
+    }
+
+    fn collect_rule_sets<'a>(&'a self, out: &mut Vec<&'a str>) {
+        match self {
+            HeadlessRule::Default(m) => {
+                for rs in &m.rule_set {
+                    out.push(rs.as_str());
+                }
+            }
+            HeadlessRule::Logical { rules, .. } => {
+                for r in rules {
+                    r.collect_rule_sets(out);
+                }
+            }
+        }
+    }
+
+    fn matches(
+        &self,
+        eval: &EvalState<'_>,
+        rule_sets: &HashMap<String, Vec<HeadlessRule>>,
+    ) -> bool {
+        match self {
+            HeadlessRule::Default(m) => m.matches(eval, rule_sets),
+            HeadlessRule::Logical {
+                mode,
+                rules,
+                invert,
+            } => {
+                let m = match mode {
+                    LogicalMode::And => rules.iter().all(|r| r.matches(eval, rule_sets)),
+                    LogicalMode::Or => rules.iter().any(|r| r.matches(eval, rule_sets)),
+                };
+                if *invert {
+                    !m
+                } else {
+                    m
+                }
+            }
+        }
+    }
+}
+
+impl DefaultRuleMatcher {
     fn from_value(v: &Value) -> Result<Self> {
         let inbound = str_list(v, "inbound");
+        let protocol = str_list(v, "protocol")
+            .into_iter()
+            .map(|p| p.to_ascii_lowercase())
+            .collect();
         let domain = str_list(v, "domain")
             .into_iter()
             .map(|d| d.trim_end_matches('.').to_ascii_lowercase())
+            .filter(|d| !d.is_empty())
             .collect();
         let domain_suffix = str_list(v, "domain_suffix")
             .into_iter()
-            .map(|d| {
-                d.trim_start_matches('.')
-                    .trim_end_matches('.')
-                    .to_ascii_lowercase()
-            })
-            .filter(|d| !d.is_empty())
+            .map(|d| d.trim_end_matches('.').to_ascii_lowercase())
+            .filter(|d| !d.is_empty() && d != ".")
             .collect();
         let domain_keyword = str_list(v, "domain_keyword")
             .into_iter()
             .map(|k| k.to_ascii_lowercase())
+            .filter(|k| !k.is_empty())
             .collect();
 
-        let mut ip_cidr = Vec::new();
-        for c in str_list(v, "ip_cidr") {
-            ip_cidr.push(Cidr::parse(&c)?);
+        let mut domain_regex = Vec::new();
+        for pat in str_list(v, "domain_regex") {
+            let re = Regex::new(&pat)
+                .map_err(|e| anyhow!("invalid domain_regex '{pat}': {e}"))?;
+            domain_regex.push(re);
         }
 
-        let port = u16_list(v, "port")?;
+        let mut ip_cidr = IpRangeList::default();
+        for c in str_list(v, "ip_cidr") {
+            ip_cidr.push_cidr(&c)?;
+        }
 
+        let mut source_ip_cidr = IpRangeList::default();
+        for c in str_list(v, "source_ip_cidr") {
+            source_ip_cidr.push_cidr(&c)?;
+        }
+
+        let ip_is_private = b(v, "ip_is_private");
+        let source_ip_is_private = b(v, "source_ip_is_private");
+
+        let port = u16_list(v, "port")?;
         let mut port_range = Vec::new();
         for pr in str_list(v, "port_range") {
             port_range.push(parse_port_range(&pr)?);
+        }
+
+        let source_port = u16_list(v, "source_port")?;
+        let mut source_port_range = Vec::new();
+        for pr in str_list(v, "source_port_range") {
+            source_port_range.push(parse_port_range(&pr)?);
         }
 
         let network = str_list(v, "network")
@@ -152,104 +431,176 @@ impl RuleMatcher {
             .map(|n| n.to_ascii_lowercase())
             .collect();
 
+        let query_type = parse_query_type_list(v, "query_type")?;
         let rule_set = str_list(v, "rule_set");
 
-        let has_process_filter =
-            !str_list(v, "process_name").is_empty() || !str_list(v, "process_path").is_empty();
+        let has_unmatchable_filter = has_nonempty_field(v, "process_name")
+            || has_nonempty_field(v, "process_path")
+            || has_nonempty_field(v, "process_path_regex")
+            || has_nonempty_field(v, "package_name")
+            || has_nonempty_field(v, "wifi_ssid")
+            || has_nonempty_field(v, "wifi_bssid")
+            || has_nonempty_field(v, "network_type")
+            || b(v, "network_is_expensive")
+            || b(v, "network_is_constrained")
+            || has_nonempty_field(v, "default_interface_address")
+            || has_nonempty_field(v, "network_interface_address")
+            || has_nonempty_field(v, "user")
+            || has_nonempty_field(v, "user_id")
+            || has_nonempty_field(v, "clash_mode")
+            || has_nonempty_field(v, "client")
+            || has_nonempty_field(v, "auth_user");
+
         let invert = b(v, "invert");
 
         Ok(Self {
             inbound,
+            protocol,
             domain,
             domain_suffix,
             domain_keyword,
+            domain_regex,
+            domain_matcher: None,
             ip_cidr,
+            source_ip_cidr,
+            ip_is_private,
+            source_ip_is_private,
             port,
             port_range,
+            source_port,
+            source_port_range,
             network,
+            query_type,
             rule_set,
-            has_process_filter,
+            has_unmatchable_filter,
             invert,
         })
     }
 
     fn matches(
         &self,
-        inbound_tag: &str,
-        dest: &Addr,
-        rule_sets: &HashMap<String, Vec<RuleMatcher>>,
+        eval: &EvalState<'_>,
+        rule_sets: &HashMap<String, Vec<HeadlessRule>>,
     ) -> bool {
-        // No process metadata is available; rules with process_name/process_path never match.
-        if self.has_process_filter {
+        // No OS/device metadata available; rules filtering on these fields never match.
+        if self.has_unmatchable_filter {
             return false;
         }
 
         let mut matched = true;
 
-        if !self.inbound.is_empty() && !self.inbound.iter().any(|x| x == inbound_tag) {
+        if !self.inbound.is_empty() && !self.inbound.iter().any(|x| x == eval.inbound) {
             matched = false;
         }
 
-        if matched && (!self.domain.is_empty() || !self.domain_suffix.is_empty() || !self.domain_keyword.is_empty()) {
-            match dest {
-                Addr::Domain(host, _) => {
-                    let h = host.trim_end_matches('.').to_ascii_lowercase();
-                    if !self.domain.is_empty() && !self.domain.iter().any(|d| d == &h) {
-                        matched = false;
-                    }
-                    if matched
-                        && !self.domain_suffix.is_empty()
-                        && !self.domain_suffix.iter().any(|suf| {
-                            h == *suf
-                                || (h.len() > suf.len()
-                                    && h.ends_with(suf.as_str())
-                                    && h.as_bytes()[h.len() - suf.len() - 1] == b'.')
-                        })
-                    {
-                        matched = false;
-                    }
-                    if matched
-                        && !self.domain_keyword.is_empty()
-                        && !self.domain_keyword.iter().any(|kw| h.contains(kw.as_str()))
-                    {
-                        matched = false;
-                    }
-                }
-                Addr::Socket(_) => {
-                    matched = false;
-                }
+        if matched && !self.network.is_empty() && !self.network.iter().any(|n| n == &eval.network) {
+            matched = false;
+        }
+
+        if matched && !self.protocol.is_empty() {
+            match eval.protocol.as_deref() {
+                Some(p) if self.protocol.iter().any(|x| x == p) => {}
+                _ => matched = false,
             }
         }
 
-        if matched && !self.ip_cidr.is_empty() {
-            match dest {
-                Addr::Socket(sa) => {
-                    if !self.ip_cidr.iter().any(|c| c.contains(sa.ip())) {
-                        matched = false;
-                    }
-                }
-                Addr::Domain(_, _) => {
-                    matched = false;
-                }
+        if matched && !self.query_type.is_empty() {
+            match eval.dns_query_type {
+                Some(qt) if self.query_type.contains(&qt) => {}
+                _ => matched = false,
             }
         }
 
-        let p = dest.port();
-        if matched && !self.port.is_empty() && !self.port.contains(&p) {
-            matched = false;
+        // Destination address group (domain / domain_suffix / domain_keyword /
+        // domain_regex / succinct domain_matcher / ip_cidr / ip_is_private):
+        // ORed within the destination-address group per sing-box DefaultRule semantics.
+        let has_dest_addr_filter = !self.domain.is_empty()
+            || !self.domain_suffix.is_empty()
+            || !self.domain_keyword.is_empty()
+            || !self.domain_regex.is_empty()
+            || self.domain_matcher.is_some()
+            || !self.ip_cidr.is_empty()
+            || self.ip_is_private;
+        if matched && has_dest_addr_filter {
+            let mut addr_hit = false;
+            if let Some(h) = eval.match_domain() {
+                if self.domain.iter().any(|d| d == &h) {
+                    addr_hit = true;
+                }
+                if !addr_hit && self.domain_suffix.iter().any(|suf| match_suffix(&h, suf)) {
+                    addr_hit = true;
+                }
+                if !addr_hit && self.domain_keyword.iter().any(|kw| h.contains(kw.as_str())) {
+                    addr_hit = true;
+                }
+                if !addr_hit && self.domain_regex.iter().any(|re| re.is_match(&h)) {
+                    addr_hit = true;
+                }
+                if !addr_hit {
+                    if let Some(dm) = &self.domain_matcher {
+                        if dm.matches(&h) {
+                            addr_hit = true;
+                        }
+                    }
+                }
+            }
+            if !addr_hit {
+                if let Some(ip) = eval.match_ip() {
+                    if !self.ip_cidr.is_empty() && self.ip_cidr.contains(ip) {
+                        addr_hit = true;
+                    }
+                    if !addr_hit && self.ip_is_private && is_private_ip(ip) {
+                        addr_hit = true;
+                    }
+                }
+            }
+            if !addr_hit {
+                matched = false;
+            }
         }
 
-        if matched
-            && !self.port_range.is_empty()
-            && !self.port_range.iter().any(|&(lo, hi)| p >= lo && p <= hi)
-        {
-            matched = false;
+        // Source IP group (source_ip_cidr || source_ip_is_private)
+        let has_src_ip_filter = !self.source_ip_cidr.is_empty() || self.source_ip_is_private;
+        if matched && has_src_ip_filter {
+            let src_hit = match eval.source {
+                Some(sa) => {
+                    let ip = sa.ip();
+                    (!self.source_ip_cidr.is_empty() && self.source_ip_cidr.contains(ip))
+                        || (self.source_ip_is_private && is_private_ip(ip))
+                }
+                None => false,
+            };
+            if !src_hit {
+                matched = false;
+            }
         }
 
-        if matched && !self.network.is_empty() {
-            // Router::route() has no network parameter, so TCP is assumed:
-            // "tcp" matches and "udp" does not.
-            if !self.network.iter().any(|n| n == "tcp") {
+        // Destination port group (port || port_range)
+        let has_port_filter = !self.port.is_empty() || !self.port_range.is_empty();
+        if matched && has_port_filter {
+            let p = eval.dest.port();
+            let port_hit = self.port.contains(&p)
+                || self.port_range.iter().any(|&(lo, hi)| p >= lo && p <= hi);
+            if !port_hit {
+                matched = false;
+            }
+        }
+
+        // Source port group (source_port || source_port_range)
+        let has_src_port_filter = !self.source_port.is_empty() || !self.source_port_range.is_empty();
+        if matched && has_src_port_filter {
+            let sport_hit = match eval.source {
+                Some(sa) => {
+                    let sp = sa.port();
+                    self.source_port.contains(&sp)
+                        || self
+                            .source_port_range
+                            .iter()
+                            .any(|&(lo, hi)| sp >= lo && sp <= hi)
+                }
+                None => false,
+            };
+            if !sport_hit {
                 matched = false;
             }
         }
@@ -258,7 +609,7 @@ impl RuleMatcher {
             let rs_hit = self.rule_set.iter().any(|rs_tag| {
                 rule_sets
                     .get(rs_tag)
-                    .map(|list| list.iter().any(|m| m.matches(inbound_tag, dest, rule_sets)))
+                    .map(|list| list.iter().any(|r| r.matches(eval, rule_sets)))
                     .unwrap_or(false)
             });
             if !rs_hit {
@@ -274,14 +625,66 @@ impl RuleMatcher {
     }
 }
 
+fn match_suffix(host: &str, suf: &str) -> bool {
+    if suf.starts_with('.') {
+        // Strict subdomain suffix (e.g. ".example.com" matches "a.example.com", not "example.com")
+        host.ends_with(suf)
+    } else {
+        host == suf
+            || (host.len() > suf.len()
+                && host.ends_with(suf)
+                && host.as_bytes()[host.len() - suf.len() - 1] == b'.')
+    }
+}
+
+fn is_private_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_private_ipv4(v4),
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_private_ipv4(mapped);
+            }
+            let seg = v6.segments();
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (seg[0] & 0xfe00) == 0xfc00 // fc00::/7 ULA
+                || (seg[0] & 0xffc0) == 0xfe80 // fe80::/10 link-local
+        }
+    }
+}
+
+fn is_private_ipv4(v4: Ipv4Addr) -> bool {
+    let o = v4.octets();
+    v4.is_private()
+        || v4.is_loopback()
+        || v4.is_link_local()
+        || v4.is_unspecified()
+        || v4.is_broadcast()
+        || v4.is_multicast()
+        || o[0] == 0 // 0.0.0.0/8
+        || (o[0] == 100 && (o[1] & 0xC0) == 64) // 100.64.0.0/10 CGNAT
+        || (o[0] == 192 && o[1] == 0 && o[2] == 0) // 192.0.0.0/24
+        || (o[0] == 198 && (o[1] == 18 || o[1] == 19)) // 198.18.0.0/15 benchmarking/fakeip
+}
+
+// ============================================================================
+// Router Implementation
+// ============================================================================
+
 impl Router {
     pub fn new(cfg: &Value, reg: Registry) -> Result<Self> {
+        let dns = Arc::new(DnsClient::new(cfg)?);
+        let bg_stop = Arc::new((Mutex::new(false), Condvar::new()));
+
         let Some(route_cfg) = cfg.get("route") else {
             return Ok(Self {
                 reg,
+                dns,
                 final_tag: None,
                 rules: Vec::new(),
-                rule_sets: HashMap::new(),
+                rule_sets: Arc::new(RwLock::new(HashMap::new())),
+                bg_stop,
             });
         };
 
@@ -290,21 +693,31 @@ impl Router {
             .map(str::to_string);
 
         // Load rule_sets first so rules can validate references.
-        let mut rule_sets: HashMap<String, Vec<RuleMatcher>> = HashMap::new();
+        let mut initial_sets: HashMap<String, Vec<HeadlessRule>> = HashMap::new();
+        let mut remote_jobs: Vec<RemoteRefreshJob> = Vec::new();
         for rs in arr(route_cfg, "rule_set") {
             let tag = s(rs, "tag")
                 .filter(|t| !t.is_empty())
                 .ok_or_else(|| anyhow!("rule_set missing tag"))?;
-            let rs_type = s(rs, "type").ok_or_else(|| anyhow!("rule_set '{tag}': missing type"))?;
-            let matchers = load_rule_set(tag, rs_type, rs)?;
-            rule_sets.insert(tag.to_string(), matchers);
+            let rs_type = match s(rs, "type").filter(|t| !t.is_empty()) {
+                Some(t) => t,
+                None if rs.get("rules").and_then(|x| x.as_array()).is_some() => "inline",
+                None => return Err(anyhow!("rule_set '{tag}': missing type")),
+            };
+            let (loaded, refresh) = load_rule_set(tag, rs_type, rs)?;
+            initial_sets.insert(tag.to_string(), loaded);
+            if let Some(job) = refresh {
+                remote_jobs.push(job);
+            }
         }
 
         let mut rules = Vec::new();
         for r in arr(route_cfg, "rules") {
-            let matcher = RuleMatcher::from_value(r)?;
-            for rs_tag in &matcher.rule_set {
-                if !rule_sets.contains_key(rs_tag) {
+            let matcher = HeadlessRule::from_value(r)?;
+            let mut refs = Vec::new();
+            matcher.collect_rule_sets(&mut refs);
+            for rs_tag in refs {
+                if !initial_sets.contains_key(rs_tag) {
                     return Err(anyhow!(
                         "route rule references undefined rule_set '{rs_tag}'"
                     ));
@@ -319,39 +732,191 @@ impl Router {
                     RuleAction::Route(ob_tag.to_string())
                 }
                 "reject" => RuleAction::Reject,
-                "sniff" | "resolve" => {
-                    // Sniffing and route-time DNS resolution are not implemented; skip rule.
-                    RuleAction::SkipSilent
+                "hijack-dns" => RuleAction::HijackDns,
+                "sniff" => {
+                    let mut sniffers: Vec<String> = str_list(r, "sniffer")
+                        .into_iter()
+                        .map(|x| x.to_ascii_lowercase())
+                        .collect();
+                    if sniffers.is_empty() {
+                        sniffers = vec![
+                            "tls".into(),
+                            "http".into(),
+                            "dns".into(),
+                            "quic".into(),
+                        ];
+                    }
+                    let override_destination = r
+                        .get("override_destination")
+                        .and_then(|x| x.as_bool())
+                        .unwrap_or(true);
+                    RuleAction::Sniff {
+                        sniffers,
+                        override_destination,
+                    }
                 }
-                other => {
-                    // Unknown actions are skipped with a warning at evaluation time.
-                    RuleAction::SkipWarn(other.to_string())
+                "resolve" => {
+                    let server = s(r, "server")
+                        .filter(|x| !x.is_empty())
+                        .map(str::to_string);
+                    let strategy = s(r, "strategy")
+                        .filter(|x| !x.is_empty())
+                        .map(|x| x.to_ascii_lowercase());
+                    if let Some(st) = &strategy {
+                        match st.as_str() {
+                            "prefer_ipv4" | "prefer_ipv6" | "ipv4_only" | "ipv6_only" => {}
+                            other => {
+                                return Err(anyhow!(
+                                    "route resolve rule unsupported strategy '{other}'"
+                                ));
+                            }
+                        }
+                    }
+                    let disable_cache = b(r, "disable_cache");
+                    RuleAction::Resolve {
+                        server,
+                        strategy,
+                        disable_cache,
+                    }
                 }
+                other => RuleAction::SkipWarn(other.to_string()),
             };
             rules.push(Rule { matcher, action });
         }
 
+        let rule_sets = Arc::new(RwLock::new(initial_sets));
+
+        // Spawn background refresh threads for remote rule_sets with update_interval > 0.
+        for job in remote_jobs {
+            spawn_remote_refresh(job, Arc::downgrade(&rule_sets), bg_stop.clone());
+        }
+
         Ok(Self {
             reg,
+            dns,
             final_tag,
             rules,
             rule_sets,
+            bg_stop,
         })
     }
 
-    pub async fn route(&self, inbound: &str, dest: &Addr) -> Result<OutboundRef> {
+    pub fn needs_sniff(&self) -> bool {
+        self.rules
+            .iter()
+            .any(|r| matches!(r.action, RuleAction::Sniff { .. }))
+    }
+
+    pub fn dns_client(&self) -> Arc<DnsClient> {
+        self.dns.clone()
+    }
+
+    pub async fn route_decision(
+        &self,
+        inbound: &str,
+        dest: &Addr,
+        ctx: &RouteContext,
+    ) -> Result<RouteDecision> {
+        let mut eval = EvalState {
+            inbound,
+            network: if ctx.network.is_empty() {
+                "tcp".to_string()
+            } else {
+                ctx.network.to_ascii_lowercase()
+            },
+            source: ctx.source,
+            dest: dest.clone(),
+            domain_hint: match dest {
+                Addr::Domain(h, _) => Some(h.clone()),
+                Addr::Socket(_) => None,
+            },
+            protocol: None,
+            dns_query_type: ctx.dns_query_type,
+        };
+
         for rule in &self.rules {
-            if !rule.matcher.matches(inbound, dest, &self.rule_sets) {
+            let hit = {
+                let rs_guard = self.rule_sets.read().unwrap();
+                rule.matcher.matches(&eval, &rs_guard)
+            };
+            if !hit {
                 continue;
             }
             match &rule.action {
                 RuleAction::Route(ob_tag) => {
-                    return self.reg.get(ob_tag);
+                    let outbound = self.reg.get(ob_tag)?;
+                    return Ok(RouteDecision::Outbound {
+                        outbound,
+                        dest: eval.dest,
+                    });
                 }
                 RuleAction::Reject => {
-                    return Err(anyhow!("route reject: inbound={inbound} dest={dest}"));
+                    return Err(anyhow!(
+                        "route reject: inbound={inbound} dest={}",
+                        eval.dest
+                    ));
                 }
-                RuleAction::SkipSilent => {
+                RuleAction::HijackDns => {
+                    return Ok(RouteDecision::HijackDns { dest: eval.dest });
+                }
+                RuleAction::Sniff {
+                    sniffers,
+                    override_destination,
+                } => {
+                    if let Some(payload) = ctx.sniff_payload.as_deref() {
+                        if !payload.is_empty() {
+                            if let Some(sr) = sniff_payload(payload, &eval.network, sniffers) {
+                                eval.protocol = Some(sr.protocol.clone());
+                                if let Some(qt) = sr.dns_query_type {
+                                    eval.dns_query_type = Some(qt);
+                                }
+                                if let Some(dom) = sr.domain {
+                                    eval.domain_hint = Some(dom.clone());
+                                    // For DNS queries, qname is the queried domain rather than the
+                                    // DNS server target; keep destination IP intact so hijacked
+                                    // replies and non-hijacked DNS forwarding still target the
+                                    // DNS server, while TLS/HTTP override IP destinations.
+                                    if *override_destination && sr.protocol != "dns" {
+                                        if let Addr::Socket(sa) = eval.dest {
+                                            eval.dest = Addr::Domain(dom, sa.port());
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
+                RuleAction::Resolve {
+                    server,
+                    strategy,
+                    disable_cache: _,
+                } => {
+                    if let Addr::Domain(host, port) = eval.dest.clone() {
+                        let strat = strategy
+                            .as_deref()
+                            .unwrap_or_else(|| self.dns.default_strategy());
+                        match self.dns.lookup_with(&host, server.as_deref(), strat).await {
+                            Ok(ips) if !ips.is_empty() => {
+                                eval.dest = Addr::Socket(SocketAddr::new(ips[0], port));
+                            }
+                            Ok(_) => {
+                                tracing::warn!(
+                                    host = %host,
+                                    "route resolve returned no IPs, keeping original domain"
+                                );
+                            }
+                            Err(e) => {
+                                // Divergence from official sing-box: warn and keep domain
+                                // instead of aborting route evaluation.
+                                tracing::warn!(
+                                    host = %host,
+                                    error = %e,
+                                    "route resolve failed, keeping original domain"
+                                );
+                            }
+                        }
+                    }
                     continue;
                 }
                 RuleAction::SkipWarn(act) => {
@@ -361,149 +926,1392 @@ impl Router {
             }
         }
 
-        if let Some(tag) = &self.final_tag {
-            self.reg.get(tag)
+        let outbound = if let Some(tag) = &self.final_tag {
+            self.reg.get(tag)?
         } else {
-            self.reg.first()
+            self.reg.first()?
+        };
+        Ok(RouteDecision::Outbound {
+            outbound,
+            dest: eval.dest,
+        })
+    }
+
+    pub async fn route(&self, inbound: &str, dest: &Addr) -> Result<OutboundRef> {
+        match self
+            .route_decision(inbound, dest, &RouteContext::default())
+            .await?
+        {
+            RouteDecision::Outbound { outbound, .. } => Ok(outbound),
+            RouteDecision::HijackDns { dest } => Err(anyhow!(
+                "route matched hijack-dns for {dest}; caller must use route_decision() and DNS hijack path"
+            )),
         }
     }
 }
 
 // ============================================================================
-// Rule-set loading
+// Protocol Sniffers (TLS SNI, HTTP Host, DNS qname+qtype, QUIC long header)
 // ============================================================================
 
+struct SniffResult {
+    protocol: String,
+    domain: Option<String>,
+    dns_query_type: Option<u16>,
+}
+
+fn sniff_payload(payload: &[u8], network: &str, enabled: &[String]) -> Option<SniffResult> {
+    for sniffer in enabled {
+        match sniffer.as_str() {
+            "tls" => {
+                if let Some(res) = sniff_tls(payload) {
+                    return Some(res);
+                }
+            }
+            "http" => {
+                if let Some(res) = sniff_http(payload) {
+                    return Some(res);
+                }
+            }
+            "dns" => {
+                if let Some(res) = sniff_dns(payload, network) {
+                    return Some(res);
+                }
+            }
+            "quic" => {
+                if let Some(res) = sniff_quic(payload, network) {
+                    return Some(res);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// TLS ClientHello SNI parser (RFC 5246 / RFC 8446). Bounds-checked for any
+/// arbitrary or truncated input (never panics).
+fn sniff_tls(data: &[u8]) -> Option<SniffResult> {
+    // TLS record header: type(1)=0x16, version(2)=0x03 0x00..0x04, len(2)
+    if data.len() < 9 {
+        return None;
+    }
+    if data[0] != 0x16 || data[1] != 0x03 || data[2] > 0x04 {
+        return None;
+    }
+    let rec_len = u16::from_be_bytes([data[3], data[4]]) as usize;
+    let rec_end = data.len().min(5usize.saturating_add(rec_len));
+    let hs = &data[5..rec_end];
+
+    // Handshake header: msg_type(1)=0x01 (ClientHello), len(3)
+    if hs.len() < 4 || hs[0] != 0x01 {
+        return None;
+    }
+    let hs_len = ((hs[1] as usize) << 16) | ((hs[2] as usize) << 8) | (hs[3] as usize);
+    let body_end = hs.len().min(4usize.saturating_add(hs_len));
+    let body = &hs[4..body_end];
+
+    // ClientVersion(2) + Random(32)
+    if body.len() < 34 {
+        return Some(SniffResult {
+            protocol: "tls".into(),
+            domain: None,
+            dns_query_type: None,
+        });
+    }
+    if body[0] != 0x03 || body[1] > 0x04 {
+        return None;
+    }
+
+    let mut pos = 34usize;
+    let mut sni: Option<String> = None;
+
+    // Parse remaining fields best-effort (even if ClientHello is truncated, we already know it's TLS).
+    'parse: {
+        // Session ID
+        if pos >= body.len() {
+            break 'parse;
+        }
+        let sid_len = body[pos] as usize;
+        pos = pos.saturating_add(1 + sid_len);
+        if pos + 2 > body.len() {
+            break 'parse;
+        }
+
+        // Cipher suites
+        let cs_len = u16::from_be_bytes([body[pos], body[pos + 1]]) as usize;
+        pos = pos.saturating_add(2 + cs_len);
+        if pos >= body.len() {
+            break 'parse;
+        }
+
+        // Compression methods
+        let comp_len = body[pos] as usize;
+        pos = pos.saturating_add(1 + comp_len);
+        if pos + 2 > body.len() {
+            break 'parse;
+        }
+
+        // Extensions
+        let ext_total = u16::from_be_bytes([body[pos], body[pos + 1]]) as usize;
+        pos += 2;
+        let ext_end = body.len().min(pos.saturating_add(ext_total));
+
+        while pos + 4 <= ext_end {
+            let ext_type = u16::from_be_bytes([body[pos], body[pos + 1]]);
+            let ext_len = u16::from_be_bytes([body[pos + 2], body[pos + 3]]) as usize;
+            pos += 4;
+            if pos + ext_len > ext_end {
+                break;
+            }
+            if ext_type == 0x0000 {
+                // server_name extension
+                let ext = &body[pos..pos + ext_len];
+                if ext.len() >= 2 {
+                    let list_len = u16::from_be_bytes([ext[0], ext[1]]) as usize;
+                    let list_end = ext.len().min(2usize.saturating_add(list_len));
+                    let mut p = 2usize;
+                    while p + 3 <= list_end {
+                        let name_type = ext[p];
+                        let name_len = u16::from_be_bytes([ext[p + 1], ext[p + 2]]) as usize;
+                        p += 3;
+                        if p + name_len > list_end {
+                            break;
+                        }
+                        if name_type == 0x00 {
+                            if let Ok(host) = std::str::from_utf8(&ext[p..p + name_len]) {
+                                let host = host.trim().trim_end_matches('.');
+                                if !host.is_empty() && host.parse::<IpAddr>().is_err() {
+                                    sni = Some(host.to_ascii_lowercase());
+                                    break 'parse;
+                                }
+                            }
+                        }
+                        p += name_len;
+                    }
+                }
+            }
+            pos += ext_len;
+        }
+    }
+
+    Some(SniffResult {
+        protocol: "tls".into(),
+        domain: sni,
+        dns_query_type: None,
+    })
+}
+
+/// HTTP/1.x request Host header sniffer. Bounds-checked and panic-safe.
+fn sniff_http(data: &[u8]) -> Option<SniffResult> {
+    const METHODS: &[&[u8]] = &[
+        b"GET ",
+        b"POST ",
+        b"PUT ",
+        b"DELETE ",
+        b"HEAD ",
+        b"OPTIONS ",
+        b"PATCH ",
+        b"CONNECT ",
+        b"TRACE ",
+    ];
+    if !METHODS.iter().any(|m| data.starts_with(m)) {
+        return None;
+    }
+    let hdr_bytes = match data.windows(4).position(|w| w == b"\r\n\r\n") {
+        Some(pos) => &data[..pos],
+        None => &data[..data.len().min(8192)],
+    };
+    let text = std::str::from_utf8(hdr_bytes).ok()?;
+    let mut lines = text.split('\n').map(|l| l.trim_end_matches('\r'));
+    let req_line = lines.next()?;
+    if !req_line.contains("HTTP/") {
+        return None;
+    }
+
+    let mut host_domain: Option<String> = None;
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("host") {
+                let raw = v.trim();
+                let host = strip_host_port(raw);
+                if !host.is_empty() && host.parse::<IpAddr>().is_err() {
+                    host_domain = Some(host.trim_end_matches('.').to_ascii_lowercase());
+                }
+                break;
+            }
+        }
+    }
+
+    Some(SniffResult {
+        protocol: "http".into(),
+        domain: host_domain,
+        dns_query_type: None,
+    })
+}
+
+fn strip_host_port(raw: &str) -> &str {
+    if let Some(after_open) = raw.strip_prefix('[') {
+        if let Some(close) = after_open.find(']') {
+            return &after_open[..close];
+        }
+        return raw;
+    }
+    if let Some((h, p)) = raw.rsplit_once(':') {
+        if p.parse::<u16>().is_ok() {
+            return h;
+        }
+    }
+    raw
+}
+
+/// DNS query sniffer: extracts `protocol = "dns"`, `qname`, and `qtype` using
+/// `crate::dns::parse_dns_query_details`. Supports raw UDP DNS and 2-byte
+/// length-prefixed TCP DNS.
+fn sniff_dns(data: &[u8], network: &str) -> Option<SniffResult> {
+    let msg = if network == "tcp" {
+        if data.len() < 14 {
+            return None;
+        }
+        let len = u16::from_be_bytes([data[0], data[1]]) as usize;
+        if len < 12 || len > 4096 || data.len() < 2 + len {
+            return None;
+        }
+        &data[2..2 + len]
+    } else {
+        if data.len() < 12 {
+            return None;
+        }
+        data
+    };
+
+    let qdcount = u16::from_be_bytes([msg[4], msg[5]]);
+    let ancount = u16::from_be_bytes([msg[6], msg[7]]);
+    let nscount = u16::from_be_bytes([msg[8], msg[9]]);
+    if qdcount == 0 || qdcount > 10 || ancount != 0 || nscount != 0 {
+        return None;
+    }
+    let (qname, qtype, qclass, _q_end) = crate::dns::parse_dns_query_details(msg).ok()?;
+    if qtype == 0 || (qclass != 1 && qclass != 255) || qname.is_empty() {
+        return None;
+    }
+    // Reject non-hostname bytes to avoid false positives on random binary payloads.
+    if !qname
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-' || b == b'_')
+    {
+        return None;
+    }
+    Some(SniffResult {
+        protocol: "dns".into(),
+        domain: Some(qname),
+        dns_query_type: Some(qtype),
+    })
+}
+
+/// QUIC Initial long-header recognition ONLY.
+/// NOT implemented: QUIC Initial packet decryption and TLS ClientHello SNI
+/// extraction from CRYPTO frames; therefore `domain` is always `None`.
+fn sniff_quic(data: &[u8], network: &str) -> Option<SniffResult> {
+    if network != "udp" || data.len() < 12 {
+        return None;
+    }
+    let b0 = data[0];
+    // Long header (bit 7 = 1) and Fixed bit (bit 6 = 1).
+    if (b0 & 0xC0) != 0xC0 {
+        return None;
+    }
+    let version = u32::from_be_bytes([data[1], data[2], data[3], data[4]]);
+    let pkt_type = (b0 & 0x30) >> 4;
+    let is_initial = match version {
+        0x0000_0001 => pkt_type == 0x00,             // QUIC v1 (RFC 9000)
+        0x6b33_43cf => pkt_type == 0x01,             // QUIC v2 (RFC 9369)
+        v if (v & 0xffff_ff00) == 0xff00_0000 => pkt_type == 0x00, // draft-29..34
+        _ => false,
+    };
+    if !is_initial {
+        return None;
+    }
+    let dcid_len = data[5] as usize;
+    if dcid_len > 20 || 6 + dcid_len >= data.len() {
+        return None;
+    }
+    let scid_len = data[6 + dcid_len] as usize;
+    if scid_len > 20 || 7 + dcid_len + scid_len > data.len() {
+        return None;
+    }
+    Some(SniffResult {
+        protocol: "quic".into(),
+        domain: None,
+        dns_query_type: None,
+    })
+}
+
+// ============================================================================
+// Succinct Domain Matcher (sing/common/domain, openacid/succinct)
+// ============================================================================
+
+#[derive(Clone, Debug)]
+struct DomainMatcher {
+    leaves: Vec<u64>,
+    label_bitmap: Vec<u64>,
+    labels: Vec<u8>,
+}
+
+impl DomainMatcher {
+    #[inline]
+    fn bit(words: &[u64], idx: usize) -> bool {
+        let w = idx >> 6;
+        if w >= words.len() {
+            return false;
+        }
+        ((words[w] >> (idx & 63)) & 1) != 0
+    }
+
+    /// Out-of-bounds bits in `label_bitmap` are treated as `1` (end-of-node) so
+    /// lookup loops always terminate safely.
+    #[inline]
+    fn bm_bit(&self, idx: usize) -> bool {
+        let w = idx >> 6;
+        if w >= self.label_bitmap.len() {
+            return true;
+        }
+        ((self.label_bitmap[w] >> (idx & 63)) & 1) != 0
+    }
+
+    fn matches(&self, domain: &str) -> bool {
+        if self.label_bitmap.is_empty() {
+            return false;
+        }
+        let norm = domain.trim_end_matches('.').to_ascii_lowercase();
+        let bytes = norm.as_bytes();
+        let mut node_id: usize = 0;
+        let mut bm_idx: usize = 0;
+
+        for &c in bytes.iter().rev() {
+            loop {
+                if self.bm_bit(bm_idx) {
+                    return false;
+                }
+                let Some(label_idx) = bm_idx.checked_sub(node_id) else {
+                    return false;
+                };
+                let Some(&label) = self.labels.get(label_idx) else {
+                    return false;
+                };
+                if label == b'\r' {
+                    return true;
+                }
+                if label == b'\n' {
+                    let next_node = count_zeros(&self.label_bitmap, bm_idx + 1);
+                    if c == b'.' && Self::bit(&self.leaves, next_node) {
+                        return true;
+                    }
+                }
+                if label == c {
+                    break;
+                }
+                bm_idx += 1;
+            }
+            node_id = count_zeros(&self.label_bitmap, bm_idx + 1);
+            if node_id == 0 {
+                return false;
+            }
+            let Some(one_pos) = select_ith_one(&self.label_bitmap, node_id - 1) else {
+                return false;
+            };
+            bm_idx = one_pos + 1;
+        }
+
+        if Self::bit(&self.leaves, node_id) {
+            return true;
+        }
+        loop {
+            if self.bm_bit(bm_idx) {
+                return false;
+            }
+            let Some(label_idx) = bm_idx.checked_sub(node_id) else {
+                return false;
+            };
+            let Some(&label) = self.labels.get(label_idx) else {
+                return false;
+            };
+            if label == b'\r' || label == b'\n' {
+                return true;
+            }
+            bm_idx += 1;
+        }
+    }
+
+    /// Structural consistency check used during 12-candidate binary `.srs` layout
+    /// backtracking.
+    fn is_structurally_valid(&self) -> bool {
+        if self.leaves.is_empty() && self.label_bitmap.is_empty() && self.labels.is_empty() {
+            return true;
+        }
+        let Some(last_one) = highest_set_bit(&self.label_bitmap) else {
+            return false;
+        };
+        // Last word of label_bitmap must contain the trailing 1 bit (no empty trailing words).
+        if self.label_bitmap.last().copied().unwrap_or(0) == 0 {
+            return false;
+        }
+        let num_ones: usize = self
+            .label_bitmap
+            .iter()
+            .map(|w| w.count_ones() as usize)
+            .sum();
+        let num_zeros_before_last_one = (last_one + 1).saturating_sub(num_ones);
+        if num_zeros_before_last_one != self.labels.len() {
+            return false;
+        }
+        // In any rooted tree, num_nodes (ones) == num_edges (labels) + 1.
+        if num_ones != self.labels.len() + 1 {
+            return false;
+        }
+        if let Some(max_leaf) = highest_set_bit(&self.leaves) {
+            if max_leaf >= num_ones {
+                return false;
+            }
+        } else if !self.labels.is_empty() {
+            // A non-empty domain trie must have at least one leaf node.
+            return false;
+        }
+        // leaves word count should not wildly exceed ceil(num_ones / 64).
+        let max_leaf_words = num_ones.div_ceil(64) + 1;
+        if self.leaves.len() > max_leaf_words {
+            return false;
+        }
+        true
+    }
+}
+
+fn count_zeros(words: &[u64], limit_bits: usize) -> usize {
+    let full_words = limit_bits >> 6;
+    let rem_bits = limit_bits & 63;
+    let mut zeros = 0usize;
+    for i in 0..full_words {
+        let w = words.get(i).copied().unwrap_or(0);
+        zeros += w.count_zeros() as usize;
+    }
+    if rem_bits > 0 {
+        let w = words.get(full_words).copied().unwrap_or(0);
+        let mask = (1u64 << rem_bits) - 1;
+        let ones = (w & mask).count_ones() as usize;
+        zeros += rem_bits - ones;
+    }
+    zeros
+}
+
+fn select_ith_one(words: &[u64], mut ith: usize) -> Option<usize> {
+    for (wi, &w) in words.iter().enumerate() {
+        let ones = w.count_ones() as usize;
+        if ith < ones {
+            let mut v = w;
+            for _ in 0..ith {
+                v &= v - 1;
+            }
+            return Some((wi << 6) + (v.trailing_zeros() as usize));
+        }
+        ith -= ones;
+    }
+    None
+}
+
+fn highest_set_bit(words: &[u64]) -> Option<usize> {
+    for (wi, &w) in words.iter().enumerate().rev() {
+        if w != 0 {
+            return Some((wi << 6) + (63 - w.leading_zeros() as usize));
+        }
+    }
+    None
+}
+
+// ============================================================================
+// Binary .srs Rule-Set Parser
+// ============================================================================
+
+#[derive(Clone)]
+struct SrsReader<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> SrsReader<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self { data, pos: 0 }
+    }
+
+    fn remaining(&self) -> usize {
+        self.data.len().saturating_sub(self.pos)
+    }
+
+    fn read_u8(&mut self) -> Result<u8> {
+        let b = *self
+            .data
+            .get(self.pos)
+            .ok_or_else(|| anyhow!("srs: unexpected EOF reading u8"))?;
+        self.pos += 1;
+        Ok(b)
+    }
+
+    fn read_exact(&mut self, n: usize) -> Result<&'a [u8]> {
+        if n > self.remaining() {
+            return Err(anyhow!(
+                "srs: unexpected EOF reading {n} bytes (remaining {})",
+                self.remaining()
+            ));
+        }
+        let s = &self.data[self.pos..self.pos + n];
+        self.pos += n;
+        Ok(s)
+    }
+
+    fn read_u16_be(&mut self) -> Result<u16> {
+        let b = self.read_exact(2)?;
+        Ok(u16::from_be_bytes([b[0], b[1]]))
+    }
+
+    fn read_u64_be(&mut self) -> Result<u64> {
+        let b = self.read_exact(8)?;
+        Ok(u64::from_be_bytes(b.try_into().unwrap()))
+    }
+
+    fn read_u64_le(&mut self) -> Result<u64> {
+        let b = self.read_exact(8)?;
+        Ok(u64::from_le_bytes(b.try_into().unwrap()))
+    }
+
+    fn read_uvarint(&mut self) -> Result<u64> {
+        let mut x: u64 = 0;
+        let mut shift: u32 = 0;
+        for i in 0..10 {
+            let b = self.read_u8()?;
+            if b < 0x80 {
+                if i == 9 && b > 1 {
+                    return Err(anyhow!("srs: uvarint overflow"));
+                }
+                return Ok(x | ((b as u64) << shift));
+            }
+            x |= ((b & 0x7f) as u64) << shift;
+            shift += 7;
+        }
+        Err(anyhow!("srs: uvarint exceeds 10 bytes"))
+    }
+
+    fn read_count(&mut self, elem_min_bytes: usize) -> Result<usize> {
+        let c = self.read_uvarint()?;
+        let count = usize::try_from(c).map_err(|_| anyhow!("srs: count overflow"))?;
+        if count > MAX_SRS_COUNT {
+            return Err(anyhow!("srs: count {count} exceeds limit {MAX_SRS_COUNT}"));
+        }
+        if elem_min_bytes > 0 && count.saturating_mul(elem_min_bytes) > self.remaining() {
+            return Err(anyhow!(
+                "srs: count {count} exceeds remaining {} bytes",
+                self.remaining()
+            ));
+        }
+        Ok(count)
+    }
+
+    fn read_string(&mut self) -> Result<String> {
+        let len = self.read_count(1)?;
+        let bytes = self.read_exact(len)?;
+        std::str::from_utf8(bytes)
+            .map(str::to_string)
+            .map_err(|e| anyhow!("srs: invalid utf-8 string: {e}"))
+    }
+
+    fn read_string_slice(&mut self) -> Result<Vec<String>> {
+        let count = self.read_count(1)?;
+        let mut out = Vec::with_capacity(count);
+        for _ in 0..count {
+            out.push(self.read_string()?);
+        }
+        Ok(out)
+    }
+
+    fn read_u16_slice(&mut self) -> Result<Vec<u16>> {
+        let count = self.read_count(2)?;
+        let mut out = Vec::with_capacity(count);
+        for _ in 0..count {
+            out.push(self.read_u16_be()?);
+        }
+        Ok(out)
+    }
+
+    fn read_u8_slice(&mut self) -> Result<Vec<u8>> {
+        let count = self.read_count(1)?;
+        Ok(self.read_exact(count)?.to_vec())
+    }
+
+    fn read_u64_slice(&mut self, big_endian: bool) -> Result<Vec<u64>> {
+        let count = self.read_count(8)?;
+        let mut out = Vec::with_capacity(count);
+        for _ in 0..count {
+            let v = if big_endian {
+                self.read_u64_be()?
+            } else {
+                self.read_u64_le()?
+            };
+            out.push(v);
+        }
+        Ok(out)
+    }
+
+    fn read_ip_set(&mut self) -> Result<IpRangeList> {
+        let ver = self.read_u8()?;
+        if ver != 1 {
+            return Err(anyhow!("srs: unsupported IPSet version {ver} (expected 1)"));
+        }
+        let raw_count = self.read_u64_be()?;
+        let count = usize::try_from(raw_count).map_err(|_| anyhow!("srs: IPSet count overflow"))?;
+        if count > MAX_SRS_COUNT {
+            return Err(anyhow!("srs: IPSet range_count {count} exceeds limit"));
+        }
+        // Minimum per range: 1 (from_len) + 4 + 1 (to_len) + 4 = 10 bytes
+        if count.saturating_mul(10) > self.remaining() {
+            return Err(anyhow!("srs: IPSet range_count {count} exceeds remaining bytes"));
+        }
+        let mut list = IpRangeList::default();
+        for _ in 0..count {
+            let from_len = self.read_count(1)?;
+            let from_b = self.read_exact(from_len)?;
+            let to_len = self.read_count(1)?;
+            let to_b = self.read_exact(to_len)?;
+            match (from_b.len(), to_b.len()) {
+                (4, 4) => {
+                    let lo = u32::from_be_bytes(from_b.try_into().unwrap());
+                    let hi = u32::from_be_bytes(to_b.try_into().unwrap());
+                    if lo > hi {
+                        return Err(anyhow!("srs: invalid IPv4 range in IPSet (from > to)"));
+                    }
+                    list.v4.push((lo, hi));
+                }
+                (16, 16) => {
+                    let lo = u128::from_be_bytes(from_b.try_into().unwrap());
+                    let hi = u128::from_be_bytes(to_b.try_into().unwrap());
+                    if lo > hi {
+                        return Err(anyhow!("srs: invalid IPv6 range in IPSet (from > to)"));
+                    }
+                    list.v6.push((lo, hi));
+                }
+                (fl, tl) => {
+                    return Err(anyhow!(
+                        "srs: invalid IPSet address lengths ({fl}, {tl}); expected (4,4) or (16,16)"
+                    ));
+                }
+            }
+        }
+        Ok(list)
+    }
+
+    fn read_prefix_slice(&mut self) -> Result<usize> {
+        let count = self.read_count(6)?;
+        for _ in 0..count {
+            let addr_len = self.read_count(1)?;
+            if addr_len != 4 && addr_len != 16 {
+                return Err(anyhow!("srs: invalid prefix addr_len {addr_len}"));
+            }
+            let _addr = self.read_exact(addr_len)?;
+            let _bits = self.read_u8()?;
+        }
+        Ok(count)
+    }
+}
+
+fn parse_srs_binary(tag: &str, bytes: &[u8]) -> Result<Vec<HeadlessRule>> {
+    if bytes.len() < 4 {
+        return Err(anyhow!("rule_set '{tag}': binary .srs too short"));
+    }
+    if &bytes[0..3] != b"SRS" {
+        return Err(anyhow!("rule_set '{tag}': invalid .srs magic (expected 'SRS')"));
+    }
+    let version = bytes[3];
+    if version == 0 || version > 4 {
+        return Err(anyhow!(
+            "rule_set '{tag}': unsupported .srs version {version} (supported 1..=4)"
+        ));
+    }
+
+    let mut decoder = ZlibDecoder::new(&bytes[4..]).take((MAX_DECOMPRESSED_BYTES + 1) as u64);
+    let mut raw = Vec::new();
+    decoder
+        .read_to_end(&mut raw)
+        .map_err(|e| anyhow!("rule_set '{tag}': .srs zlib decompression failed: {e}"))?;
+    if raw.len() > MAX_DECOMPRESSED_BYTES {
+        return Err(anyhow!(
+            "rule_set '{tag}': decompressed .srs exceeds {} bytes limit",
+            MAX_DECOMPRESSED_BYTES
+        ));
+    }
+
+    let mut r = SrsReader::new(&raw);
+    let rule_count = r.read_count(1)?;
+    let mut rules = Vec::with_capacity(rule_count);
+    for _ in 0..rule_count {
+        rules.push(parse_srs_rule(&mut r, 0).map_err(|e| anyhow!("rule_set '{tag}': {e}"))?);
+    }
+    Ok(rules)
+}
+
+fn parse_srs_rule(r: &mut SrsReader<'_>, depth: usize) -> Result<HeadlessRule> {
+    if depth > 64 {
+        return Err(anyhow!("srs: logical rule nesting too deep"));
+    }
+    let rtype = r.read_u8()?;
+    match rtype {
+        0 => parse_srs_default_rule(r),
+        1 => {
+            let mode = match r.read_u8()? {
+                0 => LogicalMode::And,
+                1 => LogicalMode::Or,
+                other => return Err(anyhow!("srs: invalid logical mode {other}")),
+            };
+            let sub_count = r.read_count(1)?;
+            let mut rules = Vec::with_capacity(sub_count);
+            for _ in 0..sub_count {
+                rules.push(parse_srs_rule(r, depth + 1)?);
+            }
+            let invert = match r.read_u8()? {
+                0 => false,
+                1 => true,
+                other => return Err(anyhow!("srs: invalid logical invert byte {other}")),
+            };
+            Ok(HeadlessRule::Logical {
+                mode,
+                rules,
+                invert,
+            })
+        }
+        other => Err(anyhow!("srs: unknown rule type {other}")),
+    }
+}
+
+#[derive(Clone, Copy)]
+enum SliceField {
+    Leaves,
+    LabelBitmap,
+    Labels,
+}
+
+const DOMAIN_PERMS: [[SliceField; 3]; 6] = [
+    [SliceField::Leaves, SliceField::LabelBitmap, SliceField::Labels],
+    [SliceField::Leaves, SliceField::Labels, SliceField::LabelBitmap],
+    [SliceField::LabelBitmap, SliceField::Leaves, SliceField::Labels],
+    [SliceField::LabelBitmap, SliceField::Labels, SliceField::Leaves],
+    [SliceField::Labels, SliceField::Leaves, SliceField::LabelBitmap],
+    [SliceField::Labels, SliceField::LabelBitmap, SliceField::Leaves],
+];
+
+fn read_domain_candidate(
+    r: &mut SrsReader<'_>,
+    order: [SliceField; 3],
+    big_endian: bool,
+) -> Result<DomainMatcher> {
+    let mut leaves = Vec::new();
+    let mut label_bitmap = Vec::new();
+    let mut labels = Vec::new();
+    for field in order {
+        match field {
+            SliceField::Leaves => leaves = r.read_u64_slice(big_endian)?,
+            SliceField::LabelBitmap => label_bitmap = r.read_u64_slice(big_endian)?,
+            SliceField::Labels => labels = r.read_u8_slice()?,
+        }
+    }
+    Ok(DomainMatcher {
+        leaves,
+        label_bitmap,
+        labels,
+    })
+}
+
+/// Parse a default `.srs` rule. Item 2 (`domain` succinct trie) uses 12-candidate
+/// layout backtracking (6 slice permutations × BE/LE u64) because the exact Go
+/// varbin field serialization order has NOT been cross-verified against official
+/// `.srs` files.
+fn parse_srs_default_rule(r: &mut SrsReader<'_>) -> Result<HeadlessRule> {
+    let mut m = DefaultRuleMatcher::default();
+    parse_srs_default_items(r, &mut m, true)?;
+    Ok(HeadlessRule::Default(m))
+}
+
+fn parse_srs_default_items(
+    r: &mut SrsReader<'_>,
+    m: &mut DefaultRuleMatcher,
+    allow_domain_backtrack: bool,
+) -> Result<()> {
+    loop {
+        let item_type = r.read_u8()?;
+        match item_type {
+            0xFF => {
+                m.invert = match r.read_u8()? {
+                    0 => false,
+                    1 => true,
+                    other => return Err(anyhow!("srs: invalid default rule invert byte {other}")),
+                };
+                return Ok(());
+            }
+            0 => {
+                m.query_type.extend(r.read_u16_slice()?);
+            }
+            1 => {
+                for n in r.read_string_slice()? {
+                    m.network.push(n.to_ascii_lowercase());
+                }
+            }
+            2 => {
+                if !allow_domain_backtrack {
+                    return Err(anyhow!("srs: unexpected second domain item during dry-run"));
+                }
+                // Try all 12 candidate layouts (6 permutations x BE/LE).
+                let start_pos = r.pos;
+                let mut passing: Vec<(DomainMatcher, usize)> = Vec::new();
+                for perm in DOMAIN_PERMS {
+                    for big_endian in [true, false] {
+                        let mut cand_r = SrsReader {
+                            data: r.data,
+                            pos: start_pos,
+                        };
+                        let Ok(dm) = read_domain_candidate(&mut cand_r, perm, big_endian) else {
+                            continue;
+                        };
+                        if !dm.is_structurally_valid() {
+                            continue;
+                        }
+                        let after_domain_pos = cand_r.pos;
+                        // Verify remaining items of this default rule parse cleanly up to 0xFF + invert.
+                        let mut dry_m = DefaultRuleMatcher::default();
+                        if parse_srs_default_items(&mut cand_r, &mut dry_m, false).is_ok() {
+                            passing.push((dm, after_domain_pos));
+                        }
+                    }
+                }
+                match passing.len() {
+                    1 => {
+                        let (dm, next_pos) = passing.into_iter().next().unwrap();
+                        m.domain_matcher = Some(dm);
+                        r.pos = next_pos;
+                    }
+                    0 => {
+                        return Err(anyhow!(
+                            "srs: binary domain succinct matcher failed all 12 candidate layouts"
+                        ));
+                    }
+                    n => {
+                        return Err(anyhow!(
+                            "srs: ambiguous binary domain succinct matcher ({n} candidate layouts passed)"
+                        ));
+                    }
+                }
+            }
+            3 => {
+                for kw in r.read_string_slice()? {
+                    m.domain_keyword.push(kw.to_ascii_lowercase());
+                }
+            }
+            4 => {
+                for pat in r.read_string_slice()? {
+                    let re = Regex::new(&pat)
+                        .map_err(|e| anyhow!("srs: invalid domain_regex '{pat}': {e}"))?;
+                    m.domain_regex.push(re);
+                }
+            }
+            5 => {
+                m.source_ip_cidr.extend(r.read_ip_set()?);
+            }
+            6 => {
+                m.ip_cidr.extend(r.read_ip_set()?);
+            }
+            7 => {
+                m.source_port.extend(r.read_u16_slice()?);
+            }
+            8 => {
+                for pr in r.read_string_slice()? {
+                    m.source_port_range.push(parse_port_range(&pr)?);
+                }
+            }
+            9 => {
+                m.port.extend(r.read_u16_slice()?);
+            }
+            10 => {
+                for pr in r.read_string_slice()? {
+                    m.port_range.push(parse_port_range(&pr)?);
+                }
+            }
+            11 | 12 | 13 | 14 | 15 | 17 => {
+                // process_name, process_path, package_name, wifi_ssid, wifi_bssid, process_path_regex
+                let items = r.read_string_slice()?;
+                if !items.is_empty() {
+                    m.has_unmatchable_filter = true;
+                }
+            }
+            16 => {
+                return Err(anyhow!("adguard_domain in binary rule_set not supported"));
+            }
+            18 => {
+                // network_type ([]u8)
+                let items = r.read_u8_slice()?;
+                if !items.is_empty() {
+                    m.has_unmatchable_filter = true;
+                }
+            }
+            19 | 20 => {
+                // network_is_expensive, network_is_constrained (no payload)
+                m.has_unmatchable_filter = true;
+            }
+            21 => {
+                return Err(anyhow!(
+                    "network_interface_address in binary rule_set not supported"
+                ));
+            }
+            22 => {
+                // default_interface_address ([]Prefix)
+                let count = r.read_prefix_slice()?;
+                if count > 0 {
+                    m.has_unmatchable_filter = true;
+                }
+            }
+            other => {
+                return Err(anyhow!("srs: unsupported rule item type {other}"));
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Rule-Set Loading (inline / local / remote http+https + background refresh)
+// ============================================================================
+
+struct RemoteRefreshJob {
+    tag: String,
+    url: String,
+    format: String,
+    tls_insecure: bool,
+    interval: Duration,
+}
+
 fn infer_format(v: &Value, loc: &str) -> String {
-    if let Some(f) = s(v, "format") {
+    if let Some(f) = s(v, "format").filter(|x| !x.is_empty()) {
         return f.to_ascii_lowercase();
     }
-    if loc.to_ascii_lowercase().ends_with(".srs") {
+    let path_only = loc.split(['?', '#']).next().unwrap_or(loc);
+    if path_only.to_ascii_lowercase().ends_with(".srs") {
         "binary".to_string()
     } else {
         "source".to_string()
     }
 }
 
-fn load_rule_set(tag: &str, rs_type: &str, v: &Value) -> Result<Vec<RuleMatcher>> {
+fn load_rule_set(
+    tag: &str,
+    rs_type: &str,
+    v: &Value,
+) -> Result<(Vec<HeadlessRule>, Option<RemoteRefreshJob>)> {
     match rs_type {
+        "inline" => {
+            let mut rules = Vec::new();
+            for r in arr(v, "rules") {
+                rules.push(HeadlessRule::from_value(r)?);
+            }
+            Ok((rules, None))
+        }
         "local" => {
             let path = s(v, "path").ok_or_else(|| anyhow!("rule_set '{tag}': missing path"))?;
             let fmt = infer_format(v, path);
             match fmt.as_str() {
                 "binary" => {
-                    if !Path::new(path).exists() {
-                        return Err(anyhow!("rule_set '{tag}': file does not exist: {path}"));
-                    }
-                    Err(anyhow!(
-                        "rule_set '{tag}': binary .srs format is not implemented; please use source JSON format"
-                    ))
+                    let bytes = std::fs::read(path)
+                        .map_err(|e| anyhow!("rule_set '{tag}': read '{path}' failed: {e}"))?;
+                    Ok((parse_srs_binary(tag, &bytes)?, None))
                 }
                 "source" => {
                     let text = std::fs::read_to_string(path)
                         .map_err(|e| anyhow!("rule_set '{tag}': read '{path}' failed: {e}"))?;
-                    parse_source_rule_set(tag, &text)
+                    Ok((parse_source_rule_set(tag, &text)?, None))
                 }
                 other => Err(anyhow!("rule_set '{tag}': unsupported format '{other}'")),
             }
         }
         "remote" => {
+            if let Some(detour) = s(v, "download_detour").filter(|d| !d.is_empty()) {
+                return Err(anyhow!(
+                    "rule_set '{tag}': download_detour '{detour}' is not supported"
+                ));
+            }
             let url = s(v, "url").ok_or_else(|| anyhow!("rule_set '{tag}': missing url"))?;
             let fmt = infer_format(v, url);
-            if fmt == "binary" {
-                return Err(anyhow!(
-                    "rule_set '{tag}': remote binary .srs format is not implemented; please use source JSON format"
-                ));
-            }
-            if fmt != "source" {
+            if fmt != "binary" && fmt != "source" {
                 return Err(anyhow!("rule_set '{tag}': unsupported format '{fmt}'"));
             }
-            if url.starts_with("https://") {
-                return Err(anyhow!(
-                    "rule_set '{tag}': remote https:// rule_set is not implemented (only http:// is supported in synchronous Router::new)"
-                ));
-            }
-            let body = http_get_blocking(url)
+            // Non-official extension: `tls.insecure: true` for self-signed HTTPS tests.
+            let tls_insecure = v.get("tls").map(|t| b(t, "insecure")).unwrap_or(false);
+
+            let body = fetch_url_blocking(url, tls_insecure)
                 .map_err(|e| anyhow!("rule_set '{tag}': failed to fetch '{url}': {e}"))?;
-            parse_source_rule_set(tag, &body)
+            let rules = parse_rule_set_bytes(tag, &fmt, &body)?;
+
+            let interval = match s(v, "update_interval") {
+                None | Some("") => Duration::from_secs(24 * 3600),
+                Some(dur_s) => parse_duration(dur_s)
+                    .map_err(|e| anyhow!("rule_set '{tag}': invalid update_interval '{dur_s}': {e}"))?,
+            };
+            let refresh = if interval > Duration::ZERO {
+                Some(RemoteRefreshJob {
+                    tag: tag.to_string(),
+                    url: url.to_string(),
+                    format: fmt,
+                    tls_insecure,
+                    interval,
+                })
+            } else {
+                None
+            };
+            Ok((rules, refresh))
         }
         other => Err(anyhow!("rule_set '{tag}': unsupported type '{other}'")),
     }
 }
 
-fn parse_source_rule_set(tag: &str, text: &str) -> Result<Vec<RuleMatcher>> {
-    let val: Value = serde_json::from_str(text)
-        .map_err(|e| anyhow!("rule_set '{tag}': invalid JSON: {e}"))?;
-    let mut matchers = Vec::new();
-    for r in arr(&val, "rules") {
-        matchers.push(RuleMatcher::from_value(r)?);
+fn parse_rule_set_bytes(tag: &str, fmt: &str, bytes: &[u8]) -> Result<Vec<HeadlessRule>> {
+    match fmt {
+        "binary" => parse_srs_binary(tag, bytes),
+        "source" => {
+            let text = std::str::from_utf8(bytes)
+                .map_err(|e| anyhow!("rule_set '{tag}': source JSON not utf-8: {e}"))?;
+            parse_source_rule_set(tag, text)
+        }
+        other => Err(anyhow!("rule_set '{tag}': unsupported format '{other}'")),
     }
-    Ok(matchers)
 }
 
-fn http_get_blocking(url: &str) -> Result<String> {
-    let rest = url
-        .strip_prefix("http://")
-        .ok_or_else(|| anyhow!("only http:// URLs are supported: {url}"))?;
-    let split = rest.find('/').unwrap_or(rest.len());
-    let authority = &rest[..split];
-    let path = if split < rest.len() {
-        &rest[split..]
+fn parse_source_rule_set(tag: &str, text: &str) -> Result<Vec<HeadlessRule>> {
+    let val: Value = serde_json::from_str(text)
+        .map_err(|e| anyhow!("rule_set '{tag}': invalid JSON: {e}"))?;
+    let mut rules = Vec::new();
+    for r in arr(&val, "rules") {
+        rules.push(HeadlessRule::from_value(r)?);
+    }
+    Ok(rules)
+}
+
+fn spawn_remote_refresh(
+    job: RemoteRefreshJob,
+    rule_sets: Weak<RwLock<HashMap<String, Vec<HeadlessRule>>>>,
+    stop: Arc<(Mutex<bool>, Condvar)>,
+) {
+    let _ = std::thread::Builder::new()
+        .name(format!("rs-refresh-{}", job.tag))
+        .spawn(move || loop {
+            {
+                let (lock, cv) = &*stop;
+                let guard = lock.lock().unwrap();
+                if *guard {
+                    break;
+                }
+                let (guard, _) = cv.wait_timeout(guard, job.interval).unwrap();
+                if *guard {
+                    break;
+                }
+            }
+            let Some(sets) = rule_sets.upgrade() else {
+                break;
+            };
+            match fetch_url_blocking(&job.url, job.tls_insecure)
+                .and_then(|bytes| parse_rule_set_bytes(&job.tag, &job.format, &bytes))
+            {
+                Ok(new_rules) => {
+                    if let Ok(mut map) = sets.write() {
+                        map.insert(job.tag.clone(), new_rules);
+                    }
+                    tracing::debug!(tag = %job.tag, "remote rule_set refreshed");
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        tag = %job.tag,
+                        url = %job.url,
+                        error = %e,
+                        "remote rule_set refresh failed; keeping previous rules"
+                    );
+                }
+            }
+        });
+}
+
+// ============================================================================
+// Blocking HTTP / HTTPS Fetcher (redirects, chunked, gzip, rustls)
+// ============================================================================
+
+#[derive(Debug)]
+struct InsecureCertVerifier(Arc<rustls::crypto::CryptoProvider>);
+
+impl ServerCertVerifier for InsecureCertVerifier {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp: &[u8],
+        _now: UnixTime,
+    ) -> std::result::Result<ServerCertVerified, rustls::Error> {
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.0.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.0.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.0.signature_verification_algorithms.supported_schemes()
+    }
+}
+
+struct ParsedUrl {
+    scheme: String,
+    authority: String,
+    host: String,
+    port: u16,
+    path: String,
+}
+
+fn parse_http_url(url: &str) -> Result<ParsedUrl> {
+    let (scheme, default_port, rest) = if let Some(r) = url.strip_prefix("https://") {
+        ("https", 443u16, r)
+    } else if let Some(r) = url.strip_prefix("http://") {
+        ("http", 80u16, r)
     } else {
-        "/"
+        return Err(anyhow!("only http:// and https:// URLs are supported: {url}"));
     };
+    let split = rest.find(['/', '?']).unwrap_or(rest.len());
+    let authority = &rest[..split];
+    let tail = &rest[split..];
+    let path = if tail.is_empty() {
+        "/".to_string()
+    } else if tail.starts_with('?') {
+        format!("/{tail}")
+    } else {
+        tail.to_string()
+    };
+
     let (host, port) = if let Some(after_open) = authority.strip_prefix('[') {
         let close = after_open
             .find(']')
             .ok_or_else(|| anyhow!("invalid ipv6 host in url: {url}"))?;
         let host = &after_open[..close];
-        let tail = &after_open[close + 1..];
-        let port = if let Some(p) = tail.strip_prefix(':') {
+        let port_tail = &after_open[close + 1..];
+        let port = if let Some(p) = port_tail.strip_prefix(':') {
             p.parse::<u16>()?
+        } else if port_tail.is_empty() {
+            default_port
         } else {
-            80
+            return Err(anyhow!("invalid ipv6 authority in url: {url}"));
         };
-        (host, port)
+        (host.to_string(), port)
     } else if let Some((h, p)) = authority.rsplit_once(':') {
-        (h, p.parse::<u16>()?)
+        (h.to_string(), p.parse::<u16>()?)
     } else {
-        (authority, 80)
+        (authority.to_string(), default_port)
     };
-
-    let mut stream = StdTcpStream::connect((host, port))?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
-
-    let req = format!(
-        "GET {path} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\r\n"
-    );
-    stream.write_all(req.as_bytes())?;
-    let mut raw = Vec::new();
-    stream.read_to_end(&mut raw)?;
-
-    let sep = raw
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .ok_or_else(|| anyhow!("malformed HTTP response"))?;
-    let hdr_str = std::str::from_utf8(&raw[..sep])?;
-    let status_line = hdr_str.split("\r\n").next().unwrap_or("");
-    let code = status_line.split_whitespace().nth(1).unwrap_or("");
-    if code != "200" {
-        return Err(anyhow!("HTTP GET failed: {status_line}"));
+    if host.is_empty() {
+        return Err(anyhow!("empty host in url: {url}"));
     }
-    let is_chunked = hdr_str.lines().any(|l| {
-        l.split_once(':')
-            .map(|(k, v)| {
-                k.trim().eq_ignore_ascii_case("transfer-encoding")
-                    && v.to_ascii_lowercase().contains("chunked")
-            })
-            .unwrap_or(false)
-    });
-    let body_bytes = if is_chunked {
-        decode_chunked(&raw[sep + 4..])?
+
+    Ok(ParsedUrl {
+        scheme: scheme.to_string(),
+        authority: authority.to_string(),
+        host,
+        port,
+        path,
+    })
+}
+
+fn resolve_redirect_url(base: &ParsedUrl, location: &str) -> String {
+    let loc = location.trim();
+    if loc.starts_with("http://") || loc.starts_with("https://") {
+        loc.to_string()
+    } else if loc.starts_with("//") {
+        format!("{}:{loc}", base.scheme)
+    } else if loc.starts_with('/') {
+        format!("{}://{}{loc}", base.scheme, base.authority)
     } else {
-        raw[sep + 4..].to_vec()
-    };
-    Ok(String::from_utf8(body_bytes)?)
+        let dir = match base.path.rfind('/') {
+            Some(i) => &base.path[..=i],
+            None => "/",
+        };
+        format!("{}://{}{dir}{loc}", base.scheme, base.authority)
+    }
+}
+
+fn read_all_bounded<R: Read>(reader: &mut R, limit: usize) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if out.len() + n > limit {
+                    return Err(anyhow!("HTTP response exceeds {limit} bytes limit"));
+                }
+                out.extend_from_slice(&buf[..n]);
+            }
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof && !out.is_empty() => {
+                // Some TLS servers close TCP without close_notify on Connection: close.
+                break;
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(out)
+}
+
+fn fetch_url_blocking(url: &str, tls_insecure: bool) -> Result<Vec<u8>> {
+    let mut current = url.to_string();
+    for redirect in 0..=MAX_HTTP_REDIRECTS {
+        let parsed = parse_http_url(&current)?;
+        let addr = (parsed.host.as_str(), parsed.port)
+            .to_socket_addrs()?
+            .next()
+            .ok_or_else(|| anyhow!("failed to resolve {}:{}", parsed.host, parsed.port))?;
+        let mut tcp = StdTcpStream::connect_timeout(&addr, Duration::from_secs(10))?;
+        let _ = tcp.set_read_timeout(Some(Duration::from_secs(10)));
+        let _ = tcp.set_write_timeout(Some(Duration::from_secs(10)));
+
+        let req = format!(
+            "GET {} HTTP/1.1\r\n\
+             Host: {}\r\n\
+             User-Agent: sing-box\r\n\
+             Accept-Encoding: gzip\r\n\
+             Connection: close\r\n\r\n",
+            parsed.path, parsed.authority
+        );
+
+        let raw = if parsed.scheme == "https" {
+            #[allow(deprecated)]
+            let provider = Arc::new(rustls::crypto::ring::default_provider());
+            let builder = ClientConfig::builder_with_provider(provider.clone())
+                .with_safe_default_protocol_versions()
+                .map_err(|e| anyhow!("https tls versions: {e}"))?;
+            let config = if tls_insecure {
+                builder
+                    .dangerous()
+                    .with_custom_certificate_verifier(Arc::new(InsecureCertVerifier(provider)))
+                    .with_no_client_auth()
+            } else {
+                let mut roots = RootCertStore::empty();
+                roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+                builder.with_root_certificates(roots).with_no_client_auth()
+            };
+            let sni = ServerName::try_from(parsed.host.clone())
+                .map_err(|_| anyhow!("https: invalid server name '{}'", parsed.host))?;
+            let conn = ClientConnection::new(Arc::new(config), sni)?;
+            let mut tls = rustls::StreamOwned::new(conn, tcp);
+            tls.write_all(req.as_bytes())?;
+            tls.flush()?;
+            read_all_bounded(&mut tls, MAX_HTTP_BODY_BYTES + 65536)?
+        } else {
+            tcp.write_all(req.as_bytes())?;
+            tcp.flush()?;
+            read_all_bounded(&mut tcp, MAX_HTTP_BODY_BYTES + 65536)?
+        };
+
+        let sep = raw
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .ok_or_else(|| anyhow!("malformed HTTP response from {current}"))?;
+        let hdr_str = std::str::from_utf8(&raw[..sep])?;
+        let status_line = hdr_str.split("\r\n").next().unwrap_or("");
+        let code = status_line.split_whitespace().nth(1).unwrap_or("");
+
+        let mut location: Option<String> = None;
+        let mut content_length: Option<usize> = None;
+        let mut is_chunked = false;
+        let mut is_gzip = false;
+        for line in hdr_str.split("\r\n").skip(1) {
+            if let Some((k, v)) = line.split_once(':') {
+                let k = k.trim();
+                let v = v.trim();
+                if k.eq_ignore_ascii_case("location") {
+                    location = Some(v.to_string());
+                } else if k.eq_ignore_ascii_case("content-length") {
+                    content_length = v.parse::<usize>().ok();
+                } else if k.eq_ignore_ascii_case("transfer-encoding")
+                    && v.to_ascii_lowercase().contains("chunked")
+                {
+                    is_chunked = true;
+                } else if k.eq_ignore_ascii_case("content-encoding")
+                    && v.to_ascii_lowercase().contains("gzip")
+                {
+                    is_gzip = true;
+                }
+            }
+        }
+
+        if matches!(code, "301" | "302" | "307" | "308") {
+            if redirect >= MAX_HTTP_REDIRECTS {
+                bail!("HTTP redirect limit ({MAX_HTTP_REDIRECTS}) exceeded for {url}");
+            }
+            let loc = location
+                .ok_or_else(|| anyhow!("HTTP {code} redirect missing Location header"))?;
+            current = resolve_redirect_url(&parsed, &loc);
+            continue;
+        }
+
+        if code != "200" {
+            return Err(anyhow!("HTTP GET failed: {status_line}"));
+        }
+
+        let raw_body = &raw[sep + 4..];
+        let body = if is_chunked {
+            decode_chunked(raw_body)?
+        } else if let Some(cl) = content_length {
+            if raw_body.len() < cl {
+                return Err(anyhow!(
+                    "HTTP response truncated (got {} of {cl} bytes)",
+                    raw_body.len()
+                ));
+            }
+            raw_body[..cl].to_vec()
+        } else {
+            raw_body.to_vec()
+        };
+
+        if is_gzip {
+            let mut gz = GzDecoder::new(&body[..]).take((MAX_DECOMPRESSED_BYTES + 1) as u64);
+            let mut out = Vec::new();
+            gz.read_to_end(&mut out)
+                .map_err(|e| anyhow!("gzip decompression failed: {e}"))?;
+            if out.len() > MAX_DECOMPRESSED_BYTES {
+                return Err(anyhow!("gzip response exceeds limit"));
+            }
+            return Ok(out);
+        }
+        return Ok(body);
+    }
+    Err(anyhow!("HTTP redirect limit exceeded"))
 }
 
 fn decode_chunked(mut data: &[u8]) -> Result<Vec<u8>> {
@@ -525,6 +2333,9 @@ fn decode_chunked(mut data: &[u8]) -> Result<Vec<u8>> {
         if data.len() < size + 2 {
             return Err(anyhow!("truncated chunk body"));
         }
+        if out.len() + size > MAX_HTTP_BODY_BYTES {
+            return Err(anyhow!("chunked body exceeds limit"));
+        }
         out.extend_from_slice(&data[..size]);
         data = &data[size + 2..];
     }
@@ -532,8 +2343,19 @@ fn decode_chunked(mut data: &[u8]) -> Result<Vec<u8>> {
 }
 
 // ============================================================================
-// Parsing helpers
+// Parsing Helpers
 // ============================================================================
+
+fn has_nonempty_field(v: &Value, k: &str) -> bool {
+    match v.get(k) {
+        None | Some(Value::Null) => false,
+        Some(Value::String(x)) => !x.is_empty(),
+        Some(Value::Array(a)) => !a.is_empty(),
+        Some(Value::Object(m)) => !m.is_empty(),
+        Some(Value::Bool(b)) => *b,
+        Some(Value::Number(_)) => true,
+    }
+}
 
 fn str_list(v: &Value, k: &str) -> Vec<String> {
     match v.get(k) {
@@ -569,6 +2391,62 @@ fn u16_list(v: &Value, k: &str) -> Result<Vec<u16>> {
     }
 }
 
+fn parse_query_type_one(v: &Value) -> Result<u16> {
+    match v {
+        Value::Number(n) => {
+            let x = n
+                .as_u64()
+                .ok_or_else(|| anyhow!("invalid query_type number: {n}"))?;
+            Ok(u16::try_from(x)?)
+        }
+        Value::String(s) => {
+            let up = s.trim().to_ascii_uppercase();
+            if let Ok(num) = up.parse::<u16>() {
+                return Ok(num);
+            }
+            match up.as_str() {
+                "A" => Ok(1),
+                "NS" => Ok(2),
+                "CNAME" => Ok(5),
+                "SOA" => Ok(6),
+                "PTR" => Ok(12),
+                "MX" => Ok(15),
+                "TXT" => Ok(16),
+                "AAAA" => Ok(28),
+                "SRV" => Ok(33),
+                "NAPTR" => Ok(35),
+                "OPT" => Ok(41),
+                "DS" => Ok(43),
+                "RRSIG" => Ok(46),
+                "NSEC" => Ok(47),
+                "DNSKEY" => Ok(48),
+                "SVCB" => Ok(64),
+                "HTTPS" => Ok(65),
+                "SPF" => Ok(99),
+                "AXFR" => Ok(252),
+                "ANY" | "*" => Ok(255),
+                "CAA" => Ok(257),
+                _ => Err(anyhow!("unknown DNS query_type '{s}'")),
+            }
+        }
+        other => Err(anyhow!("invalid query_type value: {other}")),
+    }
+}
+
+fn parse_query_type_list(v: &Value, k: &str) -> Result<Vec<u16>> {
+    match v.get(k) {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(a)) => {
+            let mut out = Vec::with_capacity(a.len());
+            for item in a {
+                out.push(parse_query_type_one(item)?);
+            }
+            Ok(out)
+        }
+        Some(single) => Ok(vec![parse_query_type_one(single)?]),
+    }
+}
+
 fn parse_port_range(s: &str) -> Result<(u16, u16)> {
     let (a, b) = s
         .split_once(':')
@@ -581,19 +2459,64 @@ fn parse_port_range(s: &str) -> Result<(u16, u16)> {
     Ok((lo, hi))
 }
 
-// Silence unused import warning if Ipv4Addr/Ipv6Addr are only referenced in tests.
-const _: fn() -> (Ipv4Addr, Ipv6Addr) = || (Ipv4Addr::LOCALHOST, Ipv6Addr::LOCALHOST);
+fn parse_duration(input: &str) -> Result<Duration> {
+    let s = input.trim();
+    if s.is_empty() {
+        return Err(anyhow!("empty duration"));
+    }
+    if s == "0" {
+        return Ok(Duration::ZERO);
+    }
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    let mut total_ms: u64 = 0;
+    while i < bytes.len() {
+        let num_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == num_start {
+            return Err(anyhow!("invalid duration '{input}'"));
+        }
+        let val: u64 = s[num_start..i].parse()?;
+        let unit_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+            i += 1;
+        }
+        let unit = &s[unit_start..i];
+        let mult_ms: u64 = match unit {
+            "ms" => 1,
+            "s" => 1_000,
+            "m" => 60_000,
+            "h" => 3_600_000,
+            "d" => 86_400_000,
+            _ => return Err(anyhow!("unknown duration unit '{unit}' in '{input}'")),
+        };
+        total_ms = total_ms
+            .checked_add(val.saturating_mul(mult_ms))
+            .ok_or_else(|| anyhow!("duration overflow '{input}'"))?;
+    }
+    Ok(Duration::from_millis(total_ms))
+}
+
+// ============================================================================
+// Tests
+// ============================================================================
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::outbound_basic;
+    use flate2::write::{GzEncoder, ZlibEncoder};
+    use flate2::Compression;
     use serde_json::json;
-    use std::net::SocketAddr;
+    use std::collections::VecDeque;
+    use std::net::TcpListener as StdTcpListener;
+    use tokio::net::UdpSocket;
 
     fn make_reg() -> Registry {
         let mut reg = Registry::default();
-        for (kind, tag) in [("direct", "direct"), ("block", "block")] {
+        for (kind, tag) in [("direct", "direct"), ("block", "block"), ("dns", "dns-out")] {
             let ob = outbound_basic::build(&json!({"type": kind, "tag": tag}), &reg)
                 .unwrap()
                 .unwrap();
@@ -601,6 +2524,205 @@ mod tests {
             reg.outbounds.insert(tag.into(), ob);
         }
         reg
+    }
+
+    fn build_tls_client_hello(sni: &str) -> Vec<u8> {
+        // ServerName extension (0x0000)
+        let mut sni_ext = Vec::new();
+        let list_len = (3 + sni.len()) as u16;
+        sni_ext.extend_from_slice(&list_len.to_be_bytes());
+        sni_ext.push(0x00); // host_name
+        sni_ext.extend_from_slice(&(sni.len() as u16).to_be_bytes());
+        sni_ext.extend_from_slice(sni.as_bytes());
+
+        let mut exts = Vec::new();
+        exts.extend_from_slice(&0x0000u16.to_be_bytes());
+        exts.extend_from_slice(&(sni_ext.len() as u16).to_be_bytes());
+        exts.extend_from_slice(&sni_ext);
+
+        let mut body = Vec::new();
+        body.extend_from_slice(&[0x03, 0x03]); // TLS 1.2
+        body.extend_from_slice(&[0xAA; 32]); // Random
+        body.push(0); // session_id len
+        body.extend_from_slice(&2u16.to_be_bytes()); // cipher_suites len
+        body.extend_from_slice(&[0x13, 0x01]); // TLS_AES_128_GCM_SHA256
+        body.push(1); // compression len
+        body.push(0); // null compression
+        body.extend_from_slice(&(exts.len() as u16).to_be_bytes());
+        body.extend_from_slice(&exts);
+
+        let mut hs = Vec::new();
+        hs.push(0x01); // ClientHello
+        let hl = body.len();
+        hs.push(((hl >> 16) & 0xff) as u8);
+        hs.push(((hl >> 8) & 0xff) as u8);
+        hs.push((hl & 0xff) as u8);
+        hs.extend_from_slice(&body);
+
+        let mut rec = Vec::new();
+        rec.push(0x16); // Handshake
+        rec.extend_from_slice(&[0x03, 0x01]); // TLS 1.0 record layer
+        rec.extend_from_slice(&(hs.len() as u16).to_be_bytes());
+        rec.extend_from_slice(&hs);
+        rec
+    }
+
+    // ---- Test-only .srs encoder (with succinct trie builder) ----
+
+    fn put_uvarint(out: &mut Vec<u8>, mut x: u64) {
+        while x >= 0x80 {
+            out.push((x as u8) | 0x80);
+            x >>= 7;
+        }
+        out.push(x as u8);
+    }
+
+    fn put_str_slice(out: &mut Vec<u8>, items: &[&str]) {
+        put_uvarint(out, items.len() as u64);
+        for s in items {
+            put_uvarint(out, s.len() as u64);
+            out.extend_from_slice(s.as_bytes());
+        }
+    }
+
+    fn put_u16_slice(out: &mut Vec<u8>, items: &[u16]) {
+        put_uvarint(out, items.len() as u64);
+        for &v in items {
+            out.extend_from_slice(&v.to_be_bytes());
+        }
+    }
+
+    fn set_bit(words: &mut Vec<u64>, idx: usize) {
+        let w = idx >> 6;
+        if words.len() <= w {
+            words.resize(w + 1, 0);
+        }
+        words[w] |= 1u64 << (idx & 63);
+    }
+
+    /// Build succinct trie matching openacid/succinct & sing/common/domain layout.
+    fn build_succinct_domain_matcher(
+        domains: &[&str],
+        domain_suffixes: &[&str],
+        legacy_suffix: bool,
+    ) -> DomainMatcher {
+        let mut keys: Vec<Vec<u8>> = Vec::new();
+        for &d in domains {
+            let mut k: Vec<u8> = d.to_ascii_lowercase().into_bytes();
+            k.reverse();
+            keys.push(k);
+        }
+        for &s in domain_suffixes {
+            let sl = s.to_ascii_lowercase();
+            if sl.starts_with('.') {
+                let mut k = format!("\r{sl}").into_bytes();
+                k.reverse();
+                keys.push(k);
+            } else if legacy_suffix {
+                let mut k1 = sl.clone().into_bytes();
+                k1.reverse();
+                keys.push(k1);
+                let mut k2 = format!("\r.{sl}").into_bytes();
+                k2.reverse();
+                keys.push(k2);
+            } else {
+                let mut k = format!("\n{sl}").into_bytes();
+                k.reverse();
+                keys.push(k);
+            }
+        }
+        keys.sort();
+        keys.dedup();
+
+        if keys.is_empty() {
+            return DomainMatcher {
+                leaves: Vec::new(),
+                label_bitmap: Vec::new(),
+                labels: Vec::new(),
+            };
+        }
+
+        let mut leaves: Vec<u64> = Vec::new();
+        let mut label_bitmap: Vec<u64> = Vec::new();
+        let mut labels: Vec<u8> = Vec::new();
+        let mut bm_bit_pos: usize = 0;
+
+        let mut queue: VecDeque<(usize, usize, usize)> = VecDeque::new();
+        queue.push_back((0, keys.len(), 0));
+        let mut node_id: usize = 0;
+
+        while let Some((mut start, end, depth)) = queue.pop_front() {
+            if start < end && keys[start].len() == depth {
+                set_bit(&mut leaves, node_id);
+                start += 1;
+            }
+            let mut i = start;
+            while i < end {
+                let b = keys[i][depth];
+                let mut j = i + 1;
+                while j < end && keys[j][depth] == b {
+                    j += 1;
+                }
+                // 0 bit in label_bitmap for child edge
+                bm_bit_pos += 1;
+                labels.push(b);
+                queue.push_back((i, j, depth + 1));
+                i = j;
+            }
+            // 1 bit in label_bitmap terminating this node's outgoing edges
+            set_bit(&mut label_bitmap, bm_bit_pos);
+            bm_bit_pos += 1;
+            node_id += 1;
+        }
+
+        // Ensure leaves has at least ceil(node_id / 64) words
+        let leaf_words = node_id.div_ceil(64);
+        if leaves.len() < leaf_words {
+            leaves.resize(leaf_words, 0);
+        }
+
+        DomainMatcher {
+            leaves,
+            label_bitmap,
+            labels,
+        }
+    }
+
+    fn encode_domain_item(out: &mut Vec<u8>, dm: &DomainMatcher) {
+        out.push(2); // item_type = domain
+        // Layout: leaves ([]u64 BE), labelBitmap ([]u64 BE), labels ([]u8)
+        put_uvarint(out, dm.leaves.len() as u64);
+        for &w in &dm.leaves {
+            out.extend_from_slice(&w.to_be_bytes());
+        }
+        put_uvarint(out, dm.label_bitmap.len() as u64);
+        for &w in &dm.label_bitmap {
+            out.extend_from_slice(&w.to_be_bytes());
+        }
+        put_uvarint(out, dm.labels.len() as u64);
+        out.extend_from_slice(&dm.labels);
+    }
+
+    fn encode_ipset(out: &mut Vec<u8>, v4_ranges: &[(Ipv4Addr, Ipv4Addr)]) {
+        out.push(1); // version = 1
+        out.extend_from_slice(&(v4_ranges.len() as u64).to_be_bytes());
+        for &(from, to) in v4_ranges {
+            put_uvarint(out, 4);
+            out.extend_from_slice(&from.octets());
+            put_uvarint(out, 4);
+            out.extend_from_slice(&to.octets());
+        }
+    }
+
+    fn wrap_srs(version: u8, payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"SRS");
+        out.push(version);
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(payload).unwrap();
+        let compressed = enc.finish().unwrap();
+        out.extend_from_slice(&compressed);
+        out
     }
 
     #[tokio::test]
@@ -621,22 +2743,20 @@ mod tests {
         });
 
         let router = Router::new(&cfg, reg).unwrap();
+        assert!(router.needs_sniff());
 
-        // domain_suffix -> reject
         let res = router
             .route("socks-in", &Addr::Domain("sub.ads.example.com".into(), 443))
             .await;
         assert!(res.is_err());
         assert!(res.err().unwrap().to_string().contains("reject"));
 
-        // inbound + port -> block
         let ob = router
             .route("special-in", &Addr::Domain("ok.com".into(), 443))
             .await
             .unwrap();
         assert_eq!(ob.tag(), "block");
 
-        // ip_cidr v4 -> block
         let ob = router
             .route(
                 "socks-in",
@@ -646,7 +2766,6 @@ mod tests {
             .unwrap();
         assert_eq!(ob.tag(), "block");
 
-        // ip_cidr v6 -> block
         let ob = router
             .route(
                 "socks-in",
@@ -656,14 +2775,12 @@ mod tests {
             .unwrap();
         assert_eq!(ob.tag(), "block");
 
-        // port_range -> block
         let ob = router
             .route("socks-in", &Addr::Domain("any.org".into(), 8080))
             .await
             .unwrap();
         assert_eq!(ob.tag(), "block");
 
-        // Unmatched (process_name does not match, sniff is skipped) -> final (direct)
         let ob = router
             .route("socks-in", &Addr::Domain("example.org".into(), 80))
             .await
@@ -682,5 +2799,706 @@ mod tests {
             }
         });
         assert!(Router::new(&cfg, reg).is_err());
+    }
+
+    #[tokio::test]
+    async fn test_sniff_tls_http_dns_quic_and_truncation_safety() {
+        let reg = make_reg();
+        let cfg = json!({
+            "route": {
+                "final": "direct",
+                "rules": [
+                    { "action": "sniff" },
+                    { "protocol": "dns", "query_type": ["A", "HTTPS"], "action": "hijack-dns" },
+                    { "protocol": "tls", "domain_suffix": "blocked.example", "outbound": "block" },
+                    { "protocol": "http", "domain": "api.http.test", "outbound": "block" },
+                    { "protocol": "quic", "outbound": "block" }
+                ]
+            }
+        });
+        let router = Router::new(&cfg, reg).unwrap();
+
+        // 1. TLS ClientHello SNI overrides IP dest and hits domain_suffix rule
+        let ch = build_tls_client_hello("sub.blocked.example");
+        let ctx = RouteContext {
+            network: "tcp".into(),
+            source: Some("192.168.1.10:50000".parse().unwrap()),
+            sniff_payload: Some(ch.clone()),
+            dns_query_type: None,
+        };
+        let dec = router
+            .route_decision("socks-in", &Addr::Socket("1.2.3.4:443".parse().unwrap()), &ctx)
+            .await
+            .unwrap();
+        match dec {
+            RouteDecision::Outbound { outbound, dest } => {
+                assert_eq!(outbound.tag(), "block");
+                assert_eq!(dest, Addr::Domain("sub.blocked.example".into(), 443));
+            }
+            _ => panic!("expected Outbound"),
+        }
+
+        // Arbitrary truncated TLS ClientHello never panics
+        for cut in 0..ch.len() {
+            let _ = sniff_tls(&ch[..cut]);
+        }
+
+        // 2. HTTP Host header overrides IP dest and hits domain rule
+        let http_req = b"GET /index.html HTTP/1.1\r\nHost: api.http.test:8080\r\n\r\n".to_vec();
+        let ctx_http = RouteContext {
+            network: "tcp".into(),
+            source: None,
+            sniff_payload: Some(http_req.clone()),
+            dns_query_type: None,
+        };
+        let dec = router
+            .route_decision("socks-in", &Addr::Socket("5.6.7.8:80".parse().unwrap()), &ctx_http)
+            .await
+            .unwrap();
+        match dec {
+            RouteDecision::Outbound { outbound, dest } => {
+                assert_eq!(outbound.tag(), "block");
+                assert_eq!(dest, Addr::Domain("api.http.test".into(), 80));
+            }
+            _ => panic!("expected Outbound"),
+        }
+        for cut in 0..http_req.len() {
+            let _ = sniff_http(&http_req[..cut]);
+        }
+
+        // 3. DNS UDP sniff hits protocol=dns + query_type=A -> HijackDns (preserving server IP dest)
+        let dns_q = crate::dns::build_query(0x1234, "www.example.com", 1).unwrap();
+        let ctx_dns = RouteContext {
+            network: "udp".into(),
+            source: Some("127.0.0.1:45678".parse().unwrap()),
+            sniff_payload: Some(dns_q.clone()),
+            dns_query_type: None,
+        };
+        let dec = router
+            .route_decision("socks-in", &Addr::Socket("8.8.8.8:53".parse().unwrap()), &ctx_dns)
+            .await
+            .unwrap();
+        match dec {
+            RouteDecision::HijackDns { dest } => {
+                assert_eq!(dest, Addr::Socket("8.8.8.8:53".parse().unwrap()));
+            }
+            _ => panic!("expected HijackDns"),
+        }
+        for cut in 0..dns_q.len() {
+            let _ = sniff_dns(&dns_q[..cut], "udp");
+        }
+
+        // 4. QUIC v1 Initial long header -> protocol="quic" (no domain)
+        let quic_pkt = vec![
+            0xC3, // Long header + Fixed bit + Initial (00)
+            0x00, 0x00, 0x00, 0x01, // QUIC v1
+            0x04, 1, 2, 3, 4, // DCID
+            0x02, 5, 6, // SCID
+            0x00, 0x10, 0x00, // token + len
+        ];
+        let ctx_quic = RouteContext {
+            network: "udp".into(),
+            source: None,
+            sniff_payload: Some(quic_pkt.clone()),
+            dns_query_type: None,
+        };
+        let dec = router
+            .route_decision("socks-in", &Addr::Socket("1.1.1.1:443".parse().unwrap()), &ctx_quic)
+            .await
+            .unwrap();
+        match dec {
+            RouteDecision::Outbound { outbound, dest } => {
+                assert_eq!(outbound.tag(), "block");
+                assert_eq!(dest, Addr::Socket("1.1.1.1:443".parse().unwrap()));
+            }
+            _ => panic!("expected Outbound"),
+        }
+        for cut in 0..quic_pkt.len() {
+            let _ = sniff_quic(&quic_pkt[..cut], "udp");
+        }
+    }
+
+    #[cfg(unix)]
+    fn bind_reuse_udp_v4(addr: SocketAddr, peer: Option<SocketAddr>) -> std::io::Result<UdpSocket> {
+        use std::os::unix::io::FromRawFd;
+        let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0) };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let one: libc::c_int = 1;
+        unsafe {
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_REUSEADDR,
+                &one as *const _ as *const libc::c_void,
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_REUSEPORT,
+                &one as *const _ as *const libc::c_void,
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        }
+        let SocketAddr::V4(v4) = addr else {
+            unsafe { libc::close(fd) };
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "v4 only"));
+        };
+        let mut sa: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+        sa.sin_family = libc::AF_INET as libc::sa_family_t;
+        sa.sin_port = v4.port().to_be();
+        sa.sin_addr.s_addr = u32::from(*v4.ip()).to_be();
+        let rc = unsafe {
+            libc::bind(
+                fd,
+                &sa as *const _ as *const libc::sockaddr,
+                std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+            )
+        };
+        if rc < 0 {
+            let e = std::io::Error::last_os_error();
+            unsafe { libc::close(fd) };
+            return Err(e);
+        }
+        let std_sock = unsafe { std::net::UdpSocket::from_raw_fd(fd) };
+        std_sock.set_nonblocking(true)?;
+        if let Some(p) = peer {
+            std_sock.connect(p)?;
+        }
+        UdpSocket::from_std(std_sock)
+    }
+
+    #[tokio::test]
+    async fn test_resolve_action_with_local_udp_dns_stub() {
+        #[cfg(unix)]
+        let sock = bind_reuse_udp_v4("127.0.0.1:0".parse().unwrap(), None).unwrap();
+        #[cfg(not(unix))]
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let local_addr = sock.local_addr().unwrap();
+        let dns_port = local_addr.port();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            loop {
+                let Ok((n, peer)) = sock.recv_from(&mut buf).await else {
+                    break;
+                };
+                let req = &buf[..n];
+                if let Ok((_qname, qtype, _qclass, q_end)) = crate::dns::parse_dns_query_details(req) {
+                    let mut resp = Vec::new();
+                    resp.extend_from_slice(&req[0..2]);
+                    resp.extend_from_slice(&[0x81, 0x80]);
+                    resp.extend_from_slice(&1u16.to_be_bytes());
+                    if qtype == 1 {
+                        resp.extend_from_slice(&1u16.to_be_bytes());
+                        resp.extend_from_slice(&[0, 0, 0, 0]);
+                        resp.extend_from_slice(&req[12..q_end]);
+                        resp.extend_from_slice(&[0xC0, 0x0C, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 127, 0, 0, 1]);
+                    } else {
+                        resp.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
+                        resp.extend_from_slice(&req[12..q_end]);
+                    }
+                    if let Err(e) = sock.send_to(&resp, peer).await {
+                        if e.kind() == std::io::ErrorKind::PermissionDenied {
+                            #[cfg(unix)]
+                            if let Ok(reply) = bind_reuse_udp_v4(local_addr, Some(peer)) {
+                                let _ = reply.send(&resp).await;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        let reg = make_reg();
+        let cfg = json!({
+            "dns": {
+                "servers": [
+                    { "type": "udp", "tag": "local-stub", "server": "127.0.0.1", "server_port": dns_port }
+                ],
+                "final": "local-stub"
+            },
+            "route": {
+                "final": "direct",
+                "rules": [
+                    { "action": "resolve", "server": "local-stub", "strategy": "ipv4_only", "disable_cache": true },
+                    { "ip_cidr": "127.0.0.0/8", "outbound": "block" }
+                ]
+            }
+        });
+        let router = Router::new(&cfg, reg).unwrap();
+        let dec = router
+            .route_decision(
+                "socks-in",
+                &Addr::Domain("resolve-me.test".into(), 443),
+                &RouteContext::default(),
+            )
+            .await
+            .unwrap();
+        match dec {
+            RouteDecision::Outbound { outbound, dest } => {
+                assert_eq!(outbound.tag(), "block");
+                assert_eq!(dest, Addr::Socket("127.0.0.1:443".parse().unwrap()));
+            }
+            _ => panic!("expected Outbound"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_logical_rules_source_query_type_and_hijack_error_in_route() {
+        let reg = make_reg();
+        let cfg = json!({
+            "route": {
+                "final": "direct",
+                "rule_set": [
+                    {
+                        "tag": "inline-rs",
+                        "rules": [
+                            {
+                                "type": "logical",
+                                "mode": "and",
+                                "rules": [
+                                    { "domain_regex": "^corp-[0-9]+\\.internal$" },
+                                    { "source_ip_is_private": true }
+                                ]
+                            }
+                        ]
+                    }
+                ],
+                "rules": [
+                    {
+                        "type": "logical",
+                        "mode": "or",
+                        "rules": [
+                            { "network": "udp", "port": 53 },
+                            { "query_type": "AAAA" }
+                        ],
+                        "action": "hijack-dns"
+                    },
+                    {
+                        "type": "logical",
+                        "mode": "and",
+                        "rules": [
+                            { "source_ip_cidr": "10.0.0.0/8" },
+                            { "source_port_range": "40000:50000" }
+                        ],
+                        "outbound": "block"
+                    },
+                    {
+                        "rule_set": "inline-rs",
+                        "outbound": "block"
+                    }
+                ]
+            }
+        });
+        let router = Router::new(&cfg, reg).unwrap();
+
+        // Logical OR hits query_type=AAAA -> HijackDns
+        let ctx_q = RouteContext {
+            network: "tcp".into(),
+            source: None,
+            sniff_payload: None,
+            dns_query_type: Some(28),
+        };
+        let dec = router
+            .route_decision("in", &Addr::Domain("x.com".into(), 80), &ctx_q)
+            .await
+            .unwrap();
+        assert!(matches!(dec, RouteDecision::HijackDns { .. }));
+
+        // route() wrapper must error explicitly on HijackDns
+        let cfg_hi = json!({
+            "route": {
+                "rules": [{ "port": 53, "action": "hijack-dns" }]
+            }
+        });
+        let r_hi = Router::new(&cfg_hi, make_reg()).unwrap();
+        let err = r_hi
+            .route("in", &Addr::Socket("8.8.8.8:53".parse().unwrap()))
+            .await
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains("hijack-dns"));
+
+        // Logical AND source_ip_cidr + source_port_range
+        let ctx_src = RouteContext {
+            network: "tcp".into(),
+            source: Some("10.2.3.4:45000".parse().unwrap()),
+            sniff_payload: None,
+            dns_query_type: None,
+        };
+        let dec = router
+            .route_decision("in", &Addr::Domain("ok.com".into(), 443), &ctx_src)
+            .await
+            .unwrap();
+        match dec {
+            RouteDecision::Outbound { outbound, .. } => assert_eq!(outbound.tag(), "block"),
+            _ => panic!("expected block"),
+        }
+
+        // Inline rule_set with logical rule + domain_regex + source_ip_is_private
+        let ctx_priv = RouteContext {
+            network: "tcp".into(),
+            source: Some("192.168.1.5:12345".parse().unwrap()),
+            sniff_payload: None,
+            dns_query_type: None,
+        };
+        let dec = router
+            .route_decision("in", &Addr::Domain("corp-42.internal".into(), 443), &ctx_priv)
+            .await
+            .unwrap();
+        match dec {
+            RouteDecision::Outbound { outbound, .. } => assert_eq!(outbound.tag(), "block"),
+            _ => panic!("expected block"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_srs_binary_encode_decode_and_malformed() {
+        // Construct a .srs containing:
+        // Rule 0 (default): domain ("exact.test") + domain_suffix ("suf.org", ".onlysub.net")
+        // Rule 1 (default): ip_cidr (198.51.100.0 - 198.51.100.255)
+        // Rule 2 (logical AND): sub0 (network=["udp"], port=[5353], query_type=[1]),
+        //                       sub1 (invert=true, port=[9999])
+        let mut raw = Vec::new();
+        put_uvarint(&mut raw, 3); // 3 rules
+
+        // Rule 0: default with domain succinct matcher
+        raw.push(0); // default
+        let dm = build_succinct_domain_matcher(&["exact.test"], &["suf.org", ".onlysub.net"], false);
+        encode_domain_item(&mut raw, &dm);
+        raw.push(0xFF);
+        raw.push(0); // invert=false
+
+        // Rule 1: default with ip_cidr IPSet
+        raw.push(0);
+        raw.push(6); // ip_cidr
+        encode_ipset(
+            &mut raw,
+            &[(Ipv4Addr::new(198, 51, 100, 0), Ipv4Addr::new(198, 51, 100, 255))],
+        );
+        raw.push(0xFF);
+        raw.push(0);
+
+        // Rule 2: logical AND with sub-rules + invert
+        raw.push(1); // logical
+        raw.push(0); // mode = AND
+        put_uvarint(&mut raw, 2); // 2 sub-rules
+        // Sub 0
+        raw.push(0);
+        raw.push(0); // query_type
+        put_u16_slice(&mut raw, &[1]);
+        raw.push(1); // network
+        put_str_slice(&mut raw, &["udp"]);
+        raw.push(9); // port
+        put_u16_slice(&mut raw, &[5353]);
+        raw.push(0xFF);
+        raw.push(0);
+        // Sub 1 (invert=true, port=9999 -> matches any port != 9999)
+        raw.push(0);
+        raw.push(9);
+        put_u16_slice(&mut raw, &[9999]);
+        raw.push(0xFF);
+        raw.push(1); // invert=true
+        // Logical invert=false
+        raw.push(0);
+
+        let srs_bytes = wrap_srs(3, &raw);
+        let tmp_path = std::env::temp_dir().join(format!(
+            "singbox_native_test_{}.srs",
+            std::process::id()
+        ));
+        std::fs::write(&tmp_path, &srs_bytes).unwrap();
+
+        let cfg = json!({
+            "route": {
+                "final": "direct",
+                "rule_set": [
+                    { "tag": "bin-rs", "type": "local", "path": tmp_path.to_str().unwrap() }
+                ],
+                "rules": [
+                    { "rule_set": "bin-rs", "outbound": "block" }
+                ]
+            }
+        });
+        let router = Router::new(&cfg, make_reg()).unwrap();
+        let _ = std::fs::remove_file(&tmp_path);
+
+        // Exact domain matches; subdomain of exact does not
+        assert_eq!(
+            router
+                .route("in", &Addr::Domain("exact.test".into(), 80))
+                .await
+                .unwrap()
+                .tag(),
+            "block"
+        );
+        assert_eq!(
+            router
+                .route("in", &Addr::Domain("sub.exact.test".into(), 80))
+                .await
+                .unwrap()
+                .tag(),
+            "direct"
+        );
+
+        // domain_suffix "suf.org" matches both exact & subdomain, not "xsuf.org"
+        assert_eq!(
+            router
+                .route("in", &Addr::Domain("suf.org".into(), 80))
+                .await
+                .unwrap()
+                .tag(),
+            "block"
+        );
+        assert_eq!(
+            router
+                .route("in", &Addr::Domain("a.b.suf.org".into(), 80))
+                .await
+                .unwrap()
+                .tag(),
+            "block"
+        );
+        assert_eq!(
+            router
+                .route("in", &Addr::Domain("xsuf.org".into(), 80))
+                .await
+                .unwrap()
+                .tag(),
+            "direct"
+        );
+
+        // ".onlysub.net" matches subdomain only
+        assert_eq!(
+            router
+                .route("in", &Addr::Domain("sub.onlysub.net".into(), 80))
+                .await
+                .unwrap()
+                .tag(),
+            "block"
+        );
+        assert_eq!(
+            router
+                .route("in", &Addr::Domain("onlysub.net".into(), 80))
+                .await
+                .unwrap()
+                .tag(),
+            "direct"
+        );
+
+        // IPSet matches 198.51.100.77, not 198.51.101.1
+        assert_eq!(
+            router
+                .route("in", &Addr::Socket("198.51.100.77:80".parse().unwrap()))
+                .await
+                .unwrap()
+                .tag(),
+            "block"
+        );
+        assert_eq!(
+            router
+                .route("in", &Addr::Socket("198.51.101.1:80".parse().unwrap()))
+                .await
+                .unwrap()
+                .tag(),
+            "direct"
+        );
+
+        // Logical AND: udp + port 5353 + qtype 1 -> block; tcp -> direct
+        let ctx_udp = RouteContext {
+            network: "udp".into(),
+            source: None,
+            sniff_payload: None,
+            dns_query_type: Some(1),
+        };
+        match router
+            .route_decision("in", &Addr::Socket("8.8.8.8:5353".parse().unwrap()), &ctx_udp)
+            .await
+            .unwrap()
+        {
+            RouteDecision::Outbound { outbound, .. } => assert_eq!(outbound.tag(), "block"),
+            _ => panic!("expected block"),
+        }
+        assert_eq!(
+            router
+                .route("in", &Addr::Socket("8.8.8.8:5353".parse().unwrap()))
+                .await
+                .unwrap()
+                .tag(),
+            "direct"
+        );
+
+        // Bad magic, bad version, truncated bytes must error without panicking
+        assert!(parse_srs_binary("bad", b"XYZ\x01").is_err());
+        assert!(parse_srs_binary("bad", b"SRS\x05").is_err());
+        for cut in 0..srs_bytes.len() {
+            assert!(parse_srs_binary("trunc", &srs_bytes[..cut]).is_err());
+        }
+
+        // Unsupported item 16 (adguard_domain) must explicitly error
+        let mut ag = Vec::new();
+        put_uvarint(&mut ag, 1);
+        ag.push(0);
+        ag.push(16);
+        ag.push(0xFF);
+        ag.push(0);
+        let ag_srs = wrap_srs(3, &ag);
+        let err = parse_srs_binary("ag", &ag_srs).unwrap_err();
+        assert!(err.to_string().contains("adguard_domain"));
+    }
+
+    #[tokio::test]
+    async fn test_remote_https_rule_set_source_srs_and_redirect() {
+        // Generate self-signed cert for 127.0.0.1
+        let certified = rcgen::generate_simple_self_signed(vec![
+            "127.0.0.1".to_string(),
+            "localhost".to_string(),
+        ])
+        .unwrap();
+        let cert_der = CertificateDer::from(certified.cert.der().to_vec());
+        let key_der = rustls::pki_types::PrivateKeyDer::Pkcs8(
+            rustls::pki_types::PrivatePkcs8KeyDer::from(certified.key_pair.serialize_der()),
+        );
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let srv_cfg = Arc::new(
+            rustls::ServerConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(vec![cert_der], key_der)
+                .unwrap(),
+        );
+
+        // Build gzip-encoded source JSON and binary .srs payloads
+        let src_json = br#"{"version":1,"rules":[{"domain_suffix":["https-src.example"]}]}"#;
+        let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+        gz.write_all(src_json).unwrap();
+        let src_gzip = gz.finish().unwrap();
+
+        let mut raw_srs = Vec::new();
+        put_uvarint(&mut raw_srs, 1);
+        raw_srs.push(0);
+        let dm = build_succinct_domain_matcher(&["https-bin.example"], &[], true);
+        encode_domain_item(&mut raw_srs, &dm);
+        raw_srs.push(0xFF);
+        raw_srs.push(0);
+        let bin_srs = wrap_srs(2, &raw_srs);
+
+        let listener = StdTcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let src_gzip_c = src_gzip.clone();
+        let bin_srs_c = bin_srs.clone();
+        std::thread::spawn(move || {
+            for _ in 0..4 {
+                let Ok((tcp, _)) = listener.accept() else {
+                    break;
+                };
+                let conn = rustls::ServerConnection::new(srv_cfg.clone()).unwrap();
+                let mut tls = rustls::StreamOwned::new(conn, tcp);
+                let mut req_buf = [0u8; 2048];
+                let n = tls.read(&mut req_buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&req_buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                match path {
+                    "/redirect-src" => {
+                        let resp = "HTTP/1.1 302 Found\r\nLocation: /rules.json\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        let _ = tls.write_all(resp.as_bytes());
+                    }
+                    "/rules.json" => {
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            src_gzip_c.len()
+                        );
+                        let _ = tls.write_all(hdr.as_bytes());
+                        let _ = tls.write_all(&src_gzip_c);
+                    }
+                    "/rules.srs" => {
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            bin_srs_c.len()
+                        );
+                        let _ = tls.write_all(hdr.as_bytes());
+                        let _ = tls.write_all(&bin_srs_c);
+                    }
+                    _ => {
+                        let _ = tls.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
+                    }
+                }
+                let _ = tls.flush();
+            }
+        });
+
+        // Verify download_detour returns explicit error
+        let bad_detour = json!({
+            "route": {
+                "rule_set": [{
+                    "tag": "det",
+                    "type": "remote",
+                    "url": format!("https://127.0.0.1:{port}/rules.json"),
+                    "download_detour": "proxy"
+                }]
+            }
+        });
+        assert!(Router::new(&bad_detour, make_reg()).is_err());
+
+        // Fetch both redirected gzip source JSON and binary .srs over HTTPS (tls.insecure)
+        let cfg = json!({
+            "route": {
+                "final": "direct",
+                "rule_set": [
+                    {
+                        "tag": "remote-src",
+                        "type": "remote",
+                        "format": "source",
+                        "url": format!("https://127.0.0.1:{port}/redirect-src"),
+                        "update_interval": "0",
+                        "tls": { "insecure": true }
+                    },
+                    {
+                        "tag": "remote-bin",
+                        "type": "remote",
+                        "url": format!("https://127.0.0.1:{port}/rules.srs"),
+                        "update_interval": "0",
+                        "tls": { "insecure": true }
+                    }
+                ],
+                "rules": [
+                    { "rule_set": ["remote-src", "remote-bin"], "outbound": "block" }
+                ]
+            }
+        });
+        let router = Router::new(&cfg, make_reg()).unwrap();
+
+        assert_eq!(
+            router
+                .route("in", &Addr::Domain("sub.https-src.example".into(), 443))
+                .await
+                .unwrap()
+                .tag(),
+            "block"
+        );
+        assert_eq!(
+            router
+                .route("in", &Addr::Domain("https-bin.example".into(), 443))
+                .await
+                .unwrap()
+                .tag(),
+            "block"
+        );
+        assert_eq!(
+            router
+                .route("in", &Addr::Domain("other.example".into(), 443))
+                .await
+                .unwrap()
+                .tag(),
+            "direct"
+        );
     }
 }

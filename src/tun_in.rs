@@ -1,6 +1,7 @@
 //! tun / tproxy / redirect 入站（Linux），按公开规范原生实现。
 //!
-//! 入站转发经 crate::route::Router::route(inbound_tag, dest) 选 outbound 后 dial。
+//! 入站转发经 crate::route::Router::route(inbound_tag, dest)（TUN UDP 路径经
+//! route_decision 支持 hijack-dns 与 dns outbound，直接走 DnsClient::exchange 回包）。
 //! 完成度说明：
 //! - tun：/dev/net/tun ioctl 建设备，auto_route 尽力执行 ip 命令（需 root，失败只 warn）。
 //!   UDP 按流转发；TCP 为最小用户态代理状态机（SYN/SYN-ACK/数据/FIN/RST，窗口固定，
@@ -283,32 +284,103 @@ async fn tun_packet_loop(
                         let key = (client, server);
                         if !udp_sessions.contains_key(&key) {
                             let dest = Addr::Socket(server);
-                            match router.route(&tag, &dest).await {
-                                Ok(ob) => match ob.dial_udp(&dest).await {
-                                    Ok(sess) => {
-                                        let sess: Arc<dyn UdpSession> = Arc::from(sess);
-                                        udp_sessions.insert(key, sess.clone());
+                            let rctx = crate::route::RouteContext {
+                                network: "udp".into(),
+                                source: Some(client),
+                                sniff_payload: Some(data.clone()),
+                                dns_query_type: None,
+                            };
+                            match router.route_decision(&tag, &dest, &rctx).await {
+                                Ok(crate::route::RouteDecision::HijackDns { .. }) => {
+                                    let dns = router.dns_client();
+                                    let ev_tx = ev_tx.clone();
+                                    tokio::spawn(async move {
+                                        match dns.exchange(&data).await {
+                                            Ok(resp) => {
+                                                let _ = ev_tx
+                                                    .send(TunEvent::UdpReply {
+                                                        client,
+                                                        src: server,
+                                                        data: resp,
+                                                    })
+                                                    .await;
+                                            }
+                                            Err(e) => {
+                                                tracing::warn!("tun udp hijack-dns {server}: {e}");
+                                            }
+                                        }
+                                    });
+                                    continue;
+                                }
+                                Ok(crate::route::RouteDecision::Outbound {
+                                    outbound: ob,
+                                    dest: final_dest,
+                                }) => {
+                                    if ob.kind() == "dns" {
+                                        let dns = router.dns_client();
                                         let ev_tx = ev_tx.clone();
                                         tokio::spawn(async move {
-                                            loop {
-                                                match sess.recv().await {
-                                                    Ok((src, data)) => {
-                                                        let src_sa = match src {
-                                                            Addr::Socket(s) => s,
-                                                            Addr::Domain(_, p) => SocketAddr::new(server.ip(), p),
-                                                        };
-                                                        if ev_tx.send(TunEvent::UdpReply {
-                                                            client, src: src_sa, data,
-                                                        }).await.is_err() { break; }
-                                                    }
-                                                    Err(_) => break,
+                                            match dns.exchange(&data).await {
+                                                Ok(resp) => {
+                                                    let _ = ev_tx
+                                                        .send(TunEvent::UdpReply {
+                                                            client,
+                                                            src: server,
+                                                            data: resp,
+                                                        })
+                                                        .await;
+                                                }
+                                                Err(e) => {
+                                                    tracing::warn!(
+                                                        "tun udp dns outbound {server}: {e}"
+                                                    );
                                                 }
                                             }
                                         });
+                                        continue;
                                     }
-                                    Err(e) => { tracing::warn!("tun udp dial: {e}"); continue; }
-                                },
-                                Err(e) => { tracing::warn!("tun udp route: {e}"); continue; }
+                                    match ob.dial_udp(&final_dest).await {
+                                        Ok(sess) => {
+                                            let sess: Arc<dyn UdpSession> = Arc::from(sess);
+                                            udp_sessions.insert(key, sess.clone());
+                                            let ev_tx = ev_tx.clone();
+                                            tokio::spawn(async move {
+                                                loop {
+                                                    match sess.recv().await {
+                                                        Ok((src, data)) => {
+                                                            let src_sa = match src {
+                                                                Addr::Socket(s) => s,
+                                                                Addr::Domain(_, p) => {
+                                                                    SocketAddr::new(server.ip(), p)
+                                                                }
+                                                            };
+                                                            if ev_tx
+                                                                .send(TunEvent::UdpReply {
+                                                                    client,
+                                                                    src: src_sa,
+                                                                    data,
+                                                                })
+                                                                .await
+                                                                .is_err()
+                                                            {
+                                                                break;
+                                                            }
+                                                        }
+                                                        Err(_) => break,
+                                                    }
+                                                }
+                                            });
+                                        }
+                                        Err(e) => {
+                                            tracing::warn!("tun udp dial: {e}");
+                                            continue;
+                                        }
+                                    }
+                                }
+                                Err(e) => {
+                                    tracing::warn!("tun udp route: {e}");
+                                    continue;
+                                }
                             }
                         }
                         if let Some(sess) = udp_sessions.get(&key) {
@@ -1238,5 +1310,52 @@ mod tests {
         let ip = parse_ip(&pkt).unwrap();
         assert_eq!(ip.proto, 17);
         assert_eq!(&ip.payload[8..], b"ping");
+    }
+
+    #[tokio::test]
+    async fn tun_loop_udp_hijack_dns() {
+        let mut outbounds: HashMap<String, OutboundRef> = HashMap::new();
+        outbounds.insert("direct".into(), Arc::new(DirectOutbound));
+        let reg = Registry {
+            outbounds,
+            order: vec!["direct".into()],
+        };
+        let cfg = serde_json::json!({
+            "dns": {
+                "servers": [
+                    { "type": "fakeip", "tag": "fake", "inet4_range": "198.18.0.0/15" }
+                ],
+                "final": "fake"
+            },
+            "route": {
+                "final": "direct",
+                "rules": [
+                    { "action": "sniff" },
+                    { "protocol": "dns", "action": "hijack-dns" }
+                ]
+            }
+        });
+        let router = Arc::new(crate::route::Router::new(&cfg, reg).unwrap());
+        let (in_tx, in_rx) = mpsc::channel(16);
+        let (out_tx, mut out_rx) = mpsc::channel(16);
+        tokio::spawn(tun_packet_loop(in_rx, out_tx, router, "tun-in".into()));
+
+        let client: SocketAddr = "10.0.0.2:40000".parse().unwrap();
+        let dns_srv: SocketAddr = "8.8.8.8:53".parse().unwrap();
+        let q = crate::dns::build_query(0x55AA, "tun-hijack.test", 1).unwrap();
+        in_tx.send(build_udp(client, dns_srv, &q)).await.unwrap();
+
+        let pkt = tokio::time::timeout(std::time::Duration::from_secs(3), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let ip = parse_ip(&pkt).unwrap();
+        assert_eq!(ip.proto, 17);
+        assert_eq!(ip.src, dns_srv.ip());
+        assert_eq!(ip.dst, client.ip());
+        let resp = &ip.payload[8..];
+        assert_eq!(&resp[0..2], &[0x55, 0xAA]);
+        let ips = crate::dns::parse_response(resp).unwrap();
+        assert_eq!(ips, vec![IpAddr::V4(Ipv4Addr::new(198, 18, 0, 1))]);
     }
 }
