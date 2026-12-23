@@ -35,10 +35,9 @@ jobs:
           - target: x86_64-pc-windows-msvc
             os: windows-latest
             cross: false
+          # Both darwin targets build in one macOS job (arm64 runner queue
+          # capacity cancels a second macOS job); see Build/Package steps.
           - target: x86_64-apple-darwin
-            os: macos-latest
-            cross: false
-          - target: aarch64-apple-darwin
             os: macos-latest
             cross: false
     steps:
@@ -54,24 +53,40 @@ jobs:
         run: cross build --release --locked --target ${{ matrix.target }}
       - name: Build (native)
         if: ${{ !matrix.cross }}
-        run: cargo build --release --locked --target ${{ matrix.target }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${{ matrix.target }}" == *"apple-darwin"* ]]; then
+            rustup target add aarch64-apple-darwin
+            cargo build --release --locked --target x86_64-apple-darwin
+            cargo build --release --locked --target aarch64-apple-darwin
+          else
+            cargo build --release --locked --target ${{ matrix.target }}
+          fi
       - name: Package
         shell: bash
         run: |
           set -euo pipefail
           BIN="sing-box"
-          EXT=""
-          if [[ "${{ matrix.target }}" == *"windows"* ]]; then EXT=".exe"; fi
-          SRC="target/${{ matrix.target }}/release/${BIN}${EXT}"
-          NAME="sing-box-${GITHUB_REF_NAME}-${{ matrix.target }}"
-          mkdir -p dist staging
-          cp "$SRC" "staging/${BIN}${EXT}"
-          cp README.md LICENSE staging/ 2>/dev/null || true
-          if [[ "${{ matrix.target }}" == *"windows"* ]]; then
-            (cd staging && 7z a "../dist/${NAME}.zip" . >/dev/null)
-          else
-            tar -czf "dist/${NAME}.tar.gz" -C staging .
+          TARGETS="${{ matrix.target }}"
+          if [[ "$TARGETS" == *"apple-darwin"* ]]; then
+            TARGETS="x86_64-apple-darwin aarch64-apple-darwin"
           fi
+          mkdir -p dist
+          for T in $TARGETS; do
+            EXT=""
+            if [[ "$T" == *"windows"* ]]; then EXT=".exe"; fi
+            SRC="target/${T}/release/${BIN}${EXT}"
+            NAME="sing-box-${GITHUB_REF_NAME}-${T}"
+            rm -rf staging && mkdir -p staging
+            cp "$SRC" "staging/${BIN}${EXT}"
+            cp README.md LICENSE staging/ 2>/dev/null || true
+            if [[ "$T" == *"windows"* ]]; then
+              (cd staging && 7z a "../dist/${NAME}.zip" . >/dev/null)
+            else
+              tar -czf "dist/${NAME}.tar.gz" -C staging .
+            fi
+          done
           ls -la dist
       - uses: actions/upload-artifact@v4
         with:
