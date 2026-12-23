@@ -1728,6 +1728,7 @@ impl OvpnOutbound {
         // 读 server key + PUSH_REPLY（流式累积解析）
         let mut buf = Vec::new();
         let mut tmp = [0u8; 4096];
+        let mut push_requested = false;
         let (server_r1, server_r2, push) = tokio::time::timeout(Duration::from_secs(15), async {
             loop {
                 let n = tls.read(&mut tmp).await?;
@@ -1744,6 +1745,14 @@ impl OvpnOutbound {
                 );
                 if let Some(parsed) = parse_server_key_push(&buf) {
                     return Ok::<_, anyhow::Error>(parsed);
+                }
+                // server key 已完整但无 PUSH：发 PUSH_REQUEST（标准流程）
+                if !push_requested && buf.len() >= 71 {
+                    let olen = u16::from_be_bytes(buf[69..71].try_into().unwrap()) as usize;
+                    if buf.len() >= 71 + olen {
+                        push_requested = true;
+                        tls.write_all(b"PUSH_REQUEST\0").await?;
+                    }
                 }
                 if buf.windows(11).any(|w| w == b"AUTH_FAILED") {
                     bail!("openvpn AUTH_FAILED");
