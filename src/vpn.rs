@@ -1057,6 +1057,8 @@ fn ovpn_derive_keys(
     server_r1: &[u8; 32],
     client_r2: &[u8; 32],
     server_r2: &[u8; 32],
+    client_session: &[u8; 8],
+    server_session: &[u8; 8],
 ) -> OvpnDataKeys {
     let mut seed = Vec::new();
     seed.extend_from_slice(client_r1);
@@ -1065,20 +1067,22 @@ fn ovpn_derive_keys(
     let mut seed2 = Vec::new();
     seed2.extend_from_slice(client_r2);
     seed2.extend_from_slice(server_r2);
-    // key expansion 布局（每方向 cipher32 + hmac64 + iv8，尽力）：c2s 在前，s2c 在后
-    let keys = ovpn_prf(&master, "OpenVPN key expansion", &seed2, 2 * (32 + 64 + 8));
+    seed2.extend_from_slice(client_session);
+    seed2.extend_from_slice(server_session);
+    // key expansion: 4x64 [send_cipher, send_hmac, recv_cipher, recv_hmac]
+    let keys = ovpn_prf(&master, "OpenVPN key expansion", &seed2, 256);
     let mut send_key = [0u8; 32];
     send_key.copy_from_slice(&keys[0..32]);
-    let mut send_iv = [0u8; 8];
-    send_iv.copy_from_slice(&keys[96..104]);
-    let mut recv_key = [0u8; 32];
-    recv_key.copy_from_slice(&keys[104..136]);
-    let mut recv_iv = [0u8; 8];
-    recv_iv.copy_from_slice(&keys[200..208]);
     let mut send_hmac = [0u8; 64];
-    send_hmac.copy_from_slice(&keys[32..96]);
+    send_hmac.copy_from_slice(&keys[64..128]);
+    let mut send_iv = [0u8; 8];
+    send_iv.copy_from_slice(&keys[64..72]);
+    let mut recv_key = [0u8; 32];
+    recv_key.copy_from_slice(&keys[128..160]);
     let mut recv_hmac = [0u8; 64];
-    recv_hmac.copy_from_slice(&keys[136..200]);
+    recv_hmac.copy_from_slice(&keys[192..256]);
+    let mut recv_iv = [0u8; 8];
+    recv_iv.copy_from_slice(&keys[192..200]);
     OvpnDataKeys {
         send_key,
         send_hmac,
@@ -1130,7 +1134,7 @@ fn ovpn_data_encrypt(keys: &OvpnDataKeys, packet_id: u32, ip_pkt: &[u8]) -> Vec<
         body.extend_from_slice(&packet_id.to_be_bytes());
         body.extend_from_slice(&iv);
         body.extend_from_slice(&plain);
-        let mut mac = <Hmac<sha1::Sha1> as Mac>::new_from_slice(&keys.send_hmac).unwrap();
+        let mut mac = <Hmac<sha1::Sha1> as Mac>::new_from_slice(&keys.send_hmac[..20]).unwrap();
         mac.update(&body);
         let tag = mac.finalize().into_bytes();
         let mut out = vec![6 << 3];
@@ -1171,7 +1175,7 @@ fn ovpn_data_decrypt(keys: &OvpnDataKeys, packet: &[u8]) -> Result<Vec<u8>> {
         }
         let tag = &packet[1..21];
         let body = &packet[21..];
-        let mut mac = <Hmac<sha1::Sha1> as Mac>::new_from_slice(&keys.recv_hmac).unwrap();
+        let mut mac = <Hmac<sha1::Sha1> as Mac>::new_from_slice(&keys.recv_hmac[..20]).unwrap();
         mac.update(body);
         mac.verify_slice(tag)
             .map_err(|_| anyhow!("openvpn cbc HMAC mismatch"))?;
@@ -1730,6 +1734,14 @@ impl OvpnOutbound {
         key_msg.extend_from_slice(&(self.password.len() as u16 + 1).to_be_bytes());
         key_msg.extend_from_slice(self.password.as_bytes());
         key_msg.push(0);
+        let peer_info = format!(
+            "IV_VER=singbox-rust\nIV_PROTO={}\nIV_CIPHERS={}\n",
+            (1 << 1) | (1 << 2) | (1 << 4),
+            self.cipher
+        );
+        key_msg.extend_from_slice(&(peer_info.len() as u16 + 1).to_be_bytes());
+        key_msg.extend_from_slice(peer_info.as_bytes());
+        key_msg.push(0);
         tls.write_all(&key_msg).await?;
 
         // 读 server key + PUSH_REPLY（流式累积解析）
@@ -1771,12 +1783,15 @@ impl OvpnOutbound {
         tracing::info!("openvpn push: {push}");
         // ifconfig 提取本地 IP
         let local_ip = parse_push_ifconfig(&push).unwrap_or_else(|| "10.8.0.2".parse().unwrap());
+        let server_session_now = *server_session.lock().await;
         let mut keys = ovpn_derive_keys(
             &pre_master,
             &client_r1,
             &server_r1,
             &client_r2,
             &server_r2,
+            &client_session,
+            &server_session_now,
         );
         if let Some(pid) = parse_push_peer_id(&push) {
             keys.peer_id = pid;
@@ -1835,7 +1850,13 @@ fn parse_server_key_push(buf: &[u8]) -> Option<([u8; 32], [u8; 32], String)> {
     if buf.len() <= push_start {
         return None;
     }
-    let push = String::from_utf8_lossy(&buf[push_start..])
+    // options 后可能有 username/password/peer-info 三个字符串，再跟 PUSH_REPLY
+    let rest = &buf[push_start..];
+    let idx = rest
+        .windows(10)
+        .position(|w| w == b"PUSH_REPLY")
+        .unwrap_or(0);
+    let push = String::from_utf8_lossy(&rest[idx..])
         .trim_matches('\0')
         .to_string();
     if push.contains("PUSH_REPLY") {
