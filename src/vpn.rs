@@ -1508,6 +1508,19 @@ use psiphon_rust::tls_ossh::TlsOsshDialer;
 // live_dual 示例中的公开 propagation/sponsor ID（配置未给时默认）
 const PSI_DEFAULT_PROPAGATION: &str = "24BCA4EE20BEB92C";
 const PSI_DEFAULT_SPONSOR: &str = "721AE60D76700F5A";
+const PSI_DEFAULT_PROTOCOLS: &[&str] = &[
+    "OSSH",
+    "TLS-OSSH",
+    "UNFRONTED-MEEK-OSSH",
+    "UNFRONTED-MEEK-HTTPS-OSSH",
+];
+
+struct Held {
+    // 必须与 session 一同保活：PsiInstance Drop 会调用 Inner::stop() 并触发
+    // session.begin_disconnect()，提前 drop 会导致后续 direct-tcpip 报 session closed。
+    _instance: PsiInstance,
+    session: Arc<PsiSession>,
+}
 
 struct RealTcpDialer;
 impl PsiTcpDialer for RealTcpDialer {
@@ -1531,13 +1544,15 @@ struct PsiphonOutbound {
     manual_entries: Vec<PsiEntry>,
     list_url: String,
     list_file: Option<String>,
-    session: Mutex<Option<Arc<PsiSession>>>,
+    session: Mutex<Option<Arc<Held>>>,
 }
 
 impl PsiphonOutbound {
-    async fn try_entry(&self, entry: &PsiEntry, protocol: PsiProtocol) -> Result<Arc<PsiSession>> {
+    async fn try_entry(&self, entry: &PsiEntry, protocol: PsiProtocol) -> Result<Arc<Held>> {
+        let mut cfg = self.config.clone();
+        cfg.protocols = vec![protocol];
         let inst = PsiInstance::with_policy_and_timeout(
-            &self.config,
+            &cfg,
             entry.clone(),
             ReconnectPolicy::default(),
             Duration::from_secs(15),
@@ -1566,23 +1581,28 @@ impl PsiphonOutbound {
             .await
             .map_err(|_| anyhow!("psiphon connect timeout"))?
             .map_err(|e| anyhow!("psiphon connect: {e}"))?;
-        Ok(session)
+        Ok(Arc::new(Held {
+            _instance: inst,
+            session,
+        }))
     }
-    async fn session(&self) -> Result<Arc<PsiSession>> {
+    async fn session(&self) -> Result<Arc<Held>> {
         let mut guard = self.session.lock().await;
-        if let Some(s) = guard.as_ref() {
-            if !s.is_closed() {
-                return Ok(s.clone());
+        if let Some(h) = guard.as_ref() {
+            if !h.session.is_closed() {
+                return Ok(h.clone());
             }
         }
+        // 旧会话已关闭，释放旧 Held（drop 触发 stop 清理）后再重连
+        *guard = None;
         let mut last_err = anyhow!("psiphon: no entries to try");
         if !self.manual_entries.is_empty() {
             for protocol in &self.config.protocols {
                 for entry in &self.manual_entries {
                     match self.try_entry(entry, *protocol).await {
-                        Ok(s) => {
-                            *guard = Some(s.clone());
-                            return Ok(s);
+                        Ok(h) => {
+                            *guard = Some(h.clone());
+                            return Ok(h);
                         }
                         Err(e) => last_err = e,
                     }
@@ -1612,9 +1632,9 @@ impl PsiphonOutbound {
             );
             for entry in candidates.into_iter().take(8) {
                 match self.try_entry(entry, *protocol).await {
-                    Ok(s) => {
-                        *guard = Some(s.clone());
-                        return Ok(s);
+                    Ok(h) => {
+                        *guard = Some(h.clone());
+                        return Ok(h);
                     }
                     Err(e) => last_err = e,
                 }
@@ -1633,8 +1653,9 @@ impl Outbound for PsiphonOutbound {
         "psiphon"
     }
     async fn dial_tcp(&self, dest: &Addr) -> Result<BoxStream> {
-        let session = self.session().await?;
-        let stream = session
+        let held = self.session().await?;
+        let stream = held
+            .session
             .open_direct_tcpip(&dest.host(), dest.port())
             .await
             .map_err(|e| anyhow!("psiphon direct-tcpip: {e}"))?;
@@ -1645,7 +1666,7 @@ impl Outbound for PsiphonOutbound {
     }
 }
 
-fn parse_psiphon(v: &Value) -> Result<OutboundRef> {
+fn parse_psiphon_outbound(v: &Value) -> Result<PsiphonOutbound> {
     let tag = {
         let t = core::tag_of(v);
         if t.is_empty() {
@@ -1658,11 +1679,19 @@ fn parse_psiphon(v: &Value) -> Result<OutboundRef> {
         .iter()
         .filter_map(|p| p.as_str().map(|s| s.to_string()))
         .collect();
+    let protocols = if protocols.is_empty() {
+        PSI_DEFAULT_PROTOCOLS
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect()
+    } else {
+        protocols
+    };
     let cfg_json = serde_json::json!({
         "type": "psiphon",
         "tag": tag,
         "egress_region": core::s(v, "egress_region"),
-        "protocols": if protocols.is_empty() { vec!["OSSH".to_string()] } else { protocols },
+        "protocols": protocols,
         "propagation_channel_id": core::s(v, "propagation_channel_id").unwrap_or(PSI_DEFAULT_PROPAGATION),
         "sponsor_id": core::s(v, "sponsor_id").unwrap_or(PSI_DEFAULT_SPONSOR),
     });
@@ -1679,7 +1708,7 @@ fn parse_psiphon(v: &Value) -> Result<OutboundRef> {
                 .push(PsiEntry::decode(s).map_err(|e| anyhow!("psiphon server_entries: {e}"))?);
         }
     }
-    Ok(Arc::new(PsiphonOutbound {
+    Ok(PsiphonOutbound {
         tag,
         config,
         manual_entries,
@@ -1688,7 +1717,11 @@ fn parse_psiphon(v: &Value) -> Result<OutboundRef> {
             .to_string(),
         list_file: core::s(v, "server_list_file").map(|s| s.to_string()),
         session: Mutex::new(None),
-    }))
+    })
+}
+
+fn parse_psiphon(v: &Value) -> Result<OutboundRef> {
+    Ok(Arc::new(parse_psiphon_outbound(v)?))
 }
 
 // ================= 入口 =================
@@ -1790,6 +1823,48 @@ mod tests {
             build_outbound(&serde_json::json!({"type":"direct","tag":"d"}))
                 .unwrap()
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn psiphon_default_and_explicit_protocols() {
+        let expected_default = vec![
+            PsiProtocol::Ossh,
+            PsiProtocol::TlsOssh,
+            PsiProtocol::UnfrontedMeek,
+            PsiProtocol::UnfrontedMeekHttps,
+        ];
+        // 未提供 protocols 时使用默认四协议（按顺序）
+        let ob_omitted = parse_psiphon_outbound(&serde_json::json!({
+            "type": "psiphon",
+            "tag": "psi-default"
+        }))
+        .unwrap();
+        assert_eq!(ob_omitted.config.protocols, expected_default);
+
+        // protocols 为空数组时同样使用默认四协议
+        let ob_empty = parse_psiphon_outbound(&serde_json::json!({
+            "type": "psiphon",
+            "tag": "psi-empty",
+            "protocols": []
+        }))
+        .unwrap();
+        assert_eq!(ob_empty.config.protocols, expected_default);
+
+        // 显式指定时保持用户顺序
+        let ob_explicit = parse_psiphon_outbound(&serde_json::json!({
+            "type": "psiphon",
+            "tag": "psi-explicit",
+            "protocols": ["UNFRONTED-MEEK-HTTPS-OSSH", "TLS-OSSH", "OSSH"]
+        }))
+        .unwrap();
+        assert_eq!(
+            ob_explicit.config.protocols,
+            vec![
+                PsiProtocol::UnfrontedMeekHttps,
+                PsiProtocol::TlsOssh,
+                PsiProtocol::Ossh,
+            ]
         );
     }
 
