@@ -17,6 +17,9 @@ async fn main() -> Result<()> {
         .init();
     let args: Vec<String> = std::env::args().collect();
     let cmd = args.get(1).map(|s| s.as_str()).unwrap_or("run");
+    if cmd == "generate" {
+        return singbox_native::generate::run(&args[2..]);
+    }
     let mut config = "config.json".to_string();
     let mut i = 2;
     while i < args.len() {
@@ -50,7 +53,6 @@ async fn main() -> Result<()> {
             let cfg = load(&config)?;
             Engine::new(&cfg)?.run().await
         }
-        "generate" => Err(anyhow!("generate subcommands not implemented yet")),
-        other => Err(anyhow!("unknown command: {other} (run|check|version)")),
+        other => Err(anyhow!("unknown command: {other} (run|check|version|generate)")),
     }
 }

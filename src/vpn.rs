@@ -10,7 +10,9 @@
 //!   AEAD nonce/AAD、key expansion 布局）按公开规范记忆实现，可能需对真实服务器修正。
 //! - Psiphon：用自有 psiphon-rust crate，list 模式（官方 list 验签下载 + region/protocol
 //!   过滤逐个尝试）与 manual server_entry；每 outbound 独立 Instance/session，多实例隔离；
-//!   TCP dial 走 direct-tcpip，UDP 未接（udpgw 未实现）。
+//!   TCP dial 走 direct-tcpip；UDP dial 走 udpgw（经 direct-tcpip 127.0.0.1:7300，支持
+//!   REBIND 首包、端口 53 forward_dns、keepalive 跳过与定时保活、多目标同 session），
+//!   已通过本地模拟 udpgw 服务器单元测试，**未与真实官方 Psiphon 服务器互通验证**。
 
 use crate::core::{self, Addr, BoxStream, Outbound, OutboundRef, UdpSession};
 use anyhow::{anyhow, bail, Result};
@@ -183,7 +185,7 @@ enum StackCmd {
     },
     UdpOpen {
         id: u64,
-        dest: SocketAddr,
+        port: Option<u16>,
         rx_tx: mpsc::Sender<(Addr, Vec<u8>)>,
     },
     UdpSend {
@@ -198,12 +200,12 @@ enum StackCmd {
 }
 
 #[derive(Clone)]
-struct StackHandle {
+pub(crate) struct StackHandle {
     cmd_tx: mpsc::Sender<StackCmd>,
     next_udp: Arc<AtomicU16>,
 }
 impl StackHandle {
-    async fn dial_tcp(&self, dest: SocketAddr) -> Result<BoxStream> {
+    pub(crate) async fn dial_tcp(&self, dest: SocketAddr) -> Result<BoxStream> {
         let (state, client) = TcpConnState::new();
         self.cmd_tx
             .send(StackCmd::Tcp { dest, state })
@@ -211,7 +213,7 @@ impl StackHandle {
             .map_err(|_| anyhow!("ip stack closed"))?;
         Ok(Box::pin(client))
     }
-    async fn dial_udp(&self) -> Result<StackUdpSession> {
+    pub(crate) async fn dial_udp(&self) -> Result<StackUdpSession> {
         let id = self.next_udp.fetch_add(1, Ordering::Relaxed) as u64;
         Ok(StackUdpSession {
             id,
@@ -219,7 +221,7 @@ impl StackHandle {
             rx: Mutex::new(None),
         })
     }
-    async fn listen_tcp(&self, port: u16) -> Result<mpsc::Receiver<BoxStream>> {
+    pub(crate) async fn listen_tcp(&self, port: u16) -> Result<mpsc::Receiver<BoxStream>> {
         let (tx, rx) = mpsc::channel(16);
         self.cmd_tx
             .send(StackCmd::Listen { port, tx })
@@ -227,9 +229,28 @@ impl StackHandle {
             .map_err(|_| anyhow!("ip stack closed"))?;
         Ok(rx)
     }
+    /// 绑定固定 UDP 端口（用于测试/服务端侧在 smoltcp 栈上接收并回包）
+    #[cfg(test)]
+    pub(crate) async fn bind_udp(&self, port: u16) -> Result<StackUdpSession> {
+        let id = self.next_udp.fetch_add(1, Ordering::Relaxed) as u64;
+        let (tx, rx) = mpsc::channel(64);
+        self.cmd_tx
+            .send(StackCmd::UdpOpen {
+                id,
+                port: Some(port),
+                rx_tx: tx,
+            })
+            .await
+            .map_err(|_| anyhow!("ip stack closed"))?;
+        Ok(StackUdpSession {
+            id,
+            cmd_tx: self.cmd_tx.clone(),
+            rx: Mutex::new(Some(rx)),
+        })
+    }
 }
 
-struct StackUdpSession {
+pub(crate) struct StackUdpSession {
     id: u64,
     cmd_tx: mpsc::Sender<StackCmd>,
     rx: Mutex<Option<mpsc::Receiver<(Addr, Vec<u8>)>>>,
@@ -246,7 +267,7 @@ impl UdpSession for StackUdpSession {
                 self.cmd_tx
                     .send(StackCmd::UdpOpen {
                         id: self.id,
-                        dest: dest_sa,
+                        port: None,
                         rx_tx: tx,
                     })
                     .await
@@ -280,7 +301,7 @@ fn to_smol_ip(ip: IpAddr) -> IpAddress {
 }
 
 /// 启动 smoltcp 栈任务。inbound_rx: 隧道收到的 IP 包；outbound_tx: 待隧道发送的 IP 包。
-fn spawn_stack(
+pub(crate) fn spawn_stack(
     local_addrs: Vec<IpAddr>,
     mtu: usize,
     mut inbound_rx: mpsc::Receiver<Vec<u8>>,
@@ -336,7 +357,7 @@ fn spawn_stack(
                             tcp_conns.insert(h, state);
                         }
                     }
-                    StackCmd::UdpOpen { id, dest: _, rx_tx } => {
+                    StackCmd::UdpOpen { id, port, rx_tx } => {
                         let rx_buf = udp::PacketBuffer::new(
                             vec![udp::PacketMetadata::EMPTY; 64],
                             vec![0u8; 64 * 1024],
@@ -346,8 +367,11 @@ fn spawn_stack(
                             vec![0u8; 64 * 1024],
                         );
                         let mut sock = udp::Socket::new(rx_buf, tx_buf);
-                        let port = alloc_port();
-                        if sock.bind(port).is_ok() {
+                        let bind_port = match port {
+                            Some(p) => p,
+                            None => alloc_port(),
+                        };
+                        if sock.bind(bind_port).is_ok() {
                             let h = sockets.add(sock);
                             udp_conns.insert(id, (h, rx_tx));
                         }
@@ -371,8 +395,16 @@ fn spawn_stack(
                 }
             }
             // 收隧道 IP 包
-            while let Ok(pkt) = inbound_rx.try_recv() {
-                device.rx.push_back(pkt);
+            let mut inbound_closed = false;
+            loop {
+                match inbound_rx.try_recv() {
+                    Ok(pkt) => device.rx.push_back(pkt),
+                    Err(mpsc::error::TryRecvError::Empty) => break,
+                    Err(mpsc::error::TryRecvError::Disconnected) => {
+                        inbound_closed = true;
+                        break;
+                    }
+                }
             }
             let now = SmolInstant::from_millis(start.elapsed().as_millis() as i64);
             iface.poll(now, &mut device, &mut sockets);
@@ -381,6 +413,9 @@ fn spawn_stack(
                 if outbound_tx.try_send(pkt).is_err() {
                     break;
                 }
+            }
+            if outbound_tx.is_closed() || (inbound_closed && device.rx.is_empty() && device.tx.is_empty()) {
+                break;
             }
             // TCP 连接数据桥接
             let mut dead = Vec::new();
@@ -497,7 +532,7 @@ struct WgPeer {
     preshared_key: Option<[u8; 32]>,
     keepalive: Option<u16>,
 }
-fn parse_cidr(s: &str) -> Option<(IpAddr, u8)> {
+pub(crate) fn parse_cidr(s: &str) -> Option<(IpAddr, u8)> {
     if let Some((ip, prefix)) = s.split_once('/') {
         Some((ip.parse().ok()?, prefix.parse().ok()?))
     } else {
@@ -1504,6 +1539,166 @@ use psiphon_rust::server_list::{
     DEFAULT_SIGNATURE_PUBLIC_KEY,
 };
 use psiphon_rust::tls_ossh::TlsOsshDialer;
+use psiphon_rust::udpgw::{
+    UdpgwFrame, UdpgwPacket, UdpgwStreamDecoder, DEFAULT_UDPGW_INTERCEPT_HOST,
+    DEFAULT_UDPGW_INTERCEPT_PORT, UDPGW_MAX_PAYLOAD_SIZE,
+};
+use std::sync::atomic::AtomicBool;
+
+static NEXT_UDPGW_CONN_ID: AtomicU16 = AtomicU16::new(1);
+
+fn alloc_udpgw_conn_id() -> u16 {
+    loop {
+        let id = NEXT_UDPGW_CONN_ID.fetch_add(1, Ordering::Relaxed);
+        if id != 0 {
+            return id;
+        }
+    }
+}
+
+/// Psiphon udpgw 会话（每 UdpSession 独占一条 SSH direct-tcpip 127.0.0.1:7300 通道）。
+///
+/// 取舍说明：选择每 session 独立一条 udpgw channel（而非多 session 共享单 channel + conn_id 分发），
+/// 优点是生命周期隔离简单、单个 session 关闭或读出错不会影响其他 UDP 会话，也便于直接基于任意流测试；
+/// 代价是每次 dial_udp 会多开一条 SSH direct-tcpip channel。
+/// 注：未与真实官方 Psiphon 服务器互通验证。
+struct PsiphonUdpSession<W: tokio::io::AsyncWrite + Unpin + Send + 'static> {
+    conn_id: u16,
+    first_send: AtomicBool,
+    writer: Arc<Mutex<W>>,
+    rx: Mutex<mpsc::Receiver<Result<(Addr, Vec<u8>)>>>,
+}
+
+#[async_trait]
+impl<W: tokio::io::AsyncWrite + Unpin + Send + 'static> UdpSession for PsiphonUdpSession<W> {
+    async fn send(&self, dest: &Addr, data: &[u8]) -> Result<()> {
+        if data.len() > UDPGW_MAX_PAYLOAD_SIZE {
+            bail!(
+                "psiphon udpgw payload too large: {} > {}",
+                data.len(),
+                UDPGW_MAX_PAYLOAD_SIZE
+            );
+        }
+        // udpgw 协议仅携带 IP 地址；允许同一 session 向不同目标发包（conn_id 不变，remote_addr 随每次 dest 变化）
+        let remote_addr = dest
+            .resolve()
+            .await
+            .map_err(|e| anyhow!("psiphon udpgw resolve {dest}: {e}"))?;
+        // 首包带 REBIND 标志（discard_existing_conn=true），清理服务端同 conn_id 旧绑定
+        let discard_existing_conn = self.first_send.swap(false, Ordering::AcqRel);
+        // 目的端口 53 时置 forward_dns=true，触发 Psiphon 服务端透明 DNS 转发语义
+        let forward_dns = remote_addr.port() == 53;
+        let pkt = UdpgwPacket {
+            conn_id: self.conn_id,
+            remote_addr,
+            discard_existing_conn,
+            forward_dns,
+            payload: data.to_vec(),
+        };
+        let encoded = UdpgwFrame::Data(pkt)
+            .encode()
+            .map_err(|e| anyhow!("psiphon udpgw encode: {e}"))?;
+        let mut w = self.writer.lock().await;
+        w.write_all(&encoded)
+            .await
+            .map_err(|e| anyhow!("psiphon udpgw write: {e}"))?;
+        w.flush()
+            .await
+            .map_err(|e| anyhow!("psiphon udpgw flush: {e}"))?;
+        Ok(())
+    }
+
+    async fn recv(&self) -> Result<(Addr, Vec<u8>)> {
+        let mut rx = self.rx.lock().await;
+        rx.recv()
+            .await
+            .ok_or_else(|| anyhow!("psiphon udpgw session closed"))?
+    }
+}
+
+/// 将任意异步流包装为 Psiphon udpgw UdpSession（可注入真实 SSH channel 或测试用本地 TCP 桩）。
+async fn udpgw_session_over_stream<S>(stream: S, dest: &Addr) -> Result<Box<dyn UdpSession>>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    // udpgw 仅认 IP，提前解析初始目标域名；解析失败直接报错
+    let _ = dest
+        .resolve()
+        .await
+        .map_err(|e| anyhow!("psiphon udpgw resolve {dest}: {e}"))?;
+    let conn_id = alloc_udpgw_conn_id();
+    let (mut reader, writer) = tokio::io::split(stream);
+    let writer = Arc::new(Mutex::new(writer));
+    let (tx, rx) = mpsc::channel::<Result<(Addr, Vec<u8>)>>(64);
+    // 读端后台任务：使用 UdpgwStreamDecoder 流式解帧，自动跳过 keepalive 帧
+    tokio::spawn(async move {
+        let mut decoder = UdpgwStreamDecoder::new();
+        let mut buf = vec![0u8; 32 * 1024];
+        loop {
+            match reader.read(&mut buf).await {
+                Ok(0) => {
+                    let _ = tx.send(Err(anyhow!("psiphon udpgw stream EOF"))).await;
+                    break;
+                }
+                Ok(n) => {
+                    decoder.push(&buf[..n]);
+                    loop {
+                        match decoder.next_data_packet() {
+                            Ok(Some(pkt)) => {
+                                if pkt.conn_id != conn_id {
+                                    continue;
+                                }
+                                if tx
+                                    .send(Ok((Addr::Socket(pkt.remote_addr), pkt.payload)))
+                                    .await
+                                    .is_err()
+                                {
+                                    return;
+                                }
+                            }
+                            Ok(None) => break,
+                            Err(e) => {
+                                let _ = tx
+                                    .send(Err(anyhow!("psiphon udpgw decode: {e}")))
+                                    .await;
+                                return;
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    let _ = tx.send(Err(anyhow!("psiphon udpgw read: {e}"))).await;
+                    break;
+                }
+            }
+        }
+    });
+    // 定时发送 udpgw keepalive（每 30s），避免长连接空闲时被服务端回收；持 Weak，session 销毁时自动退出
+    let weak_writer = Arc::downgrade(&writer);
+    tokio::spawn(async move {
+        let first = tokio::time::Instant::now() + Duration::from_secs(30);
+        let mut tick = tokio::time::interval_at(first, Duration::from_secs(30));
+        loop {
+            tick.tick().await;
+            let Some(w) = weak_writer.upgrade() else {
+                break;
+            };
+            let Ok(frame) = UdpgwFrame::keepalive(conn_id).encode() else {
+                break;
+            };
+            let mut guard = w.lock().await;
+            if guard.write_all(&frame).await.is_err() || guard.flush().await.is_err() {
+                break;
+            }
+        }
+    });
+    Ok(Box::new(PsiphonUdpSession {
+        conn_id,
+        first_send: AtomicBool::new(true),
+        writer,
+        rx: Mutex::new(rx),
+    }))
+}
 
 // live_dual 示例中的公开 propagation/sponsor ID（配置未给时默认）
 const PSI_DEFAULT_PROPAGATION: &str = "24BCA4EE20BEB92C";
@@ -1640,8 +1835,18 @@ impl Outbound for PsiphonOutbound {
             .map_err(|e| anyhow!("psiphon direct-tcpip: {e}"))?;
         Ok(Box::pin(stream))
     }
-    async fn dial_udp(&self, _dest: &Addr) -> Result<Box<dyn UdpSession>> {
-        bail!("psiphon udp (udpgw) not implemented")
+    async fn dial_udp(&self, dest: &Addr) -> Result<Box<dyn UdpSession>> {
+        // 先校验/解析 dest（udpgw 仅认 IP）
+        let _ = dest
+            .resolve()
+            .await
+            .map_err(|e| anyhow!("psiphon udpgw resolve {dest}: {e}"))?;
+        let session = self.session().await?;
+        let stream = session
+            .open_direct_tcpip(DEFAULT_UDPGW_INTERCEPT_HOST, DEFAULT_UDPGW_INTERCEPT_PORT)
+            .await
+            .map_err(|e| anyhow!("psiphon udpgw direct-tcpip: {e}"))?;
+        udpgw_session_over_stream(stream, dest).await
     }
 }
 
@@ -1845,6 +2050,82 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(&buf, b"hello wg");
+    }
+
+    /// Psiphon udpgw 单元测试（本地 TCP 桩模拟 udpgw 服务器；未与真实官方 Psiphon 服务器互通验证）
+    #[tokio::test]
+    async fn psiphon_udpgw_mock_echo_keepalive_and_limits() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::<UdpgwPacket>::new()));
+        let seen_srv = seen.clone();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut dec = UdpgwStreamDecoder::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                let n = match sock.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => n,
+                };
+                dec.push(&buf[..n]);
+                while let Ok(Some(pkt)) = dec.next_data_packet() {
+                    seen_srv.lock().await.push(pkt.clone());
+                    // 先插一帧 keepalive 验证客户端 recv 会自动跳过
+                    let ka = UdpgwFrame::keepalive(pkt.conn_id).encode().unwrap();
+                    let _ = sock.write_all(&ka).await;
+                    let echo = UdpgwFrame::Data(UdpgwPacket {
+                        conn_id: pkt.conn_id,
+                        remote_addr: pkt.remote_addr,
+                        discard_existing_conn: false,
+                        forward_dns: pkt.forward_dns,
+                        payload: pkt.payload,
+                    })
+                    .encode()
+                    .unwrap();
+                    let _ = sock.write_all(&echo).await;
+                    let _ = sock.flush().await;
+                }
+            }
+        });
+
+        let client_stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let dns_dest = Addr::Socket("8.8.8.8:53".parse().unwrap());
+        let sess = udpgw_session_over_stream(client_stream, &dns_dest)
+            .await
+            .unwrap();
+
+        // 首包到 53 端口：应置 REBIND + forward_dns，跳过服务端回的 keepalive 收到回显
+        sess.send(&dns_dest, b"dns-query").await.unwrap();
+        let (src1, data1) = tokio::time::timeout(Duration::from_secs(5), sess.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(src1, dns_dest);
+        assert_eq!(data1, b"dns-query");
+
+        // 第二包换不同目标且非 53 端口：conn_id 保持不变，REBIND=false，forward_dns=false
+        let other_dest = Addr::Socket("1.1.1.1:4444".parse().unwrap());
+        sess.send(&other_dest, b"udp-payload").await.unwrap();
+        let (src2, data2) = tokio::time::timeout(Duration::from_secs(5), sess.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(src2, other_dest);
+        assert_eq!(data2, b"udp-payload");
+
+        // 超大 payload 应明确报错
+        let huge = vec![0xABu8; UDPGW_MAX_PAYLOAD_SIZE + 1];
+        assert!(sess.send(&other_dest, &huge).await.is_err());
+
+        // 校验服务端实际收到的帧语义
+        let pkts = seen.lock().await;
+        assert_eq!(pkts.len(), 2);
+        assert_eq!(pkts[0].conn_id, pkts[1].conn_id);
+        assert!(pkts[0].discard_existing_conn);
+        assert!(pkts[0].forward_dns);
+        assert!(!pkts[1].discard_existing_conn);
+        assert!(!pkts[1].forward_dns);
     }
 
     /// 真连官方 Psiphon 验出口（需外网，手动跑：cargo test -- --ignored）
