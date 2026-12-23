@@ -31,7 +31,7 @@ direct, block, dns, selector, urltest, socks, http, shadowsocks
 TCP+UDP), vless (TCP+UDP, vision, encryption), trojan (TCP+UDP),
 anytls, naive (H2), hysteria2, tuic, shadowtls (v1/v2/v3),
 snell (v1-v5), mieru (TCP+UDP), masque (CONNECT-UDP / CONNECT-TCP /
-CONNECT-IP), wireguard, openvpn, psiphon (official server list,
+CONNECT-IP), wireguard, openvpn (UDP and TCP transport, client cert), psiphon (official server list,
 egress_region, multi-instance; OSSH / TLS-OSSH / unfronted meek /
 meek-HTTPS, udpgw UDP), tailscale endpoint is not implemented.
 

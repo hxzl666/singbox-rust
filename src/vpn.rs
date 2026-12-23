@@ -1108,20 +1108,27 @@ fn ovpn_data_encrypt(keys: &OvpnDataKeys, packet_id: u32, ip_pkt: &[u8]) -> Vec<
 fn ovpn_data_decrypt(keys: &OvpnDataKeys, packet: &[u8]) -> Result<Vec<u8>> {
     use aes_gcm::aead::{Aead, Payload};
     use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
-    if packet.len() < 8 {
+    // P_DATA_V2: [opcode][peer_id 3B][packet_id 4B][ct]; P_DATA_V1: [opcode][packet_id 4B][ct]
+    let hdr_len = if packet.first().map(|b| b >> 3) == Some(6) {
+        5
+    } else {
+        8
+    };
+    if packet.len() < hdr_len {
         bail!("data packet too short");
     }
-    let packet_id = u32::from_be_bytes(packet[4..8].try_into().unwrap());
+    let packet_id =
+        u32::from_be_bytes(packet[hdr_len - 4..hdr_len].try_into().unwrap());
     let mut nonce = [0u8; 12];
     nonce[..4].copy_from_slice(&packet_id.to_be_bytes());
     nonce[4..].copy_from_slice(&keys.recv_iv);
-    let aad = &packet[..8];
+    let aad = &packet[..hdr_len];
     let cipher = Aes256Gcm::new_from_slice(&keys.recv_key).unwrap();
     cipher
         .decrypt(
             Nonce::from_slice(&nonce),
             Payload {
-                msg: &packet[8..],
+                msg: &packet[hdr_len..],
                 aad,
             },
         )
@@ -1135,31 +1142,203 @@ struct OvpnOutbound {
     password: String,
     wrap: OvpnTlsWrap,
     ca_pem: Option<String>,
+    cert_pem: Option<String>,
+    key_pem: Option<String>,
+    tcp: bool,
     mtu: usize,
     stack: Mutex<Option<StackHandle>>,
+}
+
+fn parse_pem_private_key(pem: &str) -> Result<rustls::pki_types::PrivateKeyDer<'static>> {
+    use base64::Engine;
+    for label in ["PRIVATE KEY", "RSA PRIVATE KEY", "EC PRIVATE KEY"] {
+        let begin = format!("-----BEGIN {label}-----");
+        if let Some(block) = pem.split(&begin).nth(1) {
+            let body: String = block
+                .split(&format!("-----END {label}-----"))
+                .next()
+                .unwrap_or("")
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .collect();
+            let der = base64::engine::general_purpose::STANDARD.decode(body)?;
+            return Ok(match label {
+                "RSA PRIVATE KEY" => {
+                    rustls::pki_types::PrivateKeyDer::Pkcs1(der.into())
+                }
+                "EC PRIVATE KEY" => {
+                    rustls::pki_types::PrivateKeyDer::Sec1(der.into())
+                }
+                _ => rustls::pki_types::PrivateKeyDer::Pkcs8(der.into()),
+            });
+        }
+    }
+    bail!("no PEM private key found")
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_ovpn_packet(
+    packet: &[u8],
+    wrap: &OvpnTlsWrap,
+    server_session: &Arc<Mutex<[u8; 8]>>,
+    pending_acks: &Arc<Mutex<Vec<u32>>>,
+    unacked: &Arc<Mutex<HashMap<u32, Vec<u8>>>>,
+    data_keys: &Arc<Mutex<Option<Arc<OvpnDataKeys>>>>,
+    ctrl_in_tx: &mpsc::Sender<Vec<u8>>,
+    data_in_tx: &mpsc::Sender<Vec<u8>>,
+) {
+    if packet.is_empty() {
+        return;
+    }
+    let opcode = packet[0] >> 3;
+    if opcode == OVPN_P_DATA_V2 || opcode == 6 {
+        // P_DATA_V2 (9) / P_DATA_V1 (6)
+        if let Some(keys) = data_keys.lock().await.clone() {
+            if let Ok(ip_pkt) = ovpn_data_decrypt(&keys, packet) {
+                let _ = data_in_tx.send(ip_pkt).await;
+            }
+        }
+        return;
+    }
+    let plain = match wrap.unwrap(packet) {
+        Ok(p) => p,
+        Err(e) => {
+            tracing::debug!("openvpn unwrap failed: {e}");
+            return;
+        }
+    };
+    if plain.len() < 10 {
+        return;
+    }
+    let opcode = plain[0] >> 3;
+    let mut remote_session = [0u8; 8];
+    remote_session.copy_from_slice(&plain[1..9]);
+    *server_session.lock().await = remote_session;
+    let ack_count = plain[9] as usize;
+    let mut pos = 10;
+    for _ in 0..ack_count {
+        if pos + 4 <= plain.len() {
+            let ack = u32::from_be_bytes(plain[pos..pos + 4].try_into().unwrap());
+            unacked.lock().await.remove(&ack);
+            pos += 4;
+        }
+    }
+    if ack_count > 0 {
+        pos += 8;
+    }
+    if opcode == OVPN_P_ACK_V1 {
+        return;
+    }
+    if pos + 4 > plain.len() {
+        return;
+    }
+    let pid = u32::from_be_bytes(plain[pos..pos + 4].try_into().unwrap());
+    pos += 4;
+    pending_acks.lock().await.push(pid);
+    if opcode == OVPN_P_CONTROL_V1 && pos < plain.len() {
+        let _ = ctrl_in_tx.send(plain[pos..].to_vec()).await;
+    }
 }
 
 impl OvpnOutbound {
     async fn connect_stack(&self) -> Result<StackHandle> {
         let server_sa = self.server.resolve().await?;
-        let udp = Arc::new(tokio::net::UdpSocket::bind("0.0.0.0:0").await?);
-        udp.connect(server_sa).await?;
-        let client_session: [u8; 8] = rand::random();
+        // 统一包通道：UDP 直接发包；TCP 按 OpenVPN TCP 帧 [u16BE 长度][包] 收发
+        let (pkt_tx, mut pkt_rx) = mpsc::channel::<Vec<u8>>(512);
+        let (ctrl_in_tx, mut ctrl_in_rx) = mpsc::channel::<Vec<u8>>(64);
+        let (data_in_tx, data_in_rx) = mpsc::channel::<Vec<u8>>(256);
+        let data_keys: Arc<Mutex<Option<Arc<OvpnDataKeys>>>> = Arc::new(Mutex::new(None));
         let server_session = Arc::new(Mutex::new([0u8; 8]));
-        let next_pid = Arc::new(std::sync::atomic::AtomicU32::new(0));
         let pending_acks = Arc::new(Mutex::new(Vec::<u32>::new()));
         let unacked = Arc::new(Mutex::new(HashMap::<u32, Vec<u8>>::new()));
+        if self.tcp {
+            let stream = tokio::time::timeout(
+                Duration::from_secs(15),
+                tokio::net::TcpStream::connect(server_sa),
+            )
+            .await
+            .map_err(|_| anyhow!("openvpn TCP connect timeout"))??;
+            let _ = stream.set_nodelay(true);
+            let (mut rd, mut wr) = stream.into_split();
+            tokio::spawn(async move {
+                while let Some(pkt) = pkt_rx.recv().await {
+                    if pkt.len() > u16::MAX as usize {
+                        continue;
+                    }
+                    if wr.write_all(&(pkt.len() as u16).to_be_bytes()).await.is_err()
+                        || wr.write_all(&pkt).await.is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+            let wrap = self.wrap.clone();
+            let (ss, pa, ua, dk) = (
+                server_session.clone(),
+                pending_acks.clone(),
+                unacked.clone(),
+                data_keys.clone(),
+            );
+            tokio::spawn(async move {
+                loop {
+                    let mut len_buf = [0u8; 2];
+                    if rd.read_exact(&mut len_buf).await.is_err() {
+                        break;
+                    }
+                    let len = u16::from_be_bytes(len_buf) as usize;
+                    let mut packet = vec![0u8; len];
+                    if rd.read_exact(&mut packet).await.is_err() {
+                        break;
+                    }
+                    handle_ovpn_packet(
+                        &packet, &wrap, &ss, &pa, &ua, &dk, &ctrl_in_tx, &data_in_tx,
+                    )
+                    .await;
+                }
+            });
+        } else {
+            let udp = Arc::new(tokio::net::UdpSocket::bind("0.0.0.0:0").await?);
+            udp.connect(server_sa).await?;
+            let udp_tx = udp.clone();
+            tokio::spawn(async move {
+                while let Some(pkt) = pkt_rx.recv().await {
+                    let _ = udp_tx.send(&pkt).await;
+                }
+            });
+            let wrap = self.wrap.clone();
+            let (ss, pa, ua, dk) = (
+                server_session.clone(),
+                pending_acks.clone(),
+                unacked.clone(),
+                data_keys.clone(),
+            );
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 65536];
+                loop {
+                    let n = match udp.recv(&mut buf).await {
+                        Ok(n) => n,
+                        Err(_) => break,
+                    };
+                    handle_ovpn_packet(
+                        &buf[..n], &wrap, &ss, &pa, &ua, &dk, &ctrl_in_tx, &data_in_tx,
+                    )
+                    .await;
+                }
+            });
+        }
+        let client_session: [u8; 8] = rand::random();
+        let next_pid = Arc::new(std::sync::atomic::AtomicU32::new(0));
 
         // 控制包发送闭包
         let send_control = {
-            let udp = udp.clone();
+            let pkt_tx = pkt_tx.clone();
             let wrap = self.wrap.clone();
             let server_session = server_session.clone();
             let next_pid = next_pid.clone();
             let pending_acks = pending_acks.clone();
             let unacked = unacked.clone();
             move |opcode: u8, payload: Vec<u8>| {
-                let udp = udp.clone();
+                let pkt_tx = pkt_tx.clone();
                 let wrap = wrap.clone();
                 let server_session = server_session.clone();
                 let next_pid = next_pid.clone();
@@ -1184,7 +1363,7 @@ impl OvpnOutbound {
                     pkt.extend_from_slice(&payload);
                     let wrapped = wrap.wrap(pid, &pkt);
                     unacked.lock().await.insert(pid, wrapped.clone());
-                    let _ = udp.send(&wrapped).await;
+                    let _ = pkt_tx.send(wrapped).await;
                     pid
                 }
             }
@@ -1192,86 +1371,17 @@ impl OvpnOutbound {
 
         // TLS 桥：duplex 一端给 rustls，另一端 <-> 控制包 payload
         let (tls_side, mut bridge_side) = tokio::io::duplex(64 * 1024);
-        let (ctrl_in_tx, mut ctrl_in_rx) = mpsc::channel::<Vec<u8>>(64);
-        let (data_in_tx, data_in_rx) = mpsc::channel::<Vec<u8>>(256);
-        let data_keys: Arc<Mutex<Option<Arc<OvpnDataKeys>>>> = Arc::new(Mutex::new(None));
 
-        // UDP 接收分发
-        {
-            let udp = udp.clone();
-            let wrap = self.wrap.clone();
-            let server_session = server_session.clone();
-            let pending_acks = pending_acks.clone();
-            let unacked = unacked.clone();
-            let data_keys = data_keys.clone();
-            tokio::spawn(async move {
-                let mut buf = vec![0u8; 65536];
-                loop {
-                    let n = match udp.recv(&mut buf).await {
-                        Ok(n) => n,
-                        Err(_) => break,
-                    };
-                    let packet = &buf[..n];
-                    if packet.is_empty() {
-                        continue;
-                    }
-                    let opcode = packet[0] >> 3;
-                    if opcode == OVPN_P_DATA_V2 {
-                        if let Some(keys) = data_keys.lock().await.clone() {
-                            if let Ok(ip_pkt) = ovpn_data_decrypt(&keys, packet) {
-                                let _ = data_in_tx.send(ip_pkt).await;
-                            }
-                        }
-                        continue;
-                    }
-                    let plain = match wrap.unwrap(packet) {
-                        Ok(p) => p,
-                        Err(_) => continue,
-                    };
-                    if plain.len() < 10 {
-                        continue;
-                    }
-                    let opcode = plain[0] >> 3;
-                    let mut remote_session = [0u8; 8];
-                    remote_session.copy_from_slice(&plain[1..9]);
-                    *server_session.lock().await = remote_session;
-                    let ack_count = plain[9] as usize;
-                    let mut pos = 10;
-                    for _ in 0..ack_count {
-                        if pos + 4 <= plain.len() {
-                            let ack = u32::from_be_bytes(plain[pos..pos + 4].try_into().unwrap());
-                            unacked.lock().await.remove(&ack);
-                            pos += 4;
-                        }
-                    }
-                    if ack_count > 0 {
-                        pos += 8; // remote session id
-                    }
-                    if opcode == OVPN_P_ACK_V1 {
-                        continue;
-                    }
-                    if pos + 4 > plain.len() {
-                        continue;
-                    }
-                    let pid = u32::from_be_bytes(plain[pos..pos + 4].try_into().unwrap());
-                    pos += 4;
-                    pending_acks.lock().await.push(pid);
-                    if opcode == OVPN_P_CONTROL_V1 && pos < plain.len() {
-                        let _ = ctrl_in_tx.send(plain[pos..].to_vec()).await;
-                    }
-                }
-            });
-        }
-        // 重传未 ack 控制包
-        {
-            let udp = udp.clone();
+        // 重传未 ack 控制包（TCP 本身可靠，不重传）
+        if !self.tcp {
+            let pkt_tx = pkt_tx.clone();
             let unacked = unacked.clone();
             tokio::spawn(async move {
                 loop {
                     tokio::time::sleep(Duration::from_secs(1)).await;
                     let pkts: Vec<Vec<u8>> = unacked.lock().await.values().cloned().collect();
                     for p in pkts {
-                        let _ = udp.send(&p).await;
+                        let _ = pkt_tx.send(p).await;
                     }
                 }
             });
@@ -1306,7 +1416,7 @@ impl OvpnOutbound {
 
         // TLS client（CA 给了则验，否则 insecure 兜底并在注释标明）
         let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let tls_cfg = if let Some(ca) = &self.ca_pem {
+        let tls_builder = if let Some(ca) = &self.ca_pem {
             let mut roots = rustls::RootCertStore::empty();
             for cert in parse_pem_certs_pub(ca)? {
                 let _ = roots.add(cert);
@@ -1314,13 +1424,20 @@ impl OvpnOutbound {
             rustls::ClientConfig::builder_with_provider(provider)
                 .with_protocol_versions(&[&rustls::version::TLS12, &rustls::version::TLS13])?
                 .with_root_certificates(roots)
-                .with_no_client_auth()
         } else {
             rustls::ClientConfig::builder_with_provider(provider)
                 .with_protocol_versions(&[&rustls::version::TLS12, &rustls::version::TLS13])?
                 .dangerous()
                 .with_custom_certificate_verifier(Arc::new(crate::quic_proto::InsecureVerifier))
-                .with_no_client_auth()
+        };
+        let tls_cfg = match (&self.cert_pem, &self.key_pem) {
+            (Some(cert), Some(key)) => tls_builder
+                .with_client_auth_cert(
+                    parse_pem_certs_pub(cert)?,
+                    parse_pem_private_key(key)?,
+                )
+                .map_err(|e| anyhow!("openvpn client cert: {e}"))?,
+            _ => tls_builder.with_no_client_auth(),
         };
         let connector = tokio_rustls::TlsConnector::from(Arc::new(tls_cfg));
         let sni = rustls::pki_types::ServerName::try_from(self.server.host())
@@ -1339,7 +1456,8 @@ impl OvpnOutbound {
         }
         let client_r1: [u8; 32] = rand::random();
         let client_r2: [u8; 32] = rand::random();
-        let options = "V4,dev-type tun,link-mtu 1542,tun-mtu 1500,proto UDPv4,cipher AES-256-GCM,auth SHA256,key-method 2,tls-client";
+        let proto_name = if self.tcp { "TCPv4-client" } else { "UDPv4" };
+        let options = format!("V4,dev-type tun,link-mtu 1542,tun-mtu 1500,proto {proto_name},cipher AES-256-GCM,auth SHA256,key-method 2,tls-client");
         let mut key_msg = Vec::new();
         key_msg.extend_from_slice(&0u32.to_be_bytes());
         key_msg.push(2); // key method
@@ -1380,13 +1498,17 @@ impl OvpnOutbound {
         tracing::info!("openvpn push: {push}");
         // ifconfig 提取本地 IP
         let local_ip = parse_push_ifconfig(&push).unwrap_or_else(|| "10.8.0.2".parse().unwrap());
-        let keys = Arc::new(ovpn_derive_keys(
+        let mut keys = ovpn_derive_keys(
             &pre_master,
             &client_r1,
             &server_r1,
             &client_r2,
             &server_r2,
-        ));
+        );
+        if let Some(pid) = parse_push_peer_id(&push) {
+            keys.peer_id = pid;
+        }
+        let keys = Arc::new(keys);
         *data_keys.lock().await = Some(keys.clone());
         // 保持 TLS 连接存活（控制通道 ping/renegotiation 未实现）
         tokio::spawn(async move {
@@ -1401,13 +1523,13 @@ impl OvpnOutbound {
         // 数据通道发送
         let (out_tx, mut out_rx) = mpsc::channel::<Vec<u8>>(256);
         {
-            let udp = udp.clone();
+            let pkt_tx = pkt_tx.clone();
             tokio::spawn(async move {
                 let mut pid: u32 = 1;
                 while let Some(ip_pkt) = out_rx.recv().await {
                     let pkt = ovpn_data_encrypt(&keys, pid, &ip_pkt);
                     pid = pid.wrapping_add(1);
-                    let _ = udp.send(&pkt).await;
+                    let _ = pkt_tx.send(pkt).await;
                 }
             });
         }
@@ -1445,6 +1567,14 @@ fn parse_server_key_push(buf: &[u8]) -> Option<([u8; 32], [u8; 32], String)> {
     } else {
         None
     }
+}
+fn parse_push_peer_id(push: &str) -> Option<u32> {
+    let idx = push.find("peer-id ")?;
+    push[idx + 8..]
+        .split(|c: char| c == ' ' || c == ',')
+        .next()?
+        .parse()
+        .ok()
 }
 fn parse_push_ifconfig(push: &str) -> Option<IpAddr> {
     // PUSH_REPLY,...,ifconfig 10.8.0.2 255.255.255.0,...
@@ -1510,9 +1640,33 @@ fn parse_openvpn(v: &Value) -> Result<OutboundRef> {
     } else {
         OvpnTlsWrap::None
     };
-    let ca_pem = core::s(v, "ca")
-        .map(|s| s.to_string())
-        .or_else(|| core::s(v, "ca_path").and_then(|p| std::fs::read_to_string(p).ok()));
+    let read_pem = |keys: &[&str]| -> Option<String> {
+        for k in keys {
+            if let Some(val) = core::s(v, k) {
+                if k.ends_with("_path") {
+                    if let Ok(text) = std::fs::read_to_string(val) {
+                        return Some(text);
+                    }
+                } else {
+                    return Some(val.to_string());
+                }
+            }
+        }
+        None
+    };
+    let ca_pem = read_pem(&["ca", "ca_path"]);
+    let cert_pem = read_pem(&["cert", "certificate", "cert_path", "certificate_path"]);
+    let key_pem = read_pem(&["key", "private_key", "key_path", "private_key_path"]);
+    let proto = ["protocol", "proto", "network", "transport"]
+        .iter()
+        .find_map(|k| core::s(v, k))
+        .unwrap_or("udp")
+        .to_ascii_lowercase();
+    let tcp = match proto.as_str() {
+        "tcp" | "tcp-client" | "tcp4" | "tcp4-client" | "tcpv4" | "tcpv4-client" => true,
+        "udp" | "udp4" | "udpv4" => false,
+        other => bail!("openvpn protocol unsupported: {other}"),
+    };
     Ok(Arc::new(OvpnOutbound {
         tag: core::tag_of(v),
         server: core::server_addr(v)?,
@@ -1520,6 +1674,9 @@ fn parse_openvpn(v: &Value) -> Result<OutboundRef> {
         password: core::s(v, "password").unwrap_or("").to_string(),
         wrap,
         ca_pem,
+        cert_pem,
+        key_pem,
+        tcp,
         mtu: core::u(v, "mtu").unwrap_or(1400) as usize,
         stack: Mutex::new(None),
     }))
