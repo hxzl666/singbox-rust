@@ -1862,6 +1862,7 @@ impl OvpnOutbound {
                         continue;
                     }
                     let ethertype = u16::from_be_bytes([frame[12], frame[13]]);
+                    tracing::info!("openvpn tap frame len={} ethertype={ethertype:#x}", frame.len());
                     match ethertype {
                         0x0800 => {
                             let ip = &frame[14..];
