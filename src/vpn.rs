@@ -1422,8 +1422,8 @@ async fn handle_ovpn_packet(
     let pid = u32::from_be_bytes(plain[pos..pos + 4].try_into().unwrap());
     pos += 4;
     pending_acks.lock().await.push(pid);
-    // 立即纯 ACK，避免服务器重传控制包导致 TLS 收到重复 flight
-    {
+    // 立即纯 ACK（仅 UDP；TCP 可靠且 SoftEther 对纯 ACK 敏感）
+    if ack_ctx.3.load(Ordering::Relaxed) != u32::MAX {
         let (pkt_tx, client_session, wrap, next_pid) = ack_ctx;
         let ack_pid = next_pid.fetch_add(1, Ordering::Relaxed);
         let mut ack_pkt = vec![OVPN_P_ACK_V1 << 3];
@@ -1484,7 +1484,7 @@ impl OvpnOutbound {
             pkt_tx.clone(),
             client_session,
             self.wrap.clone(),
-            Arc::new(std::sync::atomic::AtomicU32::new(1_000_000)),
+            Arc::new(std::sync::atomic::AtomicU32::new(if self.tcp { u32::MAX } else { 1_000_000 })),
         );
         if self.tcp {
             let stream = tokio::time::timeout(
