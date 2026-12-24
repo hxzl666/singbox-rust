@@ -2697,10 +2697,13 @@ mod tests {
     fn openvpn_data_channel_roundtrip_and_prf() {
         let keys = OvpnDataKeys {
             send_key: [3u8; 32],
+            send_hmac: [0u8; 64],
             send_iv: [4u8; 8],
             recv_key: [3u8; 32],
+            recv_hmac: [0u8; 64],
             recv_iv: [4u8; 8],
             peer_id: 5,
+            cbc: false,
         };
         let ip_pkt = [0x45u8; 40];
         let enc = ovpn_data_encrypt(&keys, 42, &ip_pkt);

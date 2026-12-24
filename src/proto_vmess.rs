@@ -29,7 +29,7 @@
 //! Router: crate::route::Router::route(inbound_tag,&Addr)->OutboundRef.
 
 use crate::core::*;
-use crate::tls_util::{tls_client, tls_server};
+use crate::tls_util::{tls_accept, tls_client, TlsAccept};
 use crate::transport::{bridged, wrap_client, wrap_server};
 use aes_gcm::aead::{Aead, KeyInit};
 use anyhow::{anyhow, Result};
@@ -694,6 +694,7 @@ pub fn build_outbound(v: &Value) -> Result<Option<OutboundRef>> {
         return Err(anyhow!("vmess alter_id>0 unsupported (AEAD only)"));
     }
     validate_vmess_common_cfg(v)?;
+    crate::reality::validate_outbound(v)?;
     Ok(Some(Arc::new(VmessOutbound {
         tag: tag_of(v),
         cfg: v.clone(),
@@ -938,6 +939,7 @@ pub async fn serve_inbound(v: Value, router: Arc<crate::route::Router>) -> Resul
         return Ok(None);
     }
     validate_vmess_common_cfg(&v)?;
+    crate::reality::validate_inbound(&v)?;
     let mut uuids = Vec::new();
     if let Some(x) = s(&v, "uuid") {
         uuids.push(parse_uuid(x)?);
@@ -964,8 +966,16 @@ pub async fn serve_inbound(v: Value, router: Arc<crate::route::Router>) -> Resul
         let router = router.clone();
         tokio::spawn(async move {
             let result: Result<()> = async {
-                let mut stream = Box::pin(tcp) as BoxStream;
-                stream = tls_server(stream, &v.get("tls").cloned().unwrap_or(Value::Null)).await?;
+                let stream = Box::pin(tcp) as BoxStream;
+                let mut stream = match tls_accept(
+                    stream,
+                    &v.get("tls").cloned().unwrap_or(Value::Null),
+                )
+                .await?
+                {
+                    TlsAccept::Stream(s) => s,
+                    TlsAccept::Proxied => return Ok(()),
+                };
                 stream = wrap_server(stream, &v.get("transport").cloned().unwrap_or(Value::Null))
                     .await?;
                 handle_vmess(stream, &tag_of(&v), uuids, router).await
@@ -998,8 +1008,11 @@ pub async fn handle_stream(
     if uuids.is_empty() {
         return Err(anyhow!("vmess inbound: no users"));
     }
-    let mut stream = stream;
-    stream = tls_server(stream, &v.get("tls").cloned().unwrap_or(Value::Null)).await?;
+    crate::reality::validate_inbound(v)?;
+    let mut stream = match tls_accept(stream, &v.get("tls").cloned().unwrap_or(Value::Null)).await? {
+        TlsAccept::Stream(s) => s,
+        TlsAccept::Proxied => return Ok(()),
+    };
     stream = wrap_server(stream, &v.get("transport").cloned().unwrap_or(Value::Null)).await?;
     handle_vmess(stream, &tag_of(v), uuids, router).await
 }

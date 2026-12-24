@@ -36,7 +36,9 @@ egress_region, multi-instance; OSSH / TLS-OSSH / unfronted meek /
 meek-HTTPS, udpgw UDP), tailscale endpoint is not implemented.
 
 Transports: ws, httpupgrade, xhttp/splithttp, grpc (gun).
-TLS: rustls, ALPN, insecure, custom CA.
+TLS: rustls, ALPN, insecure, custom CA, REALITY client+server
+(vless/trojan/vmess/anytls, raw TCP only; X25519MLKEM768+X25519
+key shares, dest splice on auth failure).
 Route: sniff / resolve / hijack-dns actions, logical rules,
 binary .srs rule sets, remote http/https rule sets.
 
@@ -44,13 +46,25 @@ binary .srs rule sets, remote http/https rule sets.
 
 - snell v6, mieru traffic_pattern, vless XUDP / multiplex,
   shadowsocks 2022 multi-user, v2ray-plugin mux/quic
-- vision 0x02 direct splice (received 0x02 errors explicitly)
-- REALITY client and server / ECH (rustls cannot forge ClientHello; `check` rejects reality inbounds)
+- vision 0x02 direct: emit + receive-side unwrap implemented over plain
+  TLS and REALITY (client+server, split read/write direct state; shared
+  inner-TLS filter, TLS 1.3 ServerHello enables direct, otherwise writer
+  ends padding with 0x01); 0x02 over vless-encryption/transport stays
+  0x01 and a received 0x02 there errors explicitly
+- ECH; REALITY limits: no uTLS fingerprint (rustls-shaped hello,
+  `tls.utls.fingerprint` ignored), no dest ServerHello/record-length
+  mimicry, no spider on auth failure (handshake errors instead),
+  no ML-DSA-65 (vision 0x02 direct: see above)
 - process/wifi/network_type route matchers (no metadata source),
   dns.rules, rule_set download_detour
 - Upstream interop not yet verified for: shadowtls/snell/mieru
   vs official binaries, masque vs real servers, .srs vs official
   generated files, ech-keypair serialization
+- REALITY interop verified 2026-12-24 on a Sydney host against official
+  sing-box 1.14.11 and Xray 26.12.22: vless+REALITY inbound and outbound,
+  with and without xtls-rprx-vision (inner HTTPS), all directions PASS;
+  wrong short_id rejected, unauthenticated probe spliced to dest
+  (verified dest certificate)
 
 ## Build / release
 

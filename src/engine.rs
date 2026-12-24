@@ -23,6 +23,14 @@ impl Engine {
         let endpoints = arr(cfg, "endpoints");
         let mut all: Vec<&Value> = outbounds.clone();
         all.extend(endpoints.iter().copied());
+        // REALITY config is validated eagerly so `run` fails fast too, not
+        // only `check` (unsupported kinds/transports are explicit errors).
+        for v in &all {
+            crate::reality::validate_outbound(v)?;
+        }
+        for v in arr(cfg, "inbounds") {
+            crate::reality::validate_inbound(v)?;
+        }
         if all.is_empty() {
             let v = serde_json::json!({"type":"direct","tag":"direct"});
             let ob = crate::outbound_basic::build(&v, &reg)?
@@ -231,8 +239,12 @@ pub fn check(cfg: &Value) -> Result<Vec<String>> {
         let ob = eng.registry.get(tag)?;
         lines.push(format!("outbound {} ({})", ob.tag(), ob.kind()));
     }
+    for v in arr(cfg, "outbounds").into_iter().chain(arr(cfg, "endpoints")) {
+        crate::reality::validate_outbound(v)?;
+    }
     let inbound_tags: Vec<String> = arr(cfg, "inbounds").iter().map(|v| tag_of(v)).collect();
     for v in arr(cfg, "inbounds") {
+        crate::reality::validate_inbound(v)?;
         match kind_of(v).as_str() {
             "shadowtls" => {
                 crate::proto_shadowtls::validate_inbound(v)?;
@@ -243,17 +255,6 @@ pub fn check(cfg: &Value) -> Result<Vec<String>> {
                         tag_of(v)
                     ));
                 }
-            }
-            _ if v
-                .get("tls")
-                .and_then(|t| t.get("reality"))
-                .map(|r| crate::core::b(r, "enabled"))
-                .unwrap_or(false) =>
-            {
-                return Err(anyhow!(
-                    "inbound {}: REALITY server unsupported in this kernel (client also unsupported)",
-                    tag_of(v)
-                ));
             }
             "snell" => crate::proto_snell::validate_inbound(v)?,
             "mieru" => crate::proto_mieru::validate_inbound(v)?,

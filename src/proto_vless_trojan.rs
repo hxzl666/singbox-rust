@@ -38,14 +38,32 @@
 //!   `contentLen` + `paddingLen`, random padding, streaming state machine
 //!   handling arbitrary split/coalesced reads). Sits inside the VLESS
 //!   encryption record layer when encryption is enabled.
-//!   NOTE: Because `BoxStream` abstracts `tokio-rustls` / `VlessEncStream` and
-//!   cannot unwrap the raw TCP socket for kernel/direct splice bypassing outer
-//!   encryption, our writer always terminates padding with `CommandPaddingEnd`
-//!   (`0x01`, keeping outer TLS/encryption active) and never emits
-//!   `CommandPaddingDirect` (`0x02`). If a real Xray-core / sing-box peer sends
-//!   `CommandPaddingDirect` (`0x02`, e.g. for inner TLS 1.3), our reader
-//!   returns an explicit unsupported error instead of silently corrupting the
-//!   stream.
+//!   `CommandPaddingDirect` (`0x02`, raw-TCP splice bypassing outer TLS)
+//!   is implemented in both directions for plain TLS and REALITY, client
+//!   and server, with split read/write direct state (each direction
+//!   switches independently): a shared inner-TLS filter across both
+//!   directions (first 8 packets; ClientHello -> IsTLS, ServerHello
+//!   selecting TLS 1.3 via `supported_versions` with a non-CCM8 cipher ->
+//!   EnableXtls) decides whether the first inner application-data buffer
+//!   (`17 03 03`) while padding emits `0x02` (EnableXtls + extractable
+//!   wire) or `CommandPaddingEnd` `0x01`; padding ends either way, and
+//!   ends early with `0x01` when the filter budget is exhausted below
+//!   TLS 1.2+ (TLS 1.2+ padding continues past 8 packets until appdata).
+//!   The outer rustls stream sits on a TLS record-boundary-gated reader
+//!   (`tls_util::RecordGatedStream`) and the bridge reads via
+//!   `poll_fill_buf` (never batch-reading into the next record). Write
+//!   direct: the direct frame queues encrypted behind queued continue
+//!   frames, later far data queues raw behind it, and after drain + TLS
+//!   flush writes bypass rustls to the gated inner stream while reads
+//!   stay on TLS. Read direct (peer `0x02`): buffered plaintext drains
+//!   first, then reads bypass rustls at the record boundary while writes
+//!   stay on TLS; peer direct before our own appdata appends an
+//!   empty-content direct frame after queued encrypted frames (never
+//!   after an emitted `0x01`), and far EOF before direct appends an empty
+//!   direct frame when XTLS is enabled, then raw shutdown (no
+//!   `close_notify` into a raw reader). Boxed wires (VLESS encryption
+//!   record layer / non-TCP transport / no TLS) stay `0x01` and a peer
+//!   direct over them errors explicitly in the bridge.
 //! - VLESS UDP (`cmd = 2`, outbound `dial_udp` + inbound Router forwarding):
 //!   fixed destination per stream (mismatched destination rejected), `u16` BE
 //!   length-prefixed datagrams, >65535-byte packets rejected; works over VLESS
@@ -61,7 +79,9 @@
 //!   seed / 1184B encapsulation key, `native`/`xorpub`/`random`).
 //!
 //! Explicitly NOT implemented / unverified (errors where configured, never faked):
-//! - VLESS `xtls-rprx-vision` raw-TCP splice (`CommandPaddingDirect = 0x02`).
+//! - Vision `CommandPaddingDirect = 0x02` over VLESS encryption / non-TCP
+//!   transports (plain TLS + REALITY emit + unwrap is implemented; see
+//!   above).
 //! - VLESS XUDP (`cmd = 3` / `packet_encoding: "xudp"` / `"packetaddr"`),
 //!   `multiplex`, Trojan flows, VLESS flows other than `xtls-rprx-vision`,
 //!   AnyTLS UDP and multi-stream session reuse.
@@ -75,7 +95,10 @@
 //! Router: crate::route::Router::route(inbound_tag,&Addr)->OutboundRef.
 
 use crate::core::*;
-use crate::tls_util::{tls_client, tls_enabled, tls_server};
+use crate::tls_util::{
+    tls_accept, tls_accept_vision, tls_client, tls_client_vision, tls_enabled, TlsAccept,
+    TlsAcceptVision, VisionWire,
+};
 use crate::transport::{bridged, h2_frame, h2_read_frame, hpack_literal, wrap_client, wrap_server};
 use aes::cipher::{KeyIvInit, StreamCipher};
 use aes_gcm::{
@@ -104,7 +127,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::io::{AsyncBufRead, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use x25519_dalek::{x25519, X25519_BASEPOINT_BYTES};
 
@@ -123,6 +146,7 @@ fn transport_cfg(v: &Value) -> Value {
 }
 
 async fn dial_wire(v: &Value, server: &Addr) -> Result<BoxStream> {
+    crate::reality::validate_outbound(v)?;
     let addr = server.resolve().await?;
     let mut stream = Box::pin(TcpStream::connect(addr).await?) as BoxStream;
     stream = tls_client(stream, &tls_cfg(v), &server.host()).await?;
@@ -130,9 +154,53 @@ async fn dial_wire(v: &Value, server: &Addr) -> Result<BoxStream> {
     Ok(stream)
 }
 
-async fn accept_wire(stream: BoxStream, v: &Value) -> Result<BoxStream> {
-    let stream = tls_server(stream, &tls_cfg(v)).await?;
-    wrap_server(stream, &transport_cfg(v)).await
+/// `Ok(None)` = REALITY unauthenticated connection already spliced to the
+/// dest; caller must not run proxy parsing.
+async fn accept_wire(stream: BoxStream, v: &Value) -> Result<Option<BoxStream>> {
+    crate::reality::validate_inbound(v)?;
+    match tls_accept(stream, &tls_cfg(v)).await? {
+        TlsAccept::Proxied => Ok(None),
+        TlsAccept::Stream(stream) => Ok(Some(wrap_server(stream, &transport_cfg(v)).await?)),
+    }
+}
+
+/// Vision variant of [`dial_wire`]: outer TLS (plain or REALITY) stays
+/// extractable for `CommandPaddingDirect (0x02)` raw splice. A non-TCP
+/// transport (rejected for Vision by validation) degrades to `Boxed`, where
+/// direct errors explicitly.
+async fn dial_wire_vision(v: &Value, server: &Addr) -> Result<VisionWire> {
+    crate::reality::validate_outbound(v)?;
+    let addr = server.resolve().await?;
+    let stream = Box::pin(TcpStream::connect(addr).await?) as BoxStream;
+    let wire = tls_client_vision(stream, &tls_cfg(v), &server.host()).await?;
+    let tr = transport_cfg(v);
+    let tr_type = s(&tr, "type").unwrap_or("").trim();
+    if tr_type.is_empty() || tr_type == "tcp" {
+        Ok(wire)
+    } else {
+        Ok(VisionWire::boxed(
+            wrap_client(Box::pin(wire), &tr, server).await?,
+        ))
+    }
+}
+
+/// Vision variant of [`accept_wire`]; see [`dial_wire_vision`].
+async fn accept_wire_vision(stream: BoxStream, v: &Value) -> Result<Option<VisionWire>> {
+    crate::reality::validate_inbound(v)?;
+    match tls_accept_vision(stream, &tls_cfg(v)).await? {
+        TlsAcceptVision::Proxied => Ok(None),
+        TlsAcceptVision::Stream(wire) => {
+            let tr = transport_cfg(v);
+            let tr_type = s(&tr, "type").unwrap_or("").trim();
+            if tr_type.is_empty() || tr_type == "tcp" {
+                Ok(Some(wire))
+            } else {
+                Ok(Some(VisionWire::boxed(
+                    wrap_server(Box::pin(wire), &tr).await?,
+                )))
+            }
+        }
+    }
 }
 
 fn parse_uuid(sv: &str) -> Result<[u8; 16]> {
@@ -1884,87 +1952,259 @@ fn decode_vless_addons(buf: &[u8]) -> Result<String> {
 
 // ---------------- VLESS xtls-rprx-vision Padding/Unpadding ----------------
 
-/// Write-side Vision framing state machine.
+/// Inner-TLS filter state, shared across both bridge directions (write
+/// plaintext pre-padding and read plaintext post-unpadding feed the same
+/// filter, first `VISION_PACKETS_TO_FILTER` packets). Ordered: comparisons
+/// against `IsTls12OrAbove` implement the "TLS 1.2+" tests.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+enum VisionFilterState {
+    Continue = 0,
+    IsTls = 1,
+    IsTls12OrAbove = 2,
+    EnableXtls = 3,
+}
+
+/// Write-side Vision framing state machine with direct emit.
 ///
 /// Prepends 16-byte user UUID to the first padded block, emits
 /// `[cmd: u8][content_len: u16 BE][padding_len: u16 BE][content][random padding]`
-/// blocks, and transitions to unpadded outer-TLS passthrough with
-/// `CommandPaddingEnd (0x01)` once inner TLS Application Data (`0x17 0x03 0x03`)
-/// is observed or `VISION_PACKETS_TO_FILTER` packets have been filtered.
-/// Never emits `CommandPaddingDirect (0x02)` because `BoxStream` remains inside
-/// outer `tokio-rustls` and cannot unwrap the raw TCP socket.
+/// blocks. Each direction switches independently: this writer switches by
+/// emitting `CommandPaddingDirect (0x02)`, the reader switches on receiving
+/// the peer's `0x02`. The first buffer starting with inner TLS Application
+/// Data (`17 03 03`) while padding gets `0x02` when the shared filter has
+/// reached `EnableXtls` (ClientHello seen, then a ServerHello selecting
+/// TLS 1.3 via `supported_versions` with a non-CCM8 cipher) and the wire
+/// is extractable (plain TLS / REALITY); otherwise it gets
+/// `CommandPaddingEnd (0x01)`. Padding ends either way: after `0x01` the
+/// write direction stays on outer TLS forever, after `0x02` subsequent
+/// bytes go raw. Boxed wires (VLESS encryption / transport / no TLS)
+/// always get `0x01`.
+///
+/// End-early rule: when the filter budget is exhausted and the state is
+/// still below TLS 1.2+ (`<= IsTls`), the current write ends padding with
+/// `0x01`. When TLS 1.2+ (or XTLS) was detected, padding does NOT end at
+/// 8 packets; it continues until the first application-data buffer.
 struct VisionPadder {
     uuid: [u8; 16],
     write_uuid: bool,
     packets_left: usize,
+    filter_state: VisionFilterState,
     padding_ended: bool,
+    direct_emitted: bool,
+    /// Wire can be unwrapped to raw (plain TLS / REALITY). Boxed wires
+    /// never emit direct.
+    extractable: bool,
 }
 
 impl VisionPadder {
-    fn new(uuid: [u8; 16]) -> Self {
+    fn new(uuid: [u8; 16], extractable: bool) -> Self {
         Self {
             uuid,
             write_uuid: true,
             packets_left: VISION_PACKETS_TO_FILTER,
+            filter_state: VisionFilterState::Continue,
             padding_ended: false,
+            direct_emitted: false,
+            extractable,
         }
     }
 
+    #[cfg(test)]
     fn is_padding_ended(&self) -> bool {
         self.padding_ended
+    }
+
+    fn direct_emitted(&self) -> bool {
+        self.direct_emitted
+    }
+
+    #[cfg(test)]
+    fn filter_state(&self) -> VisionFilterState {
+        self.filter_state
+    }
+
+    /// Feed one packet of inner plaintext to the shared TLS filter. The
+    /// bridge calls this for read-direction plaintext (post-unpadding);
+    /// [`Self::pad`] calls it for write-direction plaintext (pre-padding).
+    /// Only the first `VISION_PACKETS_TO_FILTER` packets across both
+    /// directions are filtered, and filtering stops once the write
+    /// direction has ended padding or emitted direct (state can no longer
+    /// change the outcome).
+    fn filter(&mut self, data: &[u8]) {
+        if self.padding_ended || self.direct_emitted || self.packets_left == 0 {
+            return;
+        }
+        self.packets_left -= 1;
+        if data.len() < 6 || data[0] != 0x16 || data[1] != 0x03 {
+            return;
+        }
+        match data[5] {
+            // ClientHello.
+            0x01 => {
+                if self.filter_state < VisionFilterState::IsTls {
+                    self.filter_state = VisionFilterState::IsTls;
+                }
+            }
+            // ServerHello.
+            0x02 => self.filter_server_hello(data),
+            _ => {}
+        }
+    }
+
+    /// Parse a ServerHello record at the start of `data`: legacy version,
+    /// cipher suite, and the `supported_versions` extension. TLS 1.3
+    /// (`supported_versions` = `0x0304`) with a non-CCM8 cipher
+    /// (`!= 0x1305`, TLS_AES_128_CCM_8_SHA256) enables XTLS direct;
+    /// legacy version `>= 0x0303` is TLS 1.2+. Truncated / split hellos
+    /// degrade to whatever could be determined (never enable XTLS on a
+    /// partial parse).
+    fn filter_server_hello(&mut self, data: &[u8]) {
+        // Record header (5) + handshake header (4) + legacy_version (2).
+        if data.len() < 11 {
+            if self.filter_state < VisionFilterState::IsTls {
+                self.filter_state = VisionFilterState::IsTls;
+            }
+            return;
+        }
+        let legacy_version = u16::from_be_bytes([data[9], data[10]]);
+        // random (32) + session_id_len (1) + session_id + cipher (2) +
+        // compression (1) + extensions_len (2) + extensions.
+        let mut pos = 11 + 32;
+        let mut cipher: Option<u16> = None;
+        let mut supported_version: Option<u16> = None;
+        if pos < data.len() {
+            let session_id_len = data[pos] as usize;
+            pos += 1 + session_id_len;
+            if pos + 2 <= data.len() {
+                cipher = Some(u16::from_be_bytes([data[pos], data[pos + 1]]));
+                pos += 2 + 1; // cipher + compression method
+                if pos + 2 <= data.len() {
+                    let ext_total = u16::from_be_bytes([data[pos], data[pos + 1]]) as usize;
+                    pos += 2;
+                    let ext_end = (pos + ext_total).min(data.len());
+                    while pos + 4 <= ext_end {
+                        let ext_type = u16::from_be_bytes([data[pos], data[pos + 1]]);
+                        let ext_len =
+                            u16::from_be_bytes([data[pos + 2], data[pos + 3]]) as usize;
+                        pos += 4;
+                        if pos + ext_len > ext_end {
+                            break;
+                        }
+                        // supported_versions (43): server selects one version.
+                        if ext_type == 0x002b && ext_len >= 2 {
+                            supported_version =
+                                Some(u16::from_be_bytes([data[pos], data[pos + 1]]));
+                        }
+                        pos += ext_len;
+                    }
+                }
+            }
+        }
+        if supported_version == Some(0x0304) && cipher != Some(0x1305) && cipher.is_some() {
+            self.filter_state = VisionFilterState::EnableXtls;
+        } else if legacy_version >= 0x0303 {
+            if self.filter_state < VisionFilterState::IsTls12OrAbove {
+                self.filter_state = VisionFilterState::IsTls12OrAbove;
+            }
+        } else if self.filter_state < VisionFilterState::IsTls {
+            self.filter_state = VisionFilterState::IsTls;
+        }
+    }
+
+    fn frame(&mut self, cmd: u8, content: &[u8], out: &mut Vec<u8>) {
+        let pad_len: usize = if content.len() < 900 {
+            let base = 900 - content.len();
+            let jitter = (rand::random::<u16>() as usize) % 400;
+            std::cmp::min(base + jitter, 2048)
+        } else {
+            (rand::random::<u16>() as usize) % 256
+        };
+        if self.write_uuid {
+            out.extend_from_slice(&self.uuid);
+            self.write_uuid = false;
+        }
+        out.push(cmd);
+        out.extend_from_slice(&(content.len() as u16).to_be_bytes());
+        out.extend_from_slice(&(pad_len as u16).to_be_bytes());
+        out.extend_from_slice(content);
+        if pad_len > 0 {
+            let start = out.len();
+            out.resize(start + pad_len, 0);
+            rand::thread_rng().fill_bytes(&mut out[start..]);
+        }
     }
 
     fn pad(&mut self, data: &[u8]) -> Vec<u8> {
         if data.is_empty() {
             return Vec::new();
         }
-        if self.padding_ended {
+        if self.padding_ended || self.direct_emitted {
+            // 0x01 already emitted: outer-TLS passthrough. 0x02 already
+            // emitted: bridge queues raw behind the direct frame and does
+            // not call pad(); returning data unchanged is the safe fallback.
             return data.to_vec();
         }
-        let is_tls_appdata = data.len() >= 3 && data[0] == 0x17 && data[1] == 0x03 && data[2] == 0x03;
-        self.packets_left = self.packets_left.saturating_sub(1);
-
-        let end_padding = is_tls_appdata || self.packets_left == 0;
-        let final_cmd = if end_padding {
-            VISION_CMD_END
+        self.filter(data);
+        let is_tls_appdata =
+            data.len() >= 3 && data[0] == 0x17 && data[1] == 0x03 && data[2] == 0x03;
+        let (final_cmd, end_padding) = if is_tls_appdata {
+            if self.filter_state == VisionFilterState::EnableXtls && self.extractable {
+                (VISION_CMD_DIRECT, true)
+            } else {
+                (VISION_CMD_END, true)
+            }
+        } else if self.packets_left == 0
+            && self.filter_state <= VisionFilterState::IsTls
+        {
+            // Filter budget exhausted without TLS 1.2+: end early. With
+            // TLS 1.2+ padding continues past 8 packets until appdata.
+            (VISION_CMD_END, true)
         } else {
-            VISION_CMD_CONTINUE
+            (VISION_CMD_CONTINUE, false)
         };
 
         let mut out = Vec::new();
         let chunks: Vec<&[u8]> = data.chunks(8192).collect();
         for (idx, chunk) in chunks.iter().enumerate() {
-            let is_last = idx + 1 == chunks.len();
-            let cmd = if is_last {
+            let cmd = if idx + 1 == chunks.len() {
                 final_cmd
             } else {
                 VISION_CMD_CONTINUE
             };
-            let pad_len: usize = if chunk.len() < 900 {
-                let base = 900 - chunk.len();
-                let jitter = (rand::random::<u16>() as usize) % 400;
-                std::cmp::min(base + jitter, 2048)
-            } else {
-                (rand::random::<u16>() as usize) % 256
-            };
-            if self.write_uuid {
-                out.extend_from_slice(&self.uuid);
-                self.write_uuid = false;
-            }
-            out.push(cmd);
-            out.extend_from_slice(&(chunk.len() as u16).to_be_bytes());
-            out.extend_from_slice(&(pad_len as u16).to_be_bytes());
-            out.extend_from_slice(chunk);
-            if pad_len > 0 {
-                let start = out.len();
-                out.resize(start + pad_len, 0);
-                rand::thread_rng().fill_bytes(&mut out[start..]);
-            }
+            self.frame(cmd, chunk, &mut out);
         }
         if end_padding {
-            self.padding_ended = true;
+            if final_cmd == VISION_CMD_DIRECT {
+                self.direct_emitted = true;
+            } else {
+                self.padding_ended = true;
+            }
         }
         out
+    }
+
+    /// Empty-content direct frame, for switching the write direction to
+    /// raw when no application data is at hand (peer already sent direct,
+    /// or far EOF with XTLS enabled). `None` when padding already ended
+    /// with `0x01` (write direction stays on outer TLS; never emit direct
+    /// after end), direct was already emitted, or the wire is boxed.
+    fn empty_direct_frame(&mut self) -> Option<Vec<u8>> {
+        if self.padding_ended || self.direct_emitted || !self.extractable {
+            return None;
+        }
+        let mut out = Vec::new();
+        self.frame(VISION_CMD_DIRECT, &[], &mut out);
+        self.direct_emitted = true;
+        Some(out)
+    }
+
+    /// [`Self::empty_direct_frame`] only when the filter enabled XTLS
+    /// (far-EOF case: do not splice a non-TLS-1.3 stream on close).
+    fn empty_direct_frame_if_enabled(&mut self) -> Option<Vec<u8>> {
+        if self.filter_state != VisionFilterState::EnableXtls {
+            return None;
+        }
+        self.empty_direct_frame()
     }
 }
 
@@ -1981,16 +2221,27 @@ enum VisionUnpadState {
         padding_rem: usize,
     },
     Unpadded,
+    /// `CommandPaddingDirect (0x02)` frame completed: outer TLS is being
+    /// unwrapped and subsequent bytes arrive raw on the underlying socket.
+    Direct,
+}
+
+/// Result of feeding decrypted bytes to [`VisionUnpadder`].
+struct UnpadOutput {
+    /// Application bytes (direct-frame content plus any already-decrypted
+    /// bytes that followed the direct frame in the same input, in order).
+    plain: Vec<u8>,
+    /// True only on the feed that completed a `CommandPaddingDirect (0x02)`
+    /// frame; the caller must then unwrap outer TLS and splice raw.
+    direct: bool,
 }
 
 /// Read-side Vision streaming unpadder.
 ///
 /// Correctly handles arbitrary TCP read splits (even 1 byte per read) and
-/// coalesced reads (multiple padded frames or a terminating `CommandPaddingEnd`
-/// frame followed immediately by raw unpadded bytes in the same read buffer).
-/// Rejects `CommandPaddingDirect (0x02)` with an explicit error because
-/// `tokio-rustls` cannot unwrap the underlying TCP socket to follow a peer's
-/// raw-TCP splice.
+/// coalesced reads (multiple padded frames, a terminating `CommandPaddingEnd`
+/// frame, or a `CommandPaddingDirect (0x02)` frame, each followed immediately
+/// by unpadded bytes in the same read buffer).
 struct VisionUnpadder {
     expected_uuid: [u8; 16],
     state: VisionUnpadState,
@@ -2007,15 +2258,22 @@ impl VisionUnpadder {
         }
     }
 
+    #[cfg(test)]
     fn is_unpadded(&self) -> bool {
         matches!(self.state, VisionUnpadState::Unpadded)
     }
 
-    fn feed(&mut self, mut input: &[u8]) -> Result<Vec<u8>> {
+    #[cfg(test)]
+    fn is_direct(&self) -> bool {
+        matches!(self.state, VisionUnpadState::Direct)
+    }
+
+    fn feed(&mut self, mut input: &[u8]) -> Result<UnpadOutput> {
         let mut out = Vec::new();
+        let mut direct = false;
         while !input.is_empty() {
             match &mut self.state {
-                VisionUnpadState::Unpadded => {
+                VisionUnpadState::Unpadded | VisionUnpadState::Direct => {
                     out.extend_from_slice(input);
                     break;
                 }
@@ -2041,12 +2299,7 @@ impl VisionUnpadder {
                     input = &input[take..];
                     if *filled == 5 {
                         let cmd = buf[0];
-                        if cmd == VISION_CMD_DIRECT {
-                            return Err(anyhow!(
-                                "vision unpad: peer requested CommandPaddingDirect (0x02) raw-TCP splice, unsupported without raw socket unwrap"
-                            ));
-                        }
-                        if cmd > VISION_CMD_END {
+                        if cmd > VISION_CMD_DIRECT {
                             return Err(anyhow!("vision unpad: invalid command {cmd}"));
                         }
                         let content_rem = u16::from_be_bytes([buf[1], buf[2]]) as usize;
@@ -2060,6 +2313,9 @@ impl VisionUnpadder {
                         } else if padding_rem > 0 {
                             self.state = VisionUnpadState::SkipPadding { cmd, padding_rem };
                         } else {
+                            if cmd == VISION_CMD_DIRECT {
+                                direct = true;
+                            }
                             self.state = Self::next_after_frame(cmd);
                         }
                     }
@@ -2082,6 +2338,9 @@ impl VisionUnpadder {
                                 padding_rem: p,
                             };
                         } else {
+                            if c == VISION_CMD_DIRECT {
+                                direct = true;
+                            }
                             self.state = Self::next_after_frame(c);
                         }
                     }
@@ -2092,109 +2351,553 @@ impl VisionUnpadder {
                     input = &input[take..];
                     if *padding_rem == 0 {
                         let c = *cmd;
+                        if c == VISION_CMD_DIRECT {
+                            direct = true;
+                        }
                         self.state = Self::next_after_frame(c);
                     }
                 }
             }
         }
-        Ok(out)
+        Ok(UnpadOutput {
+            plain: out,
+            direct,
+        })
     }
 
     fn next_after_frame(cmd: u8) -> VisionUnpadState {
-        if cmd == VISION_CMD_CONTINUE {
-            VisionUnpadState::ReadHeader {
+        match cmd {
+            VISION_CMD_CONTINUE => VisionUnpadState::ReadHeader {
                 buf: [0u8; 5],
                 filled: 0,
-            }
-        } else {
-            VisionUnpadState::Unpadded
+            },
+            VISION_CMD_DIRECT => VisionUnpadState::Direct,
+            _ => VisionUnpadState::Unpadded,
         }
     }
 }
 
+enum RespStrip {
+    Done,
+    Head { buf: [u8; 2], filled: usize },
+    Addons { remaining: usize },
+}
+
+/// Single-task Vision bridge state machine with split read/write direct
+/// state. Each direction switches independently:
+///
+/// - Write: switches by emitting our own `CommandPaddingDirect (0x02)`
+///   (padder decision on first inner appdata, an empty direct frame when
+///   the peer went direct first, or an empty direct frame on far EOF when
+///   XTLS is enabled). The direct frame queues encrypted behind any
+///   already-queued continue frames; subsequent far data queues raw behind
+///   it; once the encrypted queue drains and TLS flushes, writes bypass
+///   rustls (`VisionWire::poll_write_raw`). Reads stay on TLS.
+/// - Read: switches on receiving the peer's `0x02`. Buffered plaintext
+///   (direct-frame content, already-decrypted leftovers, rustls-buffered
+///   plaintext) is delivered first, then reads bypass rustls
+///   (`VisionWire::poll_read_raw`, record-boundary checked). Writes stay
+///   on TLS unless/until our own direct frame is emitted. If padding
+///   already ended with `0x01`, no direct frame is appended and the write
+///   direction stays on outer TLS for the life of the connection.
+///
+/// One task owns the whole wire (no `tokio::io::split` halves). Downlink
+/// TLS reads use `poll_fill_buf` (at most one decrypted TLS record chunk,
+/// never a batch read into the next record) over a record-gated reader,
+/// so raw splice bytes are never fed to rustls. When both directions are
+/// direct the bypass simply stays in place (no socket extraction needed).
+/// Half-closes propagate in each direction independently: a direct write
+/// direction shuts down raw (TCP FIN, no `close_notify` into the peer's
+/// raw reader), a TLS write direction shuts down TLS.
+struct VisionBridgeState {
+    far_r: tokio::io::ReadHalf<tokio::io::DuplexStream>,
+    far_w: tokio::io::WriteHalf<tokio::io::DuplexStream>,
+    wire: VisionWire,
+    padder: VisionPadder,
+    unpadder: VisionUnpadder,
+    resp_strip: RespStrip,
+    pending_resp: bool,
+    /// Bytes to write to the wire, from `up_pos`: Vision-framed/TLS bytes
+    /// before the write-direction direct transition completes, raw bytes
+    /// after. A queued direct frame is always the last encrypted item.
+    up_pending: Vec<u8>,
+    up_pos: usize,
+    /// Far data received while the write direct transition is flushing
+    /// encrypted bytes; sent raw immediately after the transition.
+    up_raw_queued: Vec<u8>,
+    /// Application bytes to write to the far end, from `down_pos`.
+    down_pending: Vec<u8>,
+    down_pos: usize,
+    far_eof: bool,
+    down_eof: bool,
+    wire_write_shutdown: bool,
+    far_write_shutdown: bool,
+    /// Our direct frame is queued/flushing encrypted; write switch to raw
+    /// is pending drain + TLS flush.
+    write_direct_pending: bool,
+    /// Write direction is raw (bypasses rustls).
+    write_direct: bool,
+    /// Read direction is raw (peer sent direct; bypasses rustls).
+    read_direct: bool,
+    up_tmp: Vec<u8>,
+}
+
+impl VisionBridgeState {
+    fn up_drained(&self) -> bool {
+        self.up_pos >= self.up_pending.len()
+    }
+    fn down_drained(&self) -> bool {
+        self.down_pos >= self.down_pending.len()
+    }
+
+    /// Strip the VLESS response header (client side) from the head of the
+    /// downlink, then unpad. Returns the unpadder output for the remainder.
+    fn process_down_chunk(&mut self, mut chunk: &[u8]) -> Result<UnpadOutput> {
+        loop {
+            match &mut self.resp_strip {
+                RespStrip::Done => break,
+                RespStrip::Head { buf, filled } => {
+                    let take = (2 - *filled).min(chunk.len());
+                    buf[*filled..*filled + take].copy_from_slice(&chunk[..take]);
+                    *filled += take;
+                    chunk = &chunk[take..];
+                    if *filled < 2 {
+                        return Ok(UnpadOutput {
+                            plain: Vec::new(),
+                            direct: false,
+                        });
+                    }
+                    if buf[0] != 0 {
+                        return Err(anyhow!("vision bridge: bad VLESS response version {}", buf[0]));
+                    }
+                    let addon_len = buf[1] as usize;
+                    self.resp_strip = if addon_len > 0 {
+                        RespStrip::Addons {
+                            remaining: addon_len,
+                        }
+                    } else {
+                        RespStrip::Done
+                    };
+                }
+                RespStrip::Addons { remaining } => {
+                    let take = (*remaining).min(chunk.len());
+                    *remaining -= take;
+                    chunk = &chunk[take..];
+                    if *remaining > 0 {
+                        return Ok(UnpadOutput {
+                            plain: Vec::new(),
+                            direct: false,
+                        });
+                    }
+                    self.resp_strip = RespStrip::Done;
+                }
+            }
+        }
+        if chunk.is_empty() {
+            return Ok(UnpadOutput {
+                plain: Vec::new(),
+                direct: false,
+            });
+        }
+        self.unpadder.feed(chunk)
+    }
+
+    /// Queue an empty-content direct frame behind already-queued encrypted
+    /// bytes (and a pending VLESS response header, which must still go out
+    /// encrypted first), switching the write direction to raw once the
+    /// queue drains. No-op when padding already ended with `0x01`, direct
+    /// was already emitted, or the wire is boxed.
+    fn queue_empty_direct(&mut self, only_if_enabled: bool) {
+        let frame = if only_if_enabled {
+            self.padder.empty_direct_frame_if_enabled()
+        } else {
+            self.padder.empty_direct_frame()
+        };
+        if let Some(frame) = frame {
+            if self.pending_resp {
+                self.pending_resp = false;
+                self.up_pending.extend_from_slice(&[0u8, 0u8]);
+            }
+            self.up_pending.extend_from_slice(&frame);
+            self.write_direct_pending = true;
+        }
+    }
+
+    fn on_far_eof(&mut self) {
+        self.far_eof = true;
+        if self.write_direct || self.write_direct_pending {
+            // Direct frame already queued/emitted; raw shutdown follows
+            // the transition. No close_notify into the raw reader.
+            return;
+        }
+        // Far EOF before direct: empty direct frame if XTLS is enabled,
+        // then raw shutdown after it flushes.
+        self.queue_empty_direct(true);
+        if self.write_direct_pending {
+            return;
+        }
+        if self.pending_resp {
+            self.pending_resp = false;
+            self.up_pending.extend_from_slice(&[0u8, 0u8]);
+        }
+    }
+
+    /// Poll once; `Ready(())` means the bridge is finished (both directions
+    /// closed or a fatal error). All ready-able directions are polled before
+    /// returning `Pending`, so wakers are registered for every wait.
+    fn poll_bridge(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        for _ in 0..128 {
+            let mut progress = false;
+
+            // 1) Write direct transition: once queued encrypted bytes
+            //    (continue frames + direct frame) have drained, flush TLS
+            //    (rustls may still buffer ciphertext), then writes go raw.
+            if self.write_direct_pending && self.up_drained() {
+                match Pin::new(&mut self.wire).poll_flush(cx) {
+                    Poll::Ready(Ok(())) => {
+                        self.write_direct_pending = false;
+                        self.write_direct = true;
+                        self.up_pending.clear();
+                        self.up_pos = 0;
+                        if !self.up_raw_queued.is_empty() {
+                            self.up_pending = std::mem::take(&mut self.up_raw_queued);
+                        }
+                        progress = true;
+                    }
+                    Poll::Ready(Err(e)) => {
+                        tracing::debug!("vision direct flush failed: {e}");
+                        return Poll::Ready(());
+                    }
+                    Poll::Pending => {}
+                }
+            }
+
+            // 2) Uplink write to wire (TLS until write-direct, raw after).
+            if !self.up_drained() {
+                let pending = std::mem::take(&mut self.up_pending);
+                let pos = self.up_pos;
+                let result = if self.write_direct {
+                    self.wire.poll_write_raw(cx, &pending[pos..])
+                } else {
+                    Pin::new(&mut self.wire).poll_write(cx, &pending[pos..])
+                };
+                self.up_pending = pending;
+                match result {
+                    Poll::Ready(Ok(0)) => {
+                        tracing::debug!("vision bridge: wire write returned 0");
+                        return Poll::Ready(());
+                    }
+                    Poll::Ready(Ok(n)) => {
+                        self.up_pos += n;
+                        progress = true;
+                        if self.up_drained() {
+                            self.up_pending.clear();
+                            self.up_pos = 0;
+                        }
+                    }
+                    Poll::Ready(Err(e)) => {
+                        tracing::debug!("vision bridge: wire write failed: {e}");
+                        return Poll::Ready(());
+                    }
+                    Poll::Pending => {}
+                }
+            } else {
+                self.up_pending.clear();
+                self.up_pos = 0;
+                if self.far_eof && !self.write_direct_pending && !self.wire_write_shutdown {
+                    let result = if self.write_direct {
+                        self.wire.poll_shutdown_raw(cx)
+                    } else {
+                        Pin::new(&mut self.wire).poll_shutdown(cx)
+                    };
+                    match result {
+                        Poll::Ready(result) => {
+                            if let Err(e) = result {
+                                tracing::debug!("vision bridge: wire shutdown: {e}");
+                            }
+                            self.wire_write_shutdown = true;
+                            progress = true;
+                        }
+                        Poll::Pending => {}
+                    }
+                }
+            }
+
+            // 3) Downlink write to far end.
+            if !self.down_drained() {
+                let pending = std::mem::take(&mut self.down_pending);
+                let pos = self.down_pos;
+                let result = Pin::new(&mut self.far_w).poll_write(cx, &pending[pos..]);
+                self.down_pending = pending;
+                match result {
+                    Poll::Ready(Ok(0)) => {
+                        tracing::debug!("vision bridge: far write returned 0");
+                        return Poll::Ready(());
+                    }
+                    Poll::Ready(Ok(n)) => {
+                        self.down_pos += n;
+                        progress = true;
+                        if self.down_drained() {
+                            self.down_pending.clear();
+                            self.down_pos = 0;
+                        }
+                    }
+                    Poll::Ready(Err(e)) => {
+                        tracing::debug!("vision bridge: far write failed: {e}");
+                        return Poll::Ready(());
+                    }
+                    Poll::Pending => {}
+                }
+            } else {
+                self.down_pending.clear();
+                self.down_pos = 0;
+                if self.down_eof && !self.far_write_shutdown {
+                    match Pin::new(&mut self.far_w).poll_shutdown(cx) {
+                        Poll::Ready(result) => {
+                            if let Err(e) = result {
+                                tracing::debug!("vision bridge: far shutdown: {e}");
+                            }
+                            self.far_write_shutdown = true;
+                            progress = true;
+                        }
+                        Poll::Pending => {}
+                    }
+                }
+            }
+
+            // 4) Uplink read from far end (backpressured by queued writes).
+            if !self.far_eof && self.up_drained() && self.up_raw_queued.is_empty() {
+                let mut rb = ReadBuf::new(&mut self.up_tmp);
+                match Pin::new(&mut self.far_r).poll_read(cx, &mut rb) {
+                    Poll::Ready(Ok(())) => {
+                        let n = rb.filled().len();
+                        progress = true;
+                        if n == 0 {
+                            self.on_far_eof();
+                        } else {
+                            let data = self.up_tmp[..n].to_vec();
+                            if self.write_direct {
+                                self.up_pending = data;
+                                self.up_pos = 0;
+                            } else if self.write_direct_pending {
+                                self.up_raw_queued = data;
+                            } else {
+                                let framed = self.padder.pad(&data);
+                                if self.padder.direct_emitted() {
+                                    // Direct frame queued encrypted; raw
+                                    // far data queues behind it.
+                                    self.write_direct_pending = true;
+                                }
+                                self.up_pending = if self.pending_resp {
+                                    self.pending_resp = false;
+                                    let mut combined = Vec::with_capacity(2 + framed.len());
+                                    combined.extend_from_slice(&[0u8, 0u8]);
+                                    combined.extend_from_slice(&framed);
+                                    combined
+                                } else {
+                                    framed
+                                };
+                                self.up_pos = 0;
+                            }
+                        }
+                    }
+                    Poll::Ready(Err(e)) => {
+                        tracing::debug!("vision bridge: far read failed: {e}");
+                        progress = true;
+                        self.on_far_eof();
+                    }
+                    Poll::Pending => {}
+                }
+            }
+
+            // 5) Downlink read from wire (backpressured by far writes, so
+            //    buffered plaintext is delivered before raw bytes).
+            if !self.down_eof && self.down_drained() {
+                enum DownRead {
+                    Chunk(Vec<u8>, bool),
+                    Raw(Vec<u8>),
+                    Eof,
+                    Pending,
+                    Fatal,
+                }
+                let read = if self.read_direct {
+                    let mut tmp = vec![0u8; 16384];
+                    let mut rb = ReadBuf::new(&mut tmp);
+                    match self.wire.poll_read_raw(cx, &mut rb) {
+                        Poll::Ready(Ok(())) => {
+                            let n = rb.filled().len();
+                            if n == 0 {
+                                DownRead::Eof
+                            } else {
+                                tmp.truncate(n);
+                                DownRead::Raw(tmp)
+                            }
+                        }
+                        Poll::Ready(Err(e)) => {
+                            tracing::debug!("vision bridge: raw read failed: {e}");
+                            DownRead::Fatal
+                        }
+                        Poll::Pending => DownRead::Pending,
+                    }
+                } else {
+                    match Pin::new(&mut self.wire).poll_fill_buf(cx) {
+                        Poll::Ready(Ok(chunk)) => {
+                            let chunk = chunk.to_vec();
+                            if chunk.is_empty() {
+                                DownRead::Eof
+                            } else {
+                                let extractable = self.wire.is_extractable();
+                                Pin::new(&mut self.wire).consume(chunk.len());
+                                DownRead::Chunk(chunk, extractable)
+                            }
+                        }
+                        Poll::Ready(Err(e)) => {
+                            tracing::debug!("vision bridge: wire read failed: {e}");
+                            DownRead::Fatal
+                        }
+                        Poll::Pending => DownRead::Pending,
+                    }
+                };
+                match read {
+                    DownRead::Pending => {}
+                    DownRead::Fatal => return Poll::Ready(()),
+                    DownRead::Eof => {
+                        self.down_eof = true;
+                        progress = true;
+                    }
+                    DownRead::Raw(data) => {
+                        self.down_pending.extend_from_slice(&data);
+                        progress = true;
+                    }
+                    DownRead::Chunk(chunk, extractable) => {
+                        progress = true;
+                        match self.process_down_chunk(&chunk) {
+                            Ok(out) => {
+                                // Shared TLS filter: read plaintext
+                                // (post-unpadding) counts toward the same
+                                // first-8-packets budget as write plaintext.
+                                if !out.plain.is_empty() {
+                                    self.padder.filter(&out.plain);
+                                }
+                                if out.direct {
+                                    if !extractable {
+                                        tracing::debug!(
+                                            "vision direct: peer requested \
+                                             CommandPaddingDirect (0x02) raw splice \
+                                             over a non-TLS wire (VLESS encryption / \
+                                             transport), unsupported"
+                                        );
+                                        return Poll::Ready(());
+                                    }
+                                    // Drain plaintext rustls already
+                                    // decrypted (delivered after this
+                                    // chunk's plain, before raw bytes) and
+                                    // verify the record boundary, then
+                                    // reads go raw. Writes stay on TLS
+                                    // unless our own direct follows.
+                                    match self.wire.take_buffered_plaintext() {
+                                        Ok(buffered) => {
+                                            self.read_direct = true;
+                                            if !out.plain.is_empty() {
+                                                self.down_pending
+                                                    .extend_from_slice(&out.plain);
+                                            }
+                                            if !buffered.is_empty() {
+                                                self.down_pending
+                                                    .extend_from_slice(&buffered);
+                                            }
+                                            // Peer direct before our own
+                                            // appdata: append an
+                                            // empty-content direct frame
+                                            // after queued encrypted
+                                            // continue frames, then raw.
+                                            // Never after an emitted 0x01
+                                            // (padder returns None).
+                                            if !self.write_direct
+                                                && !self.write_direct_pending
+                                            {
+                                                self.queue_empty_direct(false);
+                                            }
+                                        }
+                                        Err(e) => {
+                                            tracing::debug!(
+                                                "vision direct unwrap failed: {e}"
+                                            );
+                                            return Poll::Ready(());
+                                        }
+                                    }
+                                } else if !out.plain.is_empty() {
+                                    self.down_pending.extend_from_slice(&out.plain);
+                                }
+                            }
+                            Err(e) => {
+                                tracing::debug!("vision unpad failed: {e}");
+                                return Poll::Ready(());
+                            }
+                        }
+                    }
+                }
+            }
+
+            if self.far_eof
+                && self.down_eof
+                && self.up_drained()
+                && self.up_raw_queued.is_empty()
+                && self.down_drained()
+                && self.wire_write_shutdown
+                && self.far_write_shutdown
+            {
+                return Poll::Ready(());
+            }
+            if !progress {
+                return Poll::Pending;
+            }
+        }
+        // Fairness cap: yield to other tasks under continuous load.
+        cx.waker().wake_by_ref();
+        Poll::Pending
+    }
+}
+
 fn vision_bridge(
-    wire: BoxStream,
+    wire: VisionWire,
     uuid: [u8; 16],
     strip_vless_resp: bool,
     prepend_vless_resp: bool,
 ) -> BoxStream {
     bridged(move |far| async move {
-        let (mut far_r, mut far_w) = tokio::io::split(far);
-        let (mut wire_r, mut wire_w) = tokio::io::split(wire);
-        let up = tokio::spawn(async move {
-            let mut padder = VisionPadder::new(uuid);
-            let mut pending_resp = prepend_vless_resp;
-            let mut buf = vec![0u8; 16384];
-            loop {
-                match far_r.read(&mut buf).await {
-                    Ok(0) | Err(_) => {
-                        if pending_resp {
-                            let _ = wire_w.write_all(&[0u8, 0u8]).await;
-                            let _ = wire_w.flush().await;
-                        }
-                        break;
-                    }
-                    Ok(n) => {
-                        let framed = padder.pad(&buf[..n]);
-                        let to_write = if pending_resp {
-                            pending_resp = false;
-                            let mut combined = Vec::with_capacity(2 + framed.len());
-                            combined.extend_from_slice(&[0u8, 0u8]);
-                            combined.extend_from_slice(&framed);
-                            combined
-                        } else {
-                            framed
-                        };
-                        if wire_w.write_all(&to_write).await.is_err()
-                            || wire_w.flush().await.is_err()
-                        {
-                            break;
-                        }
-                    }
-                }
-            }
-            let _ = wire_w.shutdown().await;
-        });
-
-        let ok = if strip_vless_resp {
-            let mut resp = [0u8; 2];
-            if wire_r.read_exact(&mut resp).await.is_ok() && resp[0] == 0 {
-                let addon_len = resp[1] as usize;
-                if addon_len > 0 {
-                    let mut addons = vec![0u8; addon_len];
-                    wire_r.read_exact(&mut addons).await.is_ok()
-                } else {
-                    true
+        let (far_r, far_w) = tokio::io::split(far);
+        let extractable = wire.is_extractable();
+        let mut state = VisionBridgeState {
+            far_r,
+            far_w,
+            wire,
+            padder: VisionPadder::new(uuid, extractable),
+            unpadder: VisionUnpadder::new(uuid),
+            resp_strip: if strip_vless_resp {
+                RespStrip::Head {
+                    buf: [0u8; 2],
+                    filled: 0,
                 }
             } else {
-                false
-            }
-        } else {
-            true
+                RespStrip::Done
+            },
+            pending_resp: prepend_vless_resp,
+            up_pending: Vec::new(),
+            up_pos: 0,
+            up_raw_queued: Vec::new(),
+            down_pending: Vec::new(),
+            down_pos: 0,
+            far_eof: false,
+            down_eof: false,
+            wire_write_shutdown: false,
+            far_write_shutdown: false,
+            write_direct_pending: false,
+            write_direct: false,
+            read_direct: false,
+            up_tmp: vec![0u8; 16384],
         };
-
-        if ok {
-            let mut unpadder = VisionUnpadder::new(uuid);
-            let mut buf = vec![0u8; 16384];
-            loop {
-                match wire_r.read(&mut buf).await {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => match unpadder.feed(&buf[..n]) {
-                        Ok(plain) => {
-                            if !plain.is_empty() && far_w.write_all(&plain).await.is_err() {
-                                break;
-                            }
-                        }
-                        Err(e) => {
-                            tracing::debug!("vision unpad failed: {e}");
-                            break;
-                        }
-                    },
-                }
-            }
-        }
-        let _ = far_w.shutdown().await;
-        up.abort();
+        std::future::poll_fn(|cx| state.poll_bridge(cx)).await;
     })
 }
 
@@ -2256,7 +2959,7 @@ fn encode_addr_vless(dest: &Addr) -> Result<Vec<u8>> {
     }
     Ok(v)
 }
-async fn read_addr_vless(stream: &mut BoxStream) -> Result<Addr> {
+async fn read_addr_vless<R: AsyncRead + Unpin>(stream: &mut R) -> Result<Addr> {
     let atyp = stream.read_u8().await?;
     match atyp {
         1 => {
@@ -2303,6 +3006,20 @@ impl VlessOutbound {
             wire = enc.handshake(wire).await?;
         }
         Ok(wire)
+    }
+
+    /// Vision dial: outer TLS stays extractable for direct splice. With
+    /// VLESS encryption also enabled the encryption record layer sits
+    /// outside TLS, so the wire degrades to `Boxed` and a peer direct
+    /// command errors explicitly (unwrap of the encryption layer is not
+    /// implemented).
+    async fn dial_vless_stream_vision(&self) -> Result<VisionWire> {
+        let wire = dial_wire_vision(&self.cfg, &self.server).await?;
+        if let Some(ref enc) = self.encryption {
+            Ok(VisionWire::boxed(enc.handshake(Box::pin(wire)).await?))
+        } else {
+            Ok(wire)
+        }
     }
 }
 
@@ -2372,7 +3089,6 @@ impl Outbound for VlessOutbound {
     }
     async fn dial_tcp(&self, dest: &Addr) -> Result<BoxStream> {
         let addr_enc = encode_addr_vless(dest)?;
-        let mut wire = self.dial_vless_stream().await?;
         let addons = encode_vless_addons(&self.flow);
         let mut header = vec![0u8]; // version
         header.extend_from_slice(&self.uuid);
@@ -2381,12 +3097,16 @@ impl Outbound for VlessOutbound {
         header.push(1); // cmd TCP
         header.extend_from_slice(&dest.port().to_be_bytes());
         header.extend_from_slice(&addr_enc);
-        wire.write_all(&header).await?;
-        wire.flush().await?;
 
         if self.flow == FLOW_VISION {
+            let mut wire = self.dial_vless_stream_vision().await?;
+            wire.write_all(&header).await?;
+            wire.flush().await?;
             Ok(vision_bridge(wire, self.uuid, true, false))
         } else {
+            let mut wire = self.dial_vless_stream().await?;
+            wire.write_all(&header).await?;
+            wire.flush().await?;
             // Lazily strip response header (version + addons) on downlink.
             Ok(bridged(move |far| async move {
                 let (mut far_r, mut far_w) = tokio::io::split(far);
@@ -2836,6 +3556,9 @@ impl Outbound for NaiveOutbound {
 // ---------------- build_outbound ----------------
 
 pub fn build_outbound(v: &Value) -> Result<Option<OutboundRef>> {
+    if matches!(kind_of(v).as_str(), "vless" | "trojan" | "anytls" | "naive") {
+        crate::reality::validate_outbound(v)?;
+    }
     match kind_of(v).as_str() {
         "vless" => {
             validate_no_multiplex(v, "vless")?;
@@ -2952,7 +3675,7 @@ fn vless_users(v: &Value) -> Result<Vec<VlessUser>> {
 }
 
 async fn handle_vless(
-    mut stream: BoxStream,
+    mut stream: VisionWire,
     inbound_tag: &str,
     users: Vec<VlessUser>,
     router: Arc<crate::route::Router>,
@@ -3004,7 +3727,7 @@ async fn handle_vless(
         } else {
             stream.write_all(&[0u8, 0u8]).await?;
             stream.flush().await?;
-            stream
+            Box::pin(stream) as BoxStream
         };
         crate::proto_ss::route_and_copy(&router, inbound_tag, &dest, app_stream).await
     } else {
@@ -3016,7 +3739,7 @@ async fn handle_vless(
         }
         stream.write_all(&[0u8, 0u8]).await?;
         stream.flush().await?;
-        handle_vless_udp(stream, inbound_tag, &dest, router).await
+        handle_vless_udp(Box::pin(stream), inbound_tag, &dest, router).await
     }
 }
 
@@ -3255,6 +3978,7 @@ pub async fn serve_inbound(v: Value, router: Arc<crate::route::Router>) -> Resul
         "vless" | "trojan" | "anytls" => {}
         _ => return Ok(None),
     }
+    crate::reality::validate_inbound(&v)?;
     // Validate inbound config eagerly at startup so bad flow/decryption/users fail fast
     let (vless_users_cfg, vless_dec_cfg) = if kind == "vless" {
         validate_no_multiplex(&v, "vless")?;
@@ -3301,18 +4025,40 @@ pub async fn serve_inbound(v: Value, router: Arc<crate::route::Router>) -> Resul
         let vless_dec_cfg = vless_dec_cfg.clone();
         tokio::spawn(async move {
             let result: Result<()> = async {
-                let mut stream = accept_wire(Box::pin(tcp) as BoxStream, &v).await?;
                 match kind.as_str() {
                     "vless" => {
+                        let users = vless_users_cfg.unwrap();
+                        let has_vision = users.iter().any(|u| u.flow == FLOW_VISION);
+                        let mut wire = if has_vision {
+                            match accept_wire_vision(Box::pin(tcp) as BoxStream, &v).await? {
+                                Some(w) => w,
+                                None => return Ok(()), // REALITY proxied to dest
+                            }
+                        } else {
+                            match accept_wire(Box::pin(tcp) as BoxStream, &v).await? {
+                                Some(s) => VisionWire::boxed(s),
+                                None => return Ok(()),
+                            }
+                        };
                         if let Some(ref dec) = vless_dec_cfg {
-                            stream = dec.handshake(stream).await?;
+                            wire = VisionWire::boxed(dec.handshake(Box::pin(wire)).await?);
                         }
-                        handle_vless(stream, &tag_of(&v), vless_users_cfg.unwrap(), router).await
+                        handle_vless(wire, &tag_of(&v), users, router).await
                     }
                     "trojan" => {
+                        let stream = match accept_wire(Box::pin(tcp) as BoxStream, &v).await? {
+                            Some(s) => s,
+                            None => return Ok(()),
+                        };
                         handle_trojan(stream, &tag_of(&v), user_passwords(&v), router).await
                     }
-                    _ => handle_anytls(stream, &tag_of(&v), user_passwords(&v), router).await,
+                    _ => {
+                        let stream = match accept_wire(Box::pin(tcp) as BoxStream, &v).await? {
+                            Some(s) => s,
+                            None => return Ok(()),
+                        };
+                        handle_anytls(stream, &tag_of(&v), user_passwords(&v), router).await
+                    }
                 }
             }
             .await;
@@ -3343,11 +4089,21 @@ pub async fn handle_stream(
             }
             let has_vision = users.iter().any(|u| u.flow == FLOW_VISION);
             validate_vision_transport(v, has_vision, dec.is_some())?;
-            let mut stream = accept_wire(stream, v).await?;
+            let mut wire = if has_vision {
+                match accept_wire_vision(stream, v).await? {
+                    Some(w) => w,
+                    None => return Ok(()),
+                }
+            } else {
+                match accept_wire(stream, v).await? {
+                    Some(s) => VisionWire::boxed(s),
+                    None => return Ok(()),
+                }
+            };
             if let Some(ref dec) = dec {
-                stream = dec.handshake(stream).await?;
+                wire = VisionWire::boxed(dec.handshake(Box::pin(wire)).await?);
             }
-            handle_vless(stream, &tag_of(v), users, router).await
+            handle_vless(wire, &tag_of(v), users, router).await
         }
         "trojan" => {
             validate_no_multiplex(v, "trojan")?;
@@ -3367,7 +4123,10 @@ pub async fn handle_stream(
             if passwords.is_empty() {
                 return Err(anyhow!("trojan inbound: no users configured"));
             }
-            let stream = accept_wire(stream, v).await?;
+            let stream = match accept_wire(stream, v).await? {
+                Some(s) => s,
+                None => return Ok(()),
+            };
             handle_trojan(stream, &tag_of(v), passwords, router).await
         }
         "anytls" => {
@@ -3375,7 +4134,10 @@ pub async fn handle_stream(
             if passwords.is_empty() {
                 return Err(anyhow!("anytls inbound: no users configured"));
             }
-            let stream = accept_wire(stream, v).await?;
+            let stream = match accept_wire(stream, v).await? {
+                Some(s) => s,
+                None => return Ok(()),
+            };
             handle_anytls(stream, &tag_of(v), passwords, router).await
         }
         other => Err(anyhow!("handle_stream unsupported inbound type: {other}")),
@@ -3534,9 +4296,9 @@ mod tests {
     }
 
     #[test]
-    fn vision_padder_unpadder_split_coalesced_end_cmd_and_reject_direct() {
+    fn vision_padder_unpadder_split_coalesced_end_and_direct() {
         let uuid = parse_uuid("11111111-2222-3333-4444-555555555555").unwrap();
-        let mut padder = VisionPadder::new(uuid);
+        let mut padder = VisionPadder::new(uuid, true);
 
         // Simulated inner TLS handshake -> stays in padding mode (cmd=0x00)
         let ch = [0x16u8, 0x03, 0x01, 0x00, 0x05, 1, 2, 3, 4, 5];
@@ -3545,8 +4307,9 @@ mod tests {
         assert_eq!(w1[16], VISION_CMD_CONTINUE);
         assert!(!padder.is_padding_ended());
 
-        // Simulated inner TLS Application Data (0x17 0x03 0x03) -> ends padding with
-        // CommandPaddingEnd (0x01), NEVER CommandPaddingDirect (0x02) since outer TLS stays active
+        // Simulated inner TLS Application Data (0x17 0x03 0x03) without a
+        // TLS 1.3 ServerHello in the filter -> ends padding with
+        // CommandPaddingEnd (0x01), not CommandPaddingDirect (0x02)
         let app1 = [0x17u8, 0x03, 0x03, 0x00, 0x04, b'a', b'b', b'c', b'd'];
         let w2 = padder.pad(&app1);
         assert_eq!(w2[0], VISION_CMD_END);
@@ -3571,14 +4334,15 @@ mod tests {
         // 1) Coalesced single feed
         let mut unpad_coalesced = VisionUnpadder::new(uuid);
         let out_coalesced = unpad_coalesced.feed(&all_wire).unwrap();
-        assert_eq!(out_coalesced, expected);
+        assert_eq!(out_coalesced.plain, expected);
+        assert!(!out_coalesced.direct);
         assert!(unpad_coalesced.is_unpadded());
 
         // 2) Extreme split: 1 byte at a time across UUID, header, content, padding, and unpadded tail
         let mut unpad_split = VisionUnpadder::new(uuid);
         let mut out_split = Vec::new();
         for b in &all_wire {
-            out_split.extend_from_slice(&unpad_split.feed(&[*b]).unwrap());
+            out_split.extend_from_slice(&unpad_split.feed(&[*b]).unwrap().plain);
         }
         assert_eq!(out_split, expected);
         assert!(unpad_split.is_unpadded());
@@ -3588,19 +4352,167 @@ mod tests {
         let mut unpad_bad = VisionUnpadder::new(wrong_uuid);
         assert!(unpad_bad.feed(&all_wire).is_err());
 
-        // 4) Incoming CommandPaddingDirect (0x02) MUST return explicit unsupported error
+        // 4) Incoming CommandPaddingDirect (0x02): content delivered,
+        //    direct flagged on the completing feed, bytes after the frame
+        //    in the same input are application bytes, later feeds pass raw.
         let mut direct_frame = Vec::new();
         direct_frame.extend_from_slice(&uuid);
         direct_frame.push(VISION_CMD_DIRECT);
         direct_frame.extend_from_slice(&4u16.to_be_bytes());
-        direct_frame.extend_from_slice(&0u16.to_be_bytes());
+        direct_frame.extend_from_slice(&3u16.to_be_bytes());
         direct_frame.extend_from_slice(b"test");
+        direct_frame.extend_from_slice(b"pad");
+        direct_frame.extend_from_slice(b"leftover-plain");
         let mut unpad_direct = VisionUnpadder::new(uuid);
-        let err = unpad_direct.feed(&direct_frame).unwrap_err();
-        assert!(
-            err.to_string().contains("CommandPaddingDirect"),
-            "unexpected error: {err}"
-        );
+        let out = unpad_direct.feed(&direct_frame).unwrap();
+        assert!(out.direct);
+        assert_eq!(out.plain, b"testleftover-plain");
+        assert!(unpad_direct.is_direct());
+        let out2 = unpad_direct.feed(b"raw-after").unwrap();
+        assert!(!out2.direct);
+        assert_eq!(out2.plain, b"raw-after");
+
+        // 5) Direct frame split 1 byte at a time: direct only on completion.
+        let mut unpad_direct_split = VisionUnpadder::new(uuid);
+        let mut plain_split = Vec::new();
+        let mut direct_count = 0;
+        for b in &direct_frame[..direct_frame.len() - b"leftover-plain".len()] {
+            let o = unpad_direct_split.feed(&[*b]).unwrap();
+            plain_split.extend_from_slice(&o.plain);
+            if o.direct {
+                direct_count += 1;
+            }
+        }
+        assert_eq!(plain_split, b"test");
+        assert_eq!(direct_count, 1);
+        assert!(unpad_direct_split.is_direct());
+
+        // 6) Invalid command still rejected.
+        let mut bad_frame = Vec::new();
+        bad_frame.extend_from_slice(&uuid);
+        bad_frame.push(0x03);
+        bad_frame.extend_from_slice(&0u16.to_be_bytes());
+        bad_frame.extend_from_slice(&0u16.to_be_bytes());
+        let mut unpad_bad_cmd = VisionUnpadder::new(uuid);
+        assert!(unpad_bad_cmd.feed(&bad_frame).is_err());
+    }
+
+    #[test]
+    fn vision_padder_filter_direct_end_early_and_boxed() {
+        let uuid = parse_uuid("11111111-2222-3333-4444-555555555555").unwrap();
+        let ch = inner_client_hello();
+        let sh13 = inner_server_hello(0x1301, Some(0x0304));
+        let app = inner_appdata(b"finished-and-appdata");
+
+        // TLS 1.3, client side: write CH (continue), read SH via shared
+        // filter -> EnableXtls, first appdata buffer emits 0x02 with the
+        // appdata as frame content, exactly one frame on the wire.
+        let mut padder = VisionPadder::new(uuid, true);
+        let (cmd, content, _) = parse_vision_frame(&padder.pad(&ch), true);
+        assert_eq!((cmd, content.as_slice()), (VISION_CMD_CONTINUE, ch.as_slice()));
+        padder.filter(&sh13);
+        assert_eq!(padder.filter_state(), VisionFilterState::EnableXtls);
+        let wire = padder.pad(&app);
+        let (cmd, content, total) = parse_vision_frame(&wire, false);
+        assert_eq!(cmd, VISION_CMD_DIRECT);
+        assert_eq!(content, app);
+        assert_eq!(total, wire.len());
+        assert!(padder.direct_emitted());
+        assert!(padder.empty_direct_frame().is_none());
+
+        // TLS 1.3, server side: read CH via filter, write SH (continue,
+        // filter sees own SH), first appdata buffer emits 0x02.
+        let mut padder = VisionPadder::new(uuid, true);
+        padder.filter(&ch);
+        assert_eq!(padder.filter_state(), VisionFilterState::IsTls);
+        let (cmd, _, _) = parse_vision_frame(&padder.pad(&sh13), true);
+        assert_eq!(cmd, VISION_CMD_CONTINUE);
+        assert_eq!(padder.filter_state(), VisionFilterState::EnableXtls);
+        let (cmd, content, _) = parse_vision_frame(&padder.pad(&app), false);
+        assert_eq!((cmd, content.as_slice()), (VISION_CMD_DIRECT, app.as_slice()));
+
+        // TLS 1.2 ServerHello (no supported_versions): IsTls12OrAbove,
+        // padding does NOT end at 8 packets, appdata emits 0x01.
+        let mut padder = VisionPadder::new(uuid, true);
+        padder.filter(&ch);
+        padder.filter(&inner_server_hello(0xc02f, None));
+        assert_eq!(padder.filter_state(), VisionFilterState::IsTls12OrAbove);
+        for i in 0..12 {
+            let (cmd, _, _) = parse_vision_frame(&padder.pad(b"tls12-handshake-flight"), i == 0);
+            assert_eq!(cmd, VISION_CMD_CONTINUE, "packet {i} must keep padding");
+        }
+        let (cmd, _, _) = parse_vision_frame(&padder.pad(&app), false);
+        assert_eq!(cmd, VISION_CMD_END);
+        assert!(padder.is_padding_ended());
+        assert!(padder.empty_direct_frame().is_none(), "never direct after 0x01");
+
+        // TLS 1.3 with CCM8 cipher (0x1305): not EnableXtls, appdata 0x01.
+        let mut padder = VisionPadder::new(uuid, true);
+        padder.filter(&ch);
+        padder.filter(&inner_server_hello(0x1305, Some(0x0304)));
+        assert_eq!(padder.filter_state(), VisionFilterState::IsTls12OrAbove);
+        let (cmd, _, _) = parse_vision_frame(&padder.pad(&app), true);
+        assert_eq!(cmd, VISION_CMD_END);
+
+        // No filter evidence: appdata first emits 0x01.
+        let mut padder = VisionPadder::new(uuid, true);
+        let (cmd, _, _) = parse_vision_frame(&padder.pad(&app), true);
+        assert_eq!(cmd, VISION_CMD_END);
+
+        // End-early: 8 non-TLS packets, the 8th ends padding with 0x01.
+        let mut padder = VisionPadder::new(uuid, true);
+        for i in 0..8 {
+            let (cmd, _, _) = parse_vision_frame(&padder.pad(b"plain-http-request"), i == 0);
+            assert_eq!(
+                cmd,
+                if i < 7 { VISION_CMD_CONTINUE } else { VISION_CMD_END },
+                "packet {i}"
+            );
+        }
+        // CH only (IsTls, below TLS 1.2+): also ends at the 8th packet.
+        let mut padder = VisionPadder::new(uuid, true);
+        let (cmd, _, _) = parse_vision_frame(&padder.pad(&ch), true);
+        assert_eq!(cmd, VISION_CMD_CONTINUE);
+        for i in 1..8 {
+            let (cmd, _, _) = parse_vision_frame(&padder.pad(b"more-flight"), false);
+            assert_eq!(
+                cmd,
+                if i < 7 { VISION_CMD_CONTINUE } else { VISION_CMD_END },
+                "packet {i}"
+            );
+        }
+
+        // Boxed wire (VLESS encryption / transport): EnableXtls still
+        // emits 0x01, never direct, no empty direct frame.
+        let mut padder = VisionPadder::new(uuid, false);
+        padder.filter(&ch);
+        padder.filter(&sh13);
+        assert_eq!(padder.filter_state(), VisionFilterState::EnableXtls);
+        let (cmd, _, _) = parse_vision_frame(&padder.pad(&app), true);
+        assert_eq!(cmd, VISION_CMD_END);
+        assert!(!padder.direct_emitted());
+        let mut padder = VisionPadder::new(uuid, false);
+        padder.filter(&sh13);
+        assert!(padder.empty_direct_frame_if_enabled().is_none());
+
+        // Empty direct frame: peer-direct-before-appdata / EOF-if-enabled.
+        let mut padder = VisionPadder::new(uuid, true);
+        let _ = padder.pad(&ch);
+        let frame = padder.empty_direct_frame().unwrap();
+        let (cmd, content, total) = parse_vision_frame(&frame, false);
+        assert_eq!(cmd, VISION_CMD_DIRECT);
+        assert!(content.is_empty());
+        assert_eq!(total, frame.len());
+        assert!(padder.empty_direct_frame().is_none());
+        // If-enabled variant requires EnableXtls and does not consume state.
+        let mut padder = VisionPadder::new(uuid, true);
+        padder.filter(&ch);
+        assert!(padder.empty_direct_frame_if_enabled().is_none());
+        padder.filter(&sh13);
+        let frame = padder.empty_direct_frame_if_enabled().unwrap();
+        let (cmd, content, _) = parse_vision_frame(&frame, true);
+        assert_eq!(cmd, VISION_CMD_DIRECT);
+        assert!(content.is_empty());
     }
 
     #[test]
@@ -4449,6 +5361,795 @@ mod tests {
 
         mitm.abort();
         srv.abort();
+    }
+
+    // ---- Vision CommandPaddingDirect (0x02) emit + unwrap, split state ----
+    // Fake peers model Xray/sing-box: each direction switches
+    // independently (emit own 0x02 to switch writes to raw, receive peer
+    // 0x02 to switch reads to raw). The side under test is the opposite
+    // bridge (client or server).
+
+    fn vision_frame(uuid: Option<[u8; 16]>, cmd: u8, content: &[u8], pad_len: usize) -> Vec<u8> {
+        let mut v = Vec::new();
+        if let Some(u) = uuid {
+            v.extend_from_slice(&u);
+        }
+        v.push(cmd);
+        v.extend_from_slice(&(content.len() as u16).to_be_bytes());
+        v.extend_from_slice(&(pad_len as u16).to_be_bytes());
+        v.extend_from_slice(content);
+        v.extend(std::iter::repeat(0xABu8).take(pad_len));
+        v
+    }
+
+    async fn read_vless_header<R: AsyncRead + Unpin>(s: &mut R) {
+        assert_eq!(s.read_u8().await.unwrap(), 0);
+        let mut uuid = [0u8; 16];
+        s.read_exact(&mut uuid).await.unwrap();
+        let addon_len = s.read_u8().await.unwrap() as usize;
+        let mut addons = vec![0u8; addon_len];
+        s.read_exact(&mut addons).await.unwrap();
+        assert_eq!(decode_vless_addons(&addons).unwrap(), FLOW_VISION);
+        assert_eq!(s.read_u8().await.unwrap(), 1); // cmd TCP
+        let _port = s.read_u16().await.unwrap();
+        assert_eq!(s.read_u8().await.unwrap(), 1); // atyp IPv4
+        let mut ip = [0u8; 4];
+        s.read_exact(&mut ip).await.unwrap();
+    }
+
+    async fn read_vision_frame<R: AsyncRead + Unpin>(s: &mut R, with_uuid: bool) -> (u8, Vec<u8>) {
+        if with_uuid {
+            let mut uuid = [0u8; 16];
+            s.read_exact(&mut uuid).await.unwrap();
+        }
+        let mut head = [0u8; 5];
+        s.read_exact(&mut head).await.unwrap();
+        let content_len = u16::from_be_bytes([head[1], head[2]]) as usize;
+        let pad_len = u16::from_be_bytes([head[3], head[4]]) as usize;
+        let mut content = vec![0u8; content_len];
+        s.read_exact(&mut content).await.unwrap();
+        let mut pad = vec![0u8; pad_len];
+        s.read_exact(&mut pad).await.unwrap();
+        (head[0], content)
+    }
+
+    fn parse_vision_frame(bytes: &[u8], with_uuid: bool) -> (u8, Vec<u8>, usize) {
+        let mut pos = if with_uuid { 16 } else { 0 };
+        let cmd = bytes[pos];
+        let content_len = u16::from_be_bytes([bytes[pos + 1], bytes[pos + 2]]) as usize;
+        let pad_len = u16::from_be_bytes([bytes[pos + 3], bytes[pos + 4]]) as usize;
+        pos += 5;
+        let content = bytes[pos..pos + content_len].to_vec();
+        (cmd, content, pos + content_len + pad_len)
+    }
+
+    fn inner_client_hello() -> Vec<u8> {
+        let mut body = vec![0x03, 0x03];
+        body.extend_from_slice(&[0x11u8; 32]);
+        body.push(0); // session id len
+        body.extend_from_slice(&2u16.to_be_bytes());
+        body.extend_from_slice(&[0x13, 0x01]);
+        body.push(1);
+        body.push(0); // compression methods
+        body.extend_from_slice(&0u16.to_be_bytes()); // extensions len
+        let mut hs = vec![0x01];
+        hs.extend_from_slice(&(body.len() as u32).to_be_bytes()[1..]);
+        hs.extend_from_slice(&body);
+        let mut rec = vec![0x16, 0x03, 0x01];
+        rec.extend_from_slice(&(hs.len() as u16).to_be_bytes());
+        rec.extend_from_slice(&hs);
+        rec
+    }
+
+    fn inner_server_hello(cipher: u16, supported_version: Option<u16>) -> Vec<u8> {
+        let mut body = vec![0x03, 0x03];
+        body.extend_from_slice(&[0x22u8; 32]);
+        body.push(0); // session id len
+        body.extend_from_slice(&cipher.to_be_bytes());
+        body.push(0); // compression
+        let mut exts = Vec::new();
+        // key_share dummy extension before supported_versions (parser must skip)
+        exts.extend_from_slice(&0x0033u16.to_be_bytes());
+        exts.extend_from_slice(&4u16.to_be_bytes());
+        exts.extend_from_slice(&[0x00, 0x1d, 0x00, 0x00]);
+        if let Some(v) = supported_version {
+            exts.extend_from_slice(&0x002bu16.to_be_bytes());
+            exts.extend_from_slice(&2u16.to_be_bytes());
+            exts.extend_from_slice(&v.to_be_bytes());
+        }
+        body.extend_from_slice(&(exts.len() as u16).to_be_bytes());
+        body.extend_from_slice(&exts);
+        let mut hs = vec![0x02];
+        hs.extend_from_slice(&(body.len() as u32).to_be_bytes()[1..]);
+        hs.extend_from_slice(&body);
+        let mut rec = vec![0x16, 0x03, 0x03];
+        rec.extend_from_slice(&(hs.len() as u16).to_be_bytes());
+        rec.extend_from_slice(&hs);
+        rec
+    }
+
+    fn inner_appdata(payload: &[u8]) -> Vec<u8> {
+        let mut rec = vec![0x17, 0x03, 0x03];
+        rec.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        rec.extend_from_slice(payload);
+        rec
+    }
+
+    async fn read_raw_exact(wire: &mut VisionWire, buf: &mut [u8]) {
+        let mut filled = 0;
+        while filled < buf.len() {
+            let n = std::future::poll_fn(|cx| {
+                let mut rb = ReadBuf::new(&mut buf[filled..]);
+                match wire.poll_read_raw(cx, &mut rb) {
+                    Poll::Ready(Ok(())) => Poll::Ready(rb.filled().len()),
+                    Poll::Ready(Err(e)) => panic!("raw read failed: {e}"),
+                    Poll::Pending => Poll::Pending,
+                }
+            })
+            .await;
+            assert!(n > 0, "raw EOF before {} bytes", buf.len());
+            filled += n;
+        }
+    }
+
+    async fn read_raw_eof(wire: &mut VisionWire) {
+        let n = std::future::poll_fn(|cx| {
+            let mut tmp = [0u8; 1];
+            let mut rb = ReadBuf::new(&mut tmp);
+            match wire.poll_read_raw(cx, &mut rb) {
+                Poll::Ready(Ok(())) => Poll::Ready(rb.filled().len()),
+                Poll::Ready(Err(e)) => panic!("raw read failed: {e}"),
+                Poll::Pending => Poll::Pending,
+            }
+        })
+        .await;
+        assert_eq!(n, 0, "expected raw EOF");
+    }
+
+    async fn write_raw_all(wire: &mut VisionWire, mut data: &[u8]) {
+        while !data.is_empty() {
+            let n = std::future::poll_fn(|cx| wire.poll_write_raw(cx, data))
+                .await
+                .unwrap();
+            assert!(n > 0);
+            data = &data[n..];
+        }
+        std::future::poll_fn(|cx| wire.poll_flush_raw(cx))
+            .await
+            .unwrap();
+    }
+
+    async fn shutdown_raw(wire: &mut VisionWire) {
+        std::future::poll_fn(|cx| wire.poll_shutdown_raw(cx))
+            .await
+            .unwrap();
+    }
+
+    /// Fake official server: reads header + first padded frame, replies
+    /// resp + direct frame over TLS, expects the client's empty-content
+    /// direct frame back over TLS (peer direct before own appdata), then
+    /// splices raw both ways.
+    async fn fake_vision_direct_server(wire: VisionWire, uuid: [u8; 16]) {
+        let mut wire = wire;
+        read_vless_header(&mut wire).await;
+        let (cmd, content) = read_vision_frame(&mut wire, true).await;
+        assert_eq!(cmd, VISION_CMD_CONTINUE);
+        assert_eq!(content, b"inner-client-hello");
+        let mut out = vec![0u8, 0u8];
+        out.extend_from_slice(&vision_frame(
+            Some(uuid),
+            VISION_CMD_DIRECT,
+            b"direct-content",
+            37,
+        ));
+        // Already-decrypted bytes after the direct frame in the same TLS
+        // record must be delivered before raw splice bytes.
+        out.extend_from_slice(b"leftover-plain");
+        wire.write_all(&out).await.unwrap();
+        wire.flush().await.unwrap();
+        // Client appends an empty-content direct frame after its queued
+        // encrypted continue frame, then switches writes to raw.
+        let (cmd, content) = read_vision_frame(&mut wire, false).await;
+        assert_eq!(cmd, VISION_CMD_DIRECT);
+        assert!(content.is_empty(), "empty direct content: {content:?}");
+        let (mut raw, buffered) = wire.into_raw().unwrap();
+        assert!(buffered.is_empty(), "peer buffered plaintext: {buffered:?}");
+        // Raw bytes immediately after the TLS record carrying direct.
+        raw.write_all(b"raw-after-direct").await.unwrap();
+        raw.flush().await.unwrap();
+        // Client must now send raw (not TLS records / Vision frames).
+        let mut buf = [0u8; 12];
+        raw.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"client-raw-1");
+        raw.write_all(b"echo:client-raw-1").await.unwrap();
+        raw.flush().await.unwrap();
+        // Half-close: client shutdowns write, we see EOF, then close.
+        let mut one = [0u8; 1];
+        assert_eq!(raw.read(&mut one).await.unwrap(), 0);
+        raw.shutdown().await.unwrap();
+    }
+
+    async fn run_vision_direct_client_assertions(ob_cfg: Value, uuid: &str) {
+        let ob = build_outbound(&ob_cfg).unwrap().unwrap();
+        let mut stream = ob
+            .dial_tcp(&Addr::Socket("127.0.0.1:443".parse().unwrap()))
+            .await
+            .unwrap();
+        let _ = uuid;
+        stream.write_all(b"inner-client-hello").await.unwrap();
+        // Direct-frame content followed by raw splice bytes, in order.
+        let mut got = vec![0u8; b"direct-contentleftover-plainraw-after-direct".len()];
+        stream.read_exact(&mut got).await.unwrap();
+        assert_eq!(got, b"direct-contentleftover-plainraw-after-direct");
+        // Subsequent writes go raw; echo comes back raw.
+        stream.write_all(b"client-raw-1").await.unwrap();
+        let mut echo = vec![0u8; b"echo:client-raw-1".len()];
+        stream.read_exact(&mut echo).await.unwrap();
+        assert_eq!(echo, b"echo:client-raw-1");
+        stream.shutdown().await.unwrap();
+        let mut one = [0u8; 1];
+        assert_eq!(stream.read(&mut one).await.unwrap(), 0);
+    }
+
+    /// Fake official client: header + padded frame, reads resp + padded
+    /// echo, sends direct frame over TLS, expects the server's
+    /// empty-content direct frame back over TLS, then splices raw.
+    async fn fake_vision_direct_client(wire: VisionWire, uuid: [u8; 16], dest: SocketAddr) {
+        let mut wire = wire;
+        let addons = encode_vless_addons(FLOW_VISION);
+        let mut out = vec![0u8];
+        out.extend_from_slice(&uuid);
+        out.push(addons.len() as u8);
+        out.extend_from_slice(&addons);
+        out.push(1);
+        out.extend_from_slice(&dest.port().to_be_bytes());
+        out.push(1);
+        match dest.ip() {
+            std::net::IpAddr::V4(ip) => out.extend_from_slice(&ip.octets()),
+            _ => panic!("ipv4 dest expected"),
+        }
+        out.extend_from_slice(&vision_frame(
+            Some(uuid),
+            VISION_CMD_CONTINUE,
+            b"inner-client-hello",
+            11,
+        ));
+        wire.write_all(&out).await.unwrap();
+        wire.flush().await.unwrap();
+        let mut resp = [0u8; 2];
+        wire.read_exact(&mut resp).await.unwrap();
+        assert_eq!(resp, [0, 0]);
+        let (_cmd, content) = read_vision_frame(&mut wire, true).await;
+        assert_eq!(content, b"inner-client-hello");
+        wire.write_all(&vision_frame(None, VISION_CMD_DIRECT, b"direct-content", 29))
+            .await
+            .unwrap();
+        wire.flush().await.unwrap();
+        // Server appends an empty-content direct frame after its queued
+        // encrypted echo frame, then switches writes to raw.
+        let (cmd, content) = read_vision_frame(&mut wire, false).await;
+        assert_eq!(cmd, VISION_CMD_DIRECT);
+        assert!(content.is_empty(), "empty direct content: {content:?}");
+        let (mut raw, buffered) = wire.into_raw().unwrap();
+        assert!(buffered.is_empty(), "peer buffered plaintext: {buffered:?}");
+        raw.write_all(b"raw-client-bytes").await.unwrap();
+        raw.flush().await.unwrap();
+        // Server must now send raw echo (direct content + raw bytes).
+        let mut got = vec![0u8; b"direct-contentraw-client-bytes".len()];
+        raw.read_exact(&mut got).await.unwrap();
+        assert_eq!(got, b"direct-contentraw-client-bytes");
+        raw.write_all(b"more-raw").await.unwrap();
+        let mut echo = vec![0u8; 8];
+        raw.read_exact(&mut echo).await.unwrap();
+        assert_eq!(echo, b"more-raw");
+        raw.shutdown().await.unwrap();
+        let mut one = [0u8; 1];
+        assert_eq!(raw.read(&mut one).await.unwrap(), 0);
+    }
+
+    fn reality_test_tls_cfgs() -> (Value, Value) {
+        let priv_key = [7u8; 32];
+        let pub_key = x25519(priv_key, X25519_BASEPOINT_BYTES);
+        let client_tls = json!({
+            "enabled": true,
+            "server_name": "example.com",
+            "reality": {
+                "enabled": true,
+                "public_key": URL_SAFE_NO_PAD.encode(pub_key),
+                "short_id": "abcd"
+            }
+        });
+        let server_tls = json!({
+            "enabled": true,
+            "server_name": "example.com",
+            "reality": {
+                "enabled": true,
+                "handshake": {"server": "127.0.0.1", "server_port": 9},
+                "private_key": URL_SAFE_NO_PAD.encode(priv_key),
+                "short_id": ["abcd"]
+            }
+        });
+        (client_tls, server_tls)
+    }
+
+    #[tokio::test]
+    async fn test_vision_direct_unwrap_client_plain_tls() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let uuid_str = "a1b2c3d4-e5f6-4789-abcd-0123456789ef";
+            let uuid = parse_uuid(uuid_str).unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = tokio::spawn(async move {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let wire = match tls_accept_vision(
+                    Box::pin(tcp) as BoxStream,
+                    &json!({"enabled": true, "server_name": "localhost"}),
+                )
+                .await
+                .unwrap()
+                {
+                    TlsAcceptVision::Stream(w) => w,
+                    TlsAcceptVision::Proxied => panic!("plain TLS must not proxy"),
+                };
+                fake_vision_direct_server(wire, uuid).await;
+            });
+            run_vision_direct_client_assertions(
+                json!({
+                    "type": "vless", "tag": "vless-vision-direct-out",
+                    "server": "127.0.0.1", "server_port": port,
+                    "uuid": uuid_str, "flow": "xtls-rprx-vision",
+                    "tls": {"enabled": true, "insecure": true, "server_name": "localhost"}
+                }),
+                uuid_str,
+            )
+            .await;
+            server.await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_vision_direct_unwrap_client_reality() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let uuid_str = "a1b2c3d4-e5f6-4789-abcd-0123456789ef";
+            let uuid = parse_uuid(uuid_str).unwrap();
+            let (client_tls, server_tls) = reality_test_tls_cfgs();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = tokio::spawn(async move {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let wire = match tls_accept_vision(Box::pin(tcp) as BoxStream, &server_tls)
+                    .await
+                    .unwrap()
+                {
+                    TlsAcceptVision::Stream(w) => w,
+                    TlsAcceptVision::Proxied => panic!("authenticated REALITY must not proxy"),
+                };
+                fake_vision_direct_server(wire, uuid).await;
+            });
+            run_vision_direct_client_assertions(
+                json!({
+                    "type": "vless", "tag": "vless-vision-direct-reality-out",
+                    "server": "127.0.0.1", "server_port": port,
+                    "uuid": uuid_str, "flow": "xtls-rprx-vision",
+                    "tls": client_tls
+                }),
+                uuid_str,
+            )
+            .await;
+            server.await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_vision_direct_unwrap_server_plain_tls() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let echo = spawn_tcp_echo().await;
+            let port = reserve_port().await;
+            let uuid_str = "a1b2c3d4-e5f6-4789-abcd-0123456789ef";
+            let uuid = parse_uuid(uuid_str).unwrap();
+            let in_cfg = json!({
+                "type": "vless", "tag": "vless-vision-direct-in",
+                "listen": "127.0.0.1", "listen_port": port,
+                "users": [{"uuid": uuid_str, "flow": "xtls-rprx-vision"}],
+                "tls": {"enabled": true, "server_name": "localhost"}
+            });
+            let srv = tokio::spawn(async move {
+                let _ = serve_inbound(in_cfg, direct_router()).await;
+            });
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            let tcp = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            let wire = tls_client_vision(
+                Box::pin(tcp) as BoxStream,
+                &json!({"enabled": true, "insecure": true, "server_name": "localhost"}),
+                "localhost",
+            )
+            .await
+            .unwrap();
+            fake_vision_direct_client(wire, uuid, echo).await;
+            srv.abort();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_vision_direct_unwrap_server_reality() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let echo = spawn_tcp_echo().await;
+            let port = reserve_port().await;
+            let uuid_str = "a1b2c3d4-e5f6-4789-abcd-0123456789ef";
+            let uuid = parse_uuid(uuid_str).unwrap();
+            let (client_tls, server_tls) = reality_test_tls_cfgs();
+            let in_cfg = json!({
+                "type": "vless", "tag": "vless-vision-direct-reality-in",
+                "listen": "127.0.0.1", "listen_port": port,
+                "users": [{"uuid": uuid_str, "flow": "xtls-rprx-vision"}],
+                "tls": server_tls
+            });
+            let srv = tokio::spawn(async move {
+                let _ = serve_inbound(in_cfg, direct_router()).await;
+            });
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            let tcp = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            let wire = tls_client_vision(Box::pin(tcp) as BoxStream, &client_tls, "example.com")
+                .await
+                .unwrap();
+            fake_vision_direct_client(wire, uuid, echo).await;
+            srv.abort();
+        })
+        .await
+        .unwrap();
+    }
+
+    /// Own direct emit, client side: CH -> SH (TLS 1.3) -> appdata must
+    /// emit 0x02 on the wire, subsequent far data goes raw in exact order
+    /// behind it, while the read direction stays on TLS until the fake
+    /// server emits its own direct frame.
+    #[tokio::test]
+    async fn test_vision_client_own_direct_emit_split_state() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let uuid_str = "a1b2c3d4-e5f6-4789-abcd-0123456789ef";
+            let uuid = parse_uuid(uuid_str).unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = tokio::spawn(async move {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let mut wire = match tls_accept_vision(
+                    Box::pin(tcp) as BoxStream,
+                    &json!({"enabled": true, "server_name": "localhost"}),
+                )
+                .await
+                .unwrap()
+                {
+                    TlsAcceptVision::Stream(w) => w,
+                    TlsAcceptVision::Proxied => panic!("plain TLS must not proxy"),
+                };
+                read_vless_header(&mut wire).await;
+                let (cmd, content) = read_vision_frame(&mut wire, true).await;
+                assert_eq!(cmd, VISION_CMD_CONTINUE);
+                assert_eq!(content, inner_client_hello());
+                let mut out = vec![0u8, 0u8];
+                out.extend_from_slice(&vision_frame(
+                    Some(uuid),
+                    VISION_CMD_CONTINUE,
+                    &inner_server_hello(0x1301, Some(0x0304)),
+                    19,
+                ));
+                wire.write_all(&out).await.unwrap();
+                wire.flush().await.unwrap();
+                // Client's first appdata buffer: own 0x02 on the wire. The
+                // far read may coalesce appdata + "raw-one-" into the
+                // direct frame content; either way the exact byte stream
+                // (frame content, then raw) must be appdata + raw-one- +
+                // raw-two- with nothing interleaved.
+                let app = inner_appdata(b"client-finished");
+                let (cmd, content) = read_vision_frame(&mut wire, false).await;
+                assert_eq!(cmd, VISION_CMD_DIRECT);
+                assert!(content.starts_with(&app), "direct content: {content:?}");
+                let mut stream = content[app.len()..].to_vec();
+                // Opposite direction still encrypted: continue frame.
+                wire.write_all(&vision_frame(None, VISION_CMD_CONTINUE, b"enc-after", 7))
+                    .await
+                    .unwrap();
+                wire.flush().await.unwrap();
+                let mut buf = vec![0u8; 16 - stream.len()];
+                read_raw_exact(&mut wire, &mut buf).await;
+                stream.extend_from_slice(&buf);
+                assert_eq!(stream, b"raw-one-raw-two-");
+                // Server emits its own direct, then writes raw.
+                wire.write_all(&vision_frame(None, VISION_CMD_DIRECT, b"srv-direct", 5))
+                    .await
+                    .unwrap();
+                wire.flush().await.unwrap();
+                write_raw_all(&mut wire, b"raw-echo").await;
+                read_raw_eof(&mut wire).await;
+                shutdown_raw(&mut wire).await;
+            });
+            let ob = build_outbound(&json!({
+                "type": "vless", "tag": "vless-vision-own-direct-out",
+                "server": "127.0.0.1", "server_port": port,
+                "uuid": uuid_str, "flow": "xtls-rprx-vision",
+                "tls": {"enabled": true, "insecure": true, "server_name": "localhost"}
+            }))
+            .unwrap()
+            .unwrap();
+            let mut stream = ob
+                .dial_tcp(&Addr::Socket("127.0.0.1:443".parse().unwrap()))
+                .await
+                .unwrap();
+            stream.write_all(&inner_client_hello()).await.unwrap();
+            let sh = inner_server_hello(0x1301, Some(0x0304));
+            let mut got = vec![0u8; sh.len()];
+            stream.read_exact(&mut got).await.unwrap();
+            assert_eq!(got, sh);
+            stream
+                .write_all(&inner_appdata(b"client-finished"))
+                .await
+                .unwrap();
+            stream.write_all(b"raw-one-").await.unwrap();
+            let mut got = [0u8; 9];
+            stream.read_exact(&mut got).await.unwrap();
+            assert_eq!(&got, b"enc-after");
+            stream.write_all(b"raw-two-").await.unwrap();
+            let mut got = [0u8; 18];
+            stream.read_exact(&mut got).await.unwrap();
+            assert_eq!(&got, b"srv-directraw-echo");
+            stream.shutdown().await.unwrap();
+            let mut one = [0u8; 1];
+            assert_eq!(stream.read(&mut one).await.unwrap(), 0);
+            server.await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    /// Own direct emit, server side (echo target): CH/SH echo as continue
+    /// frames, appdata echo emits 0x02, subsequent echo goes raw while the
+    /// read direction stays on TLS until the fake client emits direct.
+    #[tokio::test]
+    async fn test_vision_server_own_direct_emit_split_state() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let echo = spawn_tcp_echo().await;
+            let port = reserve_port().await;
+            let uuid_str = "a1b2c3d4-e5f6-4789-abcd-0123456789ef";
+            let uuid = parse_uuid(uuid_str).unwrap();
+            let in_cfg = json!({
+                "type": "vless", "tag": "vless-vision-own-direct-in",
+                "listen": "127.0.0.1", "listen_port": port,
+                "users": [{"uuid": uuid_str, "flow": "xtls-rprx-vision"}],
+                "tls": {"enabled": true, "server_name": "localhost"}
+            });
+            let srv = tokio::spawn(async move {
+                let _ = serve_inbound(in_cfg, direct_router()).await;
+            });
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            let tcp = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            let mut wire = tls_client_vision(
+                Box::pin(tcp) as BoxStream,
+                &json!({"enabled": true, "insecure": true, "server_name": "localhost"}),
+                "localhost",
+            )
+            .await
+            .unwrap();
+            let addons = encode_vless_addons(FLOW_VISION);
+            let mut out = vec![0u8];
+            out.extend_from_slice(&uuid);
+            out.push(addons.len() as u8);
+            out.extend_from_slice(&addons);
+            out.push(1);
+            out.extend_from_slice(&echo.port().to_be_bytes());
+            out.push(1);
+            match echo.ip() {
+                std::net::IpAddr::V4(ip) => out.extend_from_slice(&ip.octets()),
+                _ => panic!("ipv4 dest expected"),
+            }
+            let ch = inner_client_hello();
+            out.extend_from_slice(&vision_frame(Some(uuid), VISION_CMD_CONTINUE, &ch, 11));
+            wire.write_all(&out).await.unwrap();
+            wire.flush().await.unwrap();
+            let mut resp = [0u8; 2];
+            wire.read_exact(&mut resp).await.unwrap();
+            assert_eq!(resp, [0, 0]);
+            let (cmd, content) = read_vision_frame(&mut wire, true).await;
+            assert_eq!((cmd, content.as_slice()), (VISION_CMD_CONTINUE, ch.as_slice()));
+            let sh = inner_server_hello(0x1302, Some(0x0304));
+            wire.write_all(&vision_frame(None, VISION_CMD_CONTINUE, &sh, 13))
+                .await
+                .unwrap();
+            wire.flush().await.unwrap();
+            let (cmd, content) = read_vision_frame(&mut wire, false).await;
+            assert_eq!((cmd, content.as_slice()), (VISION_CMD_CONTINUE, sh.as_slice()));
+            // Appdata echo: server's own 0x02 on the wire.
+            let app = inner_appdata(b"server-finished");
+            wire.write_all(&vision_frame(None, VISION_CMD_CONTINUE, &app, 3))
+                .await
+                .unwrap();
+            wire.flush().await.unwrap();
+            let (cmd, content) = read_vision_frame(&mut wire, false).await;
+            assert_eq!((cmd, content.as_slice()), (VISION_CMD_DIRECT, app.as_slice()));
+            // Read direction still encrypted: a continue frame is accepted
+            // and its echo now comes back raw, exact bytes.
+            wire.write_all(&vision_frame(None, VISION_CMD_CONTINUE, b"still-enc", 9))
+                .await
+                .unwrap();
+            wire.flush().await.unwrap();
+            let mut buf = [0u8; 9];
+            read_raw_exact(&mut wire, &mut buf).await;
+            assert_eq!(&buf, b"still-enc");
+            // Fake client emits direct; server read switches to raw (its
+            // own direct already emitted, so no empty frame back).
+            wire.write_all(&vision_frame(None, VISION_CMD_DIRECT, b"final-direct", 5))
+                .await
+                .unwrap();
+            wire.flush().await.unwrap();
+            let mut buf = [0u8; 12];
+            read_raw_exact(&mut wire, &mut buf).await;
+            assert_eq!(&buf, b"final-direct");
+            write_raw_all(&mut wire, b"raw-after-both").await;
+            let mut buf = [0u8; 14];
+            read_raw_exact(&mut wire, &mut buf).await;
+            assert_eq!(&buf, b"raw-after-both");
+            shutdown_raw(&mut wire).await;
+            read_raw_eof(&mut wire).await;
+            srv.abort();
+        })
+        .await
+        .unwrap();
+    }
+
+    /// Far EOF before appdata with XTLS enabled: empty direct frame, then
+    /// raw shutdown (no close_notify into the raw reader).
+    #[tokio::test]
+    async fn test_vision_client_eof_empty_direct() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let uuid_str = "a1b2c3d4-e5f6-4789-abcd-0123456789ef";
+            let uuid = parse_uuid(uuid_str).unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = tokio::spawn(async move {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let mut wire = match tls_accept_vision(
+                    Box::pin(tcp) as BoxStream,
+                    &json!({"enabled": true, "server_name": "localhost"}),
+                )
+                .await
+                .unwrap()
+                {
+                    TlsAcceptVision::Stream(w) => w,
+                    TlsAcceptVision::Proxied => panic!("plain TLS must not proxy"),
+                };
+                read_vless_header(&mut wire).await;
+                let (cmd, content) = read_vision_frame(&mut wire, true).await;
+                assert_eq!(cmd, VISION_CMD_CONTINUE);
+                assert_eq!(content, inner_client_hello());
+                let mut out = vec![0u8, 0u8];
+                out.extend_from_slice(&vision_frame(
+                    Some(uuid),
+                    VISION_CMD_CONTINUE,
+                    &inner_server_hello(0x1303, Some(0x0304)),
+                    17,
+                ));
+                wire.write_all(&out).await.unwrap();
+                wire.flush().await.unwrap();
+                // EOF with EnableXtls: empty direct frame, then raw FIN.
+                let (cmd, content) = read_vision_frame(&mut wire, false).await;
+                assert_eq!(cmd, VISION_CMD_DIRECT);
+                assert!(content.is_empty());
+                read_raw_eof(&mut wire).await;
+                // Read direction was still TLS: server direct + raw bye.
+                wire.write_all(&vision_frame(None, VISION_CMD_DIRECT, b"bye", 5))
+                    .await
+                    .unwrap();
+                wire.flush().await.unwrap();
+                shutdown_raw(&mut wire).await;
+            });
+            let ob = build_outbound(&json!({
+                "type": "vless", "tag": "vless-vision-eof-direct-out",
+                "server": "127.0.0.1", "server_port": port,
+                "uuid": uuid_str, "flow": "xtls-rprx-vision",
+                "tls": {"enabled": true, "insecure": true, "server_name": "localhost"}
+            }))
+            .unwrap()
+            .unwrap();
+            let mut stream = ob
+                .dial_tcp(&Addr::Socket("127.0.0.1:443".parse().unwrap()))
+                .await
+                .unwrap();
+            stream.write_all(&inner_client_hello()).await.unwrap();
+            let sh = inner_server_hello(0x1303, Some(0x0304));
+            let mut got = vec![0u8; sh.len()];
+            stream.read_exact(&mut got).await.unwrap();
+            assert_eq!(got, sh);
+            stream.shutdown().await.unwrap();
+            let mut got = [0u8; 3];
+            stream.read_exact(&mut got).await.unwrap();
+            assert_eq!(&got, b"bye");
+            let mut one = [0u8; 1];
+            assert_eq!(stream.read(&mut one).await.unwrap(), 0);
+            server.await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    /// Peer direct after our padding already ended with 0x01: no empty
+    /// direct frame back, write direction stays on outer TLS (unframed
+    /// plaintext), read direction goes raw.
+    #[tokio::test]
+    async fn test_vision_peer_direct_after_end_write_stays_tls() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let uuid_str = "a1b2c3d4-e5f6-4789-abcd-0123456789ef";
+            let uuid = parse_uuid(uuid_str).unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = tokio::spawn(async move {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let mut wire = match tls_accept_vision(
+                    Box::pin(tcp) as BoxStream,
+                    &json!({"enabled": true, "server_name": "localhost"}),
+                )
+                .await
+                .unwrap()
+                {
+                    TlsAcceptVision::Stream(w) => w,
+                    TlsAcceptVision::Proxied => panic!("plain TLS must not proxy"),
+                };
+                read_vless_header(&mut wire).await;
+                // Appdata with no TLS 1.3 filter evidence: 0x01 end.
+                let app = inner_appdata(b"no-xtls");
+                let (cmd, content) = read_vision_frame(&mut wire, true).await;
+                assert_eq!((cmd, content.as_slice()), (VISION_CMD_END, app.as_slice()));
+                let mut out = vec![0u8, 0u8];
+                out.extend_from_slice(&vision_frame(
+                    Some(uuid),
+                    VISION_CMD_DIRECT,
+                    b"peer-direct",
+                    23,
+                ));
+                wire.write_all(&out).await.unwrap();
+                wire.flush().await.unwrap();
+                // Client write stays TLS + unframed (no direct frame).
+                let mut buf = [0u8; 15];
+                wire.read_exact(&mut buf).await.unwrap();
+                assert_eq!(&buf, b"still-tls-write");
+                // Client read is raw.
+                write_raw_all(&mut wire, b"raw-down").await;
+                // Client TLS shutdown (close_notify) ends the read side.
+                let mut one = [0u8; 1];
+                assert_eq!(wire.read(&mut one).await.unwrap(), 0);
+                shutdown_raw(&mut wire).await;
+            });
+            let ob = build_outbound(&json!({
+                "type": "vless", "tag": "vless-vision-after-end-out",
+                "server": "127.0.0.1", "server_port": port,
+                "uuid": uuid_str, "flow": "xtls-rprx-vision",
+                "tls": {"enabled": true, "insecure": true, "server_name": "localhost"}
+            }))
+            .unwrap()
+            .unwrap();
+            let mut stream = ob
+                .dial_tcp(&Addr::Socket("127.0.0.1:443".parse().unwrap()))
+                .await
+                .unwrap();
+            stream.write_all(&inner_appdata(b"no-xtls")).await.unwrap();
+            let mut got = [0u8; 11];
+            stream.read_exact(&mut got).await.unwrap();
+            assert_eq!(&got, b"peer-direct");
+            stream.write_all(b"still-tls-write").await.unwrap();
+            let mut got = [0u8; 8];
+            stream.read_exact(&mut got).await.unwrap();
+            assert_eq!(&got, b"raw-down");
+            stream.shutdown().await.unwrap();
+            let mut one = [0u8; 1];
+            assert_eq!(stream.read(&mut one).await.unwrap(), 0);
+            server.await.unwrap();
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
