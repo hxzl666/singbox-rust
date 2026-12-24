@@ -2226,7 +2226,7 @@ dependencies = [
 
 [[package]]
 name = "singbox-native"
-version = "0.4.3"
+version = "0.4.4"
 dependencies = [
  "aes 0.8.4",
  "aes-gcm 0.10.3",

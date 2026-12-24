@@ -857,6 +857,121 @@ fn box_quic(send: quinn::SendStream, recv: quinn::RecvStream) -> BoxStream {
     Box::pin(QuicStream { send, recv })
 }
 
+/// Hysteria2 TCP stream: the server's response head (status, message,
+/// padding) is parsed lazily on first read, never during dial. Some
+/// servers only send the head together with the first data back, so
+/// blocking dial on it deadlocks against clients that speak first
+/// (e.g. TLS ClientHello).
+struct Hy2TcpStream {
+    send: quinn::SendStream,
+    recv: quinn::RecvStream,
+    head: Vec<u8>,
+    head_done: bool,
+    leftover: Vec<u8>,
+    leftover_pos: usize,
+}
+
+/// Try to parse a hy2 TCP response head from `buf`.
+/// Returns Ok(Some(used)) on success status, Err on refusal/invalid,
+/// Ok(None) if more bytes are needed.
+fn parse_hy2_tcp_response(buf: &[u8]) -> io::Result<Option<usize>> {
+    if buf.is_empty() {
+        return Ok(None);
+    }
+    let status = buf[0];
+    let Some((msg_len, n1)) = get_varint(&buf[1..]) else {
+        return Ok(None);
+    };
+    let msg_start = 1 + n1;
+    let msg_end = msg_start + msg_len as usize;
+    if buf.len() < msg_end {
+        return Ok(None);
+    }
+    let Some((pad_len, n2)) = get_varint(&buf[msg_end..]) else {
+        return Ok(None);
+    };
+    let used = msg_end + n2 + pad_len as usize;
+    if buf.len() < used {
+        return Ok(None);
+    }
+    if status != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::ConnectionRefused,
+            format!(
+                "hy2 tcp rejected: {}",
+                String::from_utf8_lossy(&buf[msg_start..msg_end])
+            ),
+        ));
+    }
+    Ok(Some(used))
+}
+
+impl AsyncRead for Hy2TcpStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        loop {
+            if self.head_done {
+                if self.leftover_pos < self.leftover.len() {
+                    let rest = &self.leftover[self.leftover_pos..];
+                    let take = rest.len().min(buf.remaining());
+                    buf.put_slice(&rest[..take]);
+                    self.leftover_pos += take;
+                    return Poll::Ready(Ok(()));
+                }
+                return tokio::io::AsyncRead::poll_read(Pin::new(&mut self.recv), cx, buf);
+            }
+            match parse_hy2_tcp_response(&self.head) {
+                Ok(Some(used)) => {
+                    self.leftover = self.head[used..].to_vec();
+                    self.leftover_pos = 0;
+                    self.head.clear();
+                    self.head_done = true;
+                }
+                Ok(None) => {
+                    if self.head.len() > 1 << 20 {
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "oversized hy2 tcp response",
+                        )));
+                    }
+                    let mut chunk = [0u8; 2048];
+                    let mut read = ReadBuf::new(&mut chunk);
+                    match tokio::io::AsyncRead::poll_read(Pin::new(&mut self.recv), cx, &mut read)
+                    {
+                        Poll::Ready(Ok(())) => {
+                            let got = read.filled();
+                            if got.is_empty() {
+                                return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
+                            }
+                            self.head.extend_from_slice(got);
+                        }
+                        other => return other,
+                    }
+                }
+                Err(e) => return Poll::Ready(Err(e)),
+            }
+        }
+    }
+}
+impl AsyncWrite for Hy2TcpStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        tokio::io::AsyncWrite::poll_write(Pin::new(&mut self.send), cx, buf)
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        tokio::io::AsyncWrite::poll_flush(Pin::new(&mut self.send), cx)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        tokio::io::AsyncWrite::poll_shutdown(Pin::new(&mut self.send), cx)
+    }
+}
+
 // ---------- 服务端拨号抽象（测试可注入本地 echo） ----------
 
 type TcpDialer = Arc<
@@ -914,6 +1029,10 @@ struct Hy2Outbound {
     obfs: Option<Vec<u8>>,
     down_mbps: u64,
     conn: Mutex<Option<quinn::Connection>>,
+    // H3 control/QPACK uni streams must stay open for the connection's
+    // lifetime: closing the control stream is H3_CLOSED_CRITICAL_STREAM and
+    // strict servers (h3 crate / Concord) drop the whole connection.
+    h3_streams: Mutex<Vec<quinn::SendStream>>,
     udp_rx: Mutex<Option<mpsc::Receiver<(u32, Addr, Vec<u8>)>>>,
     next_session: AtomicU32,
 }
@@ -938,13 +1057,34 @@ impl Hy2Outbound {
             .map_err(|e| anyhow!("hy2 connect: {e}"))?
             .await
             .map_err(|e| anyhow!("hy2 handshake: {e}"))?;
-        // HTTP/3 control stream + SETTINGS
+        // HTTP/3 control stream + SETTINGS, plus QPACK encoder/decoder
+        // streams. All three are critical streams: keep them open (stored
+        // in self.h3_streams) instead of dropping them after writing.
+        let mut h3_streams = Vec::new();
         if let Ok(mut uni) = conn.open_uni().await {
+            let mut settings = Vec::new();
+            put_varint(&mut settings, 0x01); // QPACK_MAX_TABLE_CAPACITY
+            put_varint(&mut settings, 0);
+            put_varint(&mut settings, 0x07); // QPACK_BLOCKED_STREAMS
+            put_varint(&mut settings, 0);
+            put_varint(&mut settings, 0x33); // H3_DATAGRAM
+            put_varint(&mut settings, 1);
             let mut buf = Vec::new();
             put_varint(&mut buf, 0x00); // control stream type
-            buf.extend_from_slice(&h3_frame(0x04, &[])); // SETTINGS 空
+            buf.extend_from_slice(&h3_frame(0x04, &settings));
             let _ = uni.write_all(&buf).await;
+            h3_streams.push(uni);
         }
+        for ty in [0x02u64, 0x03] {
+            // QPACK encoder (0x02) / decoder (0x03) stream type
+            if let Ok(mut uni) = conn.open_uni().await {
+                let mut buf = Vec::new();
+                put_varint(&mut buf, ty);
+                let _ = uni.write_all(&buf).await;
+                h3_streams.push(uni);
+            }
+        }
+        *self.h3_streams.lock().await = h3_streams;
         // Auth: POST https://hysteria/auth
         let (mut send, mut recv) = conn.open_bi().await?;
         let mut headers = vec![
@@ -954,21 +1094,29 @@ impl Hy2Outbound {
             (":path".into(), "/auth".into()),
             ("hysteria-auth".into(), self.password.clone()),
         ];
-        if self.down_mbps > 0 {
-            headers.push((
-                "hysteria-cc-rx".into(),
-                (self.down_mbps * 125_000).to_string(),
-            ));
-        }
+        // Official clients always send Hysteria-CC-RX (0 = leave it to the
+        // congestion controller) and a random Hysteria-Padding header.
+        headers.push((
+            "hysteria-cc-rx".into(),
+            (self.down_mbps * 125_000).to_string(),
+        ));
+        headers.push(("hysteria-padding".into(), "x".repeat(64)));
         send.write_all(&h3_frame(0x01, &qpack_encode(&headers)))
             .await?;
+        // Finish the request stream like official clients do; some H3
+        // servers only dispatch the request once it is half-closed.
+        let _ = send.finish();
         let resp = tokio::time::timeout(Duration::from_secs(10), h3_read_headers(&mut recv))
             .await
-            .map_err(|_| anyhow!("hy2 auth timeout"))??;
+            .map_err(|_| anyhow!("hy2 auth timeout"))?
+            .map_err(|e| anyhow!("hy2 auth read: {e} (close: {:?})", conn.close_reason()))?;
         let status = header_get(&resp, ":status").unwrap_or("");
+        tracing::debug!("hy2 auth status={status} headers={resp:?}");
         if status != "233" {
             bail!("hy2 auth rejected: status {status}");
         }
+        // Keep the auth stream halves alive with the H3 streams.
+        self.h3_streams.lock().await.push(send);
         // UDP datagram 分发任务
         let (tx, rx) = mpsc::channel::<(u32, Addr, Vec<u8>)>(256);
         let conn2 = conn.clone();
@@ -1070,19 +1218,15 @@ impl Outbound for Hy2Outbound {
         req.extend_from_slice(a.as_bytes());
         put_varint(&mut req, 0); // padding len
         send.write_all(&req).await?;
-        let status = recv.read_u8().await?;
-        let msg_len = read_varint(&mut recv).await? as usize;
-        let mut msg = vec![0u8; msg_len];
-        recv.read_exact(&mut msg).await?;
-        let pad_len = read_varint(&mut recv).await? as usize;
-        if pad_len > 0 {
-            let mut pad = vec![0u8; pad_len];
-            recv.read_exact(&mut pad).await?;
-        }
-        if status != 0 {
-            bail!("hy2 tcp rejected: {}", String::from_utf8_lossy(&msg));
-        }
-        Ok(box_quic(send, recv))
+        // Do not wait for the response head here (see Hy2TcpStream).
+        Ok(Box::pin(Hy2TcpStream {
+            send,
+            recv,
+            head: Vec::new(),
+            head_done: false,
+            leftover: Vec::new(),
+            leftover_pos: 0,
+        }))
     }
     async fn dial_udp(&self, _dest: &Addr) -> Result<Box<dyn UdpSession>> {
         let conn = self.connection().await?;
@@ -2629,6 +2773,7 @@ pub fn build_outbound(v: &Value) -> Result<Option<OutboundRef>> {
                 obfs: obfs_password(v),
                 down_mbps: core::u(v, "down_mbps").unwrap_or(0),
                 conn: Mutex::new(None),
+                h3_streams: Mutex::new(Vec::new()),
                 udp_rx: Mutex::new(None),
                 next_session: AtomicU32::new(1),
             })))
@@ -3506,5 +3651,21 @@ mod tests {
         let paths = seen_paths.lock().await;
         assert_eq!(paths.len(), 1, "connect-ip should be reused, paths={paths:?}");
         assert_eq!(paths[0], "/.well-known/masque/ip/*/*/");
+    }
+
+    #[test]
+    fn hy2_tcp_response_head_parsing() {
+        // status=0, msg_len=0, pad_len=2, padding, then body
+        assert_eq!(
+            parse_hy2_tcp_response(&[0, 0, 2, b'p', b'p', b'h', b'i']).unwrap(),
+            Some(5)
+        );
+        // incomplete heads need more bytes
+        assert_eq!(parse_hy2_tcp_response(&[]).unwrap(), None);
+        assert_eq!(parse_hy2_tcp_response(&[0]).unwrap(), None);
+        assert_eq!(parse_hy2_tcp_response(&[0, 0, 2, b'p']).unwrap(), None);
+        // refusal surfaces the server message
+        let err = parse_hy2_tcp_response(&[1, 3, b'n', b'o', b'!', 0]).unwrap_err();
+        assert!(err.to_string().contains("no!"));
     }
 }
