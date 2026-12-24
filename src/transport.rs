@@ -5,10 +5,11 @@
 //! Honest limits:
 //! - ws: early data is received (Sec-WebSocket-Protocol) but not sent
 //!   (handshake completes before first payload is known).
-//! - xhttp: stream-one (single POST, chunked both ways) is the default.
-//!   stream-up/packet-up use a second plain TCP dial to the server for the
-//!   upload leg (packet-up degrades to stream-up); if TLS was applied before
-//!   transport, that second leg does NOT reuse TLS.
+//! - xhttp: stream-one / stream-up / packet-up in Xray wire format
+//!   (session id as path segment, seq segment for packet-up). Extra
+//!   connections re-dial TCP+TLS when the caller injected `_tls_cfg`
+//!   (vless/trojan do); other callers re-dial plain TCP. HTTP/1.1 only
+//!   (no H2/H3 xhttp).
 //! - grpc: minimal hand-written HTTP/2 (literal HPACK only, no Huffman
 //!   decode, coarse flow control). Interop with real gRPC servers unverified.
 
@@ -115,7 +116,7 @@ impl AsyncWrite for PrefixStream {
 }
 
 /// Read an HTTP head (up to \r\n\r\n) byte-wise so no body byte is swallowed.
-pub async fn read_http_head(stream: &mut BoxStream) -> Result<String> {
+pub async fn read_http_head<R: AsyncRead + Unpin>(stream: &mut R) -> Result<String> {
     let mut buf = Vec::with_capacity(1024);
     let mut byte = [0u8; 1];
     loop {
@@ -484,16 +485,126 @@ async fn pump_to_chunked<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(r: &mut R,
     let _ = w.flush().await;
 }
 
-fn xhttp_bridge(wire: BoxStream) -> BoxStream {
-    bridged(move |far| async move {
-        let (mut far_r, mut far_w) = tokio::io::split(far);
-        let (mut wire_r, mut wire_w) = tokio::io::split(wire);
-        let up = tokio::spawn(async move {
-            pump_to_chunked(&mut far_r, &mut wire_w).await;
-        });
-        pump_chunked(&mut wire_r, &mut far_w).await;
-        up.abort();
-    })
+// ---------------- xhttp client/server (Xray wire format) ----------------
+//
+// Wire format (Xray splithttp/xhttp, default placements):
+// - stream-one: single POST {path}, chunked upload, response body download.
+// - stream-up:  GET {path}/{session} download + POST {path}/{session}
+//   chunked upload, separate connections.
+// - packet-up:  GET {path}/{session} download + POST {path}/{session}/{seq}
+//   per upload packet (Content-Length body). Most CDN-compatible mode.
+// Extra connections (stream-up upload leg, packet-up POSTs) are re-dialed;
+// when the caller injected `_tls_cfg`/`_sni` into the transport config
+// (vless/trojan dial_wire does), the re-dial repeats TCP+TLS, otherwise it
+// is plain TCP (only correct for non-TLS servers).
+// Response heads are read lazily inside the download pump: waiting for the
+// head before sending the first upload bytes deadlocks against servers/CDNs
+// that flush the head only after seeing request body.
+
+fn xhttp_join_path(base: &str, session: &str, seq: Option<u64>) -> String {
+    let (path, query) = match base.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (base, None),
+    };
+    let mut out = format!("{}/{}", path.trim_end_matches('/'), session);
+    if let Some(seq) = seq {
+        out.push_str(&format!("/{seq}"));
+    }
+    if let Some(q) = query {
+        out.push('?');
+        out.push_str(q);
+    }
+    out
+}
+
+fn xhttp_padding_referer(host: &str, path: &str) -> String {
+    // Xray default xPadding placement is queryInHeader (Referer), 100-1000.
+    let n = 100 + (rand::random::<u32>() % 900) as usize;
+    format!("https://{host}{path}?x_padding={}", "X".repeat(n))
+}
+
+fn xhttp_req_head(
+    method: &str,
+    path: &str,
+    host: &str,
+    cfg: &Value,
+    extra: &[(&str, String)],
+) -> String {
+    let mut req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {host}\r\n\
+         User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36\r\n\
+         Accept: */*\r\nReferer: {}\r\n",
+        xhttp_padding_referer(host, path)
+    );
+    for (k, v) in cfg_headers(cfg) {
+        if !k.eq_ignore_ascii_case("host") {
+            req.push_str(&format!("{k}: {v}\r\n"));
+        }
+    }
+    for (k, v) in extra {
+        req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    req.push_str("\r\n");
+    req
+}
+
+async fn xhttp_redial(cfg: &Value, server: &Addr) -> Result<BoxStream> {
+    let addr = server.resolve().await?;
+    let stream = Box::pin(tokio::net::TcpStream::connect(addr).await?) as BoxStream;
+    match cfg.get("_tls_cfg") {
+        Some(tls) if !tls.is_null() => {
+            let sni = s(cfg, "_sni").unwrap_or("");
+            crate::tls_util::tls_client(stream, tls, sni).await
+        }
+        _ => Ok(stream),
+    }
+}
+
+/// Pump an HTTP response body (chunked or raw) to `out`. Head already read.
+async fn pump_http_body<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+    r: &mut R,
+    out: &mut W,
+    head: &str,
+) {
+    let lower = head.to_lowercase();
+    if lower.contains("transfer-encoding:") && lower.contains("chunked") {
+        pump_chunked(r, out).await;
+    } else if let Some(cl) = lower
+        .lines()
+        .find_map(|l| l.strip_prefix("content-length:"))
+        .and_then(|v| v.trim().parse::<u64>().ok())
+    {
+        let mut remain = cl;
+        let mut buf = vec![0u8; 16384];
+        while remain > 0 {
+            let want = std::cmp::min(remain as usize, buf.len());
+            match r.read(&mut buf[..want]).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if out.write_all(&buf[..n]).await.is_err() {
+                        break;
+                    }
+                    remain -= n as u64;
+                }
+            }
+        }
+        let _ = out.flush().await;
+    } else {
+        let _ = tokio::io::copy(r, out).await;
+        let _ = out.flush().await;
+    }
+}
+
+/// Download pump: read response head lazily, then pump body to far side.
+async fn xhttp_download_pump<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(mut wire: R, far_w: &mut W) {
+    let head = match read_http_head(&mut wire).await {
+        Ok(h) => h,
+        Err(_) => return,
+    };
+    if !head.contains(" 200") {
+        return;
+    }
+    pump_http_body(&mut wire, far_w, &head).await;
 }
 
 async fn xhttp_client_stream_one(
@@ -501,32 +612,27 @@ async fn xhttp_client_stream_one(
     cfg: &Value,
     server: &Addr,
 ) -> Result<BoxStream> {
-    let mut req = format!(
-        "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/octet-stream\r\nTransfer-Encoding: chunked\r\n",
-        path_of(cfg),
-        host_of(cfg, Some(server))
+    let host = host_of(cfg, Some(server));
+    let req = xhttp_req_head(
+        "POST",
+        &path_of(cfg),
+        &host,
+        cfg,
+        &[
+            ("Content-Type", "application/octet-stream".into()),
+            ("Transfer-Encoding", "chunked".into()),
+        ],
     );
-    for (k, v) in cfg_headers(cfg) {
-        if !k.eq_ignore_ascii_case("host") {
-            req.push_str(&format!("{k}: {v}\r\n"));
-        }
-    }
-    req.push_str("\r\n");
     stream.write_all(req.as_bytes()).await?;
-    let head = read_http_head(&mut stream).await?;
-    if !head.contains(" 200") {
-        return Err(anyhow!(
-            "xhttp stream-one rejected: {}",
-            head.lines().next().unwrap_or("")
-        ));
-    }
-    Ok(xhttp_bridge(stream))
-}
-
-type PairSlot = tokio::sync::oneshot::Sender<BoxStream>;
-fn pair_registry() -> &'static Mutex<HashMap<String, PairSlot>> {
-    static REG: OnceLock<Mutex<HashMap<String, PairSlot>>> = OnceLock::new();
-    REG.get_or_init(|| Mutex::new(HashMap::new()))
+    Ok(bridged(move |far| async move {
+        let (mut far_r, mut far_w) = tokio::io::split(far);
+        let (mut wire_r, mut wire_w) = tokio::io::split(stream);
+        let up = tokio::spawn(async move {
+            pump_to_chunked(&mut far_r, &mut wire_w).await;
+        });
+        xhttp_download_pump(wire_r, &mut far_w).await;
+        up.abort();
+    }))
 }
 
 async fn xhttp_client_stream_up(
@@ -535,113 +641,381 @@ async fn xhttp_client_stream_up(
     server: &Addr,
 ) -> Result<BoxStream> {
     let session = uuid::Uuid::new_v4().to_string();
-    let base = path_of(cfg);
-    let sep = if base.contains('?') { "&" } else { "?" };
+    let path = xhttp_join_path(&path_of(cfg), &session, None);
     let host = host_of(cfg, Some(server));
-    let get_req = format!(
-        "GET {base}{sep}x_session={session} HTTP/1.1\r\nHost: {host}\r\nAccept: application/octet-stream\r\n\r\n"
-    );
+    let get_req = xhttp_req_head("GET", &path, &host, cfg, &[]);
     down.write_all(get_req.as_bytes()).await?;
-    let addr = server.resolve().await?;
-    let mut up = Box::pin(tokio::net::TcpStream::connect(addr).await?) as BoxStream;
-    let mut post_req = format!(
-        "POST {base}{sep}x_session={session} HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/octet-stream\r\nTransfer-Encoding: chunked\r\n"
+    let mut up = xhttp_redial(cfg, server).await?;
+    let post_req = xhttp_req_head(
+        "POST",
+        &path,
+        &host,
+        cfg,
+        &[
+            ("Content-Type", "application/octet-stream".into()),
+            ("Transfer-Encoding", "chunked".into()),
+        ],
     );
-    for (k, v) in cfg_headers(cfg) {
-        if !k.eq_ignore_ascii_case("host") {
-            post_req.push_str(&format!("{k}: {v}\r\n"));
-        }
-    }
-    post_req.push_str("\r\n");
     up.write_all(post_req.as_bytes()).await?;
-    let head = read_http_head(&mut down).await?;
-    if !head.contains(" 200") {
-        return Err(anyhow!("xhttp stream-up GET rejected"));
-    }
     Ok(bridged(move |far| async move {
         let (mut far_r, mut far_w) = tokio::io::split(far);
-        let (mut down_r, _down_w) = tokio::io::split(down);
-        let (_up_r, mut up_w) = tokio::io::split(up);
+        let (mut _up_r, mut up_w) = tokio::io::split(up);
         let up_task = tokio::spawn(async move {
             pump_to_chunked(&mut far_r, &mut up_w).await;
         });
-        pump_chunked(&mut down_r, &mut far_w).await;
+        xhttp_download_pump(down, &mut far_w).await;
         up_task.abort();
     }))
+}
+
+/// Drain one POST response; Ok(true) if connection may be reused.
+async fn xhttp_drain_response(stream: &mut BoxStream) -> Result<bool> {
+    let head = read_http_head(stream).await?;
+    if !head.contains(" 200") {
+        return Err(anyhow!(
+            "xhttp POST rejected: {}",
+            head.lines().next().unwrap_or("")
+        ));
+    }
+    let lower = head.to_lowercase();
+    let mut sink = tokio::io::sink();
+    if lower.contains("transfer-encoding:") && lower.contains("chunked") {
+        pump_chunked(stream, &mut sink).await;
+        Ok(!lower.contains("connection: close"))
+    } else if let Some(cl) = lower
+        .lines()
+        .find_map(|l| l.strip_prefix("content-length:"))
+        .and_then(|v| v.trim().parse::<u64>().ok())
+    {
+        let mut remain = cl;
+        let mut buf = vec![0u8; 8192];
+        while remain > 0 {
+            let want = std::cmp::min(remain as usize, buf.len());
+            match stream.read(&mut buf[..want]).await {
+                Ok(0) => return Ok(false),
+                Ok(n) => remain -= n as u64,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(!lower.contains("connection: close"))
+    } else {
+        Ok(false)
+    }
+}
+
+async fn xhttp_client_packet_up(
+    mut down: BoxStream,
+    cfg: &Value,
+    server: &Addr,
+) -> Result<BoxStream> {
+    let session = uuid::Uuid::new_v4().to_string();
+    let base = path_of(cfg);
+    let host = host_of(cfg, Some(server));
+    let get_path = xhttp_join_path(&base, &session, None);
+    let get_req = xhttp_req_head("GET", &get_path, &host, cfg, &[]);
+    down.write_all(get_req.as_bytes()).await?;
+    let cfg = cfg.clone();
+    let server = server.clone();
+    Ok(bridged(move |far| async move {
+        let (mut far_r, mut far_w) = tokio::io::split(far);
+        let down_task = tokio::spawn(async move {
+            xhttp_download_pump(down, &mut far_w).await;
+        });
+        // upload: sequential POSTs, keep-alive reuse, one redial+retry
+        let mut conn: Option<BoxStream> = None;
+        let mut seq: u64 = 0;
+        let mut buf = vec![0u8; 131072];
+        'outer: loop {
+            let n = match far_r.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => n,
+            };
+            let data = buf[..n].to_vec();
+            let mut attempt = 0;
+            loop {
+                attempt += 1;
+                if conn.is_none() {
+                    match xhttp_redial(&cfg, &server).await {
+                        Ok(c) => conn = Some(c),
+                        Err(_) if attempt < 2 => continue,
+                        Err(_) => break 'outer,
+                    }
+                }
+                let path = xhttp_join_path(&base, &session, Some(seq));
+                let head = xhttp_req_head(
+                    "POST",
+                    &path,
+                    &host,
+                    &cfg,
+                    &[
+                        ("Content-Type", "application/octet-stream".into()),
+                        ("Content-Length", data.len().to_string()),
+                    ],
+                );
+                let c = conn.as_mut().unwrap();
+                let res = async {
+                    c.write_all(head.as_bytes()).await?;
+                    c.write_all(&data).await?;
+                    c.flush().await?;
+                    xhttp_drain_response(c).await
+                }
+                .await;
+                match res {
+                    Ok(reuse) => {
+                        if !reuse {
+                            conn = None;
+                        }
+                        break;
+                    }
+                    Err(_) => {
+                        conn = None;
+                        if attempt >= 2 {
+                            break 'outer;
+                        }
+                    }
+                }
+            }
+            seq += 1;
+        }
+        down_task.abort();
+    }))
+}
+
+// ---- xhttp server (stream-one / stream-up / packet-up, standard format) ----
+
+enum XhttpServerEvent {
+    Upload(u64, Vec<u8>), // seq (u64::MAX = unsequenced), data
+    Eof,
+}
+
+struct XhttpSession {
+    up_tx: tokio::sync::mpsc::Sender<XhttpServerEvent>,
+    down_rx: Option<tokio::sync::mpsc::Receiver<Vec<u8>>>,
+    near: Option<BoxStream>,
+}
+
+fn xhttp_session_registry() -> &'static Mutex<HashMap<String, XhttpSession>> {
+    static REG: OnceLock<Mutex<HashMap<String, XhttpSession>>> = OnceLock::new();
+    REG.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn dummy_stream() -> BoxStream {
+    let (near, far) = tokio::io::duplex(64);
+    drop(far);
+    Box::pin(near)
+}
+
+fn xhttp_server_session(sess: &str, take_down: bool) -> (tokio::sync::mpsc::Sender<XhttpServerEvent>, Option<tokio::sync::mpsc::Receiver<Vec<u8>>>, Option<BoxStream>) {
+    let mut reg = xhttp_session_registry().lock().unwrap();
+    if let Some(entry) = reg.get_mut(sess) {
+        let down = if take_down { entry.down_rx.take() } else { None };
+        return (entry.up_tx.clone(), down, entry.near.take());
+    }
+    let (up_tx, mut up_rx) = tokio::sync::mpsc::channel::<XhttpServerEvent>(64);
+    let (down_tx, down_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
+    let (near, far) = tokio::io::duplex(65536);
+    reg.insert(
+        sess.to_string(),
+        XhttpSession {
+            up_tx: up_tx.clone(),
+            down_rx: Some(down_rx),
+            near: Some(Box::pin(near)),
+        },
+    );
+    let sess_owned = sess.to_string();
+    tokio::spawn(async move {
+        let (mut far_r, mut far_w) = tokio::io::split(far);
+        let down_task = tokio::spawn(async move {
+            let mut buf = vec![0u8; 16384];
+            loop {
+                match far_r.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if down_tx.send(buf[..n].to_vec()).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        // upload with packet-up reordering
+        let mut next_seq: u64 = 0;
+        let mut pending: std::collections::BTreeMap<u64, Vec<u8>> = Default::default();
+        while let Some(ev) = up_rx.recv().await {
+            match ev {
+                XhttpServerEvent::Eof => break,
+                XhttpServerEvent::Upload(seq, data) => {
+                    if seq == u64::MAX {
+                        if far_w.write_all(&data).await.is_err() {
+                            break;
+                        }
+                        let _ = far_w.flush().await;
+                    } else {
+                        pending.insert(seq, data);
+                        while let Some(d) = pending.remove(&next_seq) {
+                            if far_w.write_all(&d).await.is_err() {
+                                break;
+                            }
+                            next_seq += 1;
+                        }
+                        let _ = far_w.flush().await;
+                    }
+                }
+            }
+        }
+        let _ = far_w.shutdown().await;
+        down_task.abort();
+        xhttp_session_registry().lock().unwrap().remove(&sess_owned);
+    });
+    let entry = reg.get_mut(sess).unwrap();
+    let down = if take_down { entry.down_rx.take() } else { None };
+    (entry.up_tx.clone(), down, entry.near.take())
 }
 
 async fn xhttp_server(mut stream: BoxStream, cfg: &Value) -> Result<BoxStream> {
     let head = read_http_head(&mut stream).await?;
     let first = head.lines().next().unwrap_or("").to_string();
-    let is_post = first.starts_with("POST ");
-    let session = first
-        .split_whitespace()
-        .nth(1)
-        .and_then(|p| p.split("x_session=").nth(1))
-        .map(|x| x.split('&').next().unwrap_or(x).to_string());
-    let _ = cfg;
-    match session {
-        None => {
-            if !is_post {
-                return Err(anyhow!("xhttp: expected POST for stream-one"));
-            }
-            stream
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nTransfer-Encoding: chunked\r\n\r\n")
-                .await?;
-            Ok(xhttp_bridge(stream))
-        }
-        Some(sess) => {
-            let existing = pair_registry().lock().unwrap().remove(&sess);
-            match existing {
-                Some(tx) => {
-                    let marker = if is_post { vec![b'P'] } else { vec![b'G'] };
-                    let _ = tx.send(PrefixStream::new(marker, stream));
-                    let (near, far) = tokio::io::duplex(64);
-                    drop(far);
-                    Ok(Box::pin(near))
-                }
-                None => {
-                    let (tx, rx) = tokio::sync::oneshot::channel::<BoxStream>();
-                    pair_registry().lock().unwrap().insert(sess.clone(), tx);
-                    let first_is_post = is_post;
-                    Ok(bridged(move |far| async move {
-                        let other =
-                            tokio::time::timeout(std::time::Duration::from_secs(30), rx).await;
-                        let mut other = match other {
-                            Ok(Ok(o)) => o,
-                            _ => {
-                                pair_registry().lock().unwrap().remove(&sess);
-                                return;
-                            }
-                        };
-                        let mut marker = [0u8; 1];
-                        if other.read_exact(&mut marker).await.is_err() {
-                            return;
-                        }
-                        let (mut post, mut get) = if first_is_post {
-                            (stream, other)
-                        } else {
-                            (other, stream)
-                        };
-                        let _ = get
-                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nTransfer-Encoding: chunked\r\n\r\n")
-                            .await;
-                        let _ = post
-                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
-                            .await;
-                        let (mut far_r, mut far_w) = tokio::io::split(far);
-                        let (mut post_r, _post_w) = tokio::io::split(post);
-                        let (_get_r, mut get_w) = tokio::io::split(get);
-                        let down_task = tokio::spawn(async move {
-                            pump_to_chunked(&mut far_r, &mut get_w).await;
-                        });
-                        pump_chunked(&mut post_r, &mut far_w).await;
-                        down_task.abort();
-                    }))
-                }
+    let mut parts = first.split_whitespace();
+    let method = parts.next().unwrap_or("").to_string();
+    let req_path = parts.next().unwrap_or("/").to_string();
+    let is_post = method == "POST";
+    let (path_only, query) = match req_path.split_once('?') {
+        Some((p, q)) => (p.to_string(), q.to_string()),
+        None => (req_path.clone(), String::new()),
+    };
+    let mut session: Option<String> = query
+        .split('&')
+        .find_map(|kv| kv.strip_prefix("x_session="))
+        .map(|s| s.to_string());
+    let mut seq: Option<u64> = None;
+    if session.is_none() {
+        let segs: Vec<&str> = path_only.split('/').filter(|s| !s.is_empty()).collect();
+        for (i, seg) in segs.iter().enumerate() {
+            if uuid::Uuid::parse_str(seg).is_ok() {
+                session = Some(seg.to_string());
+                seq = segs.get(i + 1).and_then(|s| s.parse::<u64>().ok());
+                break;
             }
         }
     }
+    let _ = cfg;
+    let Some(sess) = session else {
+        if !is_post {
+            return Err(anyhow!("xhttp: expected POST for stream-one"));
+        }
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nTransfer-Encoding: chunked\r\n\r\n")
+            .await?;
+        return Ok(bridged(move |far| async move {
+            let (mut far_r, mut far_w) = tokio::io::split(far);
+            let (mut wire_r, mut wire_w) = tokio::io::split(stream);
+            let up = tokio::spawn(async move {
+                pump_to_chunked(&mut far_r, &mut wire_w).await;
+            });
+            pump_chunked(&mut wire_r, &mut far_w).await;
+            up.abort();
+        }));
+    };
+
+    let (up_tx, down_rx, near) = xhttp_server_session(&sess, !is_post);
+    if is_post {
+        match seq {
+            Some(seq) => {
+                // packet-up: read whole body, queue it, ack
+                let mut body: Vec<u8> = Vec::new();
+                let lower = head.to_lowercase();
+                if lower.contains("transfer-encoding:") && lower.contains("chunked") {
+                    let (mut dw, mut dr) = tokio::io::duplex(65536);
+                    let mut wire = stream;
+                    let pump = tokio::spawn(async move {
+                        pump_chunked(&mut wire, &mut dw).await;
+                    });
+                    let _ = dr.read_to_end(&mut body).await;
+                    let _ = pump.await;
+                    // connection consumed; ack on a fresh response is not
+                    // possible (wire moved) -- packet-up acks are sent below
+                    // for content-length bodies; chunked posters must not
+                    // reuse the connection.
+                    let _ = up_tx.send(XhttpServerEvent::Upload(seq, body)).await;
+                } else {
+                    let cl = lower
+                        .lines()
+                        .find_map(|l| l.strip_prefix("content-length:"))
+                        .and_then(|v| v.trim().parse::<usize>().ok())
+                        .unwrap_or(0)
+                        .min(4 * 1024 * 1024);
+                    body.resize(cl, 0);
+                    if cl > 0 {
+                        stream.read_exact(&mut body).await?;
+                    }
+                    let _ = up_tx.send(XhttpServerEvent::Upload(seq, body)).await;
+                    let _ = stream
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                        .await;
+                    let _ = stream.flush().await;
+                    // keep stream alive briefly for ack delivery; caller
+                    // gets near/dummy, wire drops after this fn returns
+                    tokio::spawn(async move {
+                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                        drop(stream);
+                    });
+                }
+            }
+            None => {
+                // stream-up upload leg: chunked body -> session
+                tokio::spawn(async move {
+                    let (mut dw, mut dr) = tokio::io::duplex(65536);
+                    let mut wire = stream;
+                    let pump = tokio::spawn(async move {
+                        pump_chunked(&mut wire, &mut dw).await;
+                    });
+                    let mut buf = vec![0u8; 16384];
+                    loop {
+                        match dr.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                if up_tx
+                                    .send(XhttpServerEvent::Upload(u64::MAX, buf[..n].to_vec()))
+                                    .await
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    let _ = pump.await;
+                    let _ = up_tx.send(XhttpServerEvent::Eof).await;
+                });
+            }
+        }
+    } else {
+        // download leg (GET)
+        if let Some(mut down_rx) = down_rx {
+            tokio::spawn(async move {
+                let mut wire = stream;
+                if wire
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nTransfer-Encoding: chunked\r\n\r\n")
+                    .await
+                    .is_err()
+                {
+                    let _ = up_tx.send(XhttpServerEvent::Eof).await;
+                    return;
+                }
+                while let Some(chunk) = down_rx.recv().await {
+                    if write_chunk(&mut wire, &chunk).await.is_err() {
+                        break;
+                    }
+                    let _ = wire.flush().await;
+                }
+                let _ = wire.write_all(b"0\r\n\r\n").await;
+                let _ = up_tx.send(XhttpServerEvent::Eof).await;
+            });
+        } else {
+            drop(stream);
+        }
+    }
+    Ok(near.unwrap_or_else(dummy_stream))
 }
 
 // ---------------- grpc (gun) over minimal HTTP/2 ----------------
@@ -847,8 +1221,28 @@ pub async fn wrap_client(stream: BoxStream, cfg: &Value, server: &Addr) -> Resul
         Some("ws") | Some("websocket") => ws_client(stream, cfg, server).await,
         Some("httpupgrade") => httpupgrade_client(stream, cfg, server).await,
         Some("xhttp") | Some("splithttp") => match s(cfg, "mode").unwrap_or("auto") {
-            "stream-up" | "packet-up" => xhttp_client_stream_up(stream, cfg, server).await,
-            _ => xhttp_client_stream_one(stream, cfg, server).await,
+            "stream-up" => xhttp_client_stream_up(stream, cfg, server).await,
+            "packet-up" => xhttp_client_packet_up(stream, cfg, server).await,
+            "stream-one" => xhttp_client_stream_one(stream, cfg, server).await,
+            // auto (Xray policy, HTTP/1.1): packet-up over TLS (CDN-safe),
+            // stream-one for plain/REALITY
+            _ => {
+                let tls = cfg.get("_tls_cfg");
+                let reality = tls
+                    .and_then(|t| t.get("reality"))
+                    .and_then(|r| r.get("enabled"))
+                    .and_then(|e| e.as_bool())
+                    .unwrap_or(false);
+                let tls_on = tls
+                    .and_then(|t| t.get("enabled"))
+                    .and_then(|e| e.as_bool())
+                    .unwrap_or(false);
+                if tls_on && !reality {
+                    xhttp_client_packet_up(stream, cfg, server).await
+                } else {
+                    xhttp_client_stream_one(stream, cfg, server).await
+                }
+            }
         },
         Some("grpc") => {
             let service = s(cfg, "service_name")
@@ -880,5 +1274,96 @@ pub async fn wrap_server(stream: BoxStream, cfg: &Value) -> Result<BoxStream> {
             Ok(grpc_bridge(stream, false, service, host_of(cfg, None)))
         }
         Some(other) => Err(anyhow!("unsupported transport type: {other}")),
+    }
+}
+
+#[cfg(test)]
+mod xhttp_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn join_path_formats() {
+        assert_eq!(xhttp_join_path("/abc", "sess", None), "/abc/sess");
+        assert_eq!(xhttp_join_path("/abc/", "sess", Some(3)), "/abc/sess/3");
+        assert_eq!(xhttp_join_path("/abc?x=1", "sess", Some(0)), "/abc/sess/0?x=1");
+    }
+
+    async fn echo_roundtrip(mode: &str) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_cfg = json!({"type":"xhttp","mode":"auto","path":"/xh"});
+        tokio::spawn(async move {
+            loop {
+                let (sock, _) = match listener.accept().await {
+                    Ok(v) => v,
+                    Err(_) => break,
+                };
+                let cfg = server_cfg.clone();
+                tokio::spawn(async move {
+                    if let Ok(mut s) = wrap_server(Box::pin(sock), &cfg).await {
+                        let mut buf = vec![0u8; 16384];
+                        loop {
+                            match s.read(&mut buf).await {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => {
+                                    if s.write_all(&buf[..n]).await.is_err() {
+                                        break;
+                                    }
+                                    let _ = s.flush().await;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        let client_cfg = json!({"type":"xhttp","mode":mode,"path":"/xh","host":"localhost"});
+        let down = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut client = wrap_client(
+            Box::pin(down),
+            &client_cfg,
+            &Addr::Socket(addr),
+        )
+        .await
+        .unwrap();
+        client.write_all(b"hello xhttp").await.unwrap();
+        client.flush().await.unwrap();
+        let mut buf = [0u8; 11];
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            client.read_exact(&mut buf),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(&buf, b"hello xhttp");
+        // second write (packet-up seq=1 / stream continues)
+        client.write_all(b"second").await.unwrap();
+        client.flush().await.unwrap();
+        let mut buf2 = [0u8; 6];
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            client.read_exact(&mut buf2),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(&buf2, b"second");
+    }
+
+    #[tokio::test]
+    async fn xhttp_packet_up_echo() {
+        echo_roundtrip("packet-up").await;
+    }
+
+    #[tokio::test]
+    async fn xhttp_stream_up_echo() {
+        echo_roundtrip("stream-up").await;
+    }
+
+    #[tokio::test]
+    async fn xhttp_stream_one_echo() {
+        echo_roundtrip("stream-one").await;
     }
 }

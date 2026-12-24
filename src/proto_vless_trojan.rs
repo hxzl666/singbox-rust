@@ -150,7 +150,14 @@ async fn dial_wire(v: &Value, server: &Addr) -> Result<BoxStream> {
     let addr = server.resolve().await?;
     let mut stream = Box::pin(TcpStream::connect(addr).await?) as BoxStream;
     stream = tls_client(stream, &tls_cfg(v), &server.host()).await?;
-    stream = wrap_client(stream, &transport_cfg(v), server).await?;
+    let mut tr = transport_cfg(v);
+    // xhttp stream-up/packet-up open extra connections; give the transport
+    // what it needs to repeat TCP+TLS for those legs.
+    if let Some(obj) = tr.as_object_mut() {
+        obj.insert("_tls_cfg".into(), tls_cfg(v));
+        obj.insert("_sni".into(), Value::String(server.host()));
+    }
+    stream = wrap_client(stream, &tr, server).await?;
     Ok(stream)
 }
 
