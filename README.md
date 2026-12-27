@@ -1,44 +1,44 @@
 # singbox-rust
 
-Rust 原生实现的 sing-box 配置兼容内核。引擎、路由、DNS 与协议均在本仓库内实现，二进制名为 `sing-box`，包名为 `singbox-native`；内置 `crates/psiphon-rust` 为自研 Psiphon 核心。
+A native Rust implementation of a sing-box configuration-compatible core. The engine, routing, DNS, and protocols are all implemented within this repository; the binary name is `sing-box` and the package name is `singbox-native`; the bundled `crates/psiphon-rust` is an in-house Psiphon core.
 
-当前版本：**v0.4.5**。许可证：GPL-3.0-or-later。
+Current version: **v0.4.5**. License: GPL-3.0-or-later.
 
-## 安装
+## Installation
 
-预编译包见 [GitHub Releases](https://github.com/hxzl666/singbox-rust/releases)，每个 release 附 `SHA256SUMS.txt`，下载后先校验哈希再解压使用。v0.4.5 资产：
+Prebuilt binaries are available on [GitHub Releases](https://github.com/hxzl666/singbox-rust/releases). Each release includes `SHA256SUMS.txt`; verify the hash after downloading before extracting and using. v0.4.5 assets:
 
-| 平台 | 资产 |
+| Platform | Asset |
 |---|---|
-| Linux x86_64（musl / gnu） | `sing-box-v0.4.5-x86_64-unknown-linux-musl.tar.gz` / `-gnu.tar.gz` |
-| Linux aarch64（musl） | `sing-box-v0.4.5-aarch64-unknown-linux-musl.tar.gz` |
-| Linux armv7 / arm（musl） | `sing-box-v0.4.5-armv7-unknown-linux-musleabihf.tar.gz` / `arm-unknown-linux-musleabi.tar.gz` |
+| Linux x86_64 (musl / gnu) | `sing-box-v0.4.5-x86_64-unknown-linux-musl.tar.gz` / `-gnu.tar.gz` |
+| Linux aarch64 (musl) | `sing-box-v0.4.5-aarch64-unknown-linux-musl.tar.gz` |
+| Linux armv7 / arm (musl) | `sing-box-v0.4.5-armv7-unknown-linux-musleabihf.tar.gz` / `arm-unknown-linux-musleabi.tar.gz` |
 | Windows x86_64 | `sing-box-v0.4.5-x86_64-pc-windows-msvc.zip` |
 | macOS x86_64 / aarch64 | `sing-box-v0.4.5-x86_64-apple-darwin.tar.gz` / `aarch64-apple-darwin.tar.gz` |
 
-升级时下载最新 release 替换二进制即可，只升不降；替换前备份旧二进制与配置，替换后先 `check` 再重启服务。
+To upgrade, download the latest release and replace the binary (upgrade only, no downgrade); back up the old binary and configuration before replacing, and run `check` before restarting the service.
 
-源码构建（依赖 `ring`，含 C/汇编，交叉编译需目标平台 C 工具链）：
+Build from source (depends on `ring`, which includes C/assembly; cross-compilation requires a target-platform C toolchain):
 
 ```sh
 cargo build --release
 ./target/release/sing-box version
 ```
 
-## 用法
+## Usage
 
 ```sh
-sing-box run -c config.json     # 运行（省略子命令默认 run，默认读 config.json）
-sing-box check -c config.json   # 只校验配置
-sing-box version                # 版本（-v / --version 同）
+sing-box run -c config.json     # Run (defaults to run if subcommand is omitted; defaults to reading config.json)
+sing-box check -c config.json   # Validate configuration only
+sing-box version                # Version (same as -v / --version)
 sing-box generate uuid|rand|reality-keypair|wg-keypair|tls-keypair|vapid-keypair|ech-keypair
 ```
 
-- `-D` / `--directory` 指定工作目录，`--config` 等同 `-c`。
-- 日志级别由环境变量 `RUST_LOG` 控制；配置里的 `log` 段目前不生效。
-- 配置为标准 JSON，**不支持注释**。
+- `-D` / `--directory` specifies the working directory; `--config` is equivalent to `-c`.
+- Log level is controlled by the `RUST_LOG` environment variable; the `log` section in the configuration currently has no effect.
+- Configuration is standard JSON and **does not support comments**.
 
-配置结构沿 sing-box JSON：`inbounds` / `outbounds` / `endpoints` / `route` / `dns`。最小示例见 [`examples/minimal.json`](examples/minimal.json)：
+The configuration structure follows sing-box JSON: `inbounds` / `outbounds` / `endpoints` / `route` / `dns`. See [`examples/minimal.json`](examples/minimal.json) for a minimal example:
 
 ```json
 {
@@ -53,54 +53,54 @@ sing-box generate uuid|rand|reality-keypair|wg-keypair|tls-keypair|vapid-keypair
 }
 ```
 
-## 功能
+## Features
 
-### 入站
+### Inbounds
 
-socks、http、mixed、shadowsocks（AEAD + 2022，TCP+UDP，插件）、vmess（AEAD，TCP+UDP）、vless（TCP+UDP，xtls-rprx-vision，mlkem768x25519plus 加密）、trojan（TCP+UDP）、anytls、hysteria2、tuic、shadowtls（v1/v2/v3，detour）、snell（v1–v5）、mieru（TCP+UDP）、tun、tproxy、redirect（后三者仅 Linux）。
+socks, http, mixed, shadowsocks (AEAD + 2022, TCP+UDP, plugins), vmess (AEAD, TCP+UDP), vless (TCP+UDP, xtls-rprx-vision, mlkem768x25519plus encryption), trojan (TCP+UDP), anytls, hysteria2, tuic, shadowtls (v1/v2/v3, detour), snell (v1–v5), mieru (TCP+UDP), tun, tproxy, redirect (the last three are Linux-only).
 
-### 出站
+### Outbounds
 
-direct、block、dns、selector、urltest、socks、http、shadowsocks（AEAD + 2022 TCP+UDP，simple-obfs / v2ray-plugin）、vmess（AEAD，TCP+UDP）、vless（TCP+UDP，vision，加密）、trojan（TCP+UDP）、anytls、naive（H2）、hysteria2、tuic、shadowtls（v1/v2/v3）、snell（v1–v5）、mieru（TCP+UDP）、masque（CONNECT-UDP / CONNECT-TCP / CONNECT-IP）、wireguard、openvpn、psiphon。
+direct, block, dns, selector, urltest, socks, http, shadowsocks (AEAD + 2022 TCP+UDP, simple-obfs / v2ray-plugin), vmess (AEAD, TCP+UDP), vless (TCP+UDP, vision, encryption), trojan (TCP+UDP), anytls, naive (H2), hysteria2, tuic, shadowtls (v1/v2/v3), snell (v1–v5), mieru (TCP+UDP), masque (CONNECT-UDP / CONNECT-TCP / CONNECT-IP), wireguard, openvpn, psiphon.
 
-- **openvpn**：UDP/TCP 传输、客户端证书、AES-CBC+HMAC-SHA1 与 AES-GCM 数据通道、TAP 模式（DHCP/ARP）；已对 SoftEther/VPN Gate TCP 节点实测。长连接会话可能过期，过期后需重启进程恢复，暂无自动保活重连。
-- **psiphon**：官方服务器列表、出口地区 `egress_region`、多实例并行（不同 tag 独立实例，可同时连不同国家）；协议 OSSH / TLS-OSSH / unfronted meek / meek-HTTPS，UDP 经 udpgw。fronted meek / inproxy 未接入。
-- 出站 `detour` 仅 shadowsocks / shadowtls / snell / mieru 支持，其余类型填写会报错。
-- tailscale endpoint 未实现。
+- **openvpn**: UDP/TCP transport, client certificates, AES-CBC+HMAC-SHA1 and AES-GCM data channels, TAP mode (DHCP/ARP); field-tested against SoftEther/VPN Gate TCP nodes. Long-lived sessions may expire and require restarting the process to recover; automatic keepalive/reconnection is not yet implemented.
+- **psiphon**: official server list, egress region `egress_region`, parallel multi-instance support (independent instances per tag, capable of connecting to different countries simultaneously); protocols OSSH / TLS-OSSH / unfronted meek / meek-HTTPS, UDP via udpgw. fronted meek / inproxy are not integrated.
+- Outbound `detour` is only supported for shadowsocks / shadowtls / snell / mieru; specifying it on other types returns an error.
+- tailscale endpoint is not implemented.
 
-### 传输与 TLS
+### Transports & TLS
 
-- 传输：ws、httpupgrade、xhttp/splithttp、grpc（gun）。xhttp 为 Xray 线格式（stream-one / stream-up / packet-up），**仅 HTTP/1.1，无 H2/H3**。
-- TLS：rustls、ALPN、insecure、自定义 CA；REALITY 客户端+服务端（vless/trojan/vmess/anytls，裸 TCP；X25519MLKEM768+X25519 密钥分享；鉴权失败 splice 到 dest）。
-- REALITY 互通已于 2026-12-24 在悉尼主机对官方 sing-box 1.14.11 与 Xray 26.12.22 实测：vless+REALITY 入站/出站、带与不带 xtls-rprx-vision（内层 HTTPS）全方向通过；错误 short_id 被拒，未鉴权探测 splice 到 dest（证书已验）。
+- Transports: ws, httpupgrade, xhttp/splithttp, grpc (gun). xhttp uses the Xray wire format (stream-one / stream-up / packet-up), **HTTP/1.1 only, no H2/H3**.
+- TLS: rustls, ALPN, insecure, custom CA; REALITY client + server (vless/trojan/vmess/anytls, raw TCP; X25519MLKEM768+X25519 key share; failed authentication splices to dest).
+- REALITY interoperability was tested on 2026-12-24 on a Sydney host against official sing-box 1.14.11 and Xray 26.12.22: vless+REALITY inbound/outbound, with and without xtls-rprx-vision (inner HTTPS), passed in all directions; invalid short_id is rejected, and unauthenticated probes splice to dest (certificate verified).
 
-### 路由与 DNS
+### Routing & DNS
 
-- 路由：sniff / resolve / hijack-dns 动作、逻辑规则、二进制 `.srs` 规则集、远程 http/https 规则集。
-- DNS：local、udp（含 TC 回退 TCP）、tcp、tls（DoT）、https（DoH）、fakeip（仅 IPv4），4 种 strategy。
+- Routing: sniff / resolve / hijack-dns actions, logical rules, binary `.srs` rule sets, remote http/https rule sets.
+- DNS: local, udp (including TC fallback to TCP), tcp, tls (DoT), https (DoH), fakeip (IPv4 only), and 4 strategies.
 
-## 已知限制
+## Known Limitations
 
-原则：不支持的项显式报错，不静默忽略、不伪造结果。
+Principle: unsupported features return explicit errors rather than being silently ignored or producing faked results.
 
-- **未与上游实测互通**：shadowtls / snell / mieru 对官方二进制、masque 对真实服务端、`.srs` 对官方生成文件、`generate ech-keypair` 序列化、psiphon udpgw 对官方服务器、openvpn 对标准 OpenVPN 服务端（含 tls-crypt）。
-- **协议缺口**：snell v6、mieru traffic_pattern、vless XUDP / multiplex、shadowsocks 2022 多用户、v2ray-plugin mux/quic、anytls UDP 与单会话多流、naive 服务端、wireguard 多 peer 并行。
-- **Vision 0x02 direct**：明文 TLS 与 REALITY 裸 TCP 双向已实现；经 vless 加密或非 TCP 传输时维持 0x01，收到 0x02 显式报错。
-- **ECH 不支持**；无 uTLS 指纹模拟（ClientHello 为 rustls 形态，`tls.utls.fingerprint` 被忽略）；REALITY 无 dest ServerHello/包长模仿、鉴权失败不 spider、无 ML-DSA-65。
-- **路由/DNS**：process/wifi/network_type 等无元数据来源的匹配器不匹配；无 `dns.rules`、无 DNS 缓存；远程规则集无 `download_detour`；无 Clash API / experimental 控制接口，selector 不能经 API 动态切换。
-- **透明代理**：tun/tproxy/redirect 仅 Linux，未在真实 root/路由环境完整验证；tun TCP 为最小用户态状态机。
-- **配置生成脚本注意**：若用外部脚本重生成配置，手动加的入站/出站（如 psiphon、openvpn、额外端口入站）可能被覆盖丢失，生成后须核对完整入站清单再重启。
+- **Not interoperability-tested against upstream**: shadowtls / snell / mieru against official binaries, masque against real servers, `.srs` against officially generated files, `generate ech-keypair` serialization, psiphon udpgw against official servers, and openvpn against standard OpenVPN servers (including tls-crypt).
+- **Protocol gaps**: snell v6, mieru traffic_pattern, vless XUDP / multiplex, shadowsocks 2022 multi-user, v2ray-plugin mux/quic, anytls UDP and multi-stream per session, naive server, wireguard multiple peers in parallel.
+- **Vision 0x02 direct**: implemented bidirectionally for plain TLS and REALITY over raw TCP; stays at 0x01 when using vless encryption or non-TCP transports, and explicitly errors if 0x02 is received.
+- **ECH is not supported**; no uTLS fingerprint spoofing (ClientHello uses rustls shape, `tls.utls.fingerprint` is ignored); REALITY does not mimic dest ServerHello/packet lengths, does not spider on authentication failure, and has no ML-DSA-65.
+- **Routing/DNS**: matchers without metadata sources such as process/wifi/network_type do not match; no `dns.rules`, no DNS cache; remote rule sets have no `download_detour`; no Clash API / experimental control interface, so selector cannot be dynamically switched via API.
+- **Transparent proxy**: tun/tproxy/redirect are Linux-only and have not been fully verified in a real root/routing environment; tun TCP is a minimal userspace state machine.
+- **Configuration generation script notice**: if an external script is used to regenerate the configuration, manually added inbounds/outbounds (such as psiphon, openvpn, or extra port inbounds) may be overwritten and lost; verify the full inbound list after generation before restarting.
 
-## 构建与发布
+## Build & Release
 
-GitHub Actions（`.github/workflows/release.yml`）在推送 tag 时构建 8 个目标（Linux musl x86_64/aarch64/armv7/arm、Linux gnu x86_64、Windows x86_64、macOS x86_64/aarch64）并发布 Release 附 SHA256 校验和；也支持手动触发构建（仅 tag 推送发布）。
+GitHub Actions (`.github/workflows/release.yml`) builds 8 targets on tag push (Linux musl x86_64/aarch64/armv7/arm, Linux gnu x86_64, Windows x86_64, macOS x86_64/aarch64) and publishes a Release with SHA256 checksums; manual build triggers are also supported (publishing occurs only on tag push).
 
-## 仓库结构
+## Repository Structure
 
-- `src/`：内核（引擎、路由、DNS、协议、传输、REALITY、TUN）
-- `crates/psiphon-rust/`：Psiphon 核心
-- `examples/`：配置示例
+- `src/`: Core (engine, routing, DNS, protocols, transports, REALITY, TUN)
+- `crates/psiphon-rust/`: Psiphon core
+- `examples/`: Configuration examples
 
-## 许可证
+## License
 
-GPL-3.0-or-later（含内置 psiphon-rust）。
+GPL-3.0-or-later (including the bundled psiphon-rust).
