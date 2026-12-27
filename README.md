@@ -1,76 +1,106 @@
-# singbox-rust (native kernel)
+# singbox-rust
 
-Pure Rust native sing-box compatible kernel. **No Concord dependency** —
-engine, routing, DNS and protocols are implemented in this crate
-(`crates/psiphon-rust` is our own Psiphon core, GPL-3.0-or-later).
+A native Rust implementation of a sing-box configuration-compatible core. The engine, routing, DNS, and protocols are all implemented within this repository; the binary name is `sing-box` and the package name is `singbox-native`; the bundled `crates/psiphon-rust` is an in-house Psiphon core.
+
+Current version: **v0.4.5**. License: GPL-3.0-or-later.
+
+## Installation
+
+Prebuilt binaries are available on [GitHub Releases](https://github.com/hxzl666/singbox-rust/releases). Each release includes `SHA256SUMS.txt`; verify the hash after downloading before extracting and using. v0.4.5 assets:
+
+| Platform | Asset |
+|---|---|
+| Linux x86_64 (musl / gnu) | `sing-box-v0.4.5-x86_64-unknown-linux-musl.tar.gz` / `-gnu.tar.gz` |
+| Linux aarch64 (musl) | `sing-box-v0.4.5-aarch64-unknown-linux-musl.tar.gz` |
+| Linux armv7 / arm (musl) | `sing-box-v0.4.5-armv7-unknown-linux-musleabihf.tar.gz` / `arm-unknown-linux-musleabi.tar.gz` |
+| Windows x86_64 | `sing-box-v0.4.5-x86_64-pc-windows-msvc.zip` |
+| macOS x86_64 / aarch64 | `sing-box-v0.4.5-x86_64-apple-darwin.tar.gz` / `aarch64-apple-darwin.tar.gz` |
+
+To upgrade, download the latest release and replace the binary (upgrade only, no downgrade); back up the old binary and configuration before replacing, and run `check` before restarting the service.
+
+Build from source (depends on `ring`, which includes C/assembly; cross-compilation requires a target-platform C toolchain):
+
+```sh
+cargo build --release
+./target/release/sing-box version
+```
 
 ## Usage
 
 ```sh
-sing-box run -c config.json
-sing-box check -c config.json
-sing-box version
+sing-box run -c config.json     # Run (defaults to run if subcommand is omitted; defaults to reading config.json)
+sing-box check -c config.json   # Validate configuration only
+sing-box version                # Version (same as -v / --version)
 sing-box generate uuid|rand|reality-keypair|wg-keypair|tls-keypair|vapid-keypair|ech-keypair
 ```
 
-Config format follows sing-box JSON (`inbounds` / `outbounds` /
-`endpoints` / `route` / `dns`). See `examples/minimal.json`.
+- `-D` / `--directory` specifies the working directory; `--config` is equivalent to `-c`.
+- Log level is controlled by the `RUST_LOG` environment variable; the `log` section in the configuration currently has no effect.
+- Configuration is standard JSON and **does not support comments**.
 
-## Inbounds
+The configuration structure follows sing-box JSON: `inbounds` / `outbounds` / `endpoints` / `route` / `dns`. See [`examples/minimal.json`](examples/minimal.json) for a minimal example:
 
-socks, http, mixed, shadowsocks (AEAD + 2022, TCP+UDP, plugin),
-vmess (AEAD, TCP+UDP), vless (TCP+UDP, xtls-rprx-vision,
-mlkem768x25519plus encryption), trojan (TCP+UDP), anytls,
-hysteria2, tuic, shadowtls (v1/v2/v3, detour), snell (v1-v5),
-mieru (TCP+UDP), tun, tproxy, redirect
+```json
+{
+  "inbounds": [
+    { "type": "mixed", "tag": "in", "listen": "127.0.0.1", "listen_port": 2080 }
+  ],
+  "outbounds": [
+    { "type": "direct", "tag": "direct" },
+    { "type": "psiphon", "tag": "psi-us", "egress_region": "US" }
+  ],
+  "route": { "final": "psi-us" }
+}
+```
 
-## Outbounds
+## Features
 
-direct, block, dns, selector, urltest, socks, http, shadowsocks
-(AEAD + 2022 TCP+UDP, simple-obfs / v2ray-plugin), vmess (AEAD,
-TCP+UDP), vless (TCP+UDP, vision, encryption), trojan (TCP+UDP),
-anytls, naive (H2), hysteria2, tuic, shadowtls (v1/v2/v3),
-snell (v1-v5), mieru (TCP+UDP), masque (CONNECT-UDP / CONNECT-TCP /
-CONNECT-IP), wireguard, openvpn (UDP/TCP transport, client cert, AES-CBC+HMAC-SHA1 and AES-GCM data channel, TAP mode with DHCP/ARP; verified against a SoftEther/VPN Gate TCP node), psiphon (official server list,
-egress_region, multi-instance; OSSH / TLS-OSSH / unfronted meek /
-meek-HTTPS, udpgw UDP), tailscale endpoint is not implemented.
+### Inbounds
 
-Transports: ws, httpupgrade, xhttp/splithttp, grpc (gun).
-TLS: rustls, ALPN, insecure, custom CA, REALITY client+server
-(vless/trojan/vmess/anytls, raw TCP only; X25519MLKEM768+X25519
-key shares, dest splice on auth failure).
-Route: sniff / resolve / hijack-dns actions, logical rules,
-binary .srs rule sets, remote http/https rule sets.
+socks, http, mixed, shadowsocks (AEAD + 2022, TCP+UDP, plugins), vmess (AEAD, TCP+UDP), vless (TCP+UDP, xtls-rprx-vision, mlkem768x25519plus encryption), trojan (TCP+UDP), anytls, hysteria2, tuic, shadowtls (v1/v2/v3, detour), snell (v1–v5), mieru (TCP+UDP), tun, tproxy, redirect (the last three are Linux-only).
 
-## Known gaps (explicit errors, never faked)
+### Outbounds
 
-- snell v6, mieru traffic_pattern, vless XUDP / multiplex,
-  shadowsocks 2022 multi-user, v2ray-plugin mux/quic
-- vision 0x02 direct: emit + receive-side unwrap implemented over plain
-  TLS and REALITY (client+server, split read/write direct state; shared
-  inner-TLS filter, TLS 1.3 ServerHello enables direct, otherwise writer
-  ends padding with 0x01); 0x02 over vless-encryption/transport stays
-  0x01 and a received 0x02 there errors explicitly
-- ECH; REALITY limits: no uTLS fingerprint (rustls-shaped hello,
-  `tls.utls.fingerprint` ignored), no dest ServerHello/record-length
-  mimicry, no spider on auth failure (handshake errors instead),
-  no ML-DSA-65 (vision 0x02 direct: see above)
-- process/wifi/network_type route matchers (no metadata source),
-  dns.rules, rule_set download_detour
-- Upstream interop not yet verified for: shadowtls/snell/mieru
-  vs official binaries, masque vs real servers, .srs vs official
-  generated files, ech-keypair serialization
-- REALITY interop verified 2026-12-24 on a Sydney host against official
-  sing-box 1.14.11 and Xray 26.12.22: vless+REALITY inbound and outbound,
-  with and without xtls-rprx-vision (inner HTTPS), all directions PASS;
-  wrong short_id rejected, unauthenticated probe spliced to dest
-  (verified dest certificate)
+direct, block, dns, selector, urltest, socks, http, shadowsocks (AEAD + 2022 TCP+UDP, simple-obfs / v2ray-plugin), vmess (AEAD, TCP+UDP), vless (TCP+UDP, vision, encryption), trojan (TCP+UDP), anytls, naive (H2), hysteria2, tuic, shadowtls (v1/v2/v3), snell (v1–v5), mieru (TCP+UDP), masque (CONNECT-UDP / CONNECT-TCP / CONNECT-IP), wireguard, openvpn, psiphon.
 
-## Build / release
+- **openvpn**: UDP/TCP transport, client certificates, AES-CBC+HMAC-SHA1 and AES-GCM data channels, TAP mode (DHCP/ARP); field-tested against SoftEther/VPN Gate TCP nodes. Long-lived sessions may expire and require restarting the process to recover; automatic keepalive/reconnection is not yet implemented.
+- **psiphon**: official server list, egress region `egress_region`, parallel multi-instance support (independent instances per tag, capable of connecting to different countries simultaneously); protocols OSSH / TLS-OSSH / unfronted meek / meek-HTTPS, UDP via udpgw. fronted meek / inproxy are not integrated.
+- Outbound `detour` is only supported for shadowsocks / shadowtls / snell / mieru; specifying it on other types returns an error.
+- tailscale endpoint is not implemented.
 
-GitHub Actions (`.github/workflows/release.yml`) builds linux
-gnu/musl x86_64/aarch64/armv7/arm, x86_64 windows,
-macOS x86_64/aarch64 on tag push and publishes a GitHub Release
-with sha256 sums.
+### Transports & TLS
 
-License: GPL-3.0-or-later.
+- Transports: ws, httpupgrade, xhttp/splithttp, grpc (gun). xhttp uses the Xray wire format (stream-one / stream-up / packet-up), **HTTP/1.1 only, no H2/H3**.
+- TLS: rustls, ALPN, insecure, custom CA; REALITY client + server (vless/trojan/vmess/anytls, raw TCP; X25519MLKEM768+X25519 key share; failed authentication splices to dest).
+- REALITY interoperability was tested on 2026-12-24 on a Sydney host against official sing-box 1.14.11 and Xray 26.12.22: vless+REALITY inbound/outbound, with and without xtls-rprx-vision (inner HTTPS), passed in all directions; invalid short_id is rejected, and unauthenticated probes splice to dest (certificate verified).
+
+### Routing & DNS
+
+- Routing: sniff / resolve / hijack-dns actions, logical rules, binary `.srs` rule sets, remote http/https rule sets.
+- DNS: local, udp (including TC fallback to TCP), tcp, tls (DoT), https (DoH), fakeip (IPv4 only), and 4 strategies.
+
+## Known Limitations
+
+Principle: unsupported features return explicit errors rather than being silently ignored or producing faked results.
+
+- **Not interoperability-tested against upstream**: shadowtls / snell / mieru against official binaries, masque against real servers, `.srs` against officially generated files, `generate ech-keypair` serialization, psiphon udpgw against official servers, and openvpn against standard OpenVPN servers (including tls-crypt).
+- **Protocol gaps**: snell v6, mieru traffic_pattern, vless XUDP / multiplex, shadowsocks 2022 multi-user, v2ray-plugin mux/quic, anytls UDP and multi-stream per session, naive server, wireguard multiple peers in parallel.
+- **Vision 0x02 direct**: implemented bidirectionally for plain TLS and REALITY over raw TCP; stays at 0x01 when using vless encryption or non-TCP transports, and explicitly errors if 0x02 is received.
+- **ECH is not supported**; no uTLS fingerprint spoofing (ClientHello uses rustls shape, `tls.utls.fingerprint` is ignored); REALITY does not mimic dest ServerHello/packet lengths, does not spider on authentication failure, and has no ML-DSA-65.
+- **Routing/DNS**: matchers without metadata sources such as process/wifi/network_type do not match; no `dns.rules`, no DNS cache; remote rule sets have no `download_detour`; no Clash API / experimental control interface, so selector cannot be dynamically switched via API.
+- **Transparent proxy**: tun/tproxy/redirect are Linux-only and have not been fully verified in a real root/routing environment; tun TCP is a minimal userspace state machine.
+- **Configuration generation script notice**: if an external script is used to regenerate the configuration, manually added inbounds/outbounds (such as psiphon, openvpn, or extra port inbounds) may be overwritten and lost; verify the full inbound list after generation before restarting.
+
+## Build & Release
+
+GitHub Actions (`.github/workflows/release.yml`) builds 8 targets on tag push (Linux musl x86_64/aarch64/armv7/arm, Linux gnu x86_64, Windows x86_64, macOS x86_64/aarch64) and publishes a Release with SHA256 checksums; manual build triggers are also supported (publishing occurs only on tag push).
+
+## Repository Structure
+
+- `src/`: Core (engine, routing, DNS, protocols, transports, REALITY, TUN)
+- `crates/psiphon-rust/`: Psiphon core
+- `examples/`: Configuration examples
+
+## License
+
+GPL-3.0-or-later (including the bundled psiphon-rust).
