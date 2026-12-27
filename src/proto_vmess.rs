@@ -41,7 +41,7 @@ use sha2::{Digest as _, Sha256};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpListener;
 
 const VMESS_SALT: &[u8] = b"c48619fe-8f02-49e0-b9e9-edf763e17e21";
 const SEC_AES128GCM: u8 = 3;
@@ -389,6 +389,8 @@ fn vmess_bridge(
             }
             let _ = wire_w.shutdown().await;
         });
+        // Guarded: pump abort (near drop) must not detach this sub-pump.
+        let _up = crate::transport::AbortOnDrop(up);
         let mut counter: u16 = 0;
         let mut to_strip = strip_prefix;
         loop {
@@ -420,7 +422,6 @@ fn vmess_bridge(
             }
         }
         let _ = far_w.shutdown().await;
-        up.abort();
     })
 }
 
@@ -483,7 +484,7 @@ impl VmessOutbound {
             }
         }
         let addr = self.server.resolve().await?;
-        let mut wire = Box::pin(TcpStream::connect(addr).await?) as BoxStream;
+        let mut wire = Box::pin(connect_tcp(addr).await?) as BoxStream;
         wire = tls_client(
             wire,
             &self.cfg.get("tls").cloned().unwrap_or(Value::Null),
@@ -889,6 +890,13 @@ async fn handle_vmess_udp(
         }
     };
     let upstream: Arc<dyn UdpSession> = Arc::from(upstream_box);
+    let _established =
+        crate::relay::try_acquire_established().ok_or_else(crate::relay::quota_error)?;
+    let _udp_permit = crate::relay::try_acquire_udp_session()
+        .ok_or_else(|| anyhow!("global UDP session quota exceeded"))?;
+    crate::relay::release_pending();
+    let activity = crate::relay::UdpActivity::new();
+    let act_d = activity.clone();
     let (mut r, mut w) = tokio::io::split(stream);
     let up_recv = upstream.clone();
     let down = tokio::spawn(async move {
@@ -901,6 +909,7 @@ async fn handle_vmess_udp(
             return;
         }
         while let Ok((_from, data)) = up_recv.recv().await {
+            act_d.touch();
             if data.len() > VMESS_UDP_MAX_PACKET {
                 tracing::warn!(
                     "vmess udp inbound: dropping oversized reply {}B > {}",
@@ -919,17 +928,41 @@ async fn handle_vmess_udp(
         let _ = w.shutdown().await;
     });
 
-    let mut r_ctr: u16 = 0;
+    let (pkt_tx, mut pkt_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
+    let reader = tokio::spawn(async move {
+        let mut r_ctr: u16 = 0;
+        loop {
+            let plain = match vmess_read_chunk(&mut r, &dec, &mut r_ctr).await {
+                Ok(p) => p,
+                Err(_) => break,
+            };
+            if pkt_tx.send(plain).await.is_err() {
+                break;
+            }
+        }
+    });
+    let mut reap = tokio::time::interval(std::time::Duration::from_secs(30));
+    reap.tick().await;
     loop {
-        let plain = match vmess_read_chunk(&mut r, &dec, &mut r_ctr).await {
-            Ok(p) => p,
-            Err(_) => break,
+        let plain = tokio::select! {
+            _ = reap.tick() => {
+                if activity.expired() {
+                    break;
+                }
+                continue;
+            }
+            pkt = pkt_rx.recv() => match pkt {
+                Some(p) => p,
+                None => break,
+            },
         };
+        activity.touch();
         if let Err(e) = upstream.send(dest, &plain).await {
             tracing::debug!("vmess udp inbound upstream send failed: {e}");
             break;
         }
     }
+    reader.abort();
     down.abort();
     Ok(())
 }
@@ -961,10 +994,14 @@ pub async fn serve_inbound(v: Value, router: Arc<crate::route::Router>) -> Resul
     let listener = TcpListener::bind(format!("{listen}:{port}").parse::<SocketAddr>()?).await?;
     loop {
         let (tcp, _peer) = listener.accept().await?;
+        let Some(pending) = crate::relay::try_acquire_pending() else {
+            drop(tcp);
+            continue;
+        };
         let v = v.clone();
         let uuids = uuids.clone();
         let router = router.clone();
-        tokio::spawn(async move {
+        tokio::spawn(crate::relay::with_pending(pending, async move {
             let result: Result<()> = async {
                 let stream = Box::pin(tcp) as BoxStream;
                 let mut stream = match tls_accept(
@@ -984,7 +1021,7 @@ pub async fn serve_inbound(v: Value, router: Arc<crate::route::Router>) -> Resul
             if let Err(e) = result {
                 tracing::debug!("vmess inbound conn ended: {e}");
             }
-        });
+        }));
     }
 }
 

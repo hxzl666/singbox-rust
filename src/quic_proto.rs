@@ -238,7 +238,14 @@ fn udp_route_register<K: std::hash::Hash + Eq>(
     if map.len() >= QUIC_MAX_UDP_SESSIONS {
         bail!("quic udp: max sessions per connection exceeded");
     }
-    let (tx, rx) = mpsc::channel(256);
+    // Duplicate id must never overwrite a live session's route
+    // (id wrap-around: tuic u16 / hy2 u32): the overwritten session
+    // would steal replies and its Drop would unregister the new
+    // session. Caller retries with the next id.
+    if map.contains_key(&id) {
+        bail!("quic udp: session id already in use");
+    }
+    let (tx, rx) = mpsc::channel(64);
     map.insert(id, tx);
     Ok(rx)
 }
@@ -267,9 +274,98 @@ fn udp_route_unregister<K: std::hash::Hash + Eq>(routes: &UdpRoutes<K>, id: &K) 
 /// idle-reaped, each session with its own reply pump (the
 /// datagram loop never blocks waiting for one session's reply).
 struct ServerUdpEntry {
-    sess: Arc<dyn UdpSession>,
-    last_ms: u64,
-    _reply_task: crate::transport::AbortOnDrop,
+    /// `None` while the upstream dial is in flight (placeholder):
+    /// the dial runs *outside* the table lock so one slow dial
+    /// cannot block every other session, the reaper, or reply-pump
+    /// cleanup. Packets arriving during dial are dropped (UDP
+    /// senders retransmit).
+    sess: Option<Arc<dyn UdpSession>>,
+    activity: crate::relay::UdpActivity,
+    _reply_task: Option<crate::transport::AbortOnDrop>,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+/// Get-or-dial one server UDP session without holding the table
+/// lock across the dial. `spawn_reply` builds the reply pump once
+/// the session exists; it receives the session and the shared
+/// activity clock (reply traffic refreshes idle + connection
+/// activity via the caller's pump).
+async fn server_udp_session<K, F>(
+    sessions: &ServerUdpSessions<K>,
+    key: K,
+    addr: Addr,
+    udp_dial: &UdpDialer,
+    spawn_reply: F,
+) -> Option<Arc<dyn UdpSession>>
+where
+    K: std::hash::Hash + Eq + Clone,
+    F: FnOnce(Arc<dyn UdpSession>, crate::relay::UdpActivity) -> crate::transport::AbortOnDrop,
+{
+    let activity = {
+        let mut map = sessions.lock().await;
+        if let Some(e) = map.get(&key) {
+            e.activity.touch();
+            return e.sess.clone();
+        }
+        if map.len() >= QUIC_MAX_UDP_SESSIONS {
+            return None;
+        }
+        let permit = crate::relay::try_acquire_udp_session()?;
+        let activity = crate::relay::UdpActivity::new();
+        map.insert(
+            key.clone(),
+            ServerUdpEntry {
+                sess: None,
+                activity: activity.clone(),
+                _reply_task: None,
+                _permit: permit,
+            },
+        );
+        activity
+    };
+    let sess: Arc<dyn UdpSession> = match udp_dial(addr).await {
+        Ok(s) => Arc::from(s),
+        Err(_) => {
+            let mut map = sessions.lock().await;
+            if map
+                .get(&key)
+                .map(|e| e.activity.ptr_eq(&activity) && e.sess.is_none())
+                .unwrap_or(false)
+            {
+                map.remove(&key);
+            }
+            return None;
+        }
+    };
+    let mut map = sessions.lock().await;
+    match map.get_mut(&key) {
+        Some(e) if e.activity.ptr_eq(&activity) && e.sess.is_none() => {
+            let task = spawn_reply(sess.clone(), activity.clone());
+            e.sess = Some(sess.clone());
+            e._reply_task = Some(task);
+            activity.touch();
+            Some(sess)
+        }
+        // Reaped/replaced while dialling: drop the fresh session.
+        _ => None,
+    }
+}
+
+/// Remove a server UDP entry only if it still holds `sess`.
+async fn server_udp_remove_if<K: std::hash::Hash + Eq>(
+    sessions: &ServerUdpSessions<K>,
+    key: &K,
+    sess: &Arc<dyn UdpSession>,
+) {
+    let mut map = sessions.lock().await;
+    if map
+        .get(key)
+        .and_then(|e| e.sess.as_ref())
+        .map(|s| Arc::ptr_eq(s, sess))
+        .unwrap_or(false)
+    {
+        map.remove(key);
+    }
 }
 
 type ServerUdpSessions<K> = Arc<Mutex<HashMap<K, ServerUdpEntry>>>;
@@ -280,9 +376,8 @@ async fn server_udp_prune<K: std::hash::Hash + Eq + Clone>(
     sessions: &ServerUdpSessions<K>,
     idle: Duration,
 ) {
-    let now = crate::relay::monotonic_ms();
     let mut map = sessions.lock().await;
-    map.retain(|_, e| now.saturating_sub(e.last_ms) < idle.as_millis() as u64);
+    map.retain(|_, e| e.activity.idle_for() < idle);
 }
 
 fn spawn_server_udp_reaper<K: std::hash::Hash + Eq + Clone + Send + 'static>(
@@ -325,7 +420,13 @@ impl ConnActivity {
         self.touch();
     }
     fn stream_ended(&self) {
-        self.active_streams.fetch_sub(1, Ordering::Relaxed);
+        // Saturating: a double stream_ended must not underflow to a
+        // huge count that makes the connection un-reapable.
+        let _ = self
+            .active_streams
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                Some(n.saturating_sub(1))
+            });
         self.touch();
     }
     fn should_reap(&self, authed: bool, idle_limit: Duration) -> bool {
@@ -624,9 +725,14 @@ fn client_config(v: &Value, default_alpn: &str) -> Result<quinn::ClientConfig> {
 
 fn transport_config() -> quinn::TransportConfig {
     let mut t = quinn::TransportConfig::default();
-    t.max_concurrent_bidi_streams(1024u32.into());
-    t.max_concurrent_uni_streams(1024u32.into());
-    t.datagram_receive_buffer_size(Some(1 << 20));
+    t.max_concurrent_bidi_streams(512u32.into());
+    t.max_concurrent_uni_streams(256u32.into());
+    t.datagram_receive_buffer_size(Some(256 << 10));
+    // Bound per-connection receive buffering (512MB box, up to 512
+    // QUIC connections): quinn defaults allow far more queued bytes
+    // per connection than a relay needs.
+    t.receive_window((4u32 << 20).into());
+    t.stream_receive_window((256u32 << 10).into());
     // Keep-alive on both sides for compatibility: official hy2/tuic
     // peers expect periodic PINGs (NAT mapping, idle detection), and
     // disabling it server-side dropped authenticated idle connections
@@ -1256,14 +1362,30 @@ fn parse_hy2_tcp_response(buf: &[u8]) -> io::Result<Option<usize>> {
         return Ok(None);
     };
     let msg_start = 1 + n1;
-    let msg_end = msg_start + msg_len as usize;
+    let Some(msg_end) = usize::try_from(msg_len)
+        .ok()
+        .and_then(|l| msg_start.checked_add(l))
+    else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "hy2 tcp response msg_len overflow",
+        ));
+    };
     if buf.len() < msg_end {
         return Ok(None);
     }
     let Some((pad_len, n2)) = get_varint(&buf[msg_end..]) else {
         return Ok(None);
     };
-    let used = msg_end + n2 + pad_len as usize;
+    let Some(used) = usize::try_from(pad_len)
+        .ok()
+        .and_then(|l| msg_end.checked_add(n2).and_then(|x| x.checked_add(l)))
+    else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "hy2 tcp response pad_len overflow",
+        ));
+    };
     if buf.len() < used {
         return Ok(None);
     }
@@ -1610,7 +1732,7 @@ fn hy2_udp_decode(buf: &[u8]) -> Option<(u32, Addr, Vec<u8>)> {
     // packet_id buf[4..6], frag buf[6], frag_count buf[7]（分片重组未实现，单片为主）
     let (alen, n) = get_varint(&buf[8..])?;
     let start = 8 + n;
-    let end = start + alen as usize;
+    let end = start.checked_add(usize::try_from(alen).ok()?)?;
     if end > buf.len() {
         return None;
     }
@@ -1691,8 +1813,21 @@ impl Outbound for Hy2Outbound {
     }
     async fn dial_udp(&self, _dest: &Addr) -> Result<Box<dyn UdpSession>> {
         let state = self.connection().await?;
-        let session = self.next_session.fetch_add(1, Ordering::Relaxed);
-        let rx = udp_route_register(&state.udp_routes, session)?;
+        // Skip ids still in use after wrap-around instead of
+        // overwriting a live session's route.
+        let mut attempt = 0;
+        let (session, rx) = loop {
+            let session = self.next_session.fetch_add(1, Ordering::Relaxed);
+            match udp_route_register(&state.udp_routes, session) {
+                Ok(rx) => break (session, rx),
+                Err(e) => {
+                    attempt += 1;
+                    if attempt >= 1024 {
+                        return Err(e);
+                    }
+                }
+            }
+        };
         Ok(Box::new(Hy2UdpSession {
             state,
             session,
@@ -1732,70 +1867,42 @@ async fn hy2_serve_conn(
                     continue;
                 };
                 activity.touch();
-                let sess = {
-                    let mut map = sessions.lock().await;
-                    if let Some(e) = map.get_mut(&sid) {
-                        e.last_ms = crate::relay::monotonic_ms();
-                        e.sess.clone()
-                    } else if map.len() >= QUIC_MAX_UDP_SESSIONS {
-                        continue; // refuse new session past cap
-                    } else {
-                        match udp_dial(addr.clone()).await {
-                            Ok(sess_box) => {
-                                let sess: Arc<dyn UdpSession> = Arc::from(sess_box);
-                                let reply_sess = sess.clone();
-                                let reply_conn = conn.clone();
-                                let reply_sessions = sessions.clone();
-                                let task = tokio::spawn(async move {
-                                    loop {
-                                        match reply_sess.recv().await {
-                                            Ok((src, data)) => {
-                                                let out = hy2_udp_encode(sid, 0, &src, &data);
-                                                if reply_conn
-                                                    .send_datagram(bytes::Bytes::from(out))
-                                                    .is_err()
-                                                {
-                                                    break;
-                                                }
-                                            }
-                                            Err(_) => break,
+                let reply_conn = conn.clone();
+                let reply_sessions = sessions.clone();
+                let reply_activity = activity.clone();
+                let Some(sess) = server_udp_session(
+                    &sessions,
+                    sid,
+                    addr.clone(),
+                    &udp_dial,
+                    move |reply_sess, sess_activity| {
+                        crate::transport::AbortOnDrop(tokio::spawn(async move {
+                            loop {
+                                match reply_sess.recv().await {
+                                    Ok((src, data)) => {
+                                        sess_activity.touch();
+                                        reply_activity.touch();
+                                        let out = hy2_udp_encode(sid, 0, &src, &data);
+                                        if reply_conn
+                                            .send_datagram(bytes::Bytes::from(out))
+                                            .is_err()
+                                        {
+                                            break;
                                         }
                                     }
-                                    // Dead session: remove so the next
-                                    // packet re-dials (only if still
-                                    // the same entry).
-                                    let mut map = reply_sessions.lock().await;
-                                    if map
-                                        .get(&sid)
-                                        .map(|e| Arc::ptr_eq(&e.sess, &reply_sess))
-                                        .unwrap_or(false)
-                                    {
-                                        map.remove(&sid);
-                                    }
-                                });
-                                map.insert(
-                                    sid,
-                                    ServerUdpEntry {
-                                        sess: sess.clone(),
-                                        last_ms: crate::relay::monotonic_ms(),
-                                        _reply_task: crate::transport::AbortOnDrop(task),
-                                    },
-                                );
-                                sess
+                                    Err(_) => break,
+                                }
                             }
-                            Err(_) => continue,
-                        }
-                    }
+                            server_udp_remove_if(&reply_sessions, &sid, &reply_sess).await;
+                        }))
+                    },
+                )
+                .await
+                else {
+                    continue;
                 };
                 if sess.send(&addr, &payload).await.is_err() {
-                    let mut map = sessions.lock().await;
-                    if map
-                        .get(&sid)
-                        .map(|e| Arc::ptr_eq(&e.sess, &sess))
-                        .unwrap_or(false)
-                    {
-                        map.remove(&sid);
-                    }
+                    server_udp_remove_if(&sessions, &sid, &sess).await;
                 }
             }
             sessions.lock().await.clear();
@@ -1809,8 +1916,13 @@ async fn hy2_serve_conn(
                 tokio::spawn(async move {
                     let mut buf = [0u8; 4096];
                     loop {
-                        match uni.read(&mut buf).await {
-                            Ok(Some(_)) => continue,
+                        match tokio::time::timeout(
+                            Duration::from_secs(900),
+                            uni.read(&mut buf),
+                        )
+                        .await
+                        {
+                            Ok(Ok(Some(_))) => continue,
                             _ => break,
                         }
                     }
@@ -1835,8 +1947,10 @@ async fn hy2_serve_conn(
                 put_varint(&mut settings, 1 << 20);
                 buf.extend_from_slice(&h3_frame(0x04, &settings));
                 let _ = write_all_timed(&mut uni, &buf, "uni").await;
-                // 保持 control stream 打开
-                std::future::pending::<()>().await;
+                // 保持 control stream 打开直到连接关闭 (pending
+                // forever would leak the task + connection handle).
+                conn.closed().await;
+                drop(uni);
             }
         });
     }
@@ -1890,8 +2004,10 @@ async fn hy2_serve_conn(
                 // 保持 auth stream 打开直到客户端关闭
                 let mut buf = [0u8; 1024];
                 loop {
-                    match recv.read(&mut buf).await {
-                        Ok(Some(_)) => continue,
+                    match tokio::time::timeout(Duration::from_secs(900), recv.read(&mut buf))
+                        .await
+                    {
+                        Ok(Ok(Some(_))) => continue,
                         _ => break,
                     }
                 }
@@ -2244,8 +2360,19 @@ impl Outbound for TuicOutbound {
     }
     async fn dial_udp(&self, _dest: &Addr) -> Result<Box<dyn UdpSession>> {
         let state = self.connection().await?;
-        let assoc = self.next_assoc.fetch_add(1, Ordering::Relaxed);
-        let rx = udp_route_register(&state.udp_routes, assoc)?;
+        let mut attempt = 0;
+        let (assoc, rx) = loop {
+            let assoc = self.next_assoc.fetch_add(1, Ordering::Relaxed);
+            match udp_route_register(&state.udp_routes, assoc) {
+                Ok(rx) => break (assoc, rx),
+                Err(e) => {
+                    attempt += 1;
+                    if attempt >= 1024 {
+                        return Err(e);
+                    }
+                }
+            }
+        };
         Ok(Box::new(TuicUdpSession {
             state,
             assoc,
@@ -2276,6 +2403,7 @@ async fn tuic_serve_conn(
         udp_dial: &UdpDialer,
         buf: &[u8],
         native: bool,
+        conn_activity: &Arc<ConnActivity>,
     ) {
         if buf.len() < 8 {
             return;
@@ -2284,88 +2412,63 @@ async fn tuic_serve_conn(
         let Some((addr, n)) = tuic_parse_addr(&buf[8..]) else {
             return;
         };
-        let payload = &buf[8 + n..];
-        let sess = {
-            let mut map = sessions.lock().await;
-            if let Some(e) = map.get_mut(&assoc) {
-                e.last_ms = crate::relay::monotonic_ms();
-                e.sess.clone()
-            } else if map.len() >= QUIC_MAX_UDP_SESSIONS {
-                return; // refuse new session past cap
-            } else {
-                match udp_dial(addr.clone()).await {
-                    Ok(sess_box) => {
-                        let sess: Arc<dyn UdpSession> = Arc::from(sess_box);
-                        let reply_sess = sess.clone();
-                        let reply_conn = conn.clone();
-                        let reply_sessions = sessions.clone();
-                        let task = tokio::spawn(async move {
-                            loop {
-                                match reply_sess.recv().await {
-                                    Ok((src, data)) => {
-                                        let mut out = vec![5u8, 2u8];
-                                        out.extend_from_slice(&assoc.to_be_bytes());
-                                        out.extend_from_slice(&0u16.to_be_bytes());
-                                        out.push(1);
-                                        out.push(0);
-                                        tuic_write_addr(&mut out, &src);
-                                        out.extend_from_slice(&data);
-                                        if native {
-                                            if reply_conn
-                                                .send_datagram(bytes::Bytes::from(out))
-                                                .is_err()
-                                            {
-                                                break;
-                                            }
-                                        } else if let Some(mut uni) =
-                                            open_uni_best_effort(&reply_conn).await
-                                        {
-                                            if write_all_timed(&mut uni, &out, "tuic udp reply")
-                                                .await
-                                                .is_err()
-                                            {
-                                                break;
-                                            }
-                                            let _ = uni.finish();
-                                        } else {
-                                            break;
-                                        }
+        let payload = buf[8 + n..].to_vec();
+        let reply_conn = conn.clone();
+        let reply_sessions = sessions.clone();
+        let reply_activity = conn_activity.clone();
+        let Some(sess) = server_udp_session(
+            sessions,
+            assoc,
+            addr.clone(),
+            udp_dial,
+            move |reply_sess, sess_activity| {
+                crate::transport::AbortOnDrop(tokio::spawn(async move {
+                    loop {
+                        match reply_sess.recv().await {
+                            Ok((src, data)) => {
+                                sess_activity.touch();
+                                reply_activity.touch();
+                                let mut out = vec![5u8, 2u8];
+                                out.extend_from_slice(&assoc.to_be_bytes());
+                                out.extend_from_slice(&0u16.to_be_bytes());
+                                out.push(1);
+                                out.push(0);
+                                tuic_write_addr(&mut out, &src);
+                                out.extend_from_slice(&data);
+                                if native {
+                                    if reply_conn
+                                        .send_datagram(bytes::Bytes::from(out))
+                                        .is_err()
+                                    {
+                                        break;
                                     }
-                                    Err(_) => break,
+                                } else if let Some(mut uni) =
+                                    open_uni_best_effort(&reply_conn).await
+                                {
+                                    if write_all_timed(&mut uni, &out, "tuic udp reply")
+                                        .await
+                                        .is_err()
+                                    {
+                                        break;
+                                    }
+                                    let _ = uni.finish();
+                                } else {
+                                    break;
                                 }
                             }
-                            let mut map = reply_sessions.lock().await;
-                            if map
-                                .get(&assoc)
-                                .map(|e| Arc::ptr_eq(&e.sess, &reply_sess))
-                                .unwrap_or(false)
-                            {
-                                map.remove(&assoc);
-                            }
-                        });
-                        map.insert(
-                            assoc,
-                            ServerUdpEntry {
-                                sess: sess.clone(),
-                                last_ms: crate::relay::monotonic_ms(),
-                                _reply_task: crate::transport::AbortOnDrop(task),
-                            },
-                        );
-                        sess
+                            Err(_) => break,
+                        }
                     }
-                    Err(_) => return,
-                }
-            }
+                    server_udp_remove_if(&reply_sessions, &assoc, &reply_sess).await;
+                }))
+            },
+        )
+        .await
+        else {
+            return;
         };
-        if sess.send(&addr, payload).await.is_err() {
-            let mut map = sessions.lock().await;
-            if map
-                .get(&assoc)
-                .map(|e| Arc::ptr_eq(&e.sess, &sess))
-                .unwrap_or(false)
-            {
-                map.remove(&assoc);
-            }
+        if sess.send(&addr, &payload).await.is_err() {
+            server_udp_remove_if(sessions, &assoc, &sess).await;
         }
     }
     {
@@ -2382,7 +2485,7 @@ async fn tuic_serve_conn(
                     && dgram[0] == 5
                     && dgram[1] == 2
                 {
-                    tuic_handle_packet(&conn, &sessions, &udp_dial, &dgram, true).await;
+                    tuic_handle_packet(&conn, &sessions, &udp_dial, &dgram, true, &activity).await;
                 }
             }
         });
@@ -2402,6 +2505,7 @@ async fn tuic_serve_conn(
                 let users = users.clone();
                 let sessions = sessions.clone();
                 let udp_dial = udp_dial.clone();
+                let activity = activity.clone();
                 tokio::spawn(async move {
                     let mut head = [0u8; 2];
                     if tokio::time::timeout(QUIC_STREAM_IO_TIMEOUT, uni.read_exact(&mut head))
@@ -2458,11 +2562,18 @@ async fn tuic_serve_conn(
                             let mut buf = vec![5u8, 2u8];
                             buf.extend_from_slice(&h);
                             buf.extend_from_slice(&rest);
-                            tuic_handle_packet(&conn, &sessions, &udp_dial, &buf, false).await;
+                            tuic_handle_packet(&conn, &sessions, &udp_dial, &buf, false, &activity).await;
                         }
                         3 => {
                             let mut a = [0u8; 2];
-                            if uni.read_exact(&mut a).await.is_ok() {
+                            if tokio::time::timeout(
+                                QUIC_STREAM_IO_TIMEOUT,
+                                uni.read_exact(&mut a),
+                            )
+                            .await
+                            .map(|r| r.is_ok())
+                            .unwrap_or(false)
+                            {
                                 sessions.lock().await.remove(&u16::from_be_bytes(a));
                             }
                         }
@@ -2837,6 +2948,7 @@ struct MasqueTcpStream {
     read_pos: usize,
     _ctrl: Option<quinn::SendStream>,
     _conn: quinn::Connection,
+    _read_task: crate::transport::AbortOnDrop,
 }
 
 impl MasqueTcpStream {
@@ -2846,17 +2958,38 @@ impl MasqueTcpStream {
         send: quinn::SendStream,
         recv: quinn::RecvStream,
     ) -> Self {
-        let (tx, rx) = mpsc::channel::<io::Result<Vec<u8>>>(64);
-        tokio::spawn(async move {
+        // 16 x <=64KiB capsules queued max; read task is
+        // AbortOnDrop-guarded so dropping the stream cannot leak
+        // the task + connection when the peer stays silent.
+        let (tx, rx) = mpsc::channel::<io::Result<Vec<u8>>>(16);
+        let read_task = tokio::spawn(async move {
             let mut reader = H3CapsuleReader::new(recv);
             loop {
                 match reader.next_capsule().await {
                     Ok(Some((CAPSULE_DATA, payload))) => {
+                        if payload.len() > MASQUE_MAX_TCP_CAPSULE {
+                            let _ = tx
+                                .send(Err(io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    "masque DATA capsule too large",
+                                )))
+                                .await;
+                            break;
+                        }
                         if !payload.is_empty() && tx.send(Ok(payload)).await.is_err() {
                             break;
                         }
                     }
                     Ok(Some((CAPSULE_FINAL_DATA, payload))) => {
+                        if payload.len() > MASQUE_MAX_TCP_CAPSULE {
+                            let _ = tx
+                                .send(Err(io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    "masque FINAL_DATA capsule too large",
+                                )))
+                                .await;
+                            break;
+                        }
                         if !payload.is_empty() {
                             let _ = tx.send(Ok(payload)).await;
                         }
@@ -2884,6 +3017,7 @@ impl MasqueTcpStream {
             read_pos: 0,
             _ctrl: ctrl,
             _conn: conn,
+            _read_task: crate::transport::AbortOnDrop(read_task),
         }
     }
 
@@ -3136,8 +3270,10 @@ impl MasqueOutbound {
             path,
         )
         .await?;
-        // 保持 CONNECT stream 与 H3 control stream 打开
-        tokio::spawn(async move {
+        // 保持 CONNECT stream 与 H3 control stream 打开; both
+        // tasks are owned by the session (AbortOnDrop) so dropping
+        // it cannot leak them + the connection.
+        let keepalive = tokio::spawn(async move {
             let _ctrl = ctrl;
             let _send = send;
             let mut buf = [0u8; 1024];
@@ -3148,8 +3284,8 @@ impl MasqueOutbound {
                 }
             }
         });
-        let (tx, rx) = mpsc::channel::<(Addr, Vec<u8>)>(256);
-        {
+        let (tx, rx) = mpsc::channel::<(Addr, Vec<u8>)>(64);
+        let datagram_task = {
             let conn2 = conn.clone();
             let dest = dest.clone();
             tokio::spawn(async move {
@@ -3167,20 +3303,22 @@ impl MasqueOutbound {
                     if ctx != 0 {
                         continue;
                     }
-                    if tx
-                        .send((dest.clone(), dgram[n1 + n2..].to_vec()))
-                        .await
-                        .is_err()
-                    {
-                        break;
+                    // try_send: a stalled consumer drops datagrams
+                    // instead of blocking the dispatcher.
+                    match tx.try_send((dest.clone(), dgram[n1 + n2..].to_vec())) {
+                        Ok(()) => {}
+                        Err(mpsc::error::TrySendError::Full(_)) => continue,
+                        Err(mpsc::error::TrySendError::Closed(_)) => break,
                     }
                 }
-            });
-        }
+            })
+        };
         Ok(Box::new(MasqueUdpSession {
             conn,
             quarter_stream_id,
             rx: Mutex::new(rx),
+            _keepalive: crate::transport::AbortOnDrop(keepalive),
+            _datagram_task: crate::transport::AbortOnDrop(datagram_task),
         }))
     }
 
@@ -3421,6 +3559,8 @@ struct MasqueUdpSession {
     conn: quinn::Connection,
     quarter_stream_id: u64,
     rx: Mutex<mpsc::Receiver<(Addr, Vec<u8>)>>,
+    _keepalive: crate::transport::AbortOnDrop,
+    _datagram_task: crate::transport::AbortOnDrop,
 }
 #[async_trait]
 impl UdpSession for MasqueUdpSession {
@@ -3557,8 +3697,14 @@ pub async fn serve_inbound(v: Value, router: Arc<crate::route::Router>) -> Resul
             {
                 let passwords = Arc::new(passwords);
                 while let Some(incoming) = endpoint.accept().await {
-                    // Pending quota: refuse before handshake work.
+                    // Pending + whole-connection quotas: refuse
+                    // before handshake work.
                     let Some(pending) = crate::relay::try_acquire_pending() else {
+                        incoming.refuse();
+                        continue;
+                    };
+                    let Some(conn_permit) = crate::relay::try_acquire_quic_connection()
+                    else {
                         incoming.refuse();
                         continue;
                     };
@@ -3566,6 +3712,7 @@ pub async fn serve_inbound(v: Value, router: Arc<crate::route::Router>) -> Resul
                     let tcp_dial = tcp_dial.clone();
                     let udp_dial = udp_dial.clone();
                     tokio::spawn(async move {
+                        let _conn_permit = conn_permit;
                         if let Ok(conn) = incoming.await {
                             hy2_serve_conn(conn, passwords, tcp_dial, udp_dial, Some(pending))
                                 .await;
@@ -3604,10 +3751,16 @@ pub async fn serve_inbound(v: Value, router: Arc<crate::route::Router>) -> Resul
                         incoming.refuse();
                         continue;
                     };
+                    let Some(conn_permit) = crate::relay::try_acquire_quic_connection()
+                    else {
+                        incoming.refuse();
+                        continue;
+                    };
                     let users = users.clone();
                     let tcp_dial = tcp_dial.clone();
                     let udp_dial = udp_dial.clone();
                     tokio::spawn(async move {
+                        let _conn_permit = conn_permit;
                         if let Ok(conn) = incoming.await {
                             tuic_serve_conn(conn, users, tcp_dial, udp_dial, Some(pending)).await;
                         }
@@ -4516,6 +4669,35 @@ mod tests {
         udp_route_unregister(&routes_a, &1);
         udp_route_dispatch(&routes_a, &1, addr, b"dead".to_vec());
         assert!(a1.try_recv().is_err());
+    }
+
+    #[test]
+    fn udp_route_duplicate_id_rejected_not_overwritten() {
+        let routes: UdpRoutes<u16> = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let mut first = udp_route_register(&routes, 7).unwrap();
+        // Wrap-around collision: second registration must fail and
+        // the live session must keep receiving its own packets.
+        assert!(udp_route_register(&routes, 7).is_err());
+        let addr = Addr::Socket("127.0.0.1:53".parse().unwrap());
+        udp_route_dispatch(&routes, &7, addr, b"mine".to_vec());
+        assert_eq!(first.try_recv().unwrap().1, b"mine");
+    }
+
+    #[test]
+    fn hy2_malformed_lengths_do_not_panic() {
+        // alen varint = u64::MAX: checked_add must reject, not wrap.
+        let mut buf = vec![0u8; 8];
+        put_varint(&mut buf, u64::MAX);
+        assert!(hy2_udp_decode(&buf).is_none());
+        // msg_len / pad_len overflow in TCP response head.
+        // Varint max is 2^62-1: huge but non-overflowing lengths
+        // report incomplete (caller caps head buffer), never panic.
+        let mut head = vec![0u8];
+        put_varint(&mut head, u64::MAX);
+        assert_eq!(parse_hy2_tcp_response(&head).unwrap(), None);
+        let mut head = vec![0u8, 0];
+        put_varint(&mut head, u64::MAX);
+        assert_eq!(parse_hy2_tcp_response(&head).unwrap(), None);
     }
 
     #[test]

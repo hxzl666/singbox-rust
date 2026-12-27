@@ -50,7 +50,9 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpListener;
+#[cfg(test)]
+use tokio::net::TcpStream;
 use tokio::sync::{mpsc, Mutex};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
@@ -1145,7 +1147,7 @@ impl SnellOutbound {
             Some(d) => d.dial_tcp(&self.cfg.server).await?,
             None => {
                 let sa = self.cfg.server.resolve().await?;
-                Box::pin(TcpStream::connect(sa).await?)
+                Box::pin(connect_tcp(sa).await?)
             }
         };
         apply_obfs_client(raw, self.cfg.obfs_mode, &self.cfg.obfs_host).await
@@ -1340,7 +1342,7 @@ impl Outbound for SnellOutbound {
         let salt_len = cipher.salt_len();
         let psk = self.cfg.psk.clone();
 
-        let (tx, rx) = mpsc::channel(256);
+        let (tx, rx) = mpsc::channel(64);
         let reader_task = tokio::spawn(async move {
             let mut server_salt = vec![0u8; salt_len];
             if wire_r.read_exact(&mut server_salt).await.is_err() {
@@ -1508,14 +1510,39 @@ async fn handle_conn(
             .map_err(|_| anyhow!("snell inbound: handshake timed out"))??;
 
     let mut next_req = first_req;
+    // Ping/reuse/UDP associations never enter the metered relay, so
+    // they take an established permit explicitly (and release the
+    // pending slot + handshake deadline) instead of holding a
+    // pending slot forever or being killed at 180s.
+    let mut established: Option<tokio::sync::OwnedSemaphorePermit> = None;
+    macro_rules! establish {
+        () => {
+            if established.is_none() {
+                established = Some(
+                    crate::relay::try_acquire_established()
+                        .ok_or_else(crate::relay::quota_error)?,
+                );
+                crate::relay::release_pending();
+            }
+        };
+    }
     loop {
         let Some(req) = next_req else {
             return Ok(());
         };
         match req {
             SnellReq::Ping => {
+                establish!();
                 snell_w.write_eof_frame().await?;
-                next_req = read_request_header(&mut snell_r, &mut buf).await?;
+                // Idle bound between requests: a ping-only or
+                // silent reuse connection must not pin its
+                // established slot forever.
+                next_req = tokio::time::timeout(
+                    std::time::Duration::from_secs(900),
+                    read_request_header(&mut snell_r, &mut buf),
+                )
+                .await
+                .map_err(|_| anyhow!("snell inbound: idle between requests"))??;
             }
             SnellReq::Connect { dest, reuse: false } => {
                 if cfg.network == NetworkMode::Udp {
@@ -1569,6 +1596,7 @@ async fn handle_conn(
                 return crate::proto_ss::route_and_copy(&router, &cfg.tag, &dest, stream).await;
             }
             SnellReq::Connect { dest, reuse: true } => {
+                establish!();
                 if cfg.network == NetworkMode::Udp {
                     return Err(anyhow!(
                         "snell inbound '{}': tcp disabled by network=\"udp\"",
@@ -1587,9 +1615,16 @@ async fn handle_conn(
                 if !keep_going {
                     return Ok(());
                 }
-                next_req = read_request_header(&mut snell_r, &mut buf).await?;
+                next_req = tokio::time::timeout(
+                    std::time::Duration::from_secs(900),
+                    read_request_header(&mut snell_r, &mut buf),
+                )
+                .await
+                .map_err(|_| anyhow!("snell inbound: idle between requests"))??;
             }
             SnellReq::UdpOverTcp => {
+                establish!();
+                let _hold = &established; // permit held for assoc lifetime
                 if cfg.version <= 2 {
                     return Err(anyhow!(
                         "snell inbound '{}': UDP unsupported in version {}",
@@ -1625,8 +1660,12 @@ async fn handle_reuse_connect(
     let (mut up_r, mut up_w) = tokio::io::split(upstream);
 
     let initial = std::mem::take(buf);
-
-    let c2u = async {
+    // Reuse streams bypass the metered relay, so enforce the same
+    // 900s no-progress idle bound here via a shared activity clock.
+    let activity = crate::relay::UdpActivity::new();
+    let act_c = activity.clone();
+    let c2u = async move {
+        let activity = act_c;
         let mut up_closed = false;
         if !initial.is_empty() && up_w.write_all(&initial).await.is_err() {
             up_closed = true;
@@ -1639,6 +1678,7 @@ async fn handle_reuse_connect(
                     return Ok(true);
                 }
                 Some(frame) => {
+                    activity.touch();
                     if !up_closed && up_w.write_all(&frame).await.is_err() {
                         up_closed = true;
                     }
@@ -1647,7 +1687,9 @@ async fn handle_reuse_connect(
         }
     };
 
-    let u2c = async {
+    let act_u = activity.clone();
+    let u2c = async move {
+        let activity = act_u;
         let mut tmp = vec![0u8; MAX_PAYLOAD_LEN];
         loop {
             match up_r.read(&mut tmp).await {
@@ -1656,6 +1698,7 @@ async fn handle_reuse_connect(
                     return Ok::<(), anyhow::Error>(());
                 }
                 Ok(n) => {
+                    activity.touch();
                     snell_w.write_frame(&tmp[..n]).await?;
                 }
                 Err(_) => {
@@ -1666,9 +1709,22 @@ async fn handle_reuse_connect(
         }
     };
 
-    let (c2u_res, u2c_res) = tokio::join!(c2u, u2c);
-    u2c_res?;
-    c2u_res
+    let watchdog = async {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            if activity.idle_for() >= std::time::Duration::from_secs(900) {
+                return;
+            }
+        }
+    };
+    let joined = async { tokio::join!(c2u, u2c) };
+    tokio::select! {
+        (c2u_res, u2c_res) = joined => {
+            u2c_res?;
+            c2u_res
+        }
+        _ = watchdog => Err(anyhow!("snell reuse stream idle timeout")),
+    }
 }
 
 async fn handle_udp_over_tcp(
@@ -1679,7 +1735,7 @@ async fn handle_udp_over_tcp(
     inbound_tag: String,
 ) -> Result<()> {
     let mut reader = SnellByteReader::new(snell_r, initial);
-    let (reply_tx, mut reply_rx) = mpsc::channel::<Vec<u8>>(256);
+    let (reply_tx, mut reply_rx) = mpsc::channel::<Vec<u8>>(64);
 
     let writer_task = tokio::spawn(async move {
         while let Some(encoded) = reply_rx.recv().await {
@@ -1697,8 +1753,9 @@ async fn handle_udp_over_tcp(
         String,
         (
             Arc<dyn UdpSession>,
-            tokio::time::Instant,
+            crate::relay::UdpActivity,
             tokio::task::JoinHandle<()>,
+            tokio::sync::OwnedSemaphorePermit,
         ),
     > = HashMap::new();
     let (pkt_tx, mut pkt_rx) = tokio::sync::mpsc::channel::<(Addr, Vec<u8>)>(64);
@@ -1720,9 +1777,8 @@ async fn handle_udp_over_tcp(
         loop {
             let (dest, data) = tokio::select! {
                 _ = reap.tick() => {
-                    let now = tokio::time::Instant::now();
-                    sessions.retain(|_, (_, last, task)| {
-                        if now.duration_since(*last) >= crate::relay::UDP_SESSION_IDLE {
+                    sessions.retain(|_, (_, last, task, _permit)| {
+                        if last.expired() {
                             task.abort();
                             false
                         } else {
@@ -1736,9 +1792,8 @@ async fn handle_udp_over_tcp(
                     None => break,
                 },
             };
-            let now = tokio::time::Instant::now();
-            sessions.retain(|_, (_, last, task)| {
-                if now.duration_since(*last) >= crate::relay::UDP_SESSION_IDLE {
+            sessions.retain(|_, (_, last, task, _permit)| {
+                if last.expired() {
                     task.abort();
                     false
                 } else {
@@ -1746,18 +1801,38 @@ async fn handle_udp_over_tcp(
                 }
             });
             let key = dest.to_string();
-            let sess = if let Some((existing, last, _)) = sessions.get_mut(&key) {
-                *last = now;
+            let sess = if let Some((existing, last, _, _)) = sessions.get_mut(&key) {
+                last.touch();
                 existing.clone()
             } else if sessions.len() >= MAX_UDP_SESSIONS {
                 continue; // drop packet, keep association alive
             } else {
-                let ob = router.route(&inbound_tag, &dest).await?;
-                let s: Arc<dyn UdpSession> = Arc::from(ob.dial_udp(&dest).await?);
+                let Some(udp_permit) = crate::relay::try_acquire_udp_session() else {
+                    continue;
+                };
+                // A route/dial failure for one destination drops
+                // that packet; it must not kill the association.
+                let ob = match router.route(&inbound_tag, &dest).await {
+                    Ok(ob) => ob,
+                    Err(e) => {
+                        tracing::debug!("snell udp route failed for {dest}: {e}");
+                        continue;
+                    }
+                };
+                let s: Arc<dyn UdpSession> = match ob.dial_udp(&dest).await {
+                    Ok(s) => Arc::from(s),
+                    Err(e) => {
+                        tracing::debug!("snell udp dial failed for {dest}: {e}");
+                        continue;
+                    }
+                };
+                let activity = crate::relay::UdpActivity::new();
+                let act_r = activity.clone();
                 let s_recv = s.clone();
                 let tx = reply_tx.clone();
                 let task = tokio::spawn(async move {
                     while let Ok((src, rdata)) = s_recv.recv().await {
+                        act_r.touch();
                         if let Ok(encoded) = encode_udp_datagram(&src, &rdata) {
                             if tx.send(encoded).await.is_err() {
                                 break;
@@ -1765,7 +1840,7 @@ async fn handle_udp_over_tcp(
                         }
                     }
                 });
-                sessions.insert(key, (s.clone(), now, task));
+                sessions.insert(key, (s.clone(), activity, task, udp_permit));
                 s
             };
             if let Err(e) = sess.send(&dest, &data).await {
@@ -1776,11 +1851,19 @@ async fn handle_udp_over_tcp(
     }
     .await;
     reader_task.abort();
-    for (_, (_, _, task)) in sessions {
+    for (_, (_, _, task, _permit)) in sessions {
         task.abort();
     }
     drop(reply_tx);
-    let _ = writer_task.await;
+    // Writer may be blocked writing to a dead client; do not await
+    // it unboundedly.
+    let mut writer_task = writer_task;
+    if tokio::time::timeout(std::time::Duration::from_secs(2), &mut writer_task)
+        .await
+        .is_err()
+    {
+        writer_task.abort();
+    }
     res
 }
 

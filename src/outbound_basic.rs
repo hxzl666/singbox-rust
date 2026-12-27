@@ -69,7 +69,7 @@ impl Outbound for Direct {
     }
     async fn dial_tcp(&self, dest: &Addr) -> Result<BoxStream> {
         let addr = dest.resolve().await?;
-        let stream = TcpStream::connect(addr).await?;
+        let stream = connect_tcp(addr).await?;
         Ok(Box::pin(stream))
     }
     async fn dial_udp(&self, dest: &Addr) -> Result<Box<dyn UdpSession>> {
@@ -461,7 +461,7 @@ impl Outbound for SocksOutbound {
     }
     async fn dial_tcp(&self, dest: &Addr) -> Result<BoxStream> {
         let srv = self.server.resolve().await?;
-        let mut stream = TcpStream::connect(srv).await?;
+        let mut stream = connect_tcp(srv).await?;
         self.handshake(&mut stream).await?;
 
         let mut req = Vec::with_capacity(3 + 32);
@@ -483,7 +483,7 @@ impl Outbound for SocksOutbound {
 
     async fn dial_udp(&self, _dest: &Addr) -> Result<Box<dyn UdpSession>> {
         let srv = self.server.resolve().await?;
-        let mut ctrl = TcpStream::connect(srv).await?;
+        let mut ctrl = connect_tcp(srv).await?;
         self.handshake(&mut ctrl).await?;
 
         // VER=5, CMD=3 (UDP ASSOCIATE), RSV=0, ATYP=1, 0.0.0.0:0
@@ -550,7 +550,7 @@ impl Outbound for HttpOutbound {
     }
     async fn dial_tcp(&self, dest: &Addr) -> Result<BoxStream> {
         let srv = self.server.resolve().await?;
-        let mut stream = TcpStream::connect(srv).await?;
+        let mut stream = connect_tcp(srv).await?;
 
         let authority = format_authority(dest);
         let mut req = format!(

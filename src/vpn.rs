@@ -20,7 +20,7 @@ use async_trait::async_trait;
 use serde_json::Value;
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant as StdInstant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -58,7 +58,9 @@ impl TxToken for QueueTx<'_> {
     {
         let mut buf = vec![0u8; len];
         let r = f(&mut buf);
-        self.0.push_back(buf);
+        if self.0.len() < 256 {
+            self.0.push_back(buf);
+        }
         r
     }
 }
@@ -70,6 +72,12 @@ impl Device for QueueDevice {
         Some((QueueRx(pkt), QueueTx(&mut self.tx)))
     }
     fn transmit(&mut self, _t: SmolInstant) -> Option<Self::TxToken<'_>> {
+        // Backpressure: if the tunnel is not draining, tell
+        // smoltcp to retry later instead of queueing packets
+        // (and retransmits) without bound.
+        if self.tx.len() >= 256 {
+            return None;
+        }
         Some(QueueTx(&mut self.tx))
     }
     fn capabilities(&self) -> DeviceCapabilities {
@@ -92,7 +100,19 @@ impl Device for QueueDevice {
 struct ChannelStream {
     rx: mpsc::Receiver<Vec<u8>>,
     leftover: VecDeque<u8>,
-    tx: mpsc::UnboundedSender<Vec<u8>>,
+    tx: Option<mpsc::Sender<Vec<u8>>>,
+    reserve: Option<
+        std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = Result<
+                            mpsc::OwnedPermit<Vec<u8>>,
+                            mpsc::error::SendError<()>,
+                        >,
+                    > + Send,
+            >,
+        >,
+    >,
     write_closed: bool,
 }
 impl tokio::io::AsyncRead for ChannelStream {
@@ -116,8 +136,8 @@ impl tokio::io::AsyncRead for ChannelStream {
 }
 impl tokio::io::AsyncWrite for ChannelStream {
     fn poll_write(
-        self: std::pin::Pin<&mut Self>,
-        _cx: &mut std::task::Context<'_>,
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
         buf: &[u8],
     ) -> std::task::Poll<std::io::Result<usize>> {
         if self.write_closed {
@@ -126,12 +146,35 @@ impl tokio::io::AsyncWrite for ChannelStream {
                 "closed",
             )));
         }
-        match self.tx.send(buf.to_vec()) {
-            Ok(()) => std::task::Poll::Ready(Ok(buf.len())),
-            Err(_) => std::task::Poll::Ready(Err(std::io::Error::new(
-                std::io::ErrorKind::BrokenPipe,
-                "stack closed",
-            ))),
+        // Bounded channel + reserve: app write speed is throttled
+        // by tunnel drain instead of queueing without limit. The
+        // reserve future is stored so its waker registration (and
+        // queue place) survives across polls.
+        if self.reserve.is_none() {
+            let Some(tx) = self.tx.as_ref() else {
+                return std::task::Poll::Ready(Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "closed",
+                )));
+            };
+            self.reserve = Some(Box::pin(tx.clone().reserve_owned()));
+        }
+        let reserve = self.reserve.as_mut().unwrap();
+        match reserve.as_mut().poll(cx) {
+            std::task::Poll::Ready(Ok(permit)) => {
+                self.reserve = None;
+                let take = buf.len().min(16 * 1024);
+                permit.send(buf[..take].to_vec());
+                std::task::Poll::Ready(Ok(take))
+            }
+            std::task::Poll::Ready(Err(_)) => {
+                self.reserve = None;
+                std::task::Poll::Ready(Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "stack closed",
+                )))
+            }
+            std::task::Poll::Pending => std::task::Poll::Pending,
         }
     }
     fn poll_flush(
@@ -145,13 +188,19 @@ impl tokio::io::AsyncWrite for ChannelStream {
         _cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
         self.write_closed = true;
+        // Dropping the sender notifies the stack (from_app
+        // disconnect -> app_closed -> sock.close() FIN). Merely
+        // setting a flag left the FIN unsent and half-close hung
+        // until the relay idle reap.
+        drop(self.tx.take());
+        drop(self.reserve.take());
         std::task::Poll::Ready(Ok(()))
     }
 }
 
 struct TcpConnState {
     to_app: mpsc::Sender<Vec<u8>>,
-    from_app: mpsc::UnboundedReceiver<Vec<u8>>,
+    from_app: mpsc::Receiver<Vec<u8>>,
     pending_to_stack: VecDeque<u8>,
     pending_to_app: VecDeque<u8>,
     app_closed: bool,
@@ -159,7 +208,7 @@ struct TcpConnState {
 impl TcpConnState {
     fn new() -> (Self, ChannelStream) {
         let (to_app_tx, to_app_rx) = mpsc::channel(64);
-        let (from_app_tx, from_app_rx) = mpsc::unbounded_channel();
+        let (from_app_tx, from_app_rx) = mpsc::channel(16);
         (
             Self {
                 to_app: to_app_tx,
@@ -171,7 +220,8 @@ impl TcpConnState {
             ChannelStream {
                 rx: to_app_rx,
                 leftover: VecDeque::new(),
-                tx: from_app_tx,
+                tx: Some(from_app_tx),
+                reserve: None,
                 write_closed: false,
             },
         )
@@ -203,7 +253,7 @@ enum StackCmd {
 #[derive(Clone)]
 pub(crate) struct StackHandle {
     cmd_tx: mpsc::Sender<StackCmd>,
-    next_udp: Arc<AtomicU16>,
+    next_udp: Arc<AtomicU32>,
 }
 impl StackHandle {
     pub(crate) async fn dial_tcp(&self, dest: SocketAddr) -> Result<BoxStream> {
@@ -312,7 +362,7 @@ pub(crate) fn spawn_stack(
     let (cmd_tx, mut cmd_rx) = mpsc::channel::<StackCmd>(64);
     let handle = StackHandle {
         cmd_tx,
-        next_udp: Arc::new(AtomicU16::new(1)),
+        next_udp: Arc::new(AtomicU32::new(1)),
     };
     tokio::spawn(async move {
         let start = StdInstant::now();
@@ -348,6 +398,9 @@ pub(crate) fn spawn_stack(
             while let Ok(cmd) = cmd_rx.try_recv() {
                 match cmd {
                     StackCmd::Tcp { dest, state } => {
+                        if tcp_conns.len() >= 512 {
+                            continue; // drop state: client sees EOF
+                        }
                         let rx_buf = tcp::SocketBuffer::new(vec![0u8; 64 * 1024]);
                         let tx_buf = tcp::SocketBuffer::new(vec![0u8; 64 * 1024]);
                         let mut sock = tcp::Socket::new(rx_buf, tx_buf);
@@ -359,6 +412,9 @@ pub(crate) fn spawn_stack(
                         }
                     }
                     StackCmd::UdpOpen { id, port, rx_tx } => {
+                        if udp_conns.len() >= 256 || udp_conns.contains_key(&id) {
+                            continue;
+                        }
                         let rx_buf = udp::PacketBuffer::new(
                             vec![udp::PacketMetadata::EMPTY; 64],
                             vec![0u8; 64 * 1024],
@@ -399,6 +455,9 @@ pub(crate) fn spawn_stack(
             // 收隧道 IP 包
             let mut inbound_closed = false;
             loop {
+                if device.rx.len() >= 256 {
+                    break; // leave in channel: backpressure
+                }
                 match inbound_rx.try_recv() {
                     Ok(pkt) => device.rx.push_back(pkt),
                     Err(mpsc::error::TryRecvError::Empty) => break,
@@ -412,7 +471,10 @@ pub(crate) fn spawn_stack(
             iface.poll(now, &mut device, &mut sockets);
             // 发出 IP 包
             while let Some(pkt) = device.tx.pop_front() {
-                if outbound_tx.try_send(pkt).is_err() {
+                if let Err(e) = outbound_tx.try_send(pkt) {
+                    // Put it back: dropping here loses the packet
+                    // and (for SYN/FIN) can hang the flow.
+                    device.tx.push_front(e.into_inner());
                     break;
                 }
             }
@@ -425,7 +487,7 @@ pub(crate) fn spawn_stack(
             let mut dead = Vec::new();
             for (h, state) in tcp_conns.iter_mut() {
                 // app -> pending
-                loop {
+                while state.pending_to_stack.len() < 64 * 1024 {
                     match state.from_app.try_recv() {
                         Ok(data) => state.pending_to_stack.extend(data),
                         Err(mpsc::error::TryRecvError::Empty) => break,
@@ -438,16 +500,25 @@ pub(crate) fn spawn_stack(
                 let sock = sockets.get_mut::<tcp::Socket>(*h);
                 // pending -> stack
                 if sock.can_send() && !state.pending_to_stack.is_empty() {
-                    let buf: Vec<u8> = state.pending_to_stack.iter().copied().collect();
+                    let buf: Vec<u8> = state
+                        .pending_to_stack
+                        .iter()
+                        .take(16 * 1024)
+                        .copied()
+                        .collect();
                     if let Ok(n) = sock.send_slice(&buf) {
                         state.pending_to_stack.drain(..n);
                     }
                 }
                 if state.app_closed
                     && state.pending_to_stack.is_empty()
-                    && sock.state() == tcp::State::Established
+                    && sock.state() != tcp::State::Closed
+                    && sock.state() != tcp::State::Listen
                 {
                     sock.close();
+                }
+                if state.app_closed && state.to_app.is_closed() {
+                    sock.abort();
                 }
                 // stack -> pending_to_app
                 if sock.can_recv() && state.pending_to_app.is_empty() {
@@ -500,7 +571,18 @@ pub(crate) fn spawn_stack(
                     }
                 }
             }
-            // UDP 回包
+            // UDP 回包; reap sessions whose owner dropped them
+            // (socket + buffers freed, handle not leaked on wrap).
+            let dead_udp: Vec<u64> = udp_conns
+                .iter()
+                .filter(|(_, (_, tx))| tx.is_closed())
+                .map(|(id, _)| *id)
+                .collect();
+            for id in dead_udp {
+                if let Some((h, _tx)) = udp_conns.remove(&id) {
+                    sockets.remove(h);
+                }
+            }
             for (_id, (h, tx)) in udp_conns.iter() {
                 let sock = sockets.get_mut::<udp::Socket>(*h);
                 while let Ok((data, meta)) = sock.recv() {

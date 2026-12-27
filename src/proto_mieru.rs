@@ -90,7 +90,7 @@ const UDP_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 const UDP_CLOSE_GRACE: Duration = Duration::from_secs(5);
 const MAX_KEY_CACHE_ENTRIES: usize = 4096;
 const MAX_UDP_ASSOC_DESTS: usize = 256;
-const SESSION_CHAN_CAP: usize = 512;
+const SESSION_CHAN_CAP: usize = 64;
 
 // ============================================================================
 // Configuration
@@ -1407,7 +1407,12 @@ fn spawn_session(
                         break;
                     }
                     remote_close_seq = Some(cseq);
-                    close_deadline = Some(tokio::time::Instant::now() + UDP_CLOSE_GRACE);
+                    // First CLOSE_REQ sets the deadline; repeats
+                    // must not extend it forever (drip-feed).
+                    if close_deadline.is_none() {
+                        close_deadline =
+                            Some(tokio::time::Instant::now() + UDP_CLOSE_GRACE);
+                    }
                 } else if t == SEG_CLOSE_RESP {
                     // Close acknowledged by peer.
                 }
@@ -1443,6 +1448,9 @@ fn spawn_session(
                                 if tx_abort_flag.load(Ordering::Acquire) {
                                     break;
                                 }
+                                let win = tx_win.notified();
+                                tokio::pin!(win);
+                                let _ = win.as_mut().enable();
                                 if tx_unacked.lock().await.is_empty() {
                                     break;
                                 }
@@ -1450,7 +1458,7 @@ fn spawn_session(
                                     biased;
                                     _ = tx_abort_notify.notified() => break,
                                     _ = tokio::time::sleep_until(deadline) => break,
-                                    _ = tx_win.notified() => {}
+                                    _ = win => {}
                                 }
                             }
                         }
@@ -1462,17 +1470,23 @@ fn spawn_session(
                     Ok(n) => {
                         if is_udp {
                             // Bound in-flight unacked segments.
+                            // Register for the window notify *before*
+                            // checking, or an ACK racing the check
+                            // is a lost wakeup and TX hangs forever.
                             loop {
                                 if tx_abort_flag.load(Ordering::Acquire) {
                                     return;
                                 }
+                                let win = tx_win.notified();
+                                tokio::pin!(win);
+                                let _ = win.as_mut().enable();
                                 if tx_unacked.lock().await.len() < UDP_MAX_INFLIGHT {
                                     break;
                                 }
                                 tokio::select! {
                                     biased;
                                     _ = tx_abort_notify.notified() => return,
-                                    _ = tx_win.notified() => {}
+                                    _ = win => {}
                                 }
                             }
                             tx_unacked.lock().await.insert(
@@ -1652,11 +1666,13 @@ impl ClientUnderlay {
             map.get(&sid).map(|s| s.seg_tx.clone())
         };
         if let Some(tx) = tx {
-            if is_udp {
-                let _ = tx.try_send(seg);
-            } else if tx.try_send(seg).is_err() {
-                // Bounded channel full; drop or ignore (TCP reader shouldn't deadlock).
-                tracing::debug!("mieru client session {sid} rx channel full");
+            if tx.try_send(seg).is_err() && !is_udp {
+                // Full TCP session channel: dropping a DATA segment
+                // would desync the stream silently; close this
+                // session instead of blocking the whole underlay
+                // reader (all sessions + OPEN_RESP) on it.
+                tracing::debug!("mieru client session {sid} rx channel full; closing session");
+                self.remove_session(sid);
             }
         }
     }
@@ -1731,21 +1747,7 @@ impl MieruOutbound {
                             loop {
                                 match read_tcp_next_segment(&mut rd, &rx_key, &mut rx_nonce).await {
                                     Ok(seg) => {
-                                        let sid = seg.meta.session_id;
-                                        if seg.meta.seg_type == SEG_OPEN_RESP {
-                                            ul.dispatch_segment(seg, false);
-                                        } else {
-                                            let tx = {
-                                                let map = ul
-                                                    .sessions
-                                                    .lock()
-                                                    .unwrap_or_else(|e| e.into_inner());
-                                                map.get(&sid).map(|s| s.seg_tx.clone())
-                                            };
-                                            if let Some(tx) = tx {
-                                                let _ = tx.send(seg).await;
-                                            }
-                                        }
+                                        ul.dispatch_segment(seg, false);
                                     }
                                     Err(e) => {
                                         tracing::debug!("mieru client tcp underlay ended: {e}");
@@ -1837,18 +1839,32 @@ impl MieruOutbound {
         mpsc::Receiver<Segment>,
         oneshot::Receiver<u8>,
     )> {
-        let mut pool = self.pool.lock().await;
-        pool.retain(|u| !u.closed.load(Ordering::Acquire));
-        for ul in pool.iter() {
-            if let Some((sid, seg_rx, open_rx)) = ul.reserve_session(self.cfg.max_sessions) {
-                return Ok((ul.clone(), sid, seg_rx, open_rx));
+        {
+            let mut pool = self.pool.lock().await;
+            pool.retain(|u| !u.closed.load(Ordering::Acquire));
+            for ul in pool.iter() {
+                if let Some((sid, seg_rx, open_rx)) = ul.reserve_session(self.cfg.max_sessions)
+                {
+                    return Ok((ul.clone(), sid, seg_rx, open_rx));
+                }
+            }
+            if pool.len() >= 64 {
+                return Err(anyhow!("mieru: underlay pool full"));
             }
         }
+        // Create outside the pool lock: a slow connect must not
+        // block session allocation on existing underlays.
         let ul = self.create_underlay().await?;
         let (sid, seg_rx, open_rx) = ul
             .reserve_session(self.cfg.max_sessions)
             .ok_or_else(|| anyhow!("mieru: failed to allocate session on new underlay"))?;
-        pool.push(ul.clone());
+        {
+            let mut pool = self.pool.lock().await;
+            pool.retain(|u| !u.closed.load(Ordering::Acquire));
+            if pool.len() < 64 {
+                pool.push(ul.clone());
+            }
+        }
         Ok((ul, sid, seg_rx, open_rx))
     }
 
@@ -1950,7 +1966,7 @@ impl MieruOutbound {
                         matches!(tokio::time::timeout_at(deadline, open_rx).await, Ok(Ok(0)))
                     };
                     if !ok {
-                        cancel_bg.notify_waiters();
+                        cancel_bg.notify_one();
                     }
                 });
 
@@ -2059,8 +2075,9 @@ async fn handle_server_udp_associate(
         Addr,
         (
             Arc<dyn UdpSession>,
-            tokio::time::Instant,
+            crate::relay::UdpActivity,
             tokio::task::JoinHandle<()>,
+            tokio::sync::OwnedSemaphorePermit,
         ),
     > = HashMap::new();
     // Reader task so idle pruning ticks even when the client is
@@ -2083,9 +2100,8 @@ async fn handle_server_udp_associate(
     loop {
         let (dest, data) = tokio::select! {
             _ = reap.tick() => {
-                let now = tokio::time::Instant::now();
-                assoc.retain(|_, (_, last, task)| {
-                    if now.duration_since(*last) >= crate::relay::UDP_SESSION_IDLE {
+                assoc.retain(|_, (_, last, task, _permit)| {
+                    if last.expired() {
                         task.abort();
                         false
                     } else {
@@ -2099,21 +2115,23 @@ async fn handle_server_udp_associate(
                 None => break,
             },
         };
-        let now = tokio::time::Instant::now();
-        assoc.retain(|_, (_, last, task)| {
-            if now.duration_since(*last) >= crate::relay::UDP_SESSION_IDLE {
+        assoc.retain(|_, (_, last, task, _permit)| {
+            if last.expired() {
                 task.abort();
                 false
             } else {
                 true
             }
         });
-        let udp_sess = if let Some((existing, last, _)) = assoc.get_mut(&dest) {
-            *last = now;
+        let udp_sess = if let Some((existing, last, _, _)) = assoc.get_mut(&dest) {
+            last.touch();
             existing.clone()
         } else if assoc.len() >= MAX_UDP_ASSOC_DESTS.min(crate::relay::UDP_MAX_SESSIONS) {
             continue; // refuse new destination past cap
         } else {
+            let Some(udp_permit) = crate::relay::try_acquire_udp_session() else {
+                continue;
+            };
             let ob = match router.route(&inbound_tag, &dest).await {
                 Ok(o) => o,
                 Err(e) => {
@@ -2128,15 +2146,26 @@ async fn handle_server_udp_associate(
                     continue;
                 }
             };
+            let activity = crate::relay::UdpActivity::new();
+            let act_r = activity.clone();
             let sess_rx = sess.clone();
             let wr_rx = wr.clone();
             let handle = tokio::spawn(async move {
                 loop {
                     match sess_rx.recv().await {
                         Ok((src, payload)) => {
+                            act_r.touch();
                             if let Ok(frame) = encode_udp_encap(&src, &payload) {
                                 let mut w = wr_rx.lock().await;
-                                if w.write_all(&frame).await.is_err() || w.flush().await.is_err() {
+                                let written = tokio::time::timeout(
+                                    std::time::Duration::from_secs(30),
+                                    async {
+                                        w.write_all(&frame).await?;
+                                        w.flush().await
+                                    },
+                                )
+                                .await;
+                                if !matches!(written, Ok(Ok(()))) {
                                     break;
                                 }
                             }
@@ -2145,18 +2174,18 @@ async fn handle_server_udp_associate(
                     }
                 }
             });
-            assoc.insert(dest.clone(), (sess.clone(), now, handle));
+            assoc.insert(dest.clone(), (sess.clone(), activity, handle, udp_permit));
             sess
         };
         if let Err(e) = udp_sess.send(&dest, &data).await {
             tracing::debug!("mieru udp assoc send to {dest} failed: {e}");
-            if let Some((_, _, task)) = assoc.remove(&dest) {
+            if let Some((_, _, task, _permit)) = assoc.remove(&dest) {
                 task.abort();
             }
         }
     }
     reader.abort();
-    for (_, (_, _, task)) in assoc {
+    for (_, (_, _, task, _permit)) in assoc {
         task.abort();
     }
 }
@@ -2199,15 +2228,29 @@ async fn handle_server_segment(
 
             let resp = encode_open_resp(0);
             let (seg_tx, seg_rx) = mpsc::channel(SESSION_CHAN_CAP);
-            {
+            let inserted = {
                 let mut map = sessions.lock().unwrap_or_else(|e| e.into_inner());
-                map.insert(
-                    sid,
-                    ServerSessionSlot {
-                        seg_tx,
-                        open_resp: resp.clone(),
-                    },
-                );
+                // Per-underlay/peer session cap + duplicate guard
+                // (concurrent UDP OPEN_REQ spawn race): an
+                // authenticated client must not flood sessions
+                // (each spawns relay/assoc tasks) without limit.
+                if map.contains_key(&sid) || map.len() >= 256 {
+                    false
+                } else {
+                    map.insert(
+                        sid,
+                        ServerSessionSlot {
+                            seg_tx,
+                            open_resp: resp.clone(),
+                        },
+                    );
+                    true
+                }
+            };
+            if !inserted {
+                let resp = encode_open_resp(1);
+                let _ = tx.send_session_seg(SEG_OPEN_RESP, sid, 0, 0, &resp).await;
+                return;
             }
             if tx
                 .send_session_seg(SEG_OPEN_RESP, sid, 0, 0, &resp)
@@ -2256,10 +2299,14 @@ async fn handle_server_segment(
                 map.get(&sid).map(|s| s.seg_tx.clone())
             };
             if let Some(chan) = chan {
-                if is_udp {
-                    let _ = chan.try_send(seg);
-                } else {
-                    let _ = chan.send(seg).await;
+                if chan.try_send(seg).is_err() && !is_udp {
+                    // Stalled session must not block the underlay
+                    // reader for every other session; close it
+                    // (dropping DATA would desync silently).
+                    sessions
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&sid);
                 }
             } else if seg.meta.seg_type == SEG_CLOSE_REQ {
                 let _ = tx.send_session_seg(SEG_CLOSE_RESP, sid, 0, 0, &[]).await;
@@ -2293,6 +2340,11 @@ async fn handle_tcp_underlay(
         }
     };
 
+    // Authenticated underlay: established permit bounds underlay
+    // count, pending slot + handshake deadline released.
+    let _established =
+        crate::relay::try_acquire_established().ok_or_else(crate::relay::quota_error)?;
+    crate::relay::release_pending();
     let user = &cfg.users[user_idx];
     let tx_nonce = generate_nonce(&user.username);
     let tx = UnderlayTx::Tcp(Arc::new(AsyncMutex::new(TcpTxState {
@@ -2307,12 +2359,23 @@ async fn handle_tcp_underlay(
     handle_server_segment(first_seg, &tx, &sessions, &router, &cfg.tag).await;
 
     loop {
-        match read_tcp_next_segment(&mut rd, &rx_key, &mut rx_nonce).await {
-            Ok(seg) => {
+        // Idle bound: an authenticated underlay with no segments
+        // for 900s is dropped instead of pinning its slot forever.
+        match tokio::time::timeout(
+            std::time::Duration::from_secs(900),
+            read_tcp_next_segment(&mut rd, &rx_key, &mut rx_nonce),
+        )
+        .await
+        {
+            Ok(Ok(seg)) => {
                 handle_server_segment(seg, &tx, &sessions, &router, &cfg.tag).await;
             }
-            Err(e) => {
+            Ok(Err(e)) => {
                 tracing::debug!("mieru server tcp underlay ended: {e}");
+                break;
+            }
+            Err(_) => {
+                tracing::debug!("mieru server tcp underlay idle timeout");
                 break;
             }
         }
@@ -2362,6 +2425,9 @@ async fn serve_udp_socket(
                 p
             }
             _ => {
+                if peers.lock().unwrap_or_else(|e| e.into_inner()).len() >= 1024 {
+                    continue;
+                }
                 let p = Arc::new(ServerUdpPeer {
                     user_idx,
                     tx: UnderlayTx::Udp {

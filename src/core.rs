@@ -56,10 +56,16 @@ impl Addr {
     pub async fn resolve(&self) -> Result<SocketAddr> {
         match self {
             Addr::Socket(s) => Ok(*s),
-            Addr::Domain(h, p) => tokio::net::lookup_host((h.as_str(), *p))
-                .await?
-                .next()
-                .ok_or_else(|| anyhow!("dns resolve failed: {h}")),
+            // Bounded: a hung system resolver must not pin the dial
+            // task (and its pending/established permit) forever.
+            Addr::Domain(h, p) => tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                tokio::net::lookup_host((h.as_str(), *p)),
+            )
+            .await
+            .map_err(|_| anyhow!("dns resolve timeout: {h}"))??
+            .next()
+            .ok_or_else(|| anyhow!("dns resolve failed: {h}")),
         }
     }
 }
@@ -126,9 +132,14 @@ pub struct Registry {
 }
 impl Registry {
     pub fn get(&self, tag: &str) -> Result<OutboundRef> {
+        // Every outbound handed out (route decisions, detours,
+        // selector members) is deadline-wrapped: no caller can
+        // forget the dial bound and pin a permit/task forever on a
+        // hung handshake.
         self.outbounds
             .get(tag)
             .cloned()
+            .map(wrap_timed)
             .ok_or_else(|| anyhow!("outbound not found: {tag}"))
     }
     pub fn first(&self) -> Result<OutboundRef> {
@@ -167,4 +178,56 @@ pub fn tag_of(v: &Value) -> String {
 }
 pub fn kind_of(v: &Value) -> String {
     s(v, "type").unwrap_or("").to_string()
+}
+
+/// TCP connect with a deadline (OS SYN retransmit to a black-holed
+/// address otherwise pins the dial task/permit for minutes).
+pub async fn connect_tcp(addr: SocketAddr) -> Result<tokio::net::TcpStream> {
+    let stream = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        tokio::net::TcpStream::connect(addr),
+    )
+    .await
+    .map_err(|_| anyhow!("tcp connect timeout: {addr}"))??;
+    let _ = stream.set_nodelay(true);
+    Ok(stream)
+}
+
+/// Dial through an outbound with an overall deadline. Individual
+/// outbounds bound their own handshakes inconsistently (some not at
+/// all); the caller-side bound guarantees the pending/established
+/// permit and handler task are always released. Generous enough for
+/// QUIC connect+auth and chained detours.
+pub async fn dial_tcp_timed(ob: &OutboundRef, dest: &Addr) -> Result<BoxStream> {
+    tokio::time::timeout(std::time::Duration::from_secs(60), ob.dial_tcp(dest))
+        .await
+        .map_err(|_| anyhow!("dial_tcp timeout via {} to {dest}", ob.tag()))?
+}
+
+pub async fn dial_udp_timed(ob: &OutboundRef, dest: &Addr) -> Result<Box<dyn UdpSession>> {
+    tokio::time::timeout(std::time::Duration::from_secs(30), ob.dial_udp(dest))
+        .await
+        .map_err(|_| anyhow!("dial_udp timeout via {} to {dest}", ob.tag()))?
+}
+
+struct TimedOutbound(OutboundRef);
+
+#[async_trait]
+impl Outbound for TimedOutbound {
+    fn tag(&self) -> &str {
+        self.0.tag()
+    }
+    fn kind(&self) -> &str {
+        self.0.kind()
+    }
+    async fn dial_tcp(&self, dest: &Addr) -> Result<BoxStream> {
+        dial_tcp_timed(&self.0, dest).await
+    }
+    async fn dial_udp(&self, dest: &Addr) -> Result<Box<dyn UdpSession>> {
+        dial_udp_timed(&self.0, dest).await
+    }
+}
+
+pub fn wrap_timed(ob: OutboundRef) -> OutboundRef {
+    Arc::new(TimedOutbound(ob))
 }

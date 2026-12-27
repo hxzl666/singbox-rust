@@ -77,9 +77,9 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::net::{TcpListener, UdpSocket};
 
 const SS2022_UDP_HEADER_CLIENT: u8 = 0;
 const SS2022_UDP_HEADER_SERVER: u8 = 1;
@@ -540,6 +540,8 @@ fn obfs_http_client(wire: BoxStream, host: String, uri: String) -> BoxStream {
             let _ = tokio::io::copy(&mut far_r, &mut wire_w).await;
             let _ = wire_w.shutdown().await;
         });
+        // Guarded: pump abort (near drop) must not detach this sub-pump.
+        let _up = crate::transport::AbortOnDrop(up);
         // Strip HTTP response header byte-by-byte until \r\n\r\n
         let mut hdr = Vec::with_capacity(256);
         let mut byte = [0u8; 1];
@@ -567,7 +569,6 @@ fn obfs_http_client(wire: BoxStream, host: String, uri: String) -> BoxStream {
             let _ = tokio::io::copy(&mut wire_r, &mut far_w).await;
         }
         let _ = far_w.shutdown().await;
-        up.abort();
     })
 }
 
@@ -800,6 +801,8 @@ fn obfs_tls_client(wire: BoxStream, host: String) -> BoxStream {
             }
             let _ = wire_w.shutdown().await;
         });
+        // Guarded: pump abort (near drop) must not detach this sub-pump.
+        let _up = crate::transport::AbortOnDrop(up);
         // Real simple-obfs server sends:
         //   1) 0x16 ServerHello (96B)
         //   2) 0x14 ChangeCipherSpec (6B)
@@ -836,7 +839,6 @@ fn obfs_tls_client(wire: BoxStream, host: String) -> BoxStream {
             }
         }
         let _ = far_w.shutdown().await;
-        up.abort();
     })
 }
 
@@ -903,9 +905,10 @@ async fn obfs_tls_server(mut wire: BoxStream) -> Result<BoxStream> {
             }
             let _ = wire_w.shutdown().await;
         });
+        // Guarded: pump abort (near drop) must not detach this sub-pump.
+        let _up = crate::transport::AbortOnDrop(up);
         if !initial_payload.is_empty() && far_w.write_all(&initial_payload).await.is_err() {
             let _ = far_w.shutdown().await;
-            up.abort();
             return;
         }
         loop {
@@ -932,7 +935,6 @@ async fn obfs_tls_server(mut wire: BoxStream) -> Result<BoxStream> {
             }
         }
         let _ = far_w.shutdown().await;
-        up.abort();
     }))
 }
 
@@ -1083,6 +1085,8 @@ fn ss_bridge_ctr(
             }
             let _ = wire_w.shutdown().await;
         });
+        // Guarded: pump abort (near drop) must not detach this sub-pump.
+        let _up = crate::transport::AbortOnDrop(up);
         let (dec_key, mut ctr) = match dec {
             DecInit::Key(k) => (k, dec_ctr_start),
             DecInit::Salt {
@@ -1091,7 +1095,6 @@ fn ss_bridge_ctr(
             } => {
                 let mut salt = vec![0u8; cfg.cipher.key_len()];
                 if wire_r.read_exact(&mut salt).await.is_err() {
-                    up.abort();
                     return;
                 }
                 let key = session_key(&cfg, &salt);
@@ -1100,13 +1103,11 @@ fn ss_bridge_ctr(
                     let hlen = 1 + 8 + client_salt.len() + 16;
                     let mut h = vec![0u8; hlen];
                     if wire_r.read_exact(&mut h).await.is_err() {
-                        up.abort();
                         return;
                     }
                     match cfg.cipher.decrypt(&key, c, &h) {
                         Ok(plain) if plain[0] == 1 && plain[9..] == client_salt[..] => {}
                         _ => {
-                            up.abort();
                             return;
                         }
                     }
@@ -1143,7 +1144,6 @@ fn ss_bridge_ctr(
             }
         }
         let _ = far_w.shutdown().await;
-        up.abort();
     })
 }
 
@@ -1588,7 +1588,7 @@ impl Outbound for SsOutbound {
             Some(d) => d.dial_tcp(&self.cfg.server).await?,
             None => {
                 let addr = self.cfg.server.resolve().await?;
-                Box::pin(TcpStream::connect(addr).await?) as BoxStream
+                Box::pin(connect_tcp(addr).await?) as BoxStream
             }
         };
         let wire = wrap_plugin_client(raw_wire, &self.cfg.plugin, &self.cfg.server).await?;
@@ -1915,15 +1915,36 @@ struct Ss2022ServerSession {
     server_session_id: u64,
     server_packet_id: Arc<AtomicU64>,
     replay: ReplayWindow,
-    last_active: Instant,
-    upstreams: HashMap<Addr, (Arc<dyn UdpSession>, tokio::task::JoinHandle<()>)>,
+    last_active: crate::relay::UdpActivity,
+    upstreams: HashMap<
+        Addr,
+        (
+            Arc<dyn UdpSession>,
+            tokio::task::JoinHandle<()>,
+            crate::relay::UdpActivity,
+            tokio::sync::OwnedSemaphorePermit,
+        ),
+    >,
 }
 
 impl Ss2022ServerSession {
     fn abort_tasks(&mut self) {
-        for (_, (_, t)) in self.upstreams.drain() {
+        for (_, (_, t, _, _)) in self.upstreams.drain() {
             t.abort();
         }
+    }
+    fn expired(&self) -> bool {
+        self.last_active.idle_for() > SS2022_UDP_SESSION_TIMEOUT
+    }
+    fn prune_upstreams(&mut self) {
+        self.upstreams.retain(|_, (_, task, activity, _)| {
+            if activity.expired() {
+                task.abort();
+                false
+            } else {
+                true
+            }
+        });
     }
 }
 
@@ -1948,13 +1969,16 @@ async fn udp_relay_2022(
                     let mut map = sessions.lock().await;
                     let expired: Vec<u64> = map
                         .iter()
-                        .filter(|(_, s)| s.last_active.elapsed() > SS2022_UDP_SESSION_TIMEOUT)
+                        .filter(|(_, s)| s.expired())
                         .map(|(k, _)| *k)
                         .collect();
                     for k in expired {
                         if let Some(mut old) = map.remove(&k) {
                             old.abort_tasks();
                         }
+                    }
+                    for sess in map.values_mut() {
+                        sess.prune_upstreams();
                     }
                     continue;
                 }
@@ -1971,12 +1995,12 @@ async fn udp_relay_2022(
         let payload = dec.payload;
 
         // Validate replay window + update/create session & get/create upstream
-        let (upstream_opt, server_sid, server_pid, peer_ref, upstream_room) = {
+        let (upstream_opt, server_sid, server_pid, peer_ref, upstream_room, sess_activity) = {
             let mut map = sessions.lock().await;
             // Evict expired idle sessions
             let expired_keys: Vec<u64> = map
                 .iter()
-                .filter(|(_, s)| s.last_active.elapsed() > SS2022_UDP_SESSION_TIMEOUT)
+                .filter(|(_, s)| s.expired())
                 .map(|(k, _)| *k)
                 .collect();
             for k in expired_keys {
@@ -1995,7 +2019,7 @@ async fn udp_relay_2022(
                     server_session_id: rand::random::<u64>(),
                     server_packet_id: Arc::new(AtomicU64::new(0)),
                     replay: ReplayWindow::new(),
-                    last_active: Instant::now(),
+                    last_active: crate::relay::UdpActivity::new(),
                     upstreams: HashMap::new(),
                 });
             if !entry.replay.check_and_insert(dec.packet_id) {
@@ -2005,14 +2029,19 @@ async fn udp_relay_2022(
                 );
                 continue;
             }
-            entry.last_active = Instant::now();
+            entry.last_active.touch();
+            entry.prune_upstreams();
+            if let Some((_, _, activity, _)) = entry.upstreams.get(&dest) {
+                activity.touch();
+            }
             *entry.peer.lock().await = client;
             (
-                entry.upstreams.get(&dest).map(|(u, _)| u.clone()),
+                entry.upstreams.get(&dest).map(|(u, _, _, _)| u.clone()),
                 entry.server_session_id,
                 entry.server_packet_id.clone(),
                 entry.peer.clone(),
                 entry.upstreams.len() < crate::relay::UDP_MAX_SESSIONS,
+                entry.last_active.clone(),
             )
         };
 
@@ -2020,6 +2049,9 @@ async fn udp_relay_2022(
             Some(u) => u,
             None if !upstream_room => continue, // per-session cap
             None => {
+                let Some(udp_permit) = crate::relay::try_acquire_udp_session() else {
+                    continue;
+                };
                 let ob = match router.route(&inbound_tag, &dest).await {
                     Ok(o) => o,
                     Err(e) => {
@@ -2038,11 +2070,16 @@ async fn udp_relay_2022(
                     }
                 };
                 let u: Arc<dyn UdpSession> = Arc::from(sess_box);
+                let activity = crate::relay::UdpActivity::new();
+                let act_r = activity.clone();
+                let sess_act_r = sess_activity.clone();
                 let u_recv = u.clone();
                 let sock2 = sock.clone();
                 let cfg2 = cfg.clone();
                 let handle = tokio::spawn(async move {
                     while let Ok((from, data)) = u_recv.recv().await {
+                        act_r.touch();
+                        sess_act_r.touch();
                         let Ok(pid) = ss2022_next_packet_id(&server_pid) else {
                             break;
                         };
@@ -2063,8 +2100,9 @@ async fn udp_relay_2022(
                 });
                 let mut map = sessions.lock().await;
                 if let Some(entry) = map.get_mut(&client_sid) {
-                    if let Some((_, old_task)) =
-                        entry.upstreams.insert(dest.clone(), (u.clone(), handle))
+                    if let Some((_, old_task, _, _)) = entry
+                        .upstreams
+                        .insert(dest.clone(), (u.clone(), handle, activity, udp_permit))
                     {
                         old_task.abort();
                     }
@@ -2080,7 +2118,7 @@ async fn udp_relay_2022(
             tracing::debug!("ss2022 udp inbound upstream send failed: {e}");
             let mut map = sessions.lock().await;
             if let Some(entry) = map.get_mut(&client_sid) {
-                if let Some((_, task)) = entry.upstreams.remove(&dest) {
+                if let Some((_, task, _, _)) = entry.upstreams.remove(&dest) {
                     task.abort();
                 }
             }
@@ -2093,9 +2131,20 @@ async fn udp_relay(sock: UdpSocket, cfg: SsConfig) {
     // Capped + idle-reaped like every other UDP session table.
     let nat: Arc<
         tokio::sync::Mutex<
-            HashMap<SocketAddr, (Arc<UdpSocket>, Instant, tokio::task::JoinHandle<()>)>,
+            HashMap<
+                SocketAddr,
+                (
+                    Arc<UdpSocket>,
+                    crate::relay::UdpActivity,
+                    tokio::task::JoinHandle<()>,
+                    tokio::sync::OwnedSemaphorePermit,
+                ),
+            >,
         >,
     > = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+    // Per-packet spawn cap: packet flood must not accumulate
+    // unbounded decrypt/resolve tasks.
+    let spawn_sem = Arc::new(tokio::sync::Semaphore::new(256));
     let sock = Arc::new(sock);
     let mut buf = vec![0u8; 65536];
     loop {
@@ -2105,8 +2154,8 @@ async fn udp_relay(sock: UdpSocket, cfg: SsConfig) {
                 Ok(Err(_)) => break,
                 Err(_) => {
                     let mut map = nat.lock().await;
-                    map.retain(|_, (_, last, task)| {
-                        if last.elapsed() >= crate::relay::UDP_SESSION_IDLE {
+                    map.retain(|_, (_, last, task, _)| {
+                        if last.expired() {
                             task.abort();
                             false
                         } else {
@@ -2120,7 +2169,11 @@ async fn udp_relay(sock: UdpSocket, cfg: SsConfig) {
         let cfg = cfg.clone();
         let sock = sock.clone();
         let nat = nat.clone();
+        let Ok(_spawn_permit) = spawn_sem.clone().try_acquire_owned() else {
+            continue; // drop packet past spawn cap
+        };
         tokio::spawn(async move {
+            let _spawn_permit = _spawn_permit;
             let kl = cfg.cipher.key_len();
             if packet.len() <= kl + 16 {
                 return;
@@ -2143,20 +2196,23 @@ async fn udp_relay(sock: UdpSocket, cfg: SsConfig) {
             };
             let upstream = {
                 let mut map = nat.lock().await;
-                map.retain(|_, (_, last, task)| {
-                    if last.elapsed() >= crate::relay::UDP_SESSION_IDLE {
+                map.retain(|_, (_, last, task, _)| {
+                    if last.expired() {
                         task.abort();
                         false
                     } else {
                         true
                     }
                 });
-                if let Some((u, last, _)) = map.get_mut(&client) {
-                    *last = Instant::now();
+                if let Some((u, last, _, _)) = map.get_mut(&client) {
+                    last.touch();
                     u.clone()
                 } else if map.len() >= crate::relay::UDP_MAX_SESSIONS * 2 {
                     return; // refuse new NAT entry past cap
                 } else {
+                    let Some(udp_permit) = crate::relay::try_acquire_udp_session() else {
+                        return;
+                    };
                     let bind: SocketAddr = if dest_addr.is_ipv6() {
                         "[::]:0".parse().unwrap()
                     } else {
@@ -2166,6 +2222,8 @@ async fn udp_relay(sock: UdpSocket, cfg: SsConfig) {
                         Ok(u) => {
                             let u = Arc::new(u);
                             // reply pump
+                            let activity = crate::relay::UdpActivity::new();
+                            let act_r = activity.clone();
                             let u2 = u.clone();
                             let sock2 = sock.clone();
                             let cfg2 = cfg.clone();
@@ -2174,6 +2232,7 @@ async fn udp_relay(sock: UdpSocket, cfg: SsConfig) {
                                 loop {
                                     match u2.recv_from(&mut rbuf).await {
                                         Ok((rn, from)) => {
+                                            act_r.touch();
                                             let kl = cfg2.cipher.key_len();
                                             let mut salt = vec![0u8; kl];
                                             rand::thread_rng().fill_bytes(&mut salt);
@@ -2190,7 +2249,7 @@ async fn udp_relay(sock: UdpSocket, cfg: SsConfig) {
                                     }
                                 }
                             });
-                            map.insert(client, (u.clone(), Instant::now(), task));
+                            map.insert(client, (u.clone(), activity, task, udp_permit));
                             u
                         }
                         Err(_) => return,

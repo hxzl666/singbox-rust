@@ -705,7 +705,14 @@ pub async fn tls_client(stream: BoxStream, cfg: &Value, default_sni: &str) -> Re
     }
     let (config, server_name) = plain_client_config(cfg, default_sni)?;
     let connector = tokio_rustls::TlsConnector::from(config);
-    let tls = connector.connect(server_name, stream).await?;
+    // Bounded handshake: a peer dripping TLS records must not pin
+    // the dial task / pending permit indefinitely.
+    let tls = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        connector.connect(server_name, stream),
+    )
+    .await
+    .map_err(|_| anyhow!("tls client handshake timeout"))??;
     Ok(Box::pin(tls))
 }
 
@@ -730,9 +737,12 @@ pub async fn tls_client_vision(
     }
     let (config, server_name) = plain_client_config(cfg, default_sni)?;
     let connector = tokio_rustls::TlsConnector::from(config);
-    let tls = connector
-        .connect(server_name, RecordGatedStream::new(stream))
-        .await?;
+    let tls = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        connector.connect(server_name, RecordGatedStream::new(stream)),
+    )
+    .await
+    .map_err(|_| anyhow!("tls client handshake timeout"))??;
     Ok(VisionWire::Client(tls))
 }
 
@@ -820,7 +830,11 @@ pub async fn tls_accept(stream: BoxStream, cfg: &Value) -> Result<TlsAccept> {
     }
     match tls_acceptor(cfg)? {
         None => Ok(TlsAccept::Stream(stream)),
-        Some(acc) => Ok(TlsAccept::Stream(Box::pin(acc.accept(stream).await?))),
+        Some(acc) => Ok(TlsAccept::Stream(Box::pin(
+            tokio::time::timeout(std::time::Duration::from_secs(30), acc.accept(stream))
+                .await
+                .map_err(|_| anyhow!("tls server handshake timeout"))??,
+        ))),
     }
 }
 
@@ -844,7 +858,12 @@ pub async fn tls_accept_vision(stream: BoxStream, cfg: &Value) -> Result<TlsAcce
     match tls_acceptor(cfg)? {
         None => Ok(TlsAcceptVision::Stream(VisionWire::boxed(stream))),
         Some(acc) => Ok(TlsAcceptVision::Stream(VisionWire::Server(
-            acc.accept(RecordGatedStream::new(stream)).await?,
+            tokio::time::timeout(
+                std::time::Duration::from_secs(30),
+                acc.accept(RecordGatedStream::new(stream)),
+            )
+            .await
+            .map_err(|_| anyhow!("tls server handshake timeout"))??,
         ))),
     }
 }

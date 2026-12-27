@@ -362,6 +362,12 @@ async fn handle_socks_udp(mut ctrl: TcpStream, ctx: Arc<InboundCtx>) -> Result<(
     let udp = Arc::new(UdpSocket::bind(SocketAddr::new(ctx.listen_ip, 0)).await?);
     let local_udp = udp.local_addr()?;
     send_socks_reply(&mut ctrl, 0x00, Some(&Addr::Socket(local_udp))).await?;
+    // Association established: pending handshake deadline no longer
+    // applies (association lifetime is bounded by the control
+    // connection + per-session idle reap + global UDP quota).
+    let _established =
+        crate::relay::try_acquire_established().ok_or_else(crate::relay::quota_error)?;
+    crate::relay::release_pending();
 
     let client_addr: Arc<Mutex<Option<SocketAddr>>> = Arc::new(Mutex::new(None));
     // Capped + idle-reaped session table (dest -> session, target,
@@ -371,8 +377,9 @@ async fn handle_socks_udp(mut ctrl: TcpStream, ctx: Arc<InboundCtx>) -> Result<(
         (
             Arc<dyn UdpSession>,
             Addr,
-            tokio::time::Instant,
+            crate::relay::UdpActivity,
             tokio::task::JoinHandle<()>,
+            tokio::sync::OwnedSemaphorePermit,
         ),
     > = HashMap::new();
     let mut reap = tokio::time::interval(Duration::from_secs(30));
@@ -383,9 +390,8 @@ async fn handle_socks_udp(mut ctrl: TcpStream, ctx: Arc<InboundCtx>) -> Result<(
     loop {
         tokio::select! {
             _ = reap.tick() => {
-                let now = tokio::time::Instant::now();
-                sessions.retain(|_, (_, _, last, task)| {
-                    if now.duration_since(*last) >= crate::relay::UDP_SESSION_IDLE {
+                sessions.retain(|_, (_, _, last, task, _permit)| {
+                    if last.expired() {
                         task.abort();
                         false
                     } else {
@@ -422,25 +428,26 @@ async fn handle_socks_udp(mut ctrl: TcpStream, ctx: Arc<InboundCtx>) -> Result<(
 
                 // Prune idle before the cap check so a table full
                 // of dead sessions does not refuse live ones.
-                {
-                    let now = tokio::time::Instant::now();
-                    sessions.retain(|_, (_, _, last, task)| {
-                        if now.duration_since(*last) >= crate::relay::UDP_SESSION_IDLE {
-                            task.abort();
-                            false
-                        } else {
-                            true
-                        }
-                    });
-                }
-                let (sess, send_dest) = if let Some((existing, target_dest, last, _)) =
+                sessions.retain(|_, (_, _, last, task, _permit)| {
+                    if last.expired() {
+                        task.abort();
+                        false
+                    } else {
+                        true
+                    }
+                });
+                let (sess, send_dest) = if let Some((existing, target_dest, last, _, _)) =
                     sessions.get_mut(&dest)
                 {
-                    *last = tokio::time::Instant::now();
+                    last.touch();
                     (existing.clone(), target_dest.clone())
                 } else if sessions.len() >= crate::relay::UDP_MAX_SESSIONS {
                     continue; // refuse new session past cap
                 } else {
+                    // Global cap across all associations/tables.
+                    let Some(udp_permit) = crate::relay::try_acquire_udp_session() else {
+                        continue;
+                    };
                     let rctx = RouteContext {
                         network: "udp".into(),
                         source: Some(src_cli),
@@ -515,11 +522,14 @@ async fn handle_socks_udp(mut ctrl: TcpStream, ctx: Arc<InboundCtx>) -> Result<(
                     };
                     let sess: Arc<dyn UdpSession> = Arc::from(sess_box);
 
+                    let activity = crate::relay::UdpActivity::new();
                     let sess_r = sess.clone();
                     let udp_w = udp.clone();
                     let cli_ref = client_addr.clone();
+                    let act_r = activity.clone();
                     let handle = tokio::spawn(async move {
                         while let Ok((from_addr, data)) = sess_r.recv().await {
+                            act_r.touch(); // replies count as activity
                             let target_cli = *cli_ref.lock().unwrap_or_else(|e| e.into_inner());
                             if let Some(cli) = target_cli {
                                 let addr_bytes = from_addr.encode_socks();
@@ -535,14 +545,14 @@ async fn handle_socks_udp(mut ctrl: TcpStream, ctx: Arc<InboundCtx>) -> Result<(
                     });
                     sessions.insert(
                         dest.clone(),
-                        (sess.clone(), final_dest.clone(), tokio::time::Instant::now(), handle),
+                        (sess.clone(), final_dest.clone(), activity, handle, udp_permit),
                     );
                     (sess, final_dest)
                 };
 
                 if let Err(e) = sess.send(&send_dest, payload).await {
                     tracing::warn!(dest = %send_dest, error = %e, "socks5 udp send failed");
-                    if let Some((_, _, _, task)) = sessions.remove(&dest) {
+                    if let Some((_, _, _, task, _permit)) = sessions.remove(&dest) {
                         task.abort();
                     }
                 }
@@ -550,7 +560,7 @@ async fn handle_socks_udp(mut ctrl: TcpStream, ctx: Arc<InboundCtx>) -> Result<(
         }
     }
 
-    for (_, (_, _, _, task)) in sessions {
+    for (_, (_, _, _, task, _permit)) in sessions {
         task.abort();
     }
     Ok(())

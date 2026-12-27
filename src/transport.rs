@@ -263,7 +263,11 @@ async fn ws_read_frame<R: AsyncRead + Unpin>(r: &mut R) -> io::Result<Option<(bo
     } else if len == 127 {
         len = r.read_u64().await?;
     }
-    if len > 64 * 1024 * 1024 {
+    // 1MiB: a single frame is fully buffered before delivery, so a
+    // 64MiB allowance x 512 established connections is an OOM, not a
+    // limit. Legit peers frame at <=64KiB; fragmentation reassembles
+    // up to the same bound below.
+    if len > 1024 * 1024 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "ws frame too large",
@@ -319,13 +323,17 @@ fn ws_bridge(stream: BoxStream, is_client: bool, early: Vec<u8>) -> BoxStream {
             match ws_read_frame(&mut wire_r).await {
                 Ok(Some((fin, opcode, payload))) => match opcode {
                     0x8 => break,
+                    // Control frames are <=125B by RFC6455; a giant
+                    // ping must not be echoed back as a giant pong
+                    // (allocation + wire-mutex hold).
+                    0x9 if payload.len() > 125 => break,
                     0x9 => {
                         let mut w = wire_w.lock().await;
                         let _ = ws_write_frame(&mut *w, 0xA, &payload, is_client).await;
                     }
                     0xA => {}
                     0x0 | 0x1 | 0x2 => {
-                        if frag.len() + payload.len() > 16 * 1024 * 1024 {
+                        if frag.len() + payload.len() > 1024 * 1024 {
                             break; // fragmented message too large
                         }
                         frag.extend_from_slice(&payload);
@@ -606,7 +614,7 @@ fn xhttp_req_head(
 
 async fn xhttp_redial(cfg: &Value, server: &Addr) -> Result<BoxStream> {
     let addr = server.resolve().await?;
-    let stream = Box::pin(tokio::net::TcpStream::connect(addr).await?) as BoxStream;
+    let stream = Box::pin(crate::core::connect_tcp(addr).await?) as BoxStream;
     match cfg.get("_tls_cfg") {
         Some(tls) if !tls.is_null() => {
             let sni = s(cfg, "_sni").unwrap_or("");
@@ -645,9 +653,11 @@ async fn pump_http_body<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
             }
         }
         let _ = out.flush().await;
+        let _ = out.shutdown().await;
     } else {
         let _ = tokio::io::copy(r, out).await;
         let _ = out.flush().await;
+        let _ = out.shutdown().await;
     }
 }
 
@@ -686,10 +696,15 @@ async fn xhttp_client_stream_one(
     Ok(bridged(move |far| async move {
         let (mut far_r, mut far_w) = tokio::io::split(far);
         let (wire_r, mut wire_w) = tokio::io::split(stream);
-        let _up = AbortOnDrop(tokio::spawn(async move {
-            pump_to_chunked(&mut far_r, &mut wire_w).await;
-        }));
-        xhttp_download_pump(wire_r, &mut far_w).await;
+        // Join, not abort-on-first-EOF: download ending must not
+        // truncate a still-flowing upload (half-close), and vice
+        // versa. The relay half-close/idle clocks bound a direction
+        // whose peer never finishes; dropping the near end aborts
+        // the whole bridged pump.
+        tokio::join!(
+            pump_to_chunked(&mut far_r, &mut wire_w),
+            xhttp_download_pump(wire_r, &mut far_w)
+        );
     }))
 }
 
@@ -717,16 +732,39 @@ async fn xhttp_client_stream_up(
     up.write_all(post_req.as_bytes()).await?;
     Ok(bridged(move |far| async move {
         let (mut far_r, mut far_w) = tokio::io::split(far);
-        let (mut _up_r, mut up_w) = tokio::io::split(up);
-        let _up_task = AbortOnDrop(tokio::spawn(async move {
-            pump_to_chunked(&mut far_r, &mut up_w).await;
-        }));
-        xhttp_download_pump(down, &mut far_w).await;
+        let (mut up_r, mut up_w) = tokio::io::split(up);
+        // Drain the POST response leg too: holding it unread hides
+        // upload-leg death and lets a chatty server fill its send
+        // buffer. Bounded discard; its end does not kill the other
+        // directions (join waits for all).
+        let drain_up_resp = async move {
+            let mut sink = tokio::io::sink();
+            let mut limited = tokio::io::AsyncReadExt::take(&mut up_r, 1024 * 1024);
+            let _ = tokio::io::copy(&mut limited, &mut sink).await;
+        };
+        tokio::join!(
+            pump_to_chunked(&mut far_r, &mut up_w),
+            xhttp_download_pump(down, &mut far_w),
+            drain_up_resp
+        );
     }))
 }
 
 /// Drain one POST response; Ok(true) if connection may be reused.
 async fn xhttp_drain_response(stream: &mut BoxStream) -> Result<bool> {
+    // Whole-response deadline + body cap below: a server drip-
+    // feeding an endless POST response must not pin the upload
+    // pump (download progress would keep resetting the relay idle
+    // clock, so the relay cannot reap this).
+    tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        xhttp_drain_response_inner(stream),
+    )
+    .await
+    .map_err(|_| anyhow!("xhttp POST response drain timeout"))?
+}
+
+async fn xhttp_drain_response_inner(stream: &mut BoxStream) -> Result<bool> {
     let head = read_http_head(stream).await?;
     if !head.contains(" 200") {
         return Err(anyhow!(
@@ -736,6 +774,15 @@ async fn xhttp_drain_response(stream: &mut BoxStream) -> Result<bool> {
     }
     let lower = head.to_lowercase();
     let mut sink = tokio::io::sink();
+    if lower
+        .lines()
+        .find_map(|l| l.strip_prefix("content-length:"))
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|cl| cl > 1024 * 1024)
+        .unwrap_or(false)
+    {
+        return Err(anyhow!("xhttp POST response body too large"));
+    }
     if lower.contains("transfer-encoding:") && lower.contains("chunked") {
         pump_chunked(stream, &mut sink).await;
         Ok(!lower.contains("connection: close"))
@@ -775,9 +822,12 @@ async fn xhttp_client_packet_up(
     let server = server.clone();
     Ok(bridged(move |far| async move {
         let (mut far_r, mut far_w) = tokio::io::split(far);
-        let _down_task = AbortOnDrop(tokio::spawn(async move {
+        // Join both directions: upload EOF (client half-close) must
+        // not abort a still-flowing download, and vice versa.
+        let download = async move {
             xhttp_download_pump(down, &mut far_w).await;
-        }));
+        };
+        let upload = async move {
         // upload: sequential POSTs, keep-alive reuse, one redial+retry
         let mut conn: Option<BoxStream> = None;
         let mut seq: u64 = 0;
@@ -832,8 +882,10 @@ async fn xhttp_client_packet_up(
                     }
                 }
             }
-            seq += 1;
+            seq = seq.wrapping_add(1);
         }
+        };
+        tokio::join!(upload, download);
     }))
 }
 
@@ -987,12 +1039,14 @@ impl XhttpBudget {
     /// consumer cannot pin the budget forever.
     async fn reserve_wait(&self, n: usize) -> Option<XhttpReservation> {
         let mut deadline = tokio::time::Instant::now() + XHTTP_STALL_TIMEOUT;
-        // Renewal is earned only by budget actually being freed
-        // (session or global used bytes decreasing), not by a
-        // spurious wakeup: a slow-but-progressing consumer keeps
-        // the producer alive past one stall window, a dead one
-        // still dies at the deadline.
-        let mut last_used = self.used_bytes();
+        // Renewal is earned only by the *blocking* dimension freeing:
+        // if this session's own budget is full, churn in other
+        // sessions (global used dipping and rising again) must not
+        // renew the deadline forever while this session makes no
+        // progress. Global freeing only counts when the session
+        // itself has room and the global cap is what blocks.
+        let mut last_session = self.session_used();
+        let mut last_global = Self::global_used();
         loop {
             // Register for notifications *before* trying, so a
             // release racing the failed attempt is not missed.
@@ -1017,17 +1071,22 @@ impl XhttpBudget {
                     return self.try_reserve(n);
                 }
             }
-            let used = self.used_bytes();
-            if used < last_used {
+            let session = self.session_used();
+            let global = Self::global_used();
+            let session_has_room =
+                session.saturating_add(n) <= XHTTP_SESSION_QUEUE_BYTES;
+            if session < last_session || (session_has_room && global < last_global) {
                 deadline = tokio::time::Instant::now() + XHTTP_STALL_TIMEOUT;
             }
-            last_used = used;
+            last_session = session;
+            last_global = global;
         }
     }
-    fn used_bytes(&self) -> usize {
-        self.session_bytes
-            .load(std::sync::atomic::Ordering::SeqCst)
-            .saturating_add(XHTTP_QUEUED_BYTES.load(std::sync::atomic::Ordering::SeqCst))
+    fn session_used(&self) -> usize {
+        self.session_bytes.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    fn global_used() -> usize {
+        XHTTP_QUEUED_BYTES.load(std::sync::atomic::Ordering::SeqCst)
     }
     async fn reserve_wait_chunk(&self, payload: usize) -> Option<XhttpReservation> {
         self.reserve_wait(payload.saturating_add(XHTTP_CHUNK_OVERHEAD_BYTES))
@@ -1085,7 +1144,12 @@ impl Drop for XhttpReservation {
 enum XhttpServerEvent {
     // seq (u64::MAX = unsequenced), data, byte reservation for `data`
     Upload(u64, Vec<u8>, XhttpReservation),
+    /// Upload leg finished (half-close): download may continue.
     Eof,
+    /// Download leg finished (half-close): upload may continue.
+    DownloadDone,
+    /// Fatal: tear the whole session down now.
+    Kill,
 }
 
 struct XhttpSession {
@@ -1093,6 +1157,11 @@ struct XhttpSession {
     down_rx: Option<tokio::sync::mpsc::Receiver<(Vec<u8>, XhttpReservation)>>,
     near: Option<BoxStream>,
     budget: XhttpBudget,
+    activity: Arc<std::sync::atomic::AtomicU64>,
+    /// Exactly one stream-up upload leg per session: extra legs
+    /// would interleave unsequenced uploads, each spawn escaping
+    /// the pending quota, and any leg's EOF would kill the session.
+    stream_up_taken: Arc<std::sync::atomic::AtomicBool>,
     token: Arc<()>,
 }
 
@@ -1210,11 +1279,20 @@ impl ChunkedBodyReader {
                 return ChunkedRead::Broken;
             };
             if size == 0 {
-                // Trailer part: lines until an empty line.
+                // Trailer part: lines until an empty line, capped in
+                // count and bytes -- each line gets a fresh read
+                // deadline, so an endless trailer drip would
+                // otherwise pin the handler and its reservation.
+                let mut trailer_bytes = 0usize;
                 loop {
                     match self.read_line(r).await {
                         Some(l) if l == b"\r\n" => break,
-                        Some(_) => continue,
+                        Some(l) => {
+                            trailer_bytes += l.len();
+                            if trailer_bytes > 8192 {
+                                return ChunkedRead::Broken;
+                            }
+                        }
                         None => return ChunkedRead::Broken,
                     }
                 }
@@ -1254,6 +1332,8 @@ type XhttpSessionHandle = (
     Option<tokio::sync::mpsc::Receiver<(Vec<u8>, XhttpReservation)>>,
     Option<BoxStream>,
     XhttpBudget,
+    Arc<std::sync::atomic::AtomicU64>,
+    Arc<std::sync::atomic::AtomicBool>,
 );
 
 /// `None` = session table full or global budget cannot cover the
@@ -1274,6 +1354,8 @@ fn xhttp_server_session(sess: &str, take_down: bool) -> Option<XhttpSessionHandl
             down,
             entry.near.take(),
             entry.budget.clone(),
+            entry.activity.clone(),
+            entry.stream_up_taken.clone(),
         ));
     }
     if reg.len() >= XHTTP_MAX_SESSIONS {
@@ -1287,6 +1369,8 @@ fn xhttp_server_session(sess: &str, take_down: bool) -> Option<XhttpSessionHandl
     let (down_tx, down_rx) = tokio::sync::mpsc::channel::<(Vec<u8>, XhttpReservation)>(64);
     let (near, far) = tokio::io::duplex(XHTTP_SLICE_BYTES);
     let token = Arc::new(());
+    let activity = Arc::new(std::sync::atomic::AtomicU64::new(monotonic_ms()));
+    let stream_up_taken = Arc::new(std::sync::atomic::AtomicBool::new(false));
     reg.insert(
         sess.to_string(),
         XhttpSession {
@@ -1294,6 +1378,8 @@ fn xhttp_server_session(sess: &str, take_down: bool) -> Option<XhttpSessionHandl
             down_rx: Some(down_rx),
             near: Some(Box::pin(near)),
             budget: budget.clone(),
+            activity: activity.clone(),
+            stream_up_taken: stream_up_taken.clone(),
             token: token.clone(),
         },
     );
@@ -1302,7 +1388,6 @@ fn xhttp_server_session(sess: &str, take_down: bool) -> Option<XhttpSessionHandl
     // idle clock. The consumer task cannot see download progress
     // directly, and a download-only session must not be killed at
     // 900s while bytes are still flowing to the GET leg.
-    let activity = Arc::new(std::sync::atomic::AtomicU64::new(monotonic_ms()));
     tokio::spawn(async move {
         let _overhead = overhead; // released when the session ends
         let (mut far_r, mut far_w) = tokio::io::split(far);
@@ -1343,11 +1428,17 @@ fn xhttp_server_session(sess: &str, take_down: bool) -> Option<XhttpSessionHandl
                         }
                     }
                 }
-                if fatal {
-                    // Free the whole session (and its budget) instead
-                    // of leaving it to the 900s idle clock.
-                    let _ = up_tx.send(XhttpServerEvent::Eof).await;
-                }
+                // Fatal: free the whole session (and its budget)
+                // instead of leaving it to the 900s idle clock.
+                // Clean EOF is only a download half-close: upload
+                // may legitimately continue.
+                let _ = up_tx
+                    .send(if fatal {
+                        XhttpServerEvent::Kill
+                    } else {
+                        XhttpServerEvent::DownloadDone
+                    })
+                    .await;
             })
         });
         // upload with packet-up reordering
@@ -1355,6 +1446,8 @@ fn xhttp_server_session(sess: &str, take_down: bool) -> Option<XhttpSessionHandl
         let mut pending: std::collections::BTreeMap<u64, (Vec<u8>, XhttpReservation)> =
             Default::default();
         let mut last_drain = tokio::time::Instant::now();
+        let mut upload_done = false;
+        let mut download_done = false;
         'session: loop {
             // Tick so stall/idle deadlines are enforced even when no
             // upload event ever arrives again.
@@ -1372,14 +1465,33 @@ fn xhttp_server_session(sess: &str, take_down: bool) -> Option<XhttpSessionHandl
             // still reaps a genuinely stalled gap.
             if let Some(ev) = ev {
                 match ev {
-                    XhttpServerEvent::Eof => break 'session,
+                    XhttpServerEvent::Kill => break 'session,
+                    XhttpServerEvent::Eof => {
+                        upload_done = true;
+                        let _ = far_w.shutdown().await;
+                        if download_done {
+                            break 'session;
+                        }
+                    }
+                    XhttpServerEvent::DownloadDone => {
+                        download_done = true;
+                        if upload_done {
+                            break 'session;
+                        }
+                    }
                     XhttpServerEvent::Upload(seq, data, reservation) => {
-                        activity.store(monotonic_ms(), std::sync::atomic::Ordering::Relaxed);
+                        // Activity is credited on delivery below, not
+                        // on receipt: duplicate/gap-parked packets
+                        // must not keep a zombie session alive.
                         if seq == u64::MAX {
                             if !xhttp_write_stall(&mut far_w, &data).await {
                                 break 'session;
                             }
                             last_drain = tokio::time::Instant::now();
+                            activity.store(
+                                monotonic_ms(),
+                                std::sync::atomic::Ordering::Relaxed,
+                            );
                             drop(reservation);
                         } else if seq < next_seq {
                             // Duplicate / already-delivered seq: discard
@@ -1401,8 +1513,12 @@ fn xhttp_server_session(sess: &str, take_down: bool) -> Option<XhttpSessionHandl
                                 if !xhttp_write_stall(&mut far_w, &d).await {
                                     break 'session;
                                 }
-                                next_seq += 1;
+                                next_seq = next_seq.wrapping_add(1);
                                 last_drain = tokio::time::Instant::now();
+                                activity.store(
+                                    monotonic_ms(),
+                                    std::sync::atomic::Ordering::Relaxed,
+                                );
                                 drop(r);
                             }
                         }
@@ -1449,6 +1565,8 @@ fn xhttp_server_session(sess: &str, take_down: bool) -> Option<XhttpSessionHandl
         down,
         entry.near.take(),
         entry.budget.clone(),
+        entry.activity.clone(),
+        entry.stream_up_taken.clone(),
     ))
 }
 
@@ -1457,16 +1575,32 @@ fn xhttp_server_session(sess: &str, take_down: bool) -> Option<XhttpSessionHandl
 /// with unread receive data sends RST, which can destroy the
 /// 503/413/408 response before the client reads it and breaks
 /// packet-up retry-by-seq.
+fn xhttp_drain_semaphore() -> &'static Arc<tokio::sync::Semaphore> {
+    static SEM: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
+    SEM.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(64)))
+}
+
 async fn xhttp_respond_and_drain(mut stream: BoxStream, status: &str) {
-    let _ = stream
-        .write_all(
-            format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-                .as_bytes(),
-        )
-        .await;
-    let _ = stream.flush().await;
-    let _ = stream.shutdown().await;
+    // Bounded write: a client that never reads must not pin the
+    // handler (and its pending slot) on a 60-byte response.
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        stream
+            .write_all(
+                format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .as_bytes(),
+            )
+            .await?;
+        stream.flush().await?;
+        stream.shutdown().await
+    })
+    .await;
+    // Drain tasks are capped: each holds a socket + 16KiB buffer for
+    // up to 2s, and a 503 flood must not spawn them without limit.
+    let Ok(_permit) = xhttp_drain_semaphore().clone().try_acquire_owned() else {
+        return;
+    };
     tokio::spawn(async move {
+        let _permit = _permit;
         let mut buf = vec![0u8; 16384];
         let mut drained = 0usize;
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
@@ -1525,14 +1659,22 @@ async fn xhttp_server(mut stream: BoxStream, cfg: &Value) -> Result<BoxStream> {
         return Ok(bridged(move |far| async move {
             let (mut far_r, mut far_w) = tokio::io::split(far);
             let (mut wire_r, mut wire_w) = tokio::io::split(stream);
-            let _up = AbortOnDrop(tokio::spawn(async move {
-                pump_to_chunked(&mut far_r, &mut wire_w).await;
-            }));
-            pump_chunked(&mut wire_r, &mut far_w).await;
+            tokio::join!(
+                pump_to_chunked(&mut far_r, &mut wire_w),
+                pump_chunked(&mut wire_r, &mut far_w)
+            );
         }));
     };
 
-    let Some((up_tx, down_rx, near, budget)) = xhttp_server_session(&sess, !is_post) else {
+    // Session ids are UUIDs in the path form; the query form must
+    // not let a 64KiB head pin a 64KiB registry key x 512 sessions.
+    if sess.len() > 128 {
+        xhttp_respond_and_drain(stream, "400 Bad Request").await;
+        return Ok(dummy_stream());
+    }
+    let Some((up_tx, down_rx, near, budget, activity, stream_up_taken)) =
+        xhttp_server_session(&sess, !is_post)
+    else {
         xhttp_respond_and_drain(stream, "503 Service Unavailable").await;
         return Ok(dummy_stream());
     };
@@ -1557,7 +1699,7 @@ async fn xhttp_server(mut stream: BoxStream, cfg: &Value) -> Result<BoxStream> {
                                 if body.len() + data.len() > XHTTP_MAX_POST_BYTES {
                                     // Oversized packet: kill the session
                                     // rather than queue a truncated upload.
-                                    let _ = up_tx.send(XhttpServerEvent::Eof).await;
+                                    let _ = up_tx.send(XhttpServerEvent::Kill).await;
                                     return Ok(near.unwrap_or_else(dummy_stream));
                                 }
                                 match &mut reservation {
@@ -1687,6 +1829,12 @@ async fn xhttp_server(mut stream: BoxStream, cfg: &Value) -> Result<BoxStream> {
                 }
             }
             None => {
+                if stream_up_taken
+                    .swap(true, std::sync::atomic::Ordering::SeqCst)
+                {
+                    xhttp_respond_and_drain(stream, "503 Service Unavailable").await;
+                    return Ok(near.unwrap_or_else(dummy_stream));
+                }
                 // stream-up upload leg: chunked body -> session.
                 // Backpressure: reserve_wait per slice; the session
                 // is only torn down if no budget frees for the whole
@@ -1725,12 +1873,15 @@ async fn xhttp_server(mut stream: BoxStream, cfg: &Value) -> Result<BoxStream> {
         if let Some(mut down_rx) = down_rx {
             tokio::spawn(async move {
                 let mut wire = stream;
-                if wire
-                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nTransfer-Encoding: chunked\r\n\r\n")
-                    .await
-                    .is_err()
+                if tokio::time::timeout(
+                    XHTTP_STALL_TIMEOUT,
+                    wire.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nTransfer-Encoding: chunked\r\n\r\n"),
+                )
+                .await
+                .map(|r| r.is_err())
+                .unwrap_or(true)
                 {
-                    let _ = up_tx.send(XhttpServerEvent::Eof).await;
+                    let _ = up_tx.send(XhttpServerEvent::DownloadDone).await;
                     return;
                 }
                 while let Some((chunk, reservation)) = down_rx.recv().await {
@@ -1743,9 +1894,17 @@ async fn xhttp_server(mut stream: BoxStream, cfg: &Value) -> Result<BoxStream> {
                     if !matches!(written, Ok(Ok(()))) {
                         break;
                     }
+                    // Download progress refreshes the session idle
+                    // clock even while the producer is blocked on
+                    // budget/channel (slow GET consumer).
+                    activity.store(monotonic_ms(), std::sync::atomic::Ordering::Relaxed);
                 }
-                let _ = wire.write_all(b"0\r\n\r\n").await;
-                let _ = up_tx.send(XhttpServerEvent::Eof).await;
+                let _ = tokio::time::timeout(
+                    XHTTP_STALL_TIMEOUT,
+                    wire.write_all(b"0\r\n\r\n"),
+                )
+                .await;
+                let _ = up_tx.send(XhttpServerEvent::DownloadDone).await;
             });
         } else {
             xhttp_respond_and_drain(stream, "503 Service Unavailable").await;
@@ -1794,7 +1953,7 @@ pub async fn h2_read_frame<R: AsyncRead + Unpin>(
         Err(e) => return Err(e),
     }
     let len = ((h[0] as usize) << 16) | ((h[1] as usize) << 8) | h[2] as usize;
-    if len > 16 * 1024 * 1024 {
+    if len > 1024 * 1024 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "h2 frame too large",
@@ -1888,7 +2047,7 @@ fn grpc_bridge(stream: BoxStream, is_client: bool, service: String, host: String
             match h2_read_frame(&mut wire_r).await {
                 Ok(Some((typ, flags, sid, payload))) => match typ {
                     0 => {
-                        if grpc_buf.len() + payload.len() > 16 * 1024 * 1024 {
+                        if grpc_buf.len() + payload.len() > 1024 * 1024 {
                             break; // incomplete grpc message too large
                         }
                         for msg in grpc_unwrap(&mut grpc_buf, &payload) {
@@ -1927,7 +2086,9 @@ fn grpc_bridge(stream: BoxStream, is_client: bool, service: String, host: String
                         }
                     }
                     6 => {
-                        if flags & 0x1 == 0 {
+                        // PING payload is exactly 8B; anything else
+                        // is not echoed (allocation/lock hold).
+                        if flags & 0x1 == 0 && payload.len() == 8 {
                             let mut w = wire_w.lock().await;
                             let _ = w.write_all(&h2_frame(6, 0x1, 0, &payload)).await;
                         }
@@ -2255,6 +2416,89 @@ mod xhttp_tests {
     }
 
     #[tokio::test]
+    async fn xhttp_reserve_wait_global_churn_does_not_renew_session_full() {
+        // Session budget full; another session's global churn must
+        // not renew this waiter's stall deadline forever.
+        let budget = XhttpBudget::new();
+        let _held = budget.try_reserve(XHTTP_SESSION_QUEUE_BYTES).unwrap();
+        let waiter = {
+            let budget = budget.clone();
+            tokio::spawn(async move { budget.reserve_wait_chunk(1024).await })
+        };
+        let churn = tokio::spawn(async move {
+            let other = XhttpBudget::new();
+            for _ in 0..20 {
+                if let Some(r) = other.try_reserve(8192) {
+                    drop(r);
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+        });
+        let got = tokio::time::timeout(std::time::Duration::from_secs(2), waiter)
+            .await
+            .expect("waiter renewed forever by global churn")
+            .unwrap();
+        assert!(got.is_none());
+        churn.abort();
+    }
+
+    #[tokio::test]
+    async fn xhttp_chunked_trailer_capped() {
+        let budget = XhttpBudget::new();
+        let mut reader = ChunkedBodyReader::new();
+        let mut wire: &[u8] = b"0\r\n";
+        // First slice call reads 0-chunk then trailers; feed via duplex.
+        let (mut client, mut server) = tokio::io::duplex(65536);
+        client.write_all(wire).await.unwrap();
+        for _ in 0..200 {
+            client
+                .write_all(b"X-Trailer: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\n")
+                .await
+                .unwrap();
+        }
+        let res = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            reader.next_slice(&mut server, &budget, false),
+        )
+        .await
+        .expect("trailer drip pinned reader");
+        assert!(matches!(res, ChunkedRead::Broken));
+        let _ = &mut wire;
+    }
+
+    #[tokio::test]
+    async fn xhttp_session_download_done_does_not_kill_upload() {
+        let sess = uuid::Uuid::new_v4().to_string();
+        let (up_tx, _down, near, budget, _, _) = xhttp_server_session(&sess, true).unwrap();
+        let mut near = near.unwrap();
+        up_tx.send(XhttpServerEvent::DownloadDone).await.unwrap();
+        let res = budget.try_reserve_chunk(1).unwrap();
+        up_tx
+            .send(XhttpServerEvent::Upload(0, b"a".to_vec(), res))
+            .await
+            .unwrap();
+        let mut buf = [0u8; 1];
+        tokio::time::timeout(std::time::Duration::from_secs(2), near.read_exact(&mut buf))
+            .await
+            .expect("upload killed by download-done")
+            .unwrap();
+        assert_eq!(&buf, b"a");
+        // Both directions done -> session removed.
+        up_tx.send(XhttpServerEvent::Eof).await.unwrap();
+        for _ in 0..40 {
+            if !xhttp_session_registry()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(&sess)
+            {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        panic!("session not removed after both directions done");
+    }
+
+    #[tokio::test]
     async fn xhttp_gap_clock_starts_at_gap_not_session_birth() {
         // Create session via GET leg, wait past the 500ms stall
         // timeout, then POST seq=5 (gap): session must survive a
@@ -2350,8 +2594,8 @@ mod xhttp_tests {
             "small chunked packet refused by up-front max reservation: {resp2}"
         );
         // Clean up the gapped session.
-        if let Some((up_tx, _, _, _)) = xhttp_server_session(&sess, false) {
-            let _ = up_tx.send(XhttpServerEvent::Eof).await;
+        if let Some((up_tx, _, _, _, _, _)) = xhttp_server_session(&sess, false) {
+            let _ = up_tx.send(XhttpServerEvent::Kill).await;
         }
     }
 
@@ -2390,7 +2634,7 @@ mod xhttp_tests {
             .unwrap();
         let resp = String::from_utf8_lossy(&resp[..n]).into_owned();
         assert!(resp.contains("408"), "expected 408 on body stall: {resp}");
-        if let Some((up_tx, _, _, _)) = xhttp_server_session(&sess, false) {
+        if let Some((up_tx, _, _, _, _, _)) = xhttp_server_session(&sess, false) {
             let _ = up_tx.send(XhttpServerEvent::Eof).await;
         }
     }
@@ -2402,7 +2646,7 @@ mod xhttp_tests {
         // 500ms stall deadline measured from creation/last drain)
         // and fills the gap -- the session must drain, not die.
         let sess = uuid::Uuid::new_v4().to_string();
-        let (up_tx, _down, near, budget) = xhttp_server_session(&sess, true).unwrap();
+        let (up_tx, _down, near, budget, _, _) = xhttp_server_session(&sess, true).unwrap();
         let mut near = near.unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(400)).await;
         let res = budget.try_reserve_chunk(1).unwrap();

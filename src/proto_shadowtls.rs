@@ -607,7 +607,7 @@ impl Outbound for ShadowTlsOutbound {
             Some(ob) => ob.dial_tcp(&self.server).await?,
             None => {
                 let sa = self.server.resolve().await?;
-                Box::pin(TcpStream::connect(sa).await?)
+                Box::pin(connect_tcp(sa).await?)
             }
         };
         match self.version {
@@ -1796,7 +1796,7 @@ async fn serve_v3_conn(
     // Dial handshake server & forward ClientHello
     let hs_stream = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
         let sa = hs_addr.resolve().await?;
-        let mut hs = TcpStream::connect(sa).await?;
+        let mut hs = connect_tcp(sa).await?;
         write_record_ver(&mut hs, rec_type, ver, &payload).await?;
         Ok::<_, anyhow::Error>(hs)
     })
@@ -2205,7 +2205,7 @@ async fn serve_v2_conn(
 
     let hs_stream = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
         let sa = hs_addr.resolve().await?;
-        let mut hs = TcpStream::connect(sa).await?;
+        let mut hs = connect_tcp(sa).await?;
         write_record_ver(&mut hs, rec_type, ver, &payload).await?;
         Ok::<_, anyhow::Error>(hs)
     })
@@ -2428,7 +2428,7 @@ async fn serve_v1_conn(
 
     let hs_stream = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
         let sa = hs_addr.resolve().await?;
-        let mut hs = TcpStream::connect(sa).await?;
+        let mut hs = connect_tcp(sa).await?;
         write_record_ver(&mut hs, rec_type, ver, &payload).await?;
         Ok::<_, anyhow::Error>(hs)
     })

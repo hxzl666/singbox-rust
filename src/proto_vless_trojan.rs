@@ -128,7 +128,9 @@ use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime};
 use tokio::io::{AsyncBufRead, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpListener;
+#[cfg(test)]
+use tokio::net::TcpStream;
 use x25519_dalek::{x25519, X25519_BASEPOINT_BYTES};
 
 const FLOW_VISION: &str = "xtls-rprx-vision";
@@ -148,7 +150,7 @@ fn transport_cfg(v: &Value) -> Value {
 async fn dial_wire(v: &Value, server: &Addr) -> Result<BoxStream> {
     crate::reality::validate_outbound(v)?;
     let addr = server.resolve().await?;
-    let mut stream = Box::pin(TcpStream::connect(addr).await?) as BoxStream;
+    let mut stream = Box::pin(connect_tcp(addr).await?) as BoxStream;
     stream = tls_client(stream, &tls_cfg(v), &server.host()).await?;
     let mut tr = transport_cfg(v);
     // xhttp stream-up/packet-up open extra connections; give the transport
@@ -178,7 +180,7 @@ async fn accept_wire(stream: BoxStream, v: &Value) -> Result<Option<BoxStream>> 
 async fn dial_wire_vision(v: &Value, server: &Addr) -> Result<VisionWire> {
     crate::reality::validate_outbound(v)?;
     let addr = server.resolve().await?;
-    let stream = Box::pin(TcpStream::connect(addr).await?) as BoxStream;
+    let stream = Box::pin(connect_tcp(addr).await?) as BoxStream;
     let wire = tls_client_vision(stream, &tls_cfg(v), &server.host()).await?;
     let tr = transport_cfg(v);
     let tr_type = s(&tr, "type").unwrap_or("").trim();
@@ -3132,6 +3134,8 @@ impl Outbound for VlessOutbound {
                     let _ = tokio::io::copy(&mut far_r, &mut wire_w).await;
                     let _ = wire_w.shutdown().await;
                 });
+                // Guarded: pump abort (near drop) must not detach this sub-pump.
+                let _up = crate::transport::AbortOnDrop(up);
                 let mut resp = [0u8; 2];
                 if wire_r.read_exact(&mut resp).await.is_ok() && resp[0] == 0 {
                     let addon_len = resp[1] as usize;
@@ -3145,7 +3149,6 @@ impl Outbound for VlessOutbound {
                     }
                 }
                 let _ = far_w.shutdown().await;
-                up.abort();
             }))
         }
     }
@@ -3363,6 +3366,8 @@ fn anytls_bridge(wire: BoxStream, first_payload: Vec<u8>, prefix: Vec<u8>) -> Bo
                 }
             }
         });
+        // Guarded: pump abort (near drop) must not detach this sub-pump.
+        let _up = crate::transport::AbortOnDrop(up);
         loop {
             match anytls_read_frame(&mut wire_r).await {
                 Ok(Some((cmd, _sid, payload))) => match cmd {
@@ -3382,7 +3387,6 @@ fn anytls_bridge(wire: BoxStream, first_payload: Vec<u8>, prefix: Vec<u8>) -> Bo
             }
         }
         let _ = far_w.shutdown().await;
-        up.abort();
     })
 }
 
@@ -3445,7 +3449,7 @@ impl Outbound for NaiveOutbound {
             return Err(anyhow!("naive QUIC/H3 unsupported (HTTPS/H2 only)"));
         }
         let addr = self.server.resolve().await?;
-        let raw = Box::pin(TcpStream::connect(addr).await?) as BoxStream;
+        let raw = Box::pin(connect_tcp(addr).await?) as BoxStream;
         // force ALPN h2
         let mut tls = tls_cfg(&self.cfg);
         if tls.is_null() {
@@ -3533,6 +3537,8 @@ impl Outbound for NaiveOutbound {
                     }
                 }
             });
+            // Guarded: pump abort (near drop) must not detach this sub-pump.
+            let _up = crate::transport::AbortOnDrop(up);
             loop {
                 match h2_read_frame(&mut wire_r).await {
                     Ok(Some((typ, flags, sid, payload))) => match typ {
@@ -3565,7 +3571,6 @@ impl Outbound for NaiveOutbound {
                 }
             }
             let _ = far_w.shutdown().await;
-            up.abort();
         }))
     }
 }
@@ -3780,10 +3785,21 @@ async fn handle_vless_udp(
         }
     };
     let upstream: Arc<dyn UdpSession> = Arc::from(upstream_box);
+    // Established association: take established + global UDP
+    // permits, release pending (180s handshake deadline must not
+    // kill a live association; idle reap below bounds it).
+    let _established =
+        crate::relay::try_acquire_established().ok_or_else(crate::relay::quota_error)?;
+    let _udp_permit = crate::relay::try_acquire_udp_session()
+        .ok_or_else(|| anyhow!("global UDP session quota exceeded"))?;
+    crate::relay::release_pending();
+    let activity = crate::relay::UdpActivity::new();
     let (mut r, mut w) = tokio::io::split(stream);
     let up_recv = upstream.clone();
+    let act_d = activity.clone();
     let down = tokio::spawn(async move {
         while let Ok((_from, data)) = up_recv.recv().await {
+            act_d.touch();
             if data.len() > u16::MAX as usize {
                 tracing::warn!(
                     "vless udp inbound: dropping oversized reply {}B",
@@ -3807,20 +3823,47 @@ async fn handle_vless_udp(
         let _ = w.shutdown().await;
     });
 
-    loop {
-        let len = match r.read_u16().await {
-            Ok(l) => l as usize,
-            Err(_) => break,
-        };
-        let mut buf = vec![0u8; len];
-        if len > 0 && r.read_exact(&mut buf).await.is_err() {
-            break;
+    // Reader task + channel so the idle check can run without
+    // cancelling a partial read_u16/read_exact (which would lose
+    // bytes and desync framing).
+    let (pkt_tx, mut pkt_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
+    let reader = tokio::spawn(async move {
+        loop {
+            let len = match r.read_u16().await {
+                Ok(l) => l as usize,
+                Err(_) => break,
+            };
+            let mut buf = vec![0u8; len];
+            if len > 0 && r.read_exact(&mut buf).await.is_err() {
+                break;
+            }
+            if pkt_tx.send(buf).await.is_err() {
+                break;
+            }
         }
+    });
+    let mut reap = tokio::time::interval(std::time::Duration::from_secs(30));
+    reap.tick().await;
+    loop {
+        let buf = tokio::select! {
+            _ = reap.tick() => {
+                if activity.expired() {
+                    break;
+                }
+                continue;
+            }
+            pkt = pkt_rx.recv() => match pkt {
+                Some(b) => b,
+                None => break,
+            },
+        };
+        activity.touch();
         if let Err(e) = upstream.send(dest, &buf).await {
             tracing::debug!("vless udp inbound upstream send failed: {e}");
             break;
         }
     }
+    reader.abort();
     down.abort();
     Ok(())
 }
@@ -3862,6 +3905,9 @@ async fn handle_trojan_udp(
     inbound_tag: &str,
     router: Arc<crate::route::Router>,
 ) -> Result<()> {
+    let _established =
+        crate::relay::try_acquire_established().ok_or_else(crate::relay::quota_error)?;
+    crate::relay::release_pending();
     let (mut r, w) = tokio::io::split(stream);
     let writer = Arc::new(tokio::sync::Mutex::new(w));
     // Capped + idle-reaped session table.
@@ -3869,8 +3915,9 @@ async fn handle_trojan_udp(
         Addr,
         (
             Arc<dyn UdpSession>,
-            tokio::time::Instant,
+            crate::relay::UdpActivity,
             tokio::task::JoinHandle<()>,
+            tokio::sync::OwnedSemaphorePermit,
         ),
     > = HashMap::new();
     let (pkt_tx, mut pkt_rx) = tokio::sync::mpsc::channel::<(Addr, Vec<u8>)>(64);
@@ -3902,9 +3949,8 @@ async fn handle_trojan_udp(
     loop {
         let (pkt_dest, payload) = tokio::select! {
             _ = reap.tick() => {
-                let now = tokio::time::Instant::now();
-                sessions.retain(|_, (_, last, task)| {
-                    if now.duration_since(*last) >= crate::relay::UDP_SESSION_IDLE {
+                sessions.retain(|_, (_, last, task, _permit)| {
+                    if last.expired() {
                         task.abort();
                         false
                     } else {
@@ -3918,21 +3964,23 @@ async fn handle_trojan_udp(
                 None => break,
             },
         };
-        let now = tokio::time::Instant::now();
-        sessions.retain(|_, (_, last, task)| {
-            if now.duration_since(*last) >= crate::relay::UDP_SESSION_IDLE {
+        sessions.retain(|_, (_, last, task, _permit)| {
+            if last.expired() {
                 task.abort();
                 false
             } else {
                 true
             }
         });
-        let sess = if let Some((existing, last, _)) = sessions.get_mut(&pkt_dest) {
-            *last = now;
+        let sess = if let Some((existing, last, _, _)) = sessions.get_mut(&pkt_dest) {
+            last.touch();
             existing.clone()
         } else if sessions.len() >= crate::relay::UDP_MAX_SESSIONS {
             continue; // refuse new destination past cap
         } else {
+            let Some(udp_permit) = crate::relay::try_acquire_udp_session() else {
+                continue;
+            };
             let ob = match router.route(inbound_tag, &pkt_dest).await {
                 Ok(o) => o,
                 Err(e) => {
@@ -3953,10 +4001,13 @@ async fn handle_trojan_udp(
                 }
             };
             let sess: Arc<dyn UdpSession> = Arc::from(sess_box);
+            let activity = crate::relay::UdpActivity::new();
+            let act_r = activity.clone();
             let sess_r = sess.clone();
             let writer_c = writer.clone();
             let handle = tokio::spawn(async move {
                 while let Ok((from_addr, data)) = sess_r.recv().await {
+                    act_r.touch();
                     if data.len() > u16::MAX as usize {
                         tracing::warn!(
                             "trojan udp inbound: dropping oversized reply {}B",
@@ -3971,24 +4022,35 @@ async fn handle_trojan_udp(
                     frame.extend_from_slice(b"\r\n");
                     frame.extend_from_slice(&data);
                     let mut w = writer_c.lock().await;
-                    if w.write_all(&frame).await.is_err() || w.flush().await.is_err() {
+                    // Bounded write under the shared writer lock: a
+                    // stalled client must not block every other
+                    // destination's replies forever.
+                    let written = tokio::time::timeout(
+                        std::time::Duration::from_secs(30),
+                        async {
+                            w.write_all(&frame).await?;
+                            w.flush().await
+                        },
+                    )
+                    .await;
+                    if !matches!(written, Ok(Ok(()))) {
                         break;
                     }
                 }
             });
-            sessions.insert(pkt_dest.clone(), (sess.clone(), now, handle));
+            sessions.insert(pkt_dest.clone(), (sess.clone(), activity, handle, udp_permit));
             sess
         };
 
         if let Err(e) = sess.send(&pkt_dest, &payload).await {
             tracing::debug!(dest = %pkt_dest, error = %e, "trojan udp inbound send failed");
-            if let Some((_, _, task)) = sessions.remove(&pkt_dest) {
+            if let Some((_, _, task, _permit)) = sessions.remove(&pkt_dest) {
                 task.abort();
             }
         }
     }
     reader.abort();
-    for (_, (_, _, t)) in sessions {
+    for (_, (_, _, t, _permit)) in sessions {
         t.abort();
     }
     Ok(())
@@ -4259,7 +4321,7 @@ mod tests {
         }
         async fn dial_tcp(&self, dest: &Addr) -> Result<BoxStream> {
             let addr = dest.resolve().await?;
-            Ok(Box::pin(TcpStream::connect(addr).await?))
+            Ok(Box::pin(connect_tcp(addr).await?))
         }
         async fn dial_udp(&self, _dest: &Addr) -> Result<Box<dyn UdpSession>> {
             let (tx, rx) = tokio::sync::mpsc::unbounded_channel();

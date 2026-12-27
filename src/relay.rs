@@ -85,6 +85,19 @@ const MAX_PENDING_DEFAULT: usize = 256;
 /// idle past the bound (never grow sockets/tasks without limit).
 pub(crate) const UDP_MAX_SESSIONS: usize = 256;
 pub(crate) const UDP_SESSION_IDLE: Duration = Duration::from_secs(300);
+/// Global UDP-session quota across *all* per-connection/per-association
+/// tables. Per-table caps alone multiply: 256 associations x 256
+/// destinations (or 512 SS2022 client sessions x 256 upstreams) is
+/// tens of thousands of sockets/tasks on a 512MB box. Every cached
+/// upstream UDP session holds one of these permits for its lifetime;
+/// refuse-new past the cap. Override `SINGBOX_MAX_UDP_SESSIONS`.
+const MAX_UDP_SESSIONS_GLOBAL_DEFAULT: usize = 1024;
+/// Handshake deadline for pending connections: a handler that has
+/// neither reached a metered relay nor explicitly released its
+/// pending permit (UDP association / multiplex session established)
+/// within this window is dropped, so slow-loris handshakes cannot
+/// pin the whole pending quota forever.
+const PENDING_HANDSHAKE_DEADLINE: Duration = Duration::from_secs(180);
 const BUF_SIZE: usize = 32 * 1024;
 /// Fairness: max bytes moved per poll across both directions; each
 /// direction gets half, enforced inside `poll_dir`.
@@ -132,6 +145,71 @@ fn pending_semaphore() -> &'static Arc<Semaphore> {
     SEM.get_or_init(|| quota_semaphore("SINGBOX_MAX_PENDING", MAX_PENDING_DEFAULT))
 }
 
+fn udp_session_semaphore() -> &'static Arc<Semaphore> {
+    static SEM: OnceLock<Arc<Semaphore>> = OnceLock::new();
+    SEM.get_or_init(|| {
+        quota_semaphore("SINGBOX_MAX_UDP_SESSIONS", MAX_UDP_SESSIONS_GLOBAL_DEFAULT)
+    })
+}
+
+/// Try to take one global UDP-session slot (see
+/// `MAX_UDP_SESSIONS_GLOBAL_DEFAULT`). Store the permit in the
+/// session-table entry so it is released exactly when the session
+/// is reaped/removed.
+pub fn try_acquire_udp_session() -> Option<OwnedSemaphorePermit> {
+    udp_session_semaphore().clone().try_acquire_owned().ok()
+}
+
+/// Global QUIC connection quota: pending permits are released on
+/// auth, so without this an authenticated peer could hold unbounded
+/// connections (each with watchdog/auth/reaper/datagram/uni/control
+/// tasks). Held for the whole serve_conn lifetime. Override
+/// `SINGBOX_MAX_QUIC_CONNECTIONS`.
+const MAX_QUIC_CONNECTIONS_DEFAULT: usize = 512;
+fn quic_connection_semaphore() -> &'static Arc<Semaphore> {
+    static SEM: OnceLock<Arc<Semaphore>> = OnceLock::new();
+    SEM.get_or_init(|| {
+        quota_semaphore("SINGBOX_MAX_QUIC_CONNECTIONS", MAX_QUIC_CONNECTIONS_DEFAULT)
+    })
+}
+pub fn try_acquire_quic_connection() -> Option<OwnedSemaphorePermit> {
+    quic_connection_semaphore().clone().try_acquire_owned().ok()
+}
+
+/// Shared last-activity clock for a UDP session entry: the reply
+/// pump touches it on every reply so a download-only session is
+/// not idle-reaped while bytes are still flowing (previously only
+/// inbound packets refreshed the clock in most tables).
+#[derive(Clone)]
+pub struct UdpActivity(Arc<std::sync::atomic::AtomicU64>);
+
+impl UdpActivity {
+    pub fn new() -> Self {
+        Self(Arc::new(std::sync::atomic::AtomicU64::new(monotonic_ms())))
+    }
+    pub fn touch(&self) {
+        self.0
+            .store(monotonic_ms(), std::sync::atomic::Ordering::Relaxed);
+    }
+    pub fn idle_for(&self) -> Duration {
+        Duration::from_millis(
+            monotonic_ms().saturating_sub(self.0.load(std::sync::atomic::Ordering::Relaxed)),
+        )
+    }
+    pub fn expired(&self) -> bool {
+        self.idle_for() >= UDP_SESSION_IDLE
+    }
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Default for UdpActivity {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Try to take one established-connection slot. `None` = quota full,
 /// caller must refuse the new connection (not queue it). Acquire
 /// *before* dialling upstream where possible and pass the permit to
@@ -152,12 +230,48 @@ tokio::task_local! {
 
 /// Run a connection handler holding a pending permit. The permit is
 /// released early by the metered relay entry points (connection
-/// established) or at handler exit, whichever comes first. Note the
-/// permit does not propagate into `tokio::spawn`ed sub-tasks: a
-/// multiplexing handler's slot then bounds the session, while its
-/// streams are bounded by the established quota.
-pub async fn with_pending<F: Future>(permit: OwnedSemaphorePermit, fut: F) -> F::Output {
-    PENDING_PERMIT.scope(RefCell::new(Some(permit)), fut).await
+/// established), by an explicit `release_pending()` once a UDP
+/// association / multiplex session is established, or at handler
+/// exit. If none of those happen within the handshake deadline the
+/// handler future is dropped (`None`): a peer that drips handshake
+/// bytes forever must not pin a pending slot (and 256 of them must
+/// not pin the whole quota). Note the permit does not propagate
+/// into `tokio::spawn`ed sub-tasks.
+pub async fn with_pending<F: Future>(
+    permit: OwnedSemaphorePermit,
+    fut: F,
+) -> Option<F::Output> {
+    with_pending_deadline(permit, fut, PENDING_HANDSHAKE_DEADLINE).await
+}
+
+pub(crate) async fn with_pending_deadline<F: Future>(
+    permit: OwnedSemaphorePermit,
+    fut: F,
+    deadline: Duration,
+) -> Option<F::Output> {
+    PENDING_PERMIT
+        .scope(RefCell::new(Some(permit)), async move {
+            let mut fut = Box::pin(fut);
+            let mut sleep = Box::pin(tokio::time::sleep(deadline));
+            std::future::poll_fn(move |cx| {
+                if let Poll::Ready(out) = fut.as_mut().poll(cx) {
+                    return Poll::Ready(Some(out));
+                }
+                // Once established (permit released) the deadline no
+                // longer applies: the established/association quotas
+                // and relay clocks govern the connection from here.
+                let still_pending = PENDING_PERMIT
+                    .try_with(|p| p.borrow().is_some())
+                    .unwrap_or(false);
+                if still_pending && sleep.as_mut().poll(cx).is_ready() {
+                    tracing::debug!("pending handshake deadline exceeded; dropping handler");
+                    return Poll::Ready(None);
+                }
+                Poll::Pending
+            })
+            .await
+        })
+        .await
 }
 
 /// Release this task's pending permit, if any (idempotent).
@@ -322,9 +436,13 @@ fn poll_dir<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
                     break;
                 }
                 Poll::Ready(Ok(n)) => {
+                    // A broken AsyncWrite may report more than it was
+                    // given; clamp instead of panicking on the slice
+                    // / underflowing the budget.
+                    let n = n.min(want);
                     dir.start += n;
-                    dir.total += n as u64;
-                    *budget -= n as u64;
+                    dir.total = dir.total.saturating_add(n as u64);
+                    *budget = budget.saturating_sub(n as u64);
                     prog.note_write(n as u64);
                     moved = true;
                     dir.flush_pending = true;
@@ -336,7 +454,7 @@ fn poll_dir<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
                 }
                 Poll::Pending => break,
                 Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::Interrupted => {
-                    *budget -= 1;
+                    *budget = budget.saturating_sub(1);
                     continue;
                 }
                 Poll::Ready(Err(e)) if is_peer_gone(&e) => {
@@ -359,7 +477,7 @@ fn poll_dir<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
                     }
                     Poll::Pending => break,
                     Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::Interrupted => {
-                        *budget -= 1;
+                        *budget = budget.saturating_sub(1);
                         continue;
                     }
                     Poll::Ready(Err(e)) if is_peer_gone(&e) => {
@@ -409,7 +527,7 @@ fn poll_dir<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
                     break;
                 }
                 Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::Interrupted => {
-                    *budget -= 1;
+                    *budget = budget.saturating_sub(1);
                     continue;
                 }
                 Poll::Ready(Err(e)) if is_peer_gone(&e) => {
@@ -1154,5 +1272,57 @@ mod tests {
         assert!(released, "pending permit not released on establishment");
         drop((client_a, client_b));
         task.abort();
+    }
+
+    #[tokio::test]
+    async fn pending_handshake_deadline_drops_stalled_handler() {
+        let sem = Arc::new(Semaphore::new(1));
+        let pending = sem.clone().try_acquire_owned().unwrap();
+        let out = with_pending_deadline(
+            pending,
+            async move {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                7
+            },
+            Duration::from_millis(50),
+        )
+        .await;
+        assert!(out.is_none(), "stalled handshake must be dropped");
+        // Permit returned to the pool after the drop.
+        assert!(sem.try_acquire().is_ok());
+    }
+
+    #[tokio::test]
+    async fn pending_deadline_disarmed_once_established() {
+        let sem = Arc::new(Semaphore::new(1));
+        let pending = sem.clone().try_acquire_owned().unwrap();
+        let out = with_pending_deadline(
+            pending,
+            async move {
+                release_pending(); // association established
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                9
+            },
+            Duration::from_millis(50),
+        )
+        .await;
+        assert_eq!(out, Some(9), "established handler must outlive deadline");
+    }
+
+    #[test]
+    fn udp_activity_touch_refreshes_idle_clock() {
+        let act = UdpActivity::new();
+        act.0.store(
+            monotonic_ms().saturating_sub(5_000),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        let before = act.idle_for();
+        act.touch();
+        assert!(act.idle_for() <= before);
+        assert!(
+            act.idle_for() < Duration::from_secs(1),
+            "reply activity must refresh the clock"
+        );
+        assert!(!act.expired());
     }
 }
