@@ -207,7 +207,10 @@ struct TcpConnState {
 }
 impl TcpConnState {
     fn new() -> (Self, ChannelStream) {
-        let (to_app_tx, to_app_rx) = mpsc::channel(64);
+        // 8 x <=16KiB chunks = 128KiB/conn queued to app (was 64 =
+        // 1MiB/conn x 512 conns); backpressure via pending_to_app +
+        // smoltcp window when the app consumer is slow.
+        let (to_app_tx, to_app_rx) = mpsc::channel(8);
         let (from_app_tx, from_app_rx) = mpsc::channel(16);
         (
             Self {

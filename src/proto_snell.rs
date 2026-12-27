@@ -1593,7 +1593,19 @@ async fn handle_conn(
                     tokio::join!(u2c, c2u);
                 });
                 let stream = PrefixStream::new(buf, deframed);
-                return crate::proto_ss::route_and_copy(&router, &cfg.tag, &dest, stream).await;
+                // Reuse the permit taken for an earlier Ping/Reuse
+                // request instead of double-counting at quota edge.
+                return match established.take() {
+                    Some(permit) => {
+                        crate::proto_ss::route_and_copy_with_permit(
+                            &router, &cfg.tag, &dest, stream, permit,
+                        )
+                        .await
+                    }
+                    None => {
+                        crate::proto_ss::route_and_copy(&router, &cfg.tag, &dest, stream).await
+                    }
+                };
             }
             SnellReq::Connect { dest, reuse: true } => {
                 establish!();

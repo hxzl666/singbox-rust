@@ -264,6 +264,12 @@ const TUN_UDP_IDLE: std::time::Duration = std::time::Duration::from_millis(400);
 const TUN_REAP_TICK: std::time::Duration = std::time::Duration::from_secs(30);
 #[cfg(test)]
 const TUN_REAP_TICK: std::time::Duration = std::time::Duration::from_millis(50);
+/// Our FIN retransmit interval: a FIN dropped by a full out_tx must
+/// not hang the flow until the 900s idle reap.
+#[cfg(not(test))]
+const TUN_FIN_RETX: std::time::Duration = std::time::Duration::from_secs(1);
+#[cfg(test)]
+const TUN_FIN_RETX: std::time::Duration = std::time::Duration::from_millis(50);
 
 struct TunBudget {
     used: std::sync::atomic::AtomicUsize,
@@ -383,6 +389,7 @@ struct TcpFlow {
     upstream_eof: bool,
     fin_seq: Option<u32>,
     fin_acked: bool,
+    last_fin_sent: Option<tokio::time::Instant>,
     shared: Arc<FlowShared>,
     reader_task: tokio::task::JoinHandle<()>,
     writer_task: tokio::task::JoinHandle<()>,
@@ -503,8 +510,32 @@ async fn tun_packet_loop(
     let budget = TunBudget::new();
     let mut reap = tokio::time::interval(TUN_REAP_TICK);
     reap.tick().await; // consume immediate first tick
+    let mut fin_retx = tokio::time::interval(TUN_FIN_RETX);
+    fin_retx.tick().await;
     loop {
         tokio::select! {
+            _ = fin_retx.tick() => {
+                // Retransmit unACKed FINs (dropped by full out_tx /
+                // tun loss): without this the client waits in
+                // LAST_ACK/CLOSE_WAIT until the idle reap.
+                let now = tokio::time::Instant::now();
+                for (key, flow) in engine.flows.iter_mut() {
+                    if let Some(seq) = flow.fin_seq {
+                        if !flow.fin_acked
+                            && flow
+                                .last_fin_sent
+                                .map(|t| now.duration_since(t) >= TUN_FIN_RETX)
+                                .unwrap_or(true)
+                        {
+                            flow.last_fin_sent = Some(now);
+                            let (client, server) = *key;
+                            let fin = build_tcp(server, client, seq, flow.client_next,
+                                TCP_FIN | TCP_ACK, &[]);
+                            let _ = out_tx.try_send(fin);
+                        }
+                    }
+                }
+            }
             _ = reap.tick() => {
                 let now = tokio::time::Instant::now();
                 let stale: Vec<FlowKey> = engine.flows.iter()
@@ -831,6 +862,18 @@ async fn tun_packet_loop(
                                 flow.next_seq(), flow.client_next, TCP_ACK, &[]);
                             let _ = out_tx.try_send(ack_pkt);
                         }
+                        if seg.flags & TCP_FIN != 0 && flow.client_fin {
+                            // Retransmitted client FIN (our ACK was
+                            // lost): re-ACK, or the client sits in
+                            // LAST_ACK retransmitting forever when no
+                            // download data carries the ACK.
+                            let fin_seq = seg.seq.wrapping_add(seg.data.len() as u32);
+                            if fin_seq.wrapping_add(1) == flow.client_next {
+                                let ack_pkt = build_tcp(server, client,
+                                    flow.next_seq(), flow.client_next, TCP_ACK, &[]);
+                                let _ = out_tx.try_send(ack_pkt);
+                            }
+                        }
                         if seg.flags & TCP_FIN != 0 && !flow.client_fin {
                             let fin_seq = seg.seq.wrapping_add(seg.data.len() as u32);
                             if fin_seq == flow.client_next {
@@ -965,6 +1008,7 @@ async fn tun_packet_loop(
                                     upstream_eof: false,
                                     fin_seq: None,
                                     fin_acked: false,
+                                    last_fin_sent: None,
                                     shared,
                                     reader_task,
                                     writer_task,
@@ -1091,6 +1135,7 @@ async fn tun_packet_loop(
                                 flow.last_active = tokio::time::Instant::now();
                                 let seq = flow.next_seq();
                                 flow.fin_seq = Some(seq);
+                                flow.last_fin_sent = Some(tokio::time::Instant::now());
                                 let fin = build_tcp(server, client, seq, flow.client_next,
                                     TCP_FIN | TCP_ACK, &[]);
                                 let _ = out_tx.try_send(fin);
@@ -1464,6 +1509,10 @@ async fn serve_tproxy_udp(listen: SocketAddr, router: Arc<crate::route::Router>,
     }
     let sessions: Arc<Mutex<HashMap<(SocketAddr, SocketAddr), TproxyUdpEntry>>> =
         Arc::new(Mutex::new(HashMap::new()));
+    // Bounds spawned per-packet sends (a slow upstream send must not
+    // stall the receive loop, nor spawn unbounded tasks under flood:
+    // excess datagrams drop, UDP senders retransmit).
+    let send_gate = Arc::new(tokio::sync::Semaphore::new(256));
     let mut buf = vec![0u8; 65536];
     loop {
         // Periodic wakeup for idle reap even with no traffic.
@@ -1498,11 +1547,16 @@ async fn serve_tproxy_udp(listen: SocketAddr, router: Arc<crate::route::Router>,
                     Some(sess) => {
                         let sess = sess.clone();
                         drop(map);
-                        let _ = tokio::time::timeout(
-                            std::time::Duration::from_secs(5),
-                            sess.send(&Addr::Socket(orig_dst), &data),
-                        )
-                        .await;
+                        if let Ok(permit) = send_gate.clone().try_acquire_owned() {
+                            tokio::spawn(async move {
+                                let _permit = permit;
+                                let _ = tokio::time::timeout(
+                                    std::time::Duration::from_secs(5),
+                                    sess.send(&Addr::Socket(orig_dst), &data),
+                                )
+                                .await;
+                            });
+                        }
                         continue;
                     }
                     None => continue, // dial in flight: drop, sender retransmits
@@ -1526,68 +1580,77 @@ async fn serve_tproxy_udp(listen: SocketAddr, router: Arc<crate::route::Router>,
             );
             activity
         };
-        let dest = Addr::Socket(orig_dst);
-        let sess = match router.route(&tag, &dest).await {
-            Ok(ob) => ob.dial_udp(&dest).await.ok(),
-            Err(_) => None,
-        };
-        let Some(sess) = sess else {
-            let mut map = sessions.lock().await;
-            if map
-                .get(&key)
-                .map(|e| e.activity.ptr_eq(&activity) && e.sess.is_none())
-                .unwrap_or(false)
-            {
-                map.remove(&key);
-            }
-            continue;
-        };
-        let sess: Arc<dyn UdpSession> = Arc::from(sess);
-        {
-            let mut map = sessions.lock().await;
-            match map.get_mut(&key) {
-                Some(e) if e.activity.ptr_eq(&activity) && e.sess.is_none() => {
-                    let reply_sess = sess.clone();
-                    let reply_activity = activity.clone();
-                    let reply_sessions = sessions.clone();
-                    let sock2 = sock.clone();
-                    let task = tokio::spawn(async move {
-                        loop {
-                            match reply_sess.recv().await {
-                                Ok((from, data)) => {
-                                    reply_activity.touch();
-                                    let from_sa = match from {
-                                        Addr::Socket(s) => s,
-                                        Addr::Domain(_, p) => {
-                                            SocketAddr::new(orig_dst.ip(), p)
-                                        }
-                                    };
-                                    sendmsg_from(sock2.as_raw_fd(), from_sa, src, &data);
-                                }
-                                Err(_) => break,
-                            }
-                        }
-                        let mut map = reply_sessions.lock().await;
-                        if map
-                            .get(&key)
-                            .and_then(|e| e.sess.as_ref())
-                            .map(|s| Arc::ptr_eq(s, &reply_sess))
-                            .unwrap_or(false)
-                        {
-                            map.remove(&key);
-                        }
-                    });
-                    e.sess = Some(sess.clone());
-                    e._reply_task = Some(crate::transport::AbortOnDrop(task));
+        // Dial + first send in a spawned task: a slow dest (route +
+        // dial up to the timed wrapper bound) must not head-of-line
+        // block every other tproxy UDP flow in the receive loop.
+        // Bounded by the placeholder table cap.
+        let sessions2 = sessions.clone();
+        let router2 = router.clone();
+        let tag2 = tag.clone();
+        let sock2 = sock.clone();
+        tokio::spawn(async move {
+            let dest = Addr::Socket(orig_dst);
+            let sess = match router2.route(&tag2, &dest).await {
+                Ok(ob) => ob.dial_udp(&dest).await.ok(),
+                Err(_) => None,
+            };
+            let Some(sess) = sess else {
+                let mut map = sessions2.lock().await;
+                if map
+                    .get(&key)
+                    .map(|e| e.activity.ptr_eq(&activity) && e.sess.is_none())
+                    .unwrap_or(false)
+                {
+                    map.remove(&key);
                 }
-                _ => continue, // reaped while dialling
+                return;
+            };
+            let sess: Arc<dyn UdpSession> = Arc::from(sess);
+            {
+                let mut map = sessions2.lock().await;
+                match map.get_mut(&key) {
+                    Some(e) if e.activity.ptr_eq(&activity) && e.sess.is_none() => {
+                        let reply_sess = sess.clone();
+                        let reply_activity = activity.clone();
+                        let reply_sessions = sessions2.clone();
+                        let task = tokio::spawn(async move {
+                            loop {
+                                match reply_sess.recv().await {
+                                    Ok((from, data)) => {
+                                        reply_activity.touch();
+                                        let from_sa = match from {
+                                            Addr::Socket(s) => s,
+                                            Addr::Domain(_, p) => {
+                                                SocketAddr::new(orig_dst.ip(), p)
+                                            }
+                                        };
+                                        sendmsg_from(sock2.as_raw_fd(), from_sa, src, &data);
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
+                            let mut map = reply_sessions.lock().await;
+                            if map
+                                .get(&key)
+                                .and_then(|e| e.sess.as_ref())
+                                .map(|s| Arc::ptr_eq(s, &reply_sess))
+                                .unwrap_or(false)
+                            {
+                                map.remove(&key);
+                            }
+                        });
+                        e.sess = Some(sess.clone());
+                        e._reply_task = Some(crate::transport::AbortOnDrop(task));
+                    }
+                    _ => return, // reaped while dialling
+                }
             }
-        }
-        let _ = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            sess.send(&Addr::Socket(orig_dst), &data),
-        )
-        .await;
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                sess.send(&Addr::Socket(orig_dst), &data),
+            )
+            .await;
+        });
     }
 }
 #[cfg(target_os = "linux")]
@@ -2267,4 +2330,83 @@ mod tests {
         budget.release(TUN_READ_CHUNK);
         assert_eq!(budget.used.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
+
+    #[tokio::test]
+    async fn tun_fin_reack_and_fin_retransmit() {
+        // Flow A (echo upstream stays open): client FIN retransmit
+        // must be re-ACKed or the client sits in LAST_ACK.
+        let echo_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let echo_addr = echo_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = echo_listener.accept().await {
+                tokio::spawn(async move {
+                    let (mut r, mut w) = s.split();
+                    let _ = tokio::io::copy(&mut r, &mut w).await;
+                });
+            }
+        });
+        // Flow B (upstream closes immediately): our FIN, unACKed,
+        // must be retransmitted instead of hanging to idle reap.
+        let close_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let close_addr = close_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((s, _)) = close_listener.accept().await {
+                drop(s);
+            }
+        });
+        let (in_tx, in_rx) = mpsc::channel(64);
+        let (out_tx, mut out_rx) = mpsc::channel(64);
+        tokio::spawn(tun_packet_loop(in_rx, out_tx, test_router(), "tun-in".into()));
+        let client: SocketAddr = "10.0.0.2:23456".parse().unwrap();
+        async fn recv_seg(
+            out_rx: &mut mpsc::Receiver<Vec<u8>>,
+        ) -> TcpSegment {
+            let pkt = tokio::time::timeout(std::time::Duration::from_secs(5), out_rx.recv())
+                .await
+                .expect("timed out waiting for tun packet")
+                .unwrap();
+            parse_tcp(&parse_ip(&pkt).unwrap().payload).unwrap()
+        }
+        // --- Flow A ---
+        in_tx
+            .send(build_tcp(client, echo_addr, 100, 0, TCP_SYN, b""))
+            .await
+            .unwrap();
+        let synack = recv_seg(&mut out_rx).await;
+        assert_eq!(synack.flags, TCP_SYN | TCP_ACK);
+        for attempt in 0..2 {
+            in_tx
+                .send(build_tcp(
+                    client,
+                    echo_addr,
+                    101,
+                    synack.seq.wrapping_add(1),
+                    TCP_FIN | TCP_ACK,
+                    b"",
+                ))
+                .await
+                .unwrap();
+            let ack = recv_seg(&mut out_rx).await;
+            assert_eq!(ack.ack, 102, "client FIN attempt {attempt} not ACKed");
+        }
+        // --- Flow B ---
+        let client_b: SocketAddr = "10.0.0.2:23457".parse().unwrap();
+        in_tx
+            .send(build_tcp(client_b, close_addr, 100, 0, TCP_SYN, b""))
+            .await
+            .unwrap();
+        let mut fin_count = 0;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while fin_count < 2 {
+            let pkt = tokio::time::timeout_at(deadline, out_rx.recv())
+                .await
+                .expect("no FIN retransmit")
+                .unwrap();
+            let seg = parse_tcp(&parse_ip(&pkt).unwrap().payload).unwrap();
+            if seg.flags & TCP_FIN != 0 {
+                fin_count += 1;
+            }
+        }
+    }
+
 }

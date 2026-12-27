@@ -2305,12 +2305,25 @@ pub async fn route_and_copy(
     router: &crate::route::Router,
     inbound_tag: &str,
     dest: &Addr,
-    mut stream: BoxStream,
+    stream: BoxStream,
 ) -> Result<()> {
     // Established quota before routing/dialling: a full quota
     // refuses without spending an upstream socket/handshake, and
     // the dial itself is counted.
     let permit = crate::relay::try_acquire_established().ok_or_else(crate::relay::quota_error)?;
+    route_and_copy_with_permit(router, inbound_tag, dest, stream, permit).await
+}
+
+/// `route_and_copy` with a permit the caller already holds (e.g.
+/// taken at authentication time, before a pre-PSH heartbeat wait):
+/// counted exactly once, never double-acquired at quota edge.
+pub async fn route_and_copy_with_permit(
+    router: &crate::route::Router,
+    inbound_tag: &str,
+    dest: &Addr,
+    mut stream: BoxStream,
+    permit: tokio::sync::OwnedSemaphorePermit,
+) -> Result<()> {
     let outbound = router.route(inbound_tag, dest).await?;
     let mut upstream = outbound.dial_tcp(dest).await?;
     crate::relay::relay_bidirectional_with_permit(&mut stream, &mut upstream, permit).await?;

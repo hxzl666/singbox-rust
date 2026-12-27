@@ -3487,7 +3487,7 @@ impl Outbound for NaiveOutbound {
         // read frames until HEADERS with :status 200 (indexed 0x88 or literal)
         let mut leftover: Vec<u8> = Vec::new();
         loop {
-            let (typ, flags, sid, payload) = h2_read_frame(&mut wire)
+            let (typ, flags, sid, payload, _res) = h2_read_frame(&mut wire)
                 .await?
                 .ok_or_else(|| anyhow!("naive: eof before CONNECT response"))?;
             match typ {
@@ -3541,7 +3541,7 @@ impl Outbound for NaiveOutbound {
             let _up = crate::transport::AbortOnDrop(up);
             loop {
                 match h2_read_frame(&mut wire_r).await {
-                    Ok(Some((typ, flags, sid, payload))) => match typ {
+                    Ok(Some((typ, flags, sid, payload, _res))) => match typ {
                         0 => {
                             if far_w.write_all(&payload).await.is_err() {
                                 break;
@@ -3771,6 +3771,13 @@ async fn handle_vless_udp(
     dest: &Addr,
     router: Arc<crate::route::Router>,
 ) -> Result<()> {
+    // Permits before route/dial: quota-full must refuse without
+    // spending an upstream dial. Release pending (180s handshake
+    // deadline must not kill a live association; idle reap bounds it).
+    let _established =
+        crate::relay::try_acquire_established().ok_or_else(crate::relay::quota_error)?;
+    let _udp_permit = crate::relay::try_acquire_udp_session()
+        .ok_or_else(|| anyhow!("global UDP session quota exceeded"))?;
     let outbound = router.route(inbound_tag, dest).await?;
     let upstream_box = match outbound.dial_udp(dest).await {
         Ok(u) => u,
@@ -3785,13 +3792,7 @@ async fn handle_vless_udp(
         }
     };
     let upstream: Arc<dyn UdpSession> = Arc::from(upstream_box);
-    // Established association: take established + global UDP
-    // permits, release pending (180s handshake deadline must not
-    // kill a live association; idle reap below bounds it).
-    let _established =
-        crate::relay::try_acquire_established().ok_or_else(crate::relay::quota_error)?;
-    let _udp_permit = crate::relay::try_acquire_udp_session()
-        .ok_or_else(|| anyhow!("global UDP session quota exceeded"))?;
+    // Release pending only now: the 180s deadline covered route+dial.
     crate::relay::release_pending();
     let activity = crate::relay::UdpActivity::new();
     let (mut r, mut w) = tokio::io::split(stream);
@@ -3909,7 +3910,15 @@ async fn handle_trojan_udp(
         crate::relay::try_acquire_established().ok_or_else(crate::relay::quota_error)?;
     crate::relay::release_pending();
     let (mut r, w) = tokio::io::split(stream);
-    let writer = Arc::new(tokio::sync::Mutex::new(w));
+    // Shared framed writer; `None` = poisoned (possible half-frame
+    // after a write timeout): other dest pumps must not keep writing
+    // onto a desynced stream, the whole association closes.
+    let writer = Arc::new(tokio::sync::Mutex::new(Some(w)));
+    let poisoned = Arc::new(tokio::sync::Notify::new());
+    let poison_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // Association idle bound (300s, either direction): a silent
+    // association must not pin its established permit forever.
+    let assoc_activity = crate::relay::UdpActivity::new();
     // Capped + idle-reaped session table.
     let mut sessions: HashMap<
         Addr,
@@ -3948,7 +3957,13 @@ async fn handle_trojan_udp(
     reap.tick().await;
     loop {
         let (pkt_dest, payload) = tokio::select! {
+            _ = poisoned.notified() => break,
             _ = reap.tick() => {
+                if poison_flag.load(std::sync::atomic::Ordering::Acquire)
+                    || assoc_activity.expired()
+                {
+                    break;
+                }
                 sessions.retain(|_, (_, last, task, _permit)| {
                     if last.expired() {
                         task.abort();
@@ -3964,6 +3979,7 @@ async fn handle_trojan_udp(
                 None => break,
             },
         };
+        assoc_activity.touch();
         sessions.retain(|_, (_, last, task, _permit)| {
             if last.expired() {
                 task.abort();
@@ -4003,11 +4019,15 @@ async fn handle_trojan_udp(
             let sess: Arc<dyn UdpSession> = Arc::from(sess_box);
             let activity = crate::relay::UdpActivity::new();
             let act_r = activity.clone();
+            let assoc_act_r = assoc_activity.clone();
             let sess_r = sess.clone();
             let writer_c = writer.clone();
+            let poison_c = poisoned.clone();
+            let poison_flag_c = poison_flag.clone();
             let handle = tokio::spawn(async move {
                 while let Ok((from_addr, data)) = sess_r.recv().await {
                     act_r.touch();
+                    assoc_act_r.touch();
                     if data.len() > u16::MAX as usize {
                         tracing::warn!(
                             "trojan udp inbound: dropping oversized reply {}B",
@@ -4022,18 +4042,27 @@ async fn handle_trojan_udp(
                     frame.extend_from_slice(b"\r\n");
                     frame.extend_from_slice(&data);
                     let mut w = writer_c.lock().await;
+                    let Some(writer) = w.as_mut() else {
+                        break; // poisoned by another pump
+                    };
                     // Bounded write under the shared writer lock: a
                     // stalled client must not block every other
-                    // destination's replies forever.
+                    // destination's replies forever. On timeout a
+                    // half-frame may be on the wire: poison + close
+                    // the whole association instead of letting other
+                    // pumps desync framing silently.
                     let written = tokio::time::timeout(
                         std::time::Duration::from_secs(30),
                         async {
-                            w.write_all(&frame).await?;
-                            w.flush().await
+                            writer.write_all(&frame).await?;
+                            writer.flush().await
                         },
                     )
                     .await;
                     if !matches!(written, Ok(Ok(()))) {
+                        *w = None;
+                        poison_flag_c.store(true, std::sync::atomic::Ordering::Release);
+                        poison_c.notify_waiters();
                         break;
                     }
                 }
@@ -4075,11 +4104,23 @@ async fn handle_anytls(
         let mut pad = vec![0u8; pad_len];
         stream.read_exact(&mut pad).await?;
     }
+    // Authenticated: established permit + release pending, so an
+    // idle session-pool connection heartbeating past the 180s
+    // pending deadline is not killed; the permit transfers to the
+    // metered relay on PSH (counted once). Frame idle bound below
+    // (900s without any frame) caps silent pool connections.
+    let established =
+        crate::relay::try_acquire_established().ok_or_else(crate::relay::quota_error)?;
+    crate::relay::release_pending();
     // frames until first PSH carrying dest addr
     loop {
-        let (cmd, _sid, payload) = anytls_read_frame(&mut stream)
-            .await?
-            .ok_or_else(|| anyhow!("anytls eof before SYN/PSH"))?;
+        let (cmd, _sid, payload) = tokio::time::timeout(
+            std::time::Duration::from_secs(900),
+            anytls_read_frame(&mut stream),
+        )
+        .await
+        .map_err(|_| anyhow!("anytls idle before SYN/PSH"))??
+        .ok_or_else(|| anyhow!("anytls eof before SYN/PSH"))?;
         match cmd {
             ANYTLS_PSH => {
                 let mut cur = std::io::Cursor::new(payload);
@@ -4087,11 +4128,12 @@ async fn handle_anytls(
                 let pos = cur.position() as usize;
                 let rest = cur.into_inner()[pos..].to_vec();
                 let bridged_stream = anytls_bridge(stream, Vec::new(), rest);
-                return crate::proto_ss::route_and_copy(
+                return crate::proto_ss::route_and_copy_with_permit(
                     &router,
                     inbound_tag,
                     &dest,
                     bridged_stream,
+                    established,
                 )
                 .await;
             }

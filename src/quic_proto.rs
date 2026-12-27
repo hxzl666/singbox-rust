@@ -285,32 +285,55 @@ struct ServerUdpEntry {
     _permit: tokio::sync::OwnedSemaphorePermit,
 }
 
-/// Get-or-dial one server UDP session without holding the table
-/// lock across the dial. `spawn_reply` builds the reply pump once
-/// the session exists; it receives the session and the shared
-/// activity clock (reply traffic refreshes idle + connection
-/// activity via the caller's pump).
+/// Outcome of a server UDP session lookup for one datagram.
+enum ServerUdpLookup {
+    /// Session exists: caller sends `payload` inline (preserves
+    /// per-session packet order on the fast path).
+    Existing(Arc<dyn UdpSession>, Vec<u8>),
+    /// New session: placeholder inserted and the dial + first send
+    /// spawned off the datagram loop. One slow dial must not stall
+    /// every other session's datagrams behind it (they would only
+    /// pile into the quinn receive buffer and drop). Bounded by the
+    /// session-table cap (one placeholder per in-flight dial).
+    DialSpawned,
+    /// Placeholder already dialling / table or quota full: drop this
+    /// datagram (UDP senders retransmit).
+    Drop,
+}
+
+/// Get-or-spawn-dial one server UDP session. Only the table lock is
+/// awaited on the datagram loop; the dial itself runs in a spawned
+/// task that back-fills the placeholder, starts the reply pump and
+/// sends the first payload.
 async fn server_udp_session<K, F>(
     sessions: &ServerUdpSessions<K>,
     key: K,
     addr: Addr,
+    payload: Vec<u8>,
     udp_dial: &UdpDialer,
     spawn_reply: F,
-) -> Option<Arc<dyn UdpSession>>
+) -> ServerUdpLookup
 where
-    K: std::hash::Hash + Eq + Clone,
-    F: FnOnce(Arc<dyn UdpSession>, crate::relay::UdpActivity) -> crate::transport::AbortOnDrop,
+    K: std::hash::Hash + Eq + Clone + Send + Sync + 'static,
+    F: FnOnce(Arc<dyn UdpSession>, crate::relay::UdpActivity) -> crate::transport::AbortOnDrop
+        + Send
+        + 'static,
 {
     let activity = {
         let mut map = sessions.lock().await;
         if let Some(e) = map.get(&key) {
             e.activity.touch();
-            return e.sess.clone();
+            return match &e.sess {
+                Some(sess) => ServerUdpLookup::Existing(sess.clone(), payload),
+                None => ServerUdpLookup::Drop,
+            };
         }
         if map.len() >= QUIC_MAX_UDP_SESSIONS {
-            return None;
+            return ServerUdpLookup::Drop;
         }
-        let permit = crate::relay::try_acquire_udp_session()?;
+        let Some(permit) = crate::relay::try_acquire_udp_session() else {
+            return ServerUdpLookup::Drop;
+        };
         let activity = crate::relay::UdpActivity::new();
         map.insert(
             key.clone(),
@@ -323,36 +346,45 @@ where
         );
         activity
     };
-    let sess: Arc<dyn UdpSession> = match udp_dial(addr).await {
-        Ok(s) => Arc::from(s),
-        Err(_) => {
-            let mut map = sessions.lock().await;
-            if map
-                .get(&key)
-                .map(|e| e.activity.ptr_eq(&activity) && e.sess.is_none())
-                .unwrap_or(false)
-            {
-                map.remove(&key);
+    let sessions = sessions.clone();
+    let udp_dial = udp_dial.clone();
+    tokio::spawn(async move {
+        let sess: Arc<dyn UdpSession> = match udp_dial(addr.clone()).await {
+            Ok(s) => Arc::from(s),
+            Err(_) => {
+                let mut map = sessions.lock().await;
+                if map
+                    .get(&key)
+                    .map(|e| e.activity.ptr_eq(&activity) && e.sess.is_none())
+                    .unwrap_or(false)
+                {
+                    map.remove(&key);
+                }
+                return;
             }
-            return None;
+        };
+        {
+            let mut map = sessions.lock().await;
+            match map.get_mut(&key) {
+                Some(e) if e.activity.ptr_eq(&activity) && e.sess.is_none() => {
+                    let task = spawn_reply(sess.clone(), activity.clone());
+                    e.sess = Some(sess.clone());
+                    e._reply_task = Some(task);
+                    activity.touch();
+                }
+                // Reaped/replaced while dialling: drop fresh session.
+                _ => return,
+            }
         }
-    };
-    let mut map = sessions.lock().await;
-    match map.get_mut(&key) {
-        Some(e) if e.activity.ptr_eq(&activity) && e.sess.is_none() => {
-            let task = spawn_reply(sess.clone(), activity.clone());
-            e.sess = Some(sess.clone());
-            e._reply_task = Some(task);
-            activity.touch();
-            Some(sess)
+        if sess.send(&addr, &payload).await.is_err() {
+            server_udp_remove_if(&sessions, &key, &sess).await;
         }
-        // Reaped/replaced while dialling: drop the fresh session.
-        _ => None,
-    }
+    });
+    ServerUdpLookup::DialSpawned
 }
 
 /// Remove a server UDP entry only if it still holds `sess`.
-async fn server_udp_remove_if<K: std::hash::Hash + Eq>(
+async fn server_udp_remove_if<K: std::hash::Hash + Eq + Sync>(
     sessions: &ServerUdpSessions<K>,
     key: &K,
     sess: &Arc<dyn UdpSession>,
@@ -727,12 +759,15 @@ fn transport_config() -> quinn::TransportConfig {
     let mut t = quinn::TransportConfig::default();
     t.max_concurrent_bidi_streams(512u32.into());
     t.max_concurrent_uni_streams(256u32.into());
-    t.datagram_receive_buffer_size(Some(256 << 10));
-    // Bound per-connection receive buffering (512MB box, up to 512
-    // QUIC connections): quinn defaults allow far more queued bytes
-    // per connection than a relay needs.
-    t.receive_window((4u32 << 20).into());
-    t.stream_receive_window((256u32 << 10).into());
+    // Aggregate product bound (512MB box, up to 512 QUIC conns):
+    // datagram 64KiB x 512 = 32MiB, receive window 1MiB/conn is the
+    // flow-control ceiling a peer can actually fill (stream window
+    // 128KiB keeps one stream from monopolising it). Quinn buffers
+    // only materialise as data arrives; these caps are the worst
+    // case a flooding peer can force per connection.
+    t.datagram_receive_buffer_size(Some(64 << 10));
+    t.receive_window((1u32 << 20).into());
+    t.stream_receive_window((128u32 << 10).into());
     // Keep-alive on both sides for compatibility: official hy2/tuic
     // peers expect periodic PINGs (NAT mapping, idle detection), and
     // disabling it server-side dropped authenticated idle connections
@@ -1870,10 +1905,11 @@ async fn hy2_serve_conn(
                 let reply_conn = conn.clone();
                 let reply_sessions = sessions.clone();
                 let reply_activity = activity.clone();
-                let Some(sess) = server_udp_session(
+                let lookup = server_udp_session(
                     &sessions,
                     sid,
                     addr.clone(),
+                    payload.to_vec(),
                     &udp_dial,
                     move |reply_sess, sess_activity| {
                         crate::transport::AbortOnDrop(tokio::spawn(async move {
@@ -1897,12 +1933,11 @@ async fn hy2_serve_conn(
                         }))
                     },
                 )
-                .await
-                else {
-                    continue;
-                };
-                if sess.send(&addr, &payload).await.is_err() {
-                    server_udp_remove_if(&sessions, &sid, &sess).await;
+                .await;
+                if let ServerUdpLookup::Existing(sess, payload) = lookup {
+                    if sess.send(&addr, &payload).await.is_err() {
+                        server_udp_remove_if(&sessions, &sid, &sess).await;
+                    }
                 }
             }
             sessions.lock().await.clear();
@@ -2416,10 +2451,11 @@ async fn tuic_serve_conn(
         let reply_conn = conn.clone();
         let reply_sessions = sessions.clone();
         let reply_activity = conn_activity.clone();
-        let Some(sess) = server_udp_session(
+        let lookup = server_udp_session(
             sessions,
             assoc,
             addr.clone(),
+            payload,
             udp_dial,
             move |reply_sess, sess_activity| {
                 crate::transport::AbortOnDrop(tokio::spawn(async move {
@@ -2463,12 +2499,11 @@ async fn tuic_serve_conn(
                 }))
             },
         )
-        .await
-        else {
-            return;
-        };
-        if sess.send(&addr, &payload).await.is_err() {
-            server_udp_remove_if(sessions, &assoc, &sess).await;
+        .await;
+        if let ServerUdpLookup::Existing(sess, payload) = lookup {
+            if sess.send(&addr, &payload).await.is_err() {
+                server_udp_remove_if(sessions, &assoc, &sess).await;
+            }
         }
     }
     {

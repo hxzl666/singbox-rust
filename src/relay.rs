@@ -62,10 +62,18 @@
 //! `with_pending` (task-local); the metered relay entry points release
 //! it once the connection is established, so established connections
 //! are governed only by the established quota. A handler that never
-//! reaches a metered relay (UDP association, DNS hijack, multiplex
-//! session) holds its pending slot for its lifetime, which bounds
-//! those too. Override with `SINGBOX_MAX_PENDING` (clamped
+//! reaches a metered relay must release pending explicitly once its
+//! association/session is established (taking an established permit
+//! instead); a handler that does neither within the 180s handshake
+//! deadline is dropped, so slow-loris handshakes cannot pin the
+//! pending quota. Override with `SINGBOX_MAX_PENDING` (clamped
 //! 16..=65536). Excess accepts are dropped immediately (refuse-new).
+//!
+//! Aggregate buffer budget: per-connection caps multiply by the
+//! established quota (512 x 1MiB ws/h2 frames = 512MiB on its own),
+//! so large frame/reassembly buffers additionally reserve against a
+//! global 64MiB budget (`try_reserve_buffer`); xhttp, tun and mieru
+//! queues have their own global byte budgets (32MiB each).
 
 use std::cell::RefCell;
 use std::future::Future;
@@ -126,6 +134,10 @@ impl Default for RelayLimits {
     }
 }
 
+/// Quota env override shared by established / pending / UDP-session
+/// / QUIC-connection quotas: value is clamped to 16..=65536 (a typo
+/// like `0` or `999999999` must not disable the bound or OOM the
+/// semaphore); an unparseable value falls back to the default.
 fn quota_semaphore(env_key: &str, default: usize) -> Arc<Semaphore> {
     let n = std::env::var(env_key)
         .ok()
@@ -133,6 +145,37 @@ fn quota_semaphore(env_key: &str, default: usize) -> Arc<Semaphore> {
         .map(|n| n.clamp(16, 65536))
         .unwrap_or(default);
     Arc::new(Semaphore::new(n))
+}
+
+/// Global aggregate budget for large buffered frames/reassembly
+/// (ws/h2 1MiB frames x 512 established would otherwise be 512MiB).
+/// Units are KiB; 64MiB total. Reservation is RAII: hold it as long
+/// as the buffer lives.
+const GLOBAL_BUFFER_BUDGET_KIB: usize = 64 * 1024;
+fn buffer_budget_semaphore() -> &'static Arc<Semaphore> {
+    static SEM: OnceLock<Arc<Semaphore>> = OnceLock::new();
+    SEM.get_or_init(|| Arc::new(Semaphore::new(GLOBAL_BUFFER_BUDGET_KIB)))
+}
+pub struct BufferReservation(#[allow(dead_code)] OwnedSemaphorePermit);
+/// Reserve `bytes` (rounded up to KiB) against the global buffer
+/// budget. `None` = budget exhausted: caller must refuse/close
+/// rather than allocate. Small buffers (<4KiB) are exempt (covered
+/// by per-connection accounting) and always succeed.
+pub fn try_reserve_buffer(bytes: usize) -> Option<BufferReservation> {
+    if bytes < 4096 {
+        return Some(BufferReservation(
+            buffer_budget_semaphore()
+                .clone()
+                .try_acquire_many_owned(0)
+                .ok()?,
+        ));
+    }
+    let kib = u32::try_from(bytes.div_ceil(1024)).ok()?;
+    buffer_budget_semaphore()
+        .clone()
+        .try_acquire_many_owned(kib)
+        .ok()
+        .map(BufferReservation)
 }
 
 fn established_semaphore() -> &'static Arc<Semaphore> {
@@ -1325,4 +1368,17 @@ mod tests {
         );
         assert!(!act.expired());
     }
+
+    #[test]
+    fn global_buffer_budget_bounds_large_frames() {
+        // Larger than the whole budget: always refused.
+        assert!(try_reserve_buffer(65 * 1024 * 1024).is_none());
+        // Small buffers exempt.
+        assert!(try_reserve_buffer(1024).is_some());
+        // 1MiB reservation succeeds and releases on drop.
+        let r = try_reserve_buffer(1024 * 1024).expect("1MiB within budget");
+        drop(r);
+        assert!(try_reserve_buffer(1024 * 1024).is_some());
+    }
+
 }

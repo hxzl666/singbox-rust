@@ -59,7 +59,8 @@ pub struct DnsClient {
     default_strategy: String,
     /// Concurrency cap: exchange/lookup are spawned per query by
     /// several inbounds; without a bound a query flood accumulates
-    /// unbounded sockets/tasks. Excess fails fast.
+    /// unbounded sockets/tasks. Excess queues briefly (burst
+    /// absorption) then fails, rather than failing instantly.
     sem: Arc<tokio::sync::Semaphore>,
 }
 
@@ -101,10 +102,15 @@ struct FakeIpPool {
 struct FakeIpState {
     forward: HashMap<String, Ipv4Addr>,
     reverse: HashMap<Ipv4Addr, String>,
-    /// FIFO allocation order for eviction: entries never expired
-    /// before, so a full pool failed every new domain forever and
-    /// the maps grew to pool size (131k for /15) permanently.
-    order: std::collections::VecDeque<String>,
+    /// LRU eviction order: (use-seq, host) entries, refreshed on
+    /// allocate-hit and on reverse lookup (actual connection use),
+    /// so a mapping still in use is not evicted and its address
+    /// reassigned to another domain (misrouting). Stale entries
+    /// (seq != last_use[host]) are skipped at eviction and the
+    /// deque is compacted when it grows past 2x cap.
+    order: std::collections::VecDeque<(u64, String)>,
+    last_use: HashMap<String, u64>,
+    use_seq: u64,
     next_ip: u32,
 }
 
@@ -137,6 +143,8 @@ impl FakeIpPool {
                 forward: HashMap::new(),
                 reverse: HashMap::new(),
                 order: std::collections::VecDeque::new(),
+                last_use: HashMap::new(),
+                use_seq: 0,
                 next_ip: first_host,
             }),
         })
@@ -153,6 +161,7 @@ impl FakeIpPool {
         }
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(&ip) = st.forward.get(&key) {
+            Self::touch(&mut st, &key);
             return Ok(ip);
         }
         let total = (self.last_host as u64)
@@ -163,13 +172,17 @@ impl FakeIpPool {
         }
         let cap = (total as usize).min(FAKEIP_MAX_ENTRIES);
         if st.forward.len() >= cap {
-            // Evict oldest (FIFO) and reuse its address.
-            while let Some(old) = st.order.pop_front() {
+            // Evict least-recently-used and reuse its address.
+            while let Some((seq, old)) = st.order.pop_front() {
+                if st.last_use.get(&old) != Some(&seq) {
+                    continue; // stale order entry, host used since
+                }
                 if let Some(ip) = st.forward.remove(&old) {
                     st.reverse.remove(&ip);
+                    st.last_use.remove(&old);
                     st.forward.insert(key.clone(), ip);
                     st.reverse.insert(ip, key.clone());
-                    st.order.push_back(key);
+                    Self::touch(&mut st, &key);
                     return Ok(ip);
                 }
             }
@@ -180,7 +193,7 @@ impl FakeIpPool {
             if !st.reverse.contains_key(&ip) {
                 st.forward.insert(key.clone(), ip);
                 st.reverse.insert(ip, key.clone());
-                st.order.push_back(key);
+                Self::touch(&mut st, &key);
                 st.next_ip = if cand >= self.last_host {
                     self.first_host
                 } else {
@@ -197,13 +210,27 @@ impl FakeIpPool {
         Err(anyhow!("fakeip pool exhausted"))
     }
 
+    fn touch(st: &mut FakeIpState, key: &str) {
+        st.use_seq = st.use_seq.wrapping_add(1);
+        let seq = st.use_seq;
+        st.last_use.insert(key.to_string(), seq);
+        st.order.push_back((seq, key.to_string()));
+        // Compact stale entries so refresh traffic cannot grow the
+        // deque without bound.
+        if st.order.len() > (st.forward.len() * 2).max(1024) {
+            let last_use = &st.last_use;
+            st.order
+                .retain(|(seq, host)| last_use.get(host) == Some(seq));
+        }
+    }
+
     fn reverse(&self, ip: Ipv4Addr) -> Option<String> {
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .reverse
-            .get(&ip)
-            .cloned()
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let host = st.reverse.get(&ip).cloned()?;
+        // Actual use (connection to the fake IP): refresh LRU so an
+        // in-use mapping is the last to be evicted/reassigned.
+        Self::touch(&mut st, &host);
+        Some(host)
     }
 }
 
@@ -263,6 +290,20 @@ impl DnsClient {
         }
     }
 
+    async fn acquire_permit(
+        &self,
+        what: &str,
+    ) -> Result<tokio::sync::OwnedSemaphorePermit> {
+        // Queue up to 1s for a slot: a legitimate burst (page load
+        // resolving dozens of hosts) should not fail instantly and
+        // rely on client retry; a sustained flood still fails fast
+        // enough and waiter tasks are the callers' own.
+        tokio::time::timeout(Duration::from_secs(1), self.sem.clone().acquire_owned())
+            .await
+            .map_err(|_| anyhow!("dns {what} concurrency limit exceeded"))?
+            .map_err(|_| anyhow!("dns {what} concurrency limit exceeded"))
+    }
+
     pub fn default_strategy(&self) -> &str {
         &self.default_strategy
     }
@@ -279,11 +320,7 @@ impl DnsClient {
         server_tag: Option<&str>,
         strategy: &str,
     ) -> Result<Vec<IpAddr>> {
-        let _permit = self
-            .sem
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| anyhow!("dns lookup concurrency limit exceeded"))?;
+        let _permit = self.acquire_permit("lookup").await?;
         let strat = if strategy.is_empty() {
             self.default_strategy.as_str()
         } else {
@@ -346,11 +383,7 @@ impl DnsClient {
     /// Forward a raw DNS query packet to the default DNS server and return the
     /// raw DNS response wire bytes (preserving the query ID).
     pub async fn exchange(&self, query: &[u8]) -> Result<Vec<u8>> {
-        let _permit = self
-            .sem
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| anyhow!("dns exchange concurrency limit exceeded"))?;
+        let _permit = self.acquire_permit("exchange").await?;
         if query.len() < 12 {
             return Err(anyhow!(
                 "dns exchange: query too short ({} bytes)",
@@ -1429,4 +1462,43 @@ mod tests {
         assert_eq!(&resp6[0..2], &[0x11, 0x11]);
         assert!(parse_response(&resp6).unwrap().is_empty());
     }
+
+    #[test]
+    fn fakeip_lru_eviction_keeps_recently_used() {
+        // /30 pool: exactly 2 usable addresses.
+        let pool = FakeIpPool::from_cidr("198.18.0.0/30").unwrap();
+        let a = pool.allocate("a.example").unwrap();
+        let b = pool.allocate("b.example").unwrap();
+        assert_ne!(a, b);
+        // Using a (reverse lookup = connection) refreshes it: the
+        // next allocation must evict b, not the in-use a.
+        assert_eq!(pool.reverse(a).as_deref(), Some("a.example"));
+        let c = pool.allocate("c.example").unwrap();
+        assert_eq!(c, b, "LRU victim should be b");
+        assert_eq!(pool.reverse(a).as_deref(), Some("a.example"));
+        assert_eq!(pool.reverse(c).as_deref(), Some("c.example"));
+    }
+
+    #[tokio::test]
+    async fn dns_permit_queues_briefly_instead_of_failing_fast() {
+        let client = Arc::new(DnsClient::default_local());
+        let held = client
+            .sem
+            .clone()
+            .acquire_many_owned(256)
+            .await
+            .unwrap();
+        let waiter = {
+            let client = client.clone();
+            tokio::spawn(async move { client.acquire_permit("lookup").await })
+        };
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        drop(held);
+        let permit = tokio::time::timeout(Duration::from_secs(2), waiter)
+            .await
+            .expect("dns waiter did not wake")
+            .unwrap();
+        assert!(permit.is_ok(), "queued dns permit should succeed");
+    }
+
 }

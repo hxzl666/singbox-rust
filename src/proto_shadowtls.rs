@@ -760,6 +760,16 @@ pub async fn serve_inbound(
     inbounds_by_tag: Arc<HashMap<String, Value>>,
     inject: InjectFn,
 ) -> Result<()> {
+    serve_inbound_with_deadline(v, router, inbounds_by_tag, inject, None).await
+}
+
+async fn serve_inbound_with_deadline(
+    v: Value,
+    router: Arc<Router>,
+    inbounds_by_tag: Arc<HashMap<String, Value>>,
+    inject: InjectFn,
+    pending_deadline: Option<Duration>,
+) -> Result<()> {
     let cfg = Arc::new(parse_inbound_cfg(&v)?);
     let inner_cfg = inbounds_by_tag.get(&cfg.detour).cloned().ok_or_else(|| {
         anyhow!(
@@ -783,7 +793,7 @@ pub async fn serve_inbound(
         let router = router.clone();
         let inner_cfg = inner_cfg.clone();
         let inject = inject.clone();
-        tokio::spawn(crate::relay::with_pending(pending, async move {
+        let handler = async move {
             let res = match cfg.version {
                 3 => serve_v3_conn(stream, cfg, inner_cfg, router, inject).await,
                 2 => serve_v2_conn(stream, cfg, inner_cfg, router, inject).await,
@@ -793,7 +803,15 @@ pub async fn serve_inbound(
             if let Err(e) = res {
                 tracing::debug!("shadowtls inbound conn error: {e:#}");
             }
-        }));
+        };
+        match pending_deadline {
+            Some(d) => {
+                tokio::spawn(crate::relay::with_pending_deadline(pending, handler, d));
+            }
+            None => {
+                tokio::spawn(crate::relay::with_pending(pending, handler));
+            }
+        }
     }
 }
 
@@ -1894,6 +1912,11 @@ async fn serve_v3_conn(
         return Ok(());
     };
 
+    // Authenticated switch: inner inbound runs in a spawned task where
+    // the pending task-local does not propagate, and it meters itself
+    // (established/UDP quotas). Release here or the 180s pending
+    // deadline would kill every authenticated connection.
+    crate::relay::release_pending();
     // Inject extracted stream into inner inbound
     let (near, far) = tokio::io::duplex(65536);
     let inject_fut = (inject)(inner_cfg, Box::pin(far), router);
@@ -2267,6 +2290,7 @@ async fn serve_v2_conn(
     let Some(first_plain) = switched else {
         return Ok(());
     };
+    crate::relay::release_pending(); // see v3: inner task meters itself
 
     let (near, far) = tokio::io::duplex(65536);
     let inject_fut = (inject)(inner_cfg, Box::pin(far), router);
@@ -2486,6 +2510,7 @@ async fn serve_v1_conn(
     if !switched {
         return Ok(());
     }
+    crate::relay::release_pending(); // see v3: inner task meters itself
 
     let (leftover, c_rd) = c_reader.into_parts();
     let (near, far) = tokio::io::duplex(65536);
@@ -3134,6 +3159,65 @@ mod tests {
             let mut got = vec![0u8; 18];
             s.read_exact(&mut got).await.unwrap();
             assert_eq!(&got, b"hello shadowtls v1");
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_v2_authenticated_conn_survives_pending_deadline() {
+        // Regression: inner inbound is spawned (pending task-local does
+        // not propagate); if the outer handler does not release pending
+        // at switch, the deadline kills authenticated conns at 180s.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let echo_dest = spawn_tcp_echo().await;
+            let hs_port = spawn_tls_handshake_server(json!({
+                "enabled": true,
+                "server_name": "localhost"
+            }))
+            .await;
+            let st_port = free_port().await;
+            let mut inbounds_by_tag = HashMap::new();
+            inbounds_by_tag.insert(
+                "inner".to_string(),
+                json!({"type": "inner", "tag": "inner"}),
+            );
+            let inbound_cfg = json!({
+                "type": "shadowtls", "tag": "st-in", "listen": "127.0.0.1",
+                "listen_port": st_port, "version": 2, "password": "secret-v2",
+                "handshake": {"server": "127.0.0.1", "server_port": hs_port},
+                "detour": "inner"
+            });
+            tokio::spawn(serve_inbound_with_deadline(
+                inbound_cfg,
+                make_test_router(),
+                Arc::new(inbounds_by_tag),
+                make_echo_inject(echo_dest),
+                Some(Duration::from_millis(300)),
+            ));
+            wait_port_ready(st_port).await;
+            let reg = Registry::default();
+            let ob = build_outbound(
+                &json!({
+                    "type": "shadowtls", "tag": "st-out", "server": "127.0.0.1",
+                    "server_port": st_port, "version": 2, "password": "secret-v2",
+                    "tls": {"enabled": true, "server_name": "localhost", "insecure": true}
+                }),
+                &reg,
+            )
+            .unwrap()
+            .unwrap();
+            let mut s = ob.dial_tcp(&Addr::Domain("ignored".into(), 1)).await.unwrap();
+            s.write_all(b"before").await.unwrap();
+            s.flush().await.unwrap();
+            let mut got = vec![0u8; 6];
+            s.read_exact(&mut got).await.unwrap();
+            assert_eq!(&got, b"before");
+            tokio::time::sleep(Duration::from_millis(700)).await;
+            s.write_all(b"after!").await.unwrap();
+            s.flush().await.unwrap();
+            s.read_exact(&mut got).await.unwrap();
+            assert_eq!(&got, b"after!");
         })
         .await
         .unwrap();

@@ -49,7 +49,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Cursor;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, ReadHalf, WriteHalf};
@@ -90,7 +90,21 @@ const UDP_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 const UDP_CLOSE_GRACE: Duration = Duration::from_secs(5);
 const MAX_KEY_CACHE_ENTRIES: usize = 4096;
 const MAX_UDP_ASSOC_DESTS: usize = 256;
-const SESSION_CHAN_CAP: usize = 64;
+/// Segment-count cap per session queue. The real bound is the byte
+/// budget below: a count-only cap of 64 killed slow-but-legitimate
+/// consumers after ~1-2MiB while letting 64 tiny segments fill it.
+const SESSION_CHAN_CAP: usize = 1024;
+/// Per-session queued payload budget (channel + segment being written
+/// to the local stream). Past it the session is closed with CLOSE_REQ
+/// instead of silently desyncing / hanging the peer.
+const SESSION_QUEUE_BYTES: usize = 2 * 1024 * 1024;
+/// Global queued payload budget across all mieru sessions (both
+/// directions, client + server): per-session budgets alone multiply
+/// by the established quota into hundreds of MiB on a 512MB box.
+const GLOBAL_QUEUE_BYTES: usize = 32 * 1024 * 1024;
+/// UDP association idle bound: no packet in either direction for this
+/// long closes the association (and releases its established permit).
+const UDP_ASSOC_IDLE: Duration = Duration::from_secs(300);
 
 // ============================================================================
 // Configuration
@@ -697,6 +711,99 @@ struct Segment {
     payload: Vec<u8>,
 }
 
+/// RAII byte-budget charge for one queued segment: released when the
+/// session pump finishes writing it to the local stream (or the queue
+/// is dropped with the session).
+struct QueuedGuard {
+    bytes: usize,
+    session: Arc<AtomicUsize>,
+    global: Arc<AtomicUsize>,
+}
+
+impl Drop for QueuedGuard {
+    fn drop(&mut self) {
+        self.session.fetch_sub(self.bytes, Ordering::Relaxed);
+        self.global.fetch_sub(self.bytes, Ordering::Relaxed);
+    }
+}
+
+fn global_queued_bytes() -> Arc<AtomicUsize> {
+    static GLOBAL: std::sync::OnceLock<Arc<AtomicUsize>> = std::sync::OnceLock::new();
+    GLOBAL
+        .get_or_init(|| Arc::new(AtomicUsize::new(0)))
+        .clone()
+}
+
+type SegQueueTx = mpsc::Sender<(Segment, Option<QueuedGuard>)>;
+type SegQueueRx = mpsc::Receiver<(Segment, Option<QueuedGuard>)>;
+
+/// Queue one segment under the per-session + global byte budgets.
+/// Control segments (open/close/ack, tiny payloads) are exempt so a
+/// CLOSE can always get through. `Err(seg)` = budget/channel full:
+/// caller must close the session and notify the peer (CLOSE_REQ),
+/// never drop a DATA segment silently (stream desync) and never
+/// block the underlay reader (head-of-line for every session).
+fn try_queue_segment(
+    tx: &SegQueueTx,
+    session_queued: &Arc<AtomicUsize>,
+    seg: Segment,
+) -> std::result::Result<(), Segment> {
+    try_queue_segment_with(
+        tx,
+        session_queued,
+        &global_queued_bytes(),
+        seg,
+        SESSION_QUEUE_BYTES,
+        GLOBAL_QUEUE_BYTES,
+    )
+}
+
+fn try_queue_segment_with(
+    tx: &SegQueueTx,
+    session_queued: &Arc<AtomicUsize>,
+    global: &Arc<AtomicUsize>,
+    seg: Segment,
+    session_cap: usize,
+    global_cap: usize,
+) -> std::result::Result<(), Segment> {
+    let n = seg.payload.len();
+    let guard = if is_data_type(seg.meta.seg_type) && n > 0 {
+        if session_queued.fetch_add(n, Ordering::Relaxed) + n > session_cap {
+            session_queued.fetch_sub(n, Ordering::Relaxed);
+            return Err(seg);
+        }
+        if global.fetch_add(n, Ordering::Relaxed) + n > global_cap {
+            global.fetch_sub(n, Ordering::Relaxed);
+            session_queued.fetch_sub(n, Ordering::Relaxed);
+            return Err(seg);
+        }
+        Some(QueuedGuard {
+            bytes: n,
+            session: session_queued.clone(),
+            global: global.clone(),
+        })
+    } else {
+        None
+    };
+    match tx.try_send((seg, guard)) {
+        Ok(()) => Ok(()),
+        Err(mpsc::error::TrySendError::Full((seg, _guard))) => Err(seg),
+        Err(mpsc::error::TrySendError::Closed((seg, _guard))) => Err(seg),
+    }
+}
+
+/// Best-effort CLOSE_REQ so the peer learns the session died instead
+/// of hanging until its relay idle timeout.
+fn notify_session_closed(tx: UnderlayTx, sid: u32) {
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn(async move {
+            let _ = tx
+                .send_session_seg(SEG_CLOSE_REQ, sid, 0, 0, &[])
+                .await;
+        });
+    }
+}
+
 fn is_session_type(t: u8) -> bool {
     matches!(
         t,
@@ -1247,7 +1354,7 @@ fn spawn_session(
     session_id: u32,
     tx: UnderlayTx,
     is_client: bool,
-    mut seg_rx: mpsc::Receiver<Segment>,
+    mut seg_rx: SegQueueRx,
     external_cancel: Option<Arc<Notify>>,
     on_done: Box<dyn FnOnce() + Send + 'static>,
 ) -> BoxStream {
@@ -1322,7 +1429,7 @@ fn spawn_session(
                         res = seg_rx.recv() => res,
                     }
                 };
-                let Some(seg) = maybe_seg else {
+                let Some((seg, _queued_guard)) = maybe_seg else {
                     // Underlay closed; signal abort so TX also stops.
                     rx_abort_flag.store(true, Ordering::Release);
                     rx_abort_notify.notify_waiters();
@@ -1592,7 +1699,8 @@ fn spawn_session(
 static NEXT_UNDERLAY_ID: AtomicU64 = AtomicU64::new(1);
 
 struct ClientSessionSlot {
-    seg_tx: mpsc::Sender<Segment>,
+    seg_tx: SegQueueTx,
+    queued: Arc<AtomicUsize>,
     open_tx: StdMutex<Option<oneshot::Sender<u8>>>,
 }
 
@@ -1601,13 +1709,58 @@ struct ClientUnderlay {
     tx: UnderlayTx,
     sessions: Arc<StdMutex<HashMap<u32, ClientSessionSlot>>>,
     closed: Arc<AtomicBool>,
+    close_notify: Arc<Notify>,
+}
+
+impl ClientUnderlay {
+    /// Actively close: reader task exits (dropping its Arc, hence the
+    /// socket) instead of self-pinning forever via `ul.clone()` —
+    /// a UDP reader blocked in `recv` otherwise never dies.
+    fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+        self.sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.close_notify.notify_waiters();
+    }
+}
+
+/// Closes a freshly created underlay unless disarmed (pooled): covers
+/// reserve failure, pool-full and cancellation while awaiting the
+/// pool lock, all of which previously orphaned the reader/socket.
+struct OrphanGuard(Option<Arc<ClientUnderlay>>);
+impl Drop for OrphanGuard {
+    fn drop(&mut self) {
+        if let Some(ul) = self.0.take() {
+            ul.close();
+        }
+    }
+}
+
+/// Removes a reserved client session slot unless disarmed (handed to
+/// `spawn_session`): cancellation of `open_session` (urltest probe
+/// timeout, timed dial wrapper) previously leaked the slot until the
+/// underlay closed, and the server session hung with no CLOSE_REQ.
+struct SessionSlotGuard {
+    ul: Arc<ClientUnderlay>,
+    sid: u32,
+    armed: bool,
+}
+impl Drop for SessionSlotGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.ul.remove_session(self.sid);
+            notify_session_closed(self.ul.tx.clone(), self.sid);
+        }
+    }
 }
 
 impl ClientUnderlay {
     fn reserve_session(
         &self,
         max_sessions: usize,
-    ) -> Option<(u32, mpsc::Receiver<Segment>, oneshot::Receiver<u8>)> {
+    ) -> Option<(u32, SegQueueRx, oneshot::Receiver<u8>)> {
         if self.closed.load(Ordering::Acquire) {
             return None;
         }
@@ -1633,6 +1786,7 @@ impl ClientUnderlay {
             session_id,
             ClientSessionSlot {
                 seg_tx,
+                queued: Arc::new(AtomicUsize::new(0)),
                 open_tx: StdMutex::new(Some(open_tx)),
             },
         );
@@ -1661,18 +1815,22 @@ impl ClientUnderlay {
             }
             return;
         }
-        let tx = {
+        let slot = {
             let map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-            map.get(&sid).map(|s| s.seg_tx.clone())
+            map.get(&sid)
+                .map(|s| (s.seg_tx.clone(), s.queued.clone()))
         };
-        if let Some(tx) = tx {
-            if tx.try_send(seg).is_err() && !is_udp {
-                // Full TCP session channel: dropping a DATA segment
-                // would desync the stream silently; close this
-                // session instead of blocking the whole underlay
-                // reader (all sessions + OPEN_RESP) on it.
-                tracing::debug!("mieru client session {sid} rx channel full; closing session");
+        if let Some((tx, queued)) = slot {
+            if try_queue_segment(&tx, &queued, seg).is_err() && !is_udp {
+                // Byte budget exhausted by a slow consumer: dropping
+                // a DATA segment would desync the stream silently and
+                // blocking would stall every session on the underlay.
+                // Close this session and tell the peer (CLOSE_REQ) so
+                // it does not hang until its relay idle timeout.
+                // (UDP: drop is safe, retransmission is the backpressure.)
+                tracing::debug!("mieru client session {sid} rx budget full; closing session");
                 self.remove_session(sid);
+                notify_session_closed(self.tx.clone(), sid);
             }
         }
     }
@@ -1682,6 +1840,11 @@ struct MieruOutbound {
     cfg: OutboundConfig,
     cache: KeyCache,
     pool: Arc<AsyncMutex<Vec<Arc<ClientUnderlay>>>>,
+    /// Serializes underlay *creation* only (existing-underlay session
+    /// allocation stays lock-free of it): concurrent cold dials used
+    /// to each create an underlay outside the pool lock and orphan
+    /// all but 64 of them.
+    create_lock: AsyncMutex<()>,
 }
 
 impl MieruOutbound {
@@ -1734,18 +1897,41 @@ impl MieruOutbound {
                     tx,
                     sessions,
                     closed,
+                    close_notify: Arc::new(Notify::new()),
                 });
 
                 let ul = underlay.clone();
                 let users = vec![self.cfg.user.clone()];
                 let cache = self.cache.clone();
                 tokio::spawn(async move {
-                    let first = read_tcp_first_segment(&mut rd, &users, &cache).await;
+                    let first = {
+                        let notified = ul.close_notify.notified();
+                        tokio::pin!(notified);
+                        let _ = notified.as_mut().enable();
+                        if ul.closed.load(Ordering::Acquire) {
+                            None
+                        } else {
+                            tokio::select! {
+                                _ = notified => None,
+                                res = read_tcp_first_segment(&mut rd, &users, &cache) => Some(res),
+                            }
+                        }
+                    };
                     match first {
-                        Ok((_idx, rx_key, _bucket, mut rx_nonce, seg)) => {
+                        Some(Ok((_idx, rx_key, _bucket, mut rx_nonce, seg))) => {
                             ul.dispatch_segment(seg, false);
                             loop {
-                                match read_tcp_next_segment(&mut rd, &rx_key, &mut rx_nonce).await {
+                                let notified = ul.close_notify.notified();
+                                tokio::pin!(notified);
+                                let _ = notified.as_mut().enable();
+                                if ul.closed.load(Ordering::Acquire) {
+                                    break;
+                                }
+                                let res = tokio::select! {
+                                    _ = notified => break,
+                                    res = read_tcp_next_segment(&mut rd, &rx_key, &mut rx_nonce) => res,
+                                };
+                                match res {
                                     Ok(seg) => {
                                         ul.dispatch_segment(seg, false);
                                     }
@@ -1756,9 +1942,10 @@ impl MieruOutbound {
                                 }
                             }
                         }
-                        Err(e) => {
+                        Some(Err(e)) => {
                             tracing::debug!("mieru client tcp first segment failed: {e}");
                         }
+                        None => {}
                     }
                     ul.closed.store(true, Ordering::Release);
                     ul.sessions
@@ -1793,6 +1980,7 @@ impl MieruOutbound {
                     tx,
                     sessions,
                     closed,
+                    close_notify: Arc::new(Notify::new()),
                 });
 
                 let ul = underlay.clone();
@@ -1801,7 +1989,17 @@ impl MieruOutbound {
                 tokio::spawn(async move {
                     let mut buf = vec![0u8; 65535];
                     loop {
-                        match sock.recv(&mut buf).await {
+                        let notified = ul.close_notify.notified();
+                        tokio::pin!(notified);
+                        let _ = notified.as_mut().enable();
+                        if ul.closed.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let recv_res = tokio::select! {
+                            _ = notified => break,
+                            res = sock.recv(&mut buf) => res,
+                        };
+                        match recv_res {
                             Ok(n) => {
                                 if let Ok((_idx, seg)) =
                                     decode_udp_packet(&buf[..n], &users, Some(0), &cache)
@@ -1836,7 +2034,7 @@ impl MieruOutbound {
     ) -> Result<(
         Arc<ClientUnderlay>,
         u32,
-        mpsc::Receiver<Segment>,
+        SegQueueRx,
         oneshot::Receiver<u8>,
     )> {
         {
@@ -1852,24 +2050,53 @@ impl MieruOutbound {
                 return Err(anyhow!("mieru: underlay pool full"));
             }
         }
-        // Create outside the pool lock: a slow connect must not
-        // block session allocation on existing underlays.
+        // Serialize creation (not allocation): re-check the pool after
+        // taking the create lock, another dial may have just added an
+        // underlay with free session slots.
+        let _creating = self.create_lock.lock().await;
+        {
+            let mut pool = self.pool.lock().await;
+            pool.retain(|u| !u.closed.load(Ordering::Acquire));
+            for ul in pool.iter() {
+                if let Some((sid, seg_rx, open_rx)) =
+                    ul.reserve_session(self.cfg.max_sessions)
+                {
+                    return Ok((ul.clone(), sid, seg_rx, open_rx));
+                }
+            }
+            if pool.len() >= 64 {
+                return Err(anyhow!("mieru: underlay pool full"));
+            }
+        }
+        // Create outside the pool lock: a slow connect must not block
+        // session allocation on existing underlays. The guard closes
+        // the underlay on reserve failure / cancellation.
         let ul = self.create_underlay().await?;
+        let mut guard = OrphanGuard(Some(ul.clone()));
         let (sid, seg_rx, open_rx) = ul
             .reserve_session(self.cfg.max_sessions)
             .ok_or_else(|| anyhow!("mieru: failed to allocate session on new underlay"))?;
         {
             let mut pool = self.pool.lock().await;
             pool.retain(|u| !u.closed.load(Ordering::Acquire));
-            if pool.len() < 64 {
-                pool.push(ul.clone());
+            if pool.len() >= 64 {
+                return Err(anyhow!("mieru: underlay pool full"));
             }
+            pool.push(ul.clone());
         }
+        guard.0 = None; // pooled: reader now owned by the pool
         Ok((ul, sid, seg_rx, open_rx))
     }
 
     async fn open_session(&self, open_payload: Vec<u8>) -> Result<BoxStream> {
         let (ul, sid, seg_rx, mut open_rx) = self.acquire_session().await?;
+        // RAII: cancellation/error removes the slot + sends CLOSE_REQ;
+        // disarmed only when spawn_session takes ownership.
+        let mut slot_guard = SessionSlotGuard {
+            ul: ul.clone(),
+            sid,
+            armed: true,
+        };
         let is_udp = ul.tx.is_udp();
 
         if let Err(e) = ul
@@ -1913,6 +2140,7 @@ impl MieruOutbound {
                 };
                 match reply {
                     Ok(0) => {
+                        slot_guard.armed = false;
                         let ul_done = ul.clone();
                         let pool_done = self.pool.clone();
                         Ok(spawn_session(
@@ -1970,6 +2198,7 @@ impl MieruOutbound {
                     }
                 });
 
+                slot_guard.armed = false;
                 let ul_done = ul.clone();
                 let pool_done = self.pool.clone();
                 Ok(spawn_session(
@@ -2056,7 +2285,8 @@ impl Outbound for MieruOutbound {
 // ============================================================================
 
 struct ServerSessionSlot {
-    seg_tx: mpsc::Sender<Segment>,
+    seg_tx: SegQueueTx,
+    queued: Arc<AtomicUsize>,
     open_resp: Vec<u8>,
 }
 
@@ -2064,9 +2294,30 @@ async fn handle_server_udp_associate(
     stream: BoxStream,
     router: Arc<crate::route::Router>,
     inbound_tag: String,
+    established: tokio::sync::OwnedSemaphorePermit,
+) {
+    handle_server_udp_associate_idle(stream, router, inbound_tag, established, UDP_ASSOC_IDLE)
+        .await
+}
+
+async fn handle_server_udp_associate_idle(
+    stream: BoxStream,
+    router: Arc<crate::route::Router>,
+    inbound_tag: String,
+    // One established permit per association for its whole lifetime:
+    // without it 256 sessions/peer x 1024 peers of associations (each
+    // with reader + dest pumps) bypassed the global established gate.
+    _established: tokio::sync::OwnedSemaphorePermit,
+    assoc_idle: Duration,
 ) {
     let (mut rd, wr) = tokio::io::split(stream);
-    let wr = Arc::new(AsyncMutex::new(wr));
+    // Shared framed writer; `None` = poisoned. A write timeout may
+    // have emitted half a frame: other dest pumps must not keep
+    // writing onto a desynced stream, the whole association closes.
+    let wr = Arc::new(AsyncMutex::new(Some(wr)));
+    let poisoned = Arc::new(Notify::new());
+    let poison_flag = Arc::new(AtomicBool::new(false));
+    let assoc_activity = crate::relay::UdpActivity::new();
     // Capped + idle-reaped: dest -> (session, last activity, pump).
     // Past the cap new destinations are refused *before* dialling
     // (previously they dialled + spawned a pump every packet and
@@ -2095,11 +2346,22 @@ async fn handle_server_udp_associate(
             }
         }
     });
-    let mut reap = tokio::time::interval(std::time::Duration::from_secs(30));
+    let reap_period = (assoc_idle / 2).clamp(
+        std::time::Duration::from_millis(10),
+        std::time::Duration::from_secs(30),
+    );
+    let mut reap = tokio::time::interval(reap_period);
     reap.tick().await;
     loop {
         let (dest, data) = tokio::select! {
+            _ = poisoned.notified() => break,
             _ = reap.tick() => {
+                if poison_flag.load(Ordering::Acquire) {
+                    break;
+                }
+                if assoc_activity.idle_for() >= assoc_idle {
+                    break; // association idle: release permit + pumps
+                }
                 assoc.retain(|_, (_, last, task, _permit)| {
                     if last.expired() {
                         task.abort();
@@ -2115,6 +2377,7 @@ async fn handle_server_udp_associate(
                 None => break,
             },
         };
+        assoc_activity.touch();
         assoc.retain(|_, (_, last, task, _permit)| {
             if last.expired() {
                 task.abort();
@@ -2148,24 +2411,36 @@ async fn handle_server_udp_associate(
             };
             let activity = crate::relay::UdpActivity::new();
             let act_r = activity.clone();
+            let assoc_act_r = assoc_activity.clone();
             let sess_rx = sess.clone();
             let wr_rx = wr.clone();
+            let poison_r = poisoned.clone();
+            let poison_flag_r = poison_flag.clone();
             let handle = tokio::spawn(async move {
                 loop {
                     match sess_rx.recv().await {
                         Ok((src, payload)) => {
                             act_r.touch();
+                            assoc_act_r.touch();
                             if let Ok(frame) = encode_udp_encap(&src, &payload) {
                                 let mut w = wr_rx.lock().await;
+                                let Some(writer) = w.as_mut() else {
+                                    break; // poisoned by another pump
+                                };
                                 let written = tokio::time::timeout(
                                     std::time::Duration::from_secs(30),
                                     async {
-                                        w.write_all(&frame).await?;
-                                        w.flush().await
+                                        writer.write_all(&frame).await?;
+                                        writer.flush().await
                                     },
                                 )
                                 .await;
                                 if !matches!(written, Ok(Ok(()))) {
+                                    // Possible half-frame on the wire:
+                                    // poison + close whole association.
+                                    *w = None;
+                                    poison_flag_r.store(true, Ordering::Release);
+                                    poison_r.notify_waiters();
                                     break;
                                 }
                             }
@@ -2226,6 +2501,22 @@ async fn handle_server_segment(
                 return;
             }
 
+            // UDP association takes its own established permit up
+            // front (refuse before spawning anything if quota full).
+            let assoc_permit = if cmd == 3 {
+                match crate::relay::try_acquire_established() {
+                    Some(p) => Some(p),
+                    None => {
+                        let resp = encode_open_resp(1);
+                        let _ = tx
+                            .send_session_seg(SEG_OPEN_RESP, sid, 0, 0, &resp)
+                            .await;
+                        return;
+                    }
+                }
+            } else {
+                None
+            };
             let resp = encode_open_resp(0);
             let (seg_tx, seg_rx) = mpsc::channel(SESSION_CHAN_CAP);
             let inserted = {
@@ -2241,6 +2532,7 @@ async fn handle_server_segment(
                         sid,
                         ServerSessionSlot {
                             seg_tx,
+                            queued: Arc::new(AtomicUsize::new(0)),
                             open_resp: resp.clone(),
                         },
                     );
@@ -2287,26 +2579,29 @@ async fn handle_server_segment(
                         tracing::debug!("mieru server tcp session {sid} to {dest} ended: {e}");
                     }
                 });
-            } else {
+            } else if let Some(permit) = assoc_permit {
                 tokio::spawn(async move {
-                    handle_server_udp_associate(session_stream, router, tag).await;
+                    handle_server_udp_associate(session_stream, router, tag, permit).await;
                 });
             }
         }
         SEG_DATA_C2S | SEG_ACK_C2S | SEG_CLOSE_REQ | SEG_CLOSE_RESP => {
-            let chan = {
+            let slot = {
                 let map = sessions.lock().unwrap_or_else(|e| e.into_inner());
-                map.get(&sid).map(|s| s.seg_tx.clone())
+                map.get(&sid)
+                    .map(|s| (s.seg_tx.clone(), s.queued.clone()))
             };
-            if let Some(chan) = chan {
-                if chan.try_send(seg).is_err() && !is_udp {
-                    // Stalled session must not block the underlay
-                    // reader for every other session; close it
-                    // (dropping DATA would desync silently).
+            if let Some((chan, queued)) = slot {
+                if try_queue_segment(&chan, &queued, seg).is_err() && !is_udp {
+                    // Byte budget exhausted: close + CLOSE_REQ to the
+                    // client (previously the client session stayed
+                    // "alive" and its data was silently discarded
+                    // until the client relay idle timeout).
                     sessions
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .remove(&sid);
+                    notify_session_closed(tx.clone(), sid);
                 }
             } else if seg.meta.seg_type == SEG_CLOSE_REQ {
                 let _ = tx.send_session_seg(SEG_CLOSE_RESP, sid, 0, 0, &[]).await;
@@ -2491,6 +2786,7 @@ pub fn build_outbound(v: &Value, reg: &Registry) -> Result<Option<OutboundRef>> 
         cfg,
         cache: KeyCache::default(),
         pool: Arc::new(AsyncMutex::new(Vec::new())),
+        create_lock: AsyncMutex::new(()),
     })))
 }
 
@@ -3204,4 +3500,86 @@ mod tests {
         .unwrap();
         server_task.abort();
     }
+
+    #[test]
+    fn session_queue_byte_budget_and_guard_release() {
+        let (tx, mut rx) = mpsc::channel(SESSION_CHAN_CAP);
+        let queued = Arc::new(AtomicUsize::new(0));
+        let global = Arc::new(AtomicUsize::new(0));
+        let seg = |n: usize| Segment {
+            meta: Metadata::data(SEG_DATA_S2C, 7, 0, 0, 0, n as u16, 0),
+            payload: vec![0u8; n],
+        };
+        // Session cap 100: first 80 fits, second 80 refused (not queued).
+        assert!(try_queue_segment_with(&tx, &queued, &global, seg(80), 100, 1000).is_ok());
+        assert!(try_queue_segment_with(&tx, &queued, &global, seg(80), 100, 1000).is_err());
+        assert_eq!(queued.load(Ordering::Relaxed), 80);
+        assert_eq!(global.load(Ordering::Relaxed), 80);
+        // Control segment exempt even with budget full.
+        let close = Segment {
+            meta: Metadata::session(SEG_CLOSE_REQ, 7, 0, 0, 0, 0),
+            payload: Vec::new(),
+        };
+        assert!(try_queue_segment_with(&tx, &queued, &global, close, 100, 1000).is_ok());
+        // Consuming releases both budgets via the guard.
+        let (_s, guard) = rx.try_recv().unwrap();
+        drop(guard);
+        assert_eq!(queued.load(Ordering::Relaxed), 0);
+        assert_eq!(global.load(Ordering::Relaxed), 0);
+        // Global cap binds across sessions.
+        assert!(try_queue_segment_with(&tx, &queued, &global, seg(80), 1000, 100).is_ok());
+        let queued2 = Arc::new(AtomicUsize::new(0));
+        assert!(try_queue_segment_with(&tx, &queued2, &global, seg(80), 1000, 100).is_err());
+    }
+
+    #[tokio::test]
+    async fn udp_associate_idle_reaps_and_releases() {
+        let (client, server) = tokio::io::duplex(65536);
+        let _client = client; // silent association: no packets at all
+        let permit = crate::relay::try_acquire_established().unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            handle_server_udp_associate_idle(
+                Box::pin(server),
+                echo_udp_router(),
+                "m-in".into(),
+                permit,
+                Duration::from_millis(100),
+            ),
+        )
+        .await
+        .expect("idle UDP association not reaped");
+    }
+
+    #[tokio::test]
+    async fn orphan_and_session_slot_guards_close_on_drop() {
+        let (near, _far) = tokio::io::duplex(1024);
+        let (_rd, wr) = tokio::io::split(Box::pin(near) as BoxStream);
+        let ul = Arc::new(ClientUnderlay {
+            id: 999_001,
+            tx: UnderlayTx::Tcp(Arc::new(AsyncMutex::new(TcpTxState {
+                writer: wr,
+                key: [0u8; 32],
+                nonce: [0u8; NONCE_LEN],
+                sent_first: false,
+            }))),
+            sessions: Arc::new(StdMutex::new(HashMap::new())),
+            closed: Arc::new(AtomicBool::new(false)),
+            close_notify: Arc::new(Notify::new()),
+        });
+        let (sid, _seg_rx, _open_rx) = ul.reserve_session(4).unwrap();
+        {
+            let _guard = SessionSlotGuard {
+                ul: ul.clone(),
+                sid,
+                armed: true,
+            };
+        } // drop: slot removed (+ CLOSE_REQ attempt)
+        assert!(ul.sessions.lock().unwrap().is_empty());
+        {
+            let _orphan = OrphanGuard(Some(ul.clone()));
+        } // drop: underlay closed, reader would exit
+        assert!(ul.closed.load(Ordering::Acquire));
+    }
+
 }

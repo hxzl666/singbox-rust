@@ -876,6 +876,11 @@ async fn handle_vmess_udp(
     dest: &Addr,
     router: Arc<crate::route::Router>,
 ) -> Result<()> {
+    // Permits before route/dial (quota-full refuses without dialling).
+    let _established =
+        crate::relay::try_acquire_established().ok_or_else(crate::relay::quota_error)?;
+    let _udp_permit = crate::relay::try_acquire_udp_session()
+        .ok_or_else(|| anyhow!("global UDP session quota exceeded"))?;
     let outbound = router.route(inbound_tag, dest).await?;
     let upstream_box = match outbound.dial_udp(dest).await {
         Ok(u) => u,
@@ -890,10 +895,7 @@ async fn handle_vmess_udp(
         }
     };
     let upstream: Arc<dyn UdpSession> = Arc::from(upstream_box);
-    let _established =
-        crate::relay::try_acquire_established().ok_or_else(crate::relay::quota_error)?;
-    let _udp_permit = crate::relay::try_acquire_udp_session()
-        .ok_or_else(|| anyhow!("global UDP session quota exceeded"))?;
+    // Release pending only now: the 180s deadline covered route+dial.
     crate::relay::release_pending();
     let activity = crate::relay::UdpActivity::new();
     let act_d = activity.clone();

@@ -247,7 +247,9 @@ async fn ws_write_frame<W: AsyncWrite + Unpin>(
     }
 }
 
-async fn ws_read_frame<R: AsyncRead + Unpin>(r: &mut R) -> io::Result<Option<(bool, u8, Vec<u8>)>> {
+async fn ws_read_frame<R: AsyncRead + Unpin>(
+    r: &mut R,
+) -> io::Result<Option<(bool, u8, Vec<u8>, crate::relay::BufferReservation)>> {
     let mut h = [0u8; 2];
     match r.read_exact(&mut h).await {
         Ok(_) => {}
@@ -273,6 +275,10 @@ async fn ws_read_frame<R: AsyncRead + Unpin>(r: &mut R) -> io::Result<Option<(bo
             "ws frame too large",
         ));
     }
+    // Aggregate budget: 1MiB/frame x 512 conns is 512MiB without it.
+    let reservation = crate::relay::try_reserve_buffer(len as usize).ok_or_else(|| {
+        io::Error::new(io::ErrorKind::OutOfMemory, "global buffer budget exceeded")
+    })?;
     let mut key = [0u8; 4];
     if masked {
         r.read_exact(&mut key).await?;
@@ -284,7 +290,7 @@ async fn ws_read_frame<R: AsyncRead + Unpin>(r: &mut R) -> io::Result<Option<(bo
             payload[i] ^= key[i % 4];
         }
     }
-    Ok(Some((fin, opcode, payload)))
+    Ok(Some((fin, opcode, payload, reservation)))
 }
 
 fn ws_bridge(stream: BoxStream, is_client: bool, early: Vec<u8>) -> BoxStream {
@@ -319,9 +325,10 @@ fn ws_bridge(stream: BoxStream, is_client: bool, early: Vec<u8>) -> BoxStream {
             }
         }));
         let mut frag: Vec<u8> = Vec::new();
+        let mut frag_res: Vec<crate::relay::BufferReservation> = Vec::new();
         loop {
             match ws_read_frame(&mut wire_r).await {
-                Ok(Some((fin, opcode, payload))) => match opcode {
+                Ok(Some((fin, opcode, payload, reservation))) => match opcode {
                     0x8 => break,
                     // Control frames are <=125B by RFC6455; a giant
                     // ping must not be echoed back as a giant pong
@@ -336,12 +343,18 @@ fn ws_bridge(stream: BoxStream, is_client: bool, early: Vec<u8>) -> BoxStream {
                         if frag.len() + payload.len() > 1024 * 1024 {
                             break; // fragmented message too large
                         }
+                        // Reassembly copy stays charged to the global
+                        // budget until delivered (payload reservation
+                        // transfers to the frag buffer).
+                        frag_res.push(reservation);
                         frag.extend_from_slice(&payload);
                         if fin {
                             if far_w.write_all(&frag).await.is_err() {
                                 break;
                             }
                             frag.clear();
+                            frag.shrink_to_fit();
+                            frag_res.clear();
                         }
                     }
                     _ => break,
@@ -884,6 +897,42 @@ async fn xhttp_client_packet_up(
             }
             seq = seq.wrapping_add(1);
         }
+        // Half-close signal: empty final packet with EOF header, so
+        // the server half-closes upstream immediately instead of the
+        // peer waiting out the relay half-close clock. Best effort.
+        {
+            let path = xhttp_join_path(&base, &session, Some(seq));
+            let head = xhttp_req_head(
+                "POST",
+                &path,
+                &host,
+                &cfg,
+                &[
+                    ("Content-Type", "application/octet-stream".into()),
+                    ("Content-Length", "0".into()),
+                    ("X-Xhttp-Eof", "1".into()),
+                ],
+            );
+            for _ in 0..2 {
+                if conn.is_none() {
+                    match xhttp_redial(&cfg, &server).await {
+                        Ok(c) => conn = Some(c),
+                        Err(_) => break,
+                    }
+                }
+                let c = conn.as_mut().unwrap();
+                let res = async {
+                    c.write_all(head.as_bytes()).await?;
+                    c.flush().await?;
+                    xhttp_drain_response(c).await
+                }
+                .await;
+                match res {
+                    Ok(_) => break,
+                    Err(_) => conn = None,
+                }
+            }
+        }
         };
         tokio::join!(upload, download);
     }))
@@ -1019,7 +1068,7 @@ impl XhttpBudget {
         }
         if !cas_reserve(&XHTTP_QUEUED_BYTES, n, XHTTP_GLOBAL_QUEUE_BYTES) {
             cas_release(&self.session_bytes, n);
-            self.session_notify.notify_waiters();
+            self.session_notify.notify_one();
             return None;
         }
         Some(XhttpReservation {
@@ -1038,6 +1087,11 @@ impl XhttpBudget {
     /// after the stall timeout with no budget freed, so a dead/slow
     /// consumer cannot pin the budget forever.
     async fn reserve_wait(&self, n: usize) -> Option<XhttpReservation> {
+        // Absolute cap: renewal on progress must not let a waiter
+        // starve forever while others repeatedly grab freed budget
+        // (dip-rise churn). 10 stall windows is generous for a
+        // merely slow consumer; past it the session is torn down.
+        let hard_deadline = tokio::time::Instant::now() + XHTTP_STALL_TIMEOUT * 10;
         let mut deadline = tokio::time::Instant::now() + XHTTP_STALL_TIMEOUT;
         // Renewal is earned only by the *blocking* dimension freeing:
         // if this session's own budget is full, churn in other
@@ -1076,7 +1130,15 @@ impl XhttpBudget {
             let session_has_room =
                 session.saturating_add(n) <= XHTTP_SESSION_QUEUE_BYTES;
             if session < last_session || (session_has_room && global < last_global) {
-                deadline = tokio::time::Instant::now() + XHTTP_STALL_TIMEOUT;
+                deadline = (tokio::time::Instant::now() + XHTTP_STALL_TIMEOUT)
+                    .min(hard_deadline);
+                // Baton: this waiter still could not reserve (its
+                // chunk is bigger than what freed); wake one other
+                // waiter that may fit instead of a thundering herd
+                // on every release. last_* updates below stop the
+                // same progress re-notifying in a cycle.
+                self.session_notify.notify_one();
+                xhttp_global_notify().notify_one();
             }
             last_session = session;
             last_global = global;
@@ -1109,8 +1171,8 @@ impl XhttpReservation {
             self.n -= excess;
             cas_release(&self.session_bytes, excess);
             cas_release(&XHTTP_QUEUED_BYTES, excess);
-            self.session_notify.notify_waiters();
-            xhttp_global_notify().notify_waiters();
+            self.session_notify.notify_one();
+            xhttp_global_notify().notify_one();
         }
     }
     /// Shrink so the reservation covers `payload` + chunk overhead.
@@ -1135,8 +1197,8 @@ impl Drop for XhttpReservation {
         if self.n > 0 {
             cas_release(&self.session_bytes, self.n);
             cas_release(&XHTTP_QUEUED_BYTES, self.n);
-            self.session_notify.notify_waiters();
-            xhttp_global_notify().notify_waiters();
+            self.session_notify.notify_one();
+            xhttp_global_notify().notify_one();
         }
     }
 }
@@ -1146,6 +1208,13 @@ enum XhttpServerEvent {
     Upload(u64, Vec<u8>, XhttpReservation),
     /// Upload leg finished (half-close): download may continue.
     Eof,
+    /// Packet-up EOF marker sequenced at `seq` (empty final packet):
+    /// takes effect only once every packet up to `seq` is delivered,
+    /// so a reorder gap cannot half-close the upstream early.
+    EofAt(u64),
+    /// Stream-up leg dropped without clean EOF: a reconnected leg may
+    /// resume upload; only fatal if download already finished.
+    UploadLegDropped,
     /// Download leg finished (half-close): upload may continue.
     DownloadDone,
     /// Fatal: tear the whole session down now.
@@ -1448,6 +1517,7 @@ fn xhttp_server_session(sess: &str, take_down: bool) -> Option<XhttpSessionHandl
         let mut last_drain = tokio::time::Instant::now();
         let mut upload_done = false;
         let mut download_done = false;
+        let mut pending_eof: Option<u64> = None;
         'session: loop {
             // Tick so stall/idle deadlines are enforced even when no
             // upload event ever arrives again.
@@ -1469,6 +1539,22 @@ fn xhttp_server_session(sess: &str, take_down: bool) -> Option<XhttpSessionHandl
                     XhttpServerEvent::Eof => {
                         upload_done = true;
                         let _ = far_w.shutdown().await;
+                        if download_done {
+                            break 'session;
+                        }
+                    }
+                    XhttpServerEvent::EofAt(seq) => {
+                        if next_seq > seq {
+                            upload_done = true;
+                            let _ = far_w.shutdown().await;
+                            if download_done {
+                                break 'session;
+                            }
+                        } else {
+                            pending_eof = Some(seq);
+                        }
+                    }
+                    XhttpServerEvent::UploadLegDropped => {
                         if download_done {
                             break 'session;
                         }
@@ -1520,6 +1606,16 @@ fn xhttp_server_session(sess: &str, take_down: bool) -> Option<XhttpSessionHandl
                                     std::sync::atomic::Ordering::Relaxed,
                                 );
                                 drop(r);
+                            }
+                            if let Some(eseq) = pending_eof {
+                                if next_seq > eseq {
+                                    pending_eof = None;
+                                    upload_done = true;
+                                    let _ = far_w.shutdown().await;
+                                    if download_done {
+                                        break 'session;
+                                    }
+                                }
                             }
                         }
                     }
@@ -1578,6 +1674,39 @@ fn xhttp_server_session(sess: &str, take_down: bool) -> Option<XhttpSessionHandl
 fn xhttp_drain_semaphore() -> &'static Arc<tokio::sync::Semaphore> {
     static SEM: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
     SEM.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(64)))
+}
+
+/// Spawn a bounded drain of unread request body, gated by the same
+/// drain semaphore as `xhttp_respond_and_drain`: high-frequency
+/// packet-up POSTs must not spawn drain tasks/sockets without limit.
+/// No permit = close immediately (response already sent; possible
+/// RST is the lesser evil vs unbounded tasks).
+fn spawn_bounded_drain<R, K>(mut r: R, keep: K, dur: std::time::Duration, buf_size: usize)
+where
+    R: AsyncRead + Unpin + Send + 'static,
+    K: Send + 'static,
+{
+    let Ok(permit) = xhttp_drain_semaphore().clone().try_acquire_owned() else {
+        return;
+    };
+    tokio::spawn(async move {
+        let _permit = permit;
+        let _keep = keep;
+        let mut buf = vec![0u8; buf_size];
+        let mut drained = 0usize;
+        let deadline = tokio::time::Instant::now() + dur;
+        loop {
+            match tokio::time::timeout_at(deadline, r.read(&mut buf)).await {
+                Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
+                Ok(Ok(n)) => {
+                    drained += n;
+                    if drained > 4 * 1024 * 1024 {
+                        break;
+                    }
+                }
+            }
+        }
+    });
 }
 
 async fn xhttp_respond_and_drain(mut stream: BoxStream, status: &str) {
@@ -1683,6 +1812,10 @@ async fn xhttp_server(mut stream: BoxStream, cfg: &Value) -> Result<BoxStream> {
             Some(seq) => {
                 // packet-up: read whole body, queue it, ack.
                 let lower = head.to_lowercase();
+                // Our client's half-close signal: empty final packet
+                // with this header (header-gated so a foreign client's
+                // empty keepalive packet is not read as EOF).
+                let eof_packet = lower.contains("x-xhttp-eof:");
                 if lower.contains("transfer-encoding:") && lower.contains("chunked") {
                     // Chunked: reserve incrementally per actual slice
                     // (never the maximum up front), stall-bounded
@@ -1743,6 +1876,8 @@ async fn xhttp_server(mut stream: BoxStream, cfg: &Value) -> Result<BoxStream> {
                         .await;
                         if !matches!(queued, Ok(Ok(()))) {
                             status = "503 Service Unavailable";
+                        } else if eof_packet {
+                            let _ = up_tx.send(XhttpServerEvent::EofAt(seq)).await;
                         }
                     }
                     let _ = wire_w
@@ -1754,25 +1889,12 @@ async fn xhttp_server(mut stream: BoxStream, cfg: &Value) -> Result<BoxStream> {
                     let _ = wire_w.shutdown().await;
                     // Drain unread body (over-budget/broken chunked
                     // POST) so close does not RST the 503 away.
-                    tokio::spawn(async move {
-                        let mut wire_r = wire_r;
-                        let mut buf = vec![0u8; 16384];
-                        let mut drained = 0usize;
-                        let deadline =
-                            tokio::time::Instant::now() + std::time::Duration::from_secs(2);
-                        loop {
-                            match tokio::time::timeout_at(deadline, wire_r.read(&mut buf)).await {
-                                Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
-                                Ok(Ok(n)) => {
-                                    drained += n;
-                                    if drained > 4 * 1024 * 1024 {
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                        drop(wire_w);
-                    });
+                    spawn_bounded_drain(
+                        wire_r,
+                        wire_w,
+                        std::time::Duration::from_secs(2),
+                        16384,
+                    );
                 } else {
                     let cl = lower
                         .lines()
@@ -1803,6 +1925,9 @@ async fn xhttp_server(mut stream: BoxStream, cfg: &Value) -> Result<BoxStream> {
                     )
                     .await;
                     let status = if matches!(queued, Ok(Ok(()))) {
+                        if eof_packet {
+                            let _ = up_tx.send(XhttpServerEvent::EofAt(seq)).await;
+                        }
                         "200 OK"
                     } else {
                         "503 Service Unavailable"
@@ -1814,18 +1939,13 @@ async fn xhttp_server(mut stream: BoxStream, cfg: &Value) -> Result<BoxStream> {
                         .await;
                     let _ = stream.flush().await;
                     let _ = stream.shutdown().await;
-                    tokio::spawn(async move {
-                        let mut stream = stream;
-                        let mut buf = [0u8; 4096];
-                        let deadline =
-                            tokio::time::Instant::now() + std::time::Duration::from_millis(500);
-                        loop {
-                            match tokio::time::timeout_at(deadline, stream.read(&mut buf)).await {
-                                Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
-                                Ok(Ok(_)) => continue,
-                            }
-                        }
-                    });
+                    let (stream_r, stream_w) = tokio::io::split(stream);
+                    spawn_bounded_drain(
+                        stream_r,
+                        stream_w,
+                        std::time::Duration::from_millis(500),
+                        4096,
+                    );
                 }
             }
             None => {
@@ -1839,9 +1959,11 @@ async fn xhttp_server(mut stream: BoxStream, cfg: &Value) -> Result<BoxStream> {
                 // Backpressure: reserve_wait per slice; the session
                 // is only torn down if no budget frees for the whole
                 // stall timeout, not on the first full-budget slice.
+                let taken = stream_up_taken.clone();
                 tokio::spawn(async move {
                     let mut wire = stream;
                     let mut reader = ChunkedBodyReader::new();
+                    let mut clean_eof = false;
                     loop {
                         match reader.next_slice(&mut wire, &budget, true).await {
                             ChunkedRead::Slice(data, reservation) => {
@@ -1858,13 +1980,24 @@ async fn xhttp_server(mut stream: BoxStream, cfg: &Value) -> Result<BoxStream> {
                                     break;
                                 }
                             }
-                            ChunkedRead::End => break,
+                            ChunkedRead::End => {
+                                clean_eof = true;
+                                break;
+                            }
                             // reserve_wait already waited the full
                             // stall timeout: consumer is dead/stalled.
                             ChunkedRead::OverBudget | ChunkedRead::Broken => break,
                         }
                     }
-                    let _ = up_tx.send(XhttpServerEvent::Eof).await;
+                    if clean_eof {
+                        let _ = up_tx.send(XhttpServerEvent::Eof).await;
+                    } else {
+                        // Leg dropped mid-stream: allow a reconnected
+                        // stream-up leg to resume instead of 503ing
+                        // it forever, and do not fake an upload EOF.
+                        taken.store(false, std::sync::atomic::Ordering::SeqCst);
+                        let _ = up_tx.send(XhttpServerEvent::UploadLegDropped).await;
+                    }
                 });
             }
         }
@@ -1881,9 +2014,13 @@ async fn xhttp_server(mut stream: BoxStream, cfg: &Value) -> Result<BoxStream> {
                 .map(|r| r.is_err())
                 .unwrap_or(true)
                 {
-                    let _ = up_tx.send(XhttpServerEvent::DownloadDone).await;
+                    // Head write failed: download leg dead and down_rx
+                    // consumed (no reconnect), kill now instead of
+                    // pinning session+overhead until 900s idle reap.
+                    let _ = up_tx.send(XhttpServerEvent::Kill).await;
                     return;
                 }
+                let mut fatal = false;
                 while let Some((chunk, reservation)) = down_rx.recv().await {
                     let written = tokio::time::timeout(XHTTP_STALL_TIMEOUT, async {
                         write_chunk(&mut wire, &chunk).await?;
@@ -1892,6 +2029,7 @@ async fn xhttp_server(mut stream: BoxStream, cfg: &Value) -> Result<BoxStream> {
                     .await;
                     drop(reservation);
                     if !matches!(written, Ok(Ok(()))) {
+                        fatal = true;
                         break;
                     }
                     // Download progress refreshes the session idle
@@ -1899,12 +2037,22 @@ async fn xhttp_server(mut stream: BoxStream, cfg: &Value) -> Result<BoxStream> {
                     // budget/channel (slow GET consumer).
                     activity.store(monotonic_ms(), std::sync::atomic::Ordering::Relaxed);
                 }
-                let _ = tokio::time::timeout(
-                    XHTTP_STALL_TIMEOUT,
-                    wire.write_all(b"0\r\n\r\n"),
-                )
-                .await;
-                let _ = up_tx.send(XhttpServerEvent::DownloadDone).await;
+                if !fatal {
+                    let _ = tokio::time::timeout(
+                        XHTTP_STALL_TIMEOUT,
+                        wire.write_all(b"0\r\n\r\n"),
+                    )
+                    .await;
+                }
+                // Clean upstream EOF = download half-close (upload may
+                // continue); dead GET leg = Kill (see head failure).
+                let _ = up_tx
+                    .send(if fatal {
+                        XhttpServerEvent::Kill
+                    } else {
+                        XhttpServerEvent::DownloadDone
+                    })
+                    .await;
             });
         } else {
             xhttp_respond_and_drain(stream, "503 Service Unavailable").await;
@@ -1945,7 +2093,7 @@ pub fn hpack_literal(name: &str, value: &str) -> Vec<u8> {
 }
 pub async fn h2_read_frame<R: AsyncRead + Unpin>(
     r: &mut R,
-) -> io::Result<Option<(u8, u8, u32, Vec<u8>)>> {
+) -> io::Result<Option<(u8, u8, u32, Vec<u8>, crate::relay::BufferReservation)>> {
     let mut h = [0u8; 9];
     match r.read_exact(&mut h).await {
         Ok(_) => {}
@@ -1959,10 +2107,13 @@ pub async fn h2_read_frame<R: AsyncRead + Unpin>(
             "h2 frame too large",
         ));
     }
+    let reservation = crate::relay::try_reserve_buffer(len).ok_or_else(|| {
+        io::Error::new(io::ErrorKind::OutOfMemory, "global buffer budget exceeded")
+    })?;
     let mut payload = vec![0u8; len];
     r.read_exact(&mut payload).await?;
     let sid = u32::from_be_bytes([h[5] & 0x7f, h[6], h[7], h[8]]);
-    Ok(Some((h[3], h[4], sid, payload)))
+    Ok(Some((h[3], h[4], sid, payload, reservation)))
 }
 fn grpc_wrap(data: &[u8]) -> Vec<u8> {
     let mut v = Vec::with_capacity(5 + data.len());
@@ -2043,18 +2194,24 @@ fn grpc_bridge(stream: BoxStream, is_client: bool, service: String, host: String
         }
         let mut sent_headers = is_client;
         let mut grpc_buf: Vec<u8> = Vec::new();
+        let mut grpc_res: Vec<crate::relay::BufferReservation> = Vec::new();
         loop {
             match h2_read_frame(&mut wire_r).await {
-                Ok(Some((typ, flags, sid, payload))) => match typ {
+                Ok(Some((typ, flags, sid, payload, reservation))) => match typ {
                     0 => {
                         if grpc_buf.len() + payload.len() > 1024 * 1024 {
                             break; // incomplete grpc message too large
                         }
+                        grpc_res.push(reservation);
                         for msg in grpc_unwrap(&mut grpc_buf, &payload) {
                             if far_w.write_all(&msg).await.is_err() {
                                 drop(up);
                                 return;
                             }
+                        }
+                        if grpc_buf.is_empty() {
+                            grpc_res.clear();
+                            grpc_buf.shrink_to_fit();
                         }
                         let mut w = wire_w.lock().await;
                         let inc = (payload.len() as u32).max(1).to_be_bytes();
@@ -2716,4 +2873,89 @@ mod xhttp_tests {
         leg.abort();
         drop(client);
     }
+
+    #[tokio::test]
+    async fn xhttp_packet_up_eof_packet_half_closes_near() {
+        let sess = uuid::Uuid::new_v4().to_string();
+        let (resp, mut near) = xhttp_post_packet(&sess, 0, b"hello").await;
+        assert!(resp.contains("200"), "{resp}");
+        let mut buf = [0u8; 5];
+        near.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"hello");
+        // Empty final packet with EOF header at seq=1.
+        let (mut client, server) = tokio::io::duplex(256 * 1024);
+        let req = format!(
+            "POST /xh/{sess}/1 HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nX-Xhttp-Eof: 1\r\n\r\n"
+        );
+        client.write_all(req.as_bytes()).await.unwrap();
+        client.flush().await.unwrap();
+        let _near2 = xhttp_server(Box::pin(server), &json!({"type":"xhttp","path":"/xh"}))
+            .await
+            .unwrap();
+        // Near must EOF promptly, not wait for relay half-close/idle.
+        let n = tokio::time::timeout(std::time::Duration::from_secs(2), near.read(&mut buf))
+            .await
+            .expect("packet-up EOF did not half-close near")
+            .unwrap();
+        assert_eq!(n, 0);
+    }
+
+    #[tokio::test]
+    async fn xhttp_stream_up_leg_reconnect_resumes() {
+        let sess = uuid::Uuid::new_v4().to_string();
+        let cfg = json!({"type":"xhttp","path":"/xh"});
+        // GET download leg creates the session; near is ours to read.
+        let (mut get_client, get_server) = tokio::io::duplex(256 * 1024);
+        get_client
+            .write_all(format!("GET /xh/{sess} HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes())
+            .await
+            .unwrap();
+        get_client.flush().await.unwrap();
+        let mut near = xhttp_server(Box::pin(get_server), &cfg).await.unwrap();
+        // Stream-up leg 1: one chunk, then drop mid-body (broken).
+        {
+            let (mut client, server) = tokio::io::duplex(256 * 1024);
+            client
+                .write_all(
+                    format!(
+                        "POST /xh/{sess} HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nab\r\n"
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+            client.flush().await.unwrap();
+            let _ = xhttp_server(Box::pin(server), &cfg).await.unwrap();
+            drop(client);
+        }
+        let mut buf = [0u8; 2];
+        tokio::time::timeout(std::time::Duration::from_secs(2), near.read_exact(&mut buf))
+            .await
+            .expect("first leg data not delivered")
+            .unwrap();
+        assert_eq!(&buf, b"ab");
+        // Give the broken leg task time to reset stream_up_taken.
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        // Leg 2 must be accepted (not 503 forever) and deliver.
+        let (mut client2, server2) = tokio::io::duplex(256 * 1024);
+        client2
+            .write_all(
+                format!(
+                    "POST /xh/{sess} HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n2\r\ncd\r\n0\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        client2.flush().await.unwrap();
+        let _ = xhttp_server(Box::pin(server2), &cfg).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), near.read_exact(&mut buf))
+            .await
+            .expect("reconnected stream-up leg did not deliver")
+            .unwrap();
+        assert_eq!(&buf, b"cd");
+        drop(client2);
+        drop(get_client);
+    }
+
 }
