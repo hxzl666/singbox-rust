@@ -290,7 +290,13 @@ fn b3_g(s: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize, mx: u32, my: 
     s[b] = (s[b] ^ s[c]).rotate_right(7);
 }
 
-fn b3_compress(cv: &[u32; 8], block: &[u8; 64], counter: u64, block_len: u32, flags: u32) -> [u32; 16] {
+fn b3_compress(
+    cv: &[u32; 8],
+    block: &[u8; 64],
+    counter: u64,
+    block_len: u32,
+    flags: u32,
+) -> [u32; 16] {
     let mut msg = [0u32; 16];
     for i in 0..16 {
         msg[i] = u32::from_le_bytes([
@@ -692,9 +698,9 @@ fn create_vless_enc_padding(
 
 struct ParsedVlessEncConfig {
     xor_mode: u32,
-    seconds: u32,       // outbound: 0 = 1rtt, 1 = 0rtt
-    seconds_from: i64,  // inbound
-    seconds_to: i64,    // inbound
+    seconds: u32,      // outbound: 0 = 1rtt, 1 = 0rtt
+    seconds_from: i64, // inbound
+    seconds_to: i64,   // inbound
     padding: String,
     keys: Vec<Vec<u8>>, // decoded key bytes
 }
@@ -736,20 +742,14 @@ fn parse_vless_enc_config(raw: &str, is_outbound: bool) -> Result<Option<ParsedV
             .parse::<i64>()
             .map_err(|e| anyhow!("vless {field}: invalid seconds '{}': {e}", parts[2]))?;
         if seconds_from < 0 {
-            return Err(anyhow!(
-                "vless {field}: negative seconds '{}'",
-                parts[2]
-            ));
+            return Err(anyhow!("vless {field}: negative seconds '{}'", parts[2]));
         }
         if let Some(second) = split.next() {
             seconds_to = second
                 .parse::<i64>()
                 .map_err(|e| anyhow!("vless {field}: invalid seconds '{}': {e}", parts[2]))?;
             if seconds_to < 0 {
-                return Err(anyhow!(
-                    "vless {field}: negative seconds '{}'",
-                    parts[2]
-                ));
+                return Err(anyhow!("vless {field}: negative seconds '{}'", parts[2]));
             }
         }
     }
@@ -827,8 +827,9 @@ impl VlessEncClient {
             } else {
                 let ek_arr = MlKemKey::<EncapsulationKey<MlKem768>>::try_from(k.as_slice())
                     .map_err(|_| anyhow!("vless encryption: bad ML-KEM-768 key length"))?;
-                let ek = EncapsulationKey::<MlKem768>::new(&ek_arr)
-                    .map_err(|_| anyhow!("vless encryption: invalid ML-KEM-768 encapsulation key"))?;
+                let ek = EncapsulationKey::<MlKem768>::new(&ek_arr).map_err(|_| {
+                    anyhow!("vless encryption: invalid ML-KEM-768 encapsulation key")
+                })?;
                 nfs_pkeys.push(ClientNfsKey::MlKem768(Box::new(ek)));
                 relays_length += 1088 + 32;
             }
@@ -887,7 +888,9 @@ impl VlessEncClient {
                     let eph_pk = x25519(eph_sk, X25519_BASEPOINT_BYTES);
                     let shared = x25519(eph_sk, *server_pk);
                     if shared == [0u8; 32] {
-                        return Err(anyhow!("vless encryption: non-contributory X25519 shared secret"));
+                        return Err(anyhow!(
+                            "vless encryption: non-contributory X25519 shared secret"
+                        ));
                     }
                     iv_and_relays[pos..pos + 32].copy_from_slice(&eph_pk);
                     nfs_key = shared;
@@ -921,19 +924,15 @@ impl VlessEncClient {
 
         // 0-RTT path when a valid cached ticket exists
         if self.seconds > 0 {
-            let cached = self
-                .cache
-                .read()
-                .ok()
-                .and_then(|g| {
-                    g.as_ref().and_then(|c| {
-                        if SystemTime::now() < c.expire {
-                            Some((c.pfs_key, c.ticket))
-                        } else {
-                            None
-                        }
-                    })
-                });
+            let cached = self.cache.read().ok().and_then(|g| {
+                g.as_ref().and_then(|c| {
+                    if SystemTime::now() < c.expire {
+                        Some((c.pfs_key, c.ticket))
+                    } else {
+                        None
+                    }
+                })
+            });
             if let Some((pfs_key, ticket)) = cached {
                 let mut united_key = Vec::with_capacity(96);
                 united_key.extend_from_slice(&pfs_key);
@@ -1025,7 +1024,9 @@ impl VlessEncClient {
         peer_x25519_pk.copy_from_slice(&server_pfs_pub[1088..1120]);
         let x25519_ss = x25519(x25519_sk, peer_x25519_pk);
         if x25519_ss == [0u8; 32] {
-            return Err(anyhow!("vless encryption: non-contributory server X25519 key"));
+            return Err(anyhow!(
+                "vless encryption: non-contributory server X25519 key"
+            ));
         }
 
         let mut pfs_key = [0u8; 64];
@@ -1256,11 +1257,11 @@ impl VlessEncServer {
             ticket.copy_from_slice(&ticket_plain);
 
             let now = SystemTime::now();
-            let session = self.sessions.read().ok().and_then(|g| {
-                g.get(&ticket)
-                    .filter(|s| s.expire_at > now)
-                    .cloned()
-            });
+            let session = self
+                .sessions
+                .read()
+                .ok()
+                .and_then(|g| g.get(&ticket).filter(|s| s.expire_at > now).cloned());
             let Some(session) = session else {
                 // Send random noise failing DecodeHeader so client invalidates its ticket
                 let noise_len = vless_rand_between(1279, 2279) as usize;
@@ -1345,7 +1346,9 @@ impl VlessEncServer {
         let x25519_pk = x25519(x25519_sk, X25519_BASEPOINT_BYTES);
         let x25519_ss = x25519(x25519_sk, peer_x25519_pk);
         if x25519_ss == [0u8; 32] {
-            return Err(anyhow!("vless decryption: non-contributory client X25519 key"));
+            return Err(anyhow!(
+                "vless decryption: non-contributory client X25519 key"
+            ));
         }
 
         let mut pfs_key = [0u8; 64];
@@ -1400,8 +1403,7 @@ impl VlessEncServer {
         let pad_zeros = vec![0u8; padding_len - 18 - 16];
         let enc_pad_body = aead.seal(&pad_zeros, &[])?;
 
-        let mut server_hello =
-            Vec::with_capacity(VLESS_ENC_PFS_SERVER_LEN + 32 + padding_len);
+        let mut server_hello = Vec::with_capacity(VLESS_ENC_PFS_SERVER_LEN + 32 + padding_len);
         server_hello.extend_from_slice(&enc_server_pfs);
         server_hello.extend_from_slice(&enc_ticket);
         server_hello.extend_from_slice(&enc_pad_len);
@@ -1461,11 +1463,27 @@ impl VlessEncServer {
 }
 
 enum EncReadPhase {
-    ReadServerRandom { buf: [u8; 16], filled: usize },
-    ReadPeerPadding { buf: Vec<u8>, filled: usize },
-    ReadHeader { buf: [u8; 5], filled: usize },
-    ReadBody { header: [u8; 5], buf: Vec<u8>, filled: usize },
-    DeliverPlain { buf: Vec<u8>, pos: usize },
+    ReadServerRandom {
+        buf: [u8; 16],
+        filled: usize,
+    },
+    ReadPeerPadding {
+        buf: Vec<u8>,
+        filled: usize,
+    },
+    ReadHeader {
+        buf: [u8; 5],
+        filled: usize,
+    },
+    ReadBody {
+        header: [u8; 5],
+        buf: Vec<u8>,
+        filled: usize,
+    },
+    DeliverPlain {
+        buf: Vec<u8>,
+        pos: usize,
+    },
 }
 
 struct VlessEncStream {
@@ -1584,9 +1602,7 @@ impl VlessEncStream {
 
     fn poll_drain_pending(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         while self.pending_pos < self.pending_out.len() {
-            match Pin::new(&mut self.inner)
-                .poll_write(cx, &self.pending_out[self.pending_pos..])
-            {
+            match Pin::new(&mut self.inner).poll_write(cx, &self.pending_out[self.pending_pos..]) {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
                 Poll::Ready(Ok(0)) => {
@@ -1783,10 +1799,7 @@ impl AsyncRead for VlessEncStream {
                                 if let Some(na) = new_aead {
                                     *peer_aead = na;
                                 }
-                                this.read_phase = EncReadPhase::DeliverPlain {
-                                    buf: plain,
-                                    pos: 0,
-                                };
+                                this.read_phase = EncReadPhase::DeliverPlain { buf: plain, pos: 0 };
                             }
                         }
                     }
@@ -2091,8 +2104,7 @@ impl VisionPadder {
                     let ext_end = (pos + ext_total).min(data.len());
                     while pos + 4 <= ext_end {
                         let ext_type = u16::from_be_bytes([data[pos], data[pos + 1]]);
-                        let ext_len =
-                            u16::from_be_bytes([data[pos + 2], data[pos + 3]]) as usize;
+                        let ext_len = u16::from_be_bytes([data[pos + 2], data[pos + 3]]) as usize;
                         pos += 4;
                         if pos + ext_len > ext_end {
                             break;
@@ -2160,9 +2172,7 @@ impl VisionPadder {
             } else {
                 (VISION_CMD_END, true)
             }
-        } else if self.packets_left == 0
-            && self.filter_state <= VisionFilterState::IsTls
-        {
+        } else if self.packets_left == 0 && self.filter_state <= VisionFilterState::IsTls {
             // Filter budget exhausted without TLS 1.2+: end early. With
             // TLS 1.2+ padding continues past 8 packets until appdata.
             (VISION_CMD_END, true)
@@ -2216,8 +2226,14 @@ impl VisionPadder {
 }
 
 enum VisionUnpadState {
-    ReadUuid { buf: [u8; 16], filled: usize },
-    ReadHeader { buf: [u8; 5], filled: usize },
+    ReadUuid {
+        buf: [u8; 16],
+        filled: usize,
+    },
+    ReadHeader {
+        buf: [u8; 5],
+        filled: usize,
+    },
     ReadContent {
         cmd: u8,
         content_rem: usize,
@@ -2366,10 +2382,7 @@ impl VisionUnpadder {
                 }
             }
         }
-        Ok(UnpadOutput {
-            plain: out,
-            direct,
-        })
+        Ok(UnpadOutput { plain: out, direct })
     }
 
     fn next_after_frame(cmd: u8) -> VisionUnpadState {
@@ -2475,7 +2488,10 @@ impl VisionBridgeState {
                         });
                     }
                     if buf[0] != 0 {
-                        return Err(anyhow!("vision bridge: bad VLESS response version {}", buf[0]));
+                        return Err(anyhow!(
+                            "vision bridge: bad VLESS response version {}",
+                            buf[0]
+                        ));
                     }
                     let addon_len = buf[1] as usize;
                     self.resp_strip = if addon_len > 0 {
@@ -2806,12 +2822,10 @@ impl VisionBridgeState {
                                         Ok(buffered) => {
                                             self.read_direct = true;
                                             if !out.plain.is_empty() {
-                                                self.down_pending
-                                                    .extend_from_slice(&out.plain);
+                                                self.down_pending.extend_from_slice(&out.plain);
                                             }
                                             if !buffered.is_empty() {
-                                                self.down_pending
-                                                    .extend_from_slice(&buffered);
+                                                self.down_pending.extend_from_slice(&buffered);
                                             }
                                             // Peer direct before our own
                                             // appdata: append an
@@ -2820,16 +2834,12 @@ impl VisionBridgeState {
                                             // continue frames, then raw.
                                             // Never after an emitted 0x01
                                             // (padder returns None).
-                                            if !self.write_direct
-                                                && !self.write_direct_pending
-                                            {
+                                            if !self.write_direct && !self.write_direct_pending {
                                                 self.queue_empty_direct(false);
                                             }
                                         }
                                         Err(e) => {
-                                            tracing::debug!(
-                                                "vision direct unwrap failed: {e}"
-                                            );
+                                            tracing::debug!("vision direct unwrap failed: {e}");
                                             return Poll::Ready(());
                                         }
                                     }
@@ -3775,10 +3785,16 @@ async fn handle_vless_udp(
     let down = tokio::spawn(async move {
         while let Ok((_from, data)) = up_recv.recv().await {
             if data.len() > u16::MAX as usize {
-                tracing::warn!("vless udp inbound: dropping oversized reply {}B", data.len());
+                tracing::warn!(
+                    "vless udp inbound: dropping oversized reply {}B",
+                    data.len()
+                );
                 continue;
             }
-            if w.write_all(&(data.len() as u16).to_be_bytes()).await.is_err() {
+            if w.write_all(&(data.len() as u16).to_be_bytes())
+                .await
+                .is_err()
+            {
                 break;
             }
             if !data.is_empty() && w.write_all(&data).await.is_err() {
@@ -3835,7 +3851,9 @@ async fn handle_trojan(
     match cmd {
         1 => crate::proto_ss::route_and_copy(&router, inbound_tag, &dest, stream).await,
         3 => handle_trojan_udp(stream, inbound_tag, router).await,
-        other => Err(anyhow!("trojan cmd {other} unsupported (TCP=1 / UDP=3 only)")),
+        other => Err(anyhow!(
+            "trojan cmd {other} unsupported (TCP=1 / UDP=3 only)"
+        )),
     }
 }
 
@@ -3846,29 +3864,74 @@ async fn handle_trojan_udp(
 ) -> Result<()> {
     let (mut r, w) = tokio::io::split(stream);
     let writer = Arc::new(tokio::sync::Mutex::new(w));
-    let mut sessions: HashMap<Addr, (Arc<dyn UdpSession>, tokio::task::JoinHandle<()>)> =
-        HashMap::new();
-
+    // Capped + idle-reaped session table.
+    let mut sessions: HashMap<
+        Addr,
+        (
+            Arc<dyn UdpSession>,
+            tokio::time::Instant,
+            tokio::task::JoinHandle<()>,
+        ),
+    > = HashMap::new();
+    let (pkt_tx, mut pkt_rx) = tokio::sync::mpsc::channel::<(Addr, Vec<u8>)>(64);
+    let reader = tokio::spawn(async move {
+        loop {
+            let pkt_dest = match read_socks_addr(&mut r).await {
+                Ok(a) => a,
+                Err(_) => break,
+            };
+            let len = match r.read_u16().await {
+                Ok(l) => l as usize,
+                Err(_) => break,
+            };
+            let mut crlf = [0u8; 2];
+            if r.read_exact(&mut crlf).await.is_err() || crlf != *b"\r\n" {
+                break;
+            }
+            let mut payload = vec![0u8; len];
+            if len > 0 && r.read_exact(&mut payload).await.is_err() {
+                break;
+            }
+            if pkt_tx.send((pkt_dest, payload)).await.is_err() {
+                break;
+            }
+        }
+    });
+    let mut reap = tokio::time::interval(std::time::Duration::from_secs(30));
+    reap.tick().await;
     loop {
-        let pkt_dest = match read_socks_addr(&mut r).await {
-            Ok(a) => a,
-            Err(_) => break,
+        let (pkt_dest, payload) = tokio::select! {
+            _ = reap.tick() => {
+                let now = tokio::time::Instant::now();
+                sessions.retain(|_, (_, last, task)| {
+                    if now.duration_since(*last) >= crate::relay::UDP_SESSION_IDLE {
+                        task.abort();
+                        false
+                    } else {
+                        true
+                    }
+                });
+                continue;
+            }
+            pkt = pkt_rx.recv() => match pkt {
+                Some(x) => x,
+                None => break,
+            },
         };
-        let len = match r.read_u16().await {
-            Ok(l) => l as usize,
-            Err(_) => break,
-        };
-        let mut crlf = [0u8; 2];
-        if r.read_exact(&mut crlf).await.is_err() || crlf != *b"\r\n" {
-            break;
-        }
-        let mut payload = vec![0u8; len];
-        if len > 0 && r.read_exact(&mut payload).await.is_err() {
-            break;
-        }
-
-        let sess = if let Some((existing, _)) = sessions.get(&pkt_dest) {
+        let now = tokio::time::Instant::now();
+        sessions.retain(|_, (_, last, task)| {
+            if now.duration_since(*last) >= crate::relay::UDP_SESSION_IDLE {
+                task.abort();
+                false
+            } else {
+                true
+            }
+        });
+        let sess = if let Some((existing, last, _)) = sessions.get_mut(&pkt_dest) {
+            *last = now;
             existing.clone()
+        } else if sessions.len() >= crate::relay::UDP_MAX_SESSIONS {
+            continue; // refuse new destination past cap
         } else {
             let ob = match router.route(inbound_tag, &pkt_dest).await {
                 Ok(o) => o,
@@ -3913,19 +3976,19 @@ async fn handle_trojan_udp(
                     }
                 }
             });
-            sessions.insert(pkt_dest.clone(), (sess.clone(), handle));
+            sessions.insert(pkt_dest.clone(), (sess.clone(), now, handle));
             sess
         };
 
         if let Err(e) = sess.send(&pkt_dest, &payload).await {
             tracing::debug!(dest = %pkt_dest, error = %e, "trojan udp inbound send failed");
-            if let Some((_, task)) = sessions.remove(&pkt_dest) {
+            if let Some((_, _, task)) = sessions.remove(&pkt_dest) {
                 task.abort();
             }
         }
     }
-
-    for (_, (_, t)) in sessions {
+    reader.abort();
+    for (_, (_, _, t)) in sessions {
         t.abort();
     }
     Ok(())
@@ -4025,12 +4088,16 @@ pub async fn serve_inbound(v: Value, router: Arc<crate::route::Router>) -> Resul
     let listener = TcpListener::bind(listen_addr(&v)?).await?;
     loop {
         let (tcp, _peer) = listener.accept().await?;
+        let Some(pending) = crate::relay::try_acquire_pending() else {
+            drop(tcp);
+            continue;
+        };
         let v = v.clone();
         let router = router.clone();
         let kind = kind.clone();
         let vless_users_cfg = vless_users_cfg.clone();
         let vless_dec_cfg = vless_dec_cfg.clone();
-        tokio::spawn(async move {
+        tokio::spawn(crate::relay::with_pending(pending, async move {
             let result: Result<()> = async {
                 match kind.as_str() {
                     "vless" => {
@@ -4072,7 +4139,7 @@ pub async fn serve_inbound(v: Value, router: Arc<crate::route::Router>) -> Resul
             if let Err(e) = result {
                 tracing::debug!("{kind} inbound conn ended: {e}");
             }
-        });
+        }));
     }
 }
 
@@ -4416,7 +4483,10 @@ mod tests {
         // appdata as frame content, exactly one frame on the wire.
         let mut padder = VisionPadder::new(uuid, true);
         let (cmd, content, _) = parse_vision_frame(&padder.pad(&ch), true);
-        assert_eq!((cmd, content.as_slice()), (VISION_CMD_CONTINUE, ch.as_slice()));
+        assert_eq!(
+            (cmd, content.as_slice()),
+            (VISION_CMD_CONTINUE, ch.as_slice())
+        );
         padder.filter(&sh13);
         assert_eq!(padder.filter_state(), VisionFilterState::EnableXtls);
         let wire = padder.pad(&app);
@@ -4436,7 +4506,10 @@ mod tests {
         assert_eq!(cmd, VISION_CMD_CONTINUE);
         assert_eq!(padder.filter_state(), VisionFilterState::EnableXtls);
         let (cmd, content, _) = parse_vision_frame(&padder.pad(&app), false);
-        assert_eq!((cmd, content.as_slice()), (VISION_CMD_DIRECT, app.as_slice()));
+        assert_eq!(
+            (cmd, content.as_slice()),
+            (VISION_CMD_DIRECT, app.as_slice())
+        );
 
         // TLS 1.2 ServerHello (no supported_versions): IsTls12OrAbove,
         // padding does NOT end at 8 packets, appdata emits 0x01.
@@ -4451,7 +4524,10 @@ mod tests {
         let (cmd, _, _) = parse_vision_frame(&padder.pad(&app), false);
         assert_eq!(cmd, VISION_CMD_END);
         assert!(padder.is_padding_ended());
-        assert!(padder.empty_direct_frame().is_none(), "never direct after 0x01");
+        assert!(
+            padder.empty_direct_frame().is_none(),
+            "never direct after 0x01"
+        );
 
         // TLS 1.3 with CCM8 cipher (0x1305): not EnableXtls, appdata 0x01.
         let mut padder = VisionPadder::new(uuid, true);
@@ -4472,7 +4548,11 @@ mod tests {
             let (cmd, _, _) = parse_vision_frame(&padder.pad(b"plain-http-request"), i == 0);
             assert_eq!(
                 cmd,
-                if i < 7 { VISION_CMD_CONTINUE } else { VISION_CMD_END },
+                if i < 7 {
+                    VISION_CMD_CONTINUE
+                } else {
+                    VISION_CMD_END
+                },
                 "packet {i}"
             );
         }
@@ -4484,7 +4564,11 @@ mod tests {
             let (cmd, _, _) = parse_vision_frame(&padder.pad(b"more-flight"), false);
             assert_eq!(
                 cmd,
-                if i < 7 { VISION_CMD_CONTINUE } else { VISION_CMD_END },
+                if i < 7 {
+                    VISION_CMD_CONTINUE
+                } else {
+                    VISION_CMD_END
+                },
                 "packet {i}"
             );
         }
@@ -4532,10 +4616,7 @@ mod tests {
         // 2) Single-chunk derive_key matches official vector and proto_ss::blake3_derive_key
         let ctx = b"BLAKE3 2019-12-27 16:29:52 test vectors context";
         let dk_empty = vless_blake3_derive_key(ctx, b"");
-        assert_eq!(
-            dk_empty,
-            crate::proto_ss::blake3_derive_key(ctx, b"")
-        );
+        assert_eq!(dk_empty, crate::proto_ss::blake3_derive_key(ctx, b""));
         let dk_ss = vless_blake3_derive_key(b"shadowsocks 2022 session subkey", &[7u8; 32]);
         assert_eq!(
             dk_ss,
@@ -4544,17 +4625,50 @@ mod tests {
         // 3) Exact multi-chunk BLAKE3 reference vectors (verified against blake3 1.8.9)
         let make_vec = |n: usize| -> Vec<u8> { (0..n).map(|i| (i % 251) as u8).collect() };
         for (len, expected_hex) in [
-            (1usize, "2d3adedff11b61f14c886e35afa036736dcd87a74d27b5c1510225d0f592e213"),
-            (64, "4eed7141ea4a5cd4b788606bd23f46e212af9cacebacdc7d1f4c6dc7f2511b98"),
-            (1024, "42214739f095a406f3fc83deb889744ac00df831c10daa55189b5d121c855af7"),
-            (1025, "d00278ae47eb27b34faecf67b4fe263f82d5412916c1ffd97c8cb7fb814b8444"),
-            (1184, "5809210169e4ac6cd23cb2f8dcae689976c78a11a3ddcdba7fffcaaefb59db87"),
-            (2048, "e776b6028c7cd22a4d0ba182a8bf62205d2ef576467e838ed6f2529b85fba24a"),
-            (2049, "5f4d72f40d7a5f82b15ca2b2e44b1de3c2ef86c426c95c1af0b6879522563030"),
-            (3072, "b98cb0ff3623be03326b373de6b9095218513e64f1ee2edd2525c7ad1e5cffd2"),
-            (3073, "7124b49501012f81cc7f11ca069ec9226cecb8a2c850cfe644e327d22d3e1cd3"),
-            (5121, "628bd2cb2004694adaab7bbd778a25df25c47b9d4155a55f8fbd79f2fe154cff"),
-            (16645, "936dbf10fdc20844a98bf787dbd3a55555944c12b8d0a2c99c238284de44a1b5"),
+            (
+                1usize,
+                "2d3adedff11b61f14c886e35afa036736dcd87a74d27b5c1510225d0f592e213",
+            ),
+            (
+                64,
+                "4eed7141ea4a5cd4b788606bd23f46e212af9cacebacdc7d1f4c6dc7f2511b98",
+            ),
+            (
+                1024,
+                "42214739f095a406f3fc83deb889744ac00df831c10daa55189b5d121c855af7",
+            ),
+            (
+                1025,
+                "d00278ae47eb27b34faecf67b4fe263f82d5412916c1ffd97c8cb7fb814b8444",
+            ),
+            (
+                1184,
+                "5809210169e4ac6cd23cb2f8dcae689976c78a11a3ddcdba7fffcaaefb59db87",
+            ),
+            (
+                2048,
+                "e776b6028c7cd22a4d0ba182a8bf62205d2ef576467e838ed6f2529b85fba24a",
+            ),
+            (
+                2049,
+                "5f4d72f40d7a5f82b15ca2b2e44b1de3c2ef86c426c95c1af0b6879522563030",
+            ),
+            (
+                3072,
+                "b98cb0ff3623be03326b373de6b9095218513e64f1ee2edd2525c7ad1e5cffd2",
+            ),
+            (
+                3073,
+                "7124b49501012f81cc7f11ca069ec9226cecb8a2c850cfe644e327d22d3e1cd3",
+            ),
+            (
+                5121,
+                "628bd2cb2004694adaab7bbd778a25df25c47b9d4155a55f8fbd79f2fe154cff",
+            ),
+            (
+                16645,
+                "936dbf10fdc20844a98bf787dbd3a55555944c12b8d0a2c99c238284de44a1b5",
+            ),
         ] {
             assert_eq!(
                 hex::encode(vless_blake3_sum256(&make_vec(len))),
@@ -4581,7 +4695,12 @@ mod tests {
         assert_ne!(k1, k2);
     }
 
-    fn gen_x25519_enc_pair(mode: &str, srv_sec: &str, cli_rtt: &str, pad: &str) -> (String, String) {
+    fn gen_x25519_enc_pair(
+        mode: &str,
+        srv_sec: &str,
+        cli_rtt: &str,
+        pad: &str,
+    ) -> (String, String) {
         let mut sk = [0u8; 32];
         rand::thread_rng().fill_bytes(&mut sk);
         sk[0] &= 248;
@@ -4687,9 +4806,9 @@ mod tests {
             "mlkem768x25519plus.native.1rtt.shortkey",
             &format!("mlkem768x25519plus.native.1rtt.99-35-100.{good_key}"), // first prob < 100
             &format!("mlkem768x25519plus.native.1rtt.100-34-100.{good_key}"), // first min < 35
-            &format!("mlkem768x25519plus.native.1rtt.100-35-34.{good_key}"),  // first max < 35
+            &format!("mlkem768x25519plus.native.1rtt.100-35-34.{good_key}"), // first max < 35
             &format!("mlkem768x25519plus.native.1rtt.100-35-65554.{good_key}"), // total > 65553
-            &format!("mlkem768x25519plus.native.1rtt.100-35.{good_key}"),       // missing triplet field
+            &format!("mlkem768x25519plus.native.1rtt.100-35.{good_key}"), // missing triplet field
         ] {
             assert!(
                 VlessEncClient::from_config(bad_enc).is_err(),
@@ -4701,10 +4820,10 @@ mod tests {
         assert!(VlessEncServer::from_config(&dec_range).unwrap().is_some());
         let (dec_zero, _) = gen_x25519_enc_pair("native", "0s", "1rtt", "");
         assert!(VlessEncServer::from_config(&dec_zero).unwrap().is_some());
-        assert!(VlessEncServer::from_config(&format!(
-            "mlkem768x25519plus.native.-5s.{good_key}"
-        ))
-        .is_err());
+        assert!(
+            VlessEncServer::from_config(&format!("mlkem768x25519plus.native.-5s.{good_key}"))
+                .is_err()
+        );
 
         // 3) Vision requires (TLS OR encryption) + raw TCP
         // Missing BOTH TLS and encryption -> error
@@ -5026,7 +5145,10 @@ mod tests {
 
             let (c_raw, s_raw) = tokio::io::duplex(65536);
             let s_task = tokio::spawn(async move {
-                server.handshake(Box::pin(s_raw) as BoxStream).await.unwrap()
+                server
+                    .handshake(Box::pin(s_raw) as BoxStream)
+                    .await
+                    .unwrap()
             });
             let mut c_stream = client
                 .handshake_with_cipher(Box::pin(c_raw) as BoxStream, use_aes)
@@ -5219,7 +5341,9 @@ mod tests {
             let sess = ob.dial_udp(&dest).await.unwrap();
             let packets: Vec<Vec<u8>> = vec![
                 format!("enc-udp-s{sess_idx}-p1").into_bytes(),
-                (0..18000u32).map(|i| ((i + sess_idx * 7) % 251) as u8).collect(),
+                (0..18000u32)
+                    .map(|i| ((i + sess_idx * 7) % 251) as u8)
+                    .collect(),
             ];
             for p in &packets {
                 sess.send(&dest, p).await.unwrap();
@@ -5280,10 +5404,14 @@ mod tests {
             .unwrap()
             .unwrap();
 
-            let res = tokio::time::timeout(Duration::from_secs(2), ob.dial_tcp(&Addr::Socket(echo)))
-                .await
-                .unwrap();
-            assert!(res.is_err(), "wrong key handshake must fail (mlkem={use_mlkem})");
+            let res =
+                tokio::time::timeout(Duration::from_secs(2), ob.dial_tcp(&Addr::Socket(echo)))
+                    .await
+                    .unwrap();
+            assert!(
+                res.is_err(),
+                "wrong key handshake must fail (mlkem={use_mlkem})"
+            );
             srv.abort();
         }
 
@@ -5355,12 +5483,14 @@ mod tests {
         .unwrap();
 
         let mut stream = ob.dial_tcp(&Addr::Socket(echo)).await.unwrap();
-        stream.write_all(b"tamper-detection-payload-1234567890").await.unwrap();
+        stream
+            .write_all(b"tamper-detection-payload-1234567890")
+            .await
+            .unwrap();
         let mut got = [0u8; 35];
-        let read_res =
-            tokio::time::timeout(Duration::from_secs(2), stream.read_exact(&mut got))
-                .await
-                .unwrap();
+        let read_res = tokio::time::timeout(Duration::from_secs(2), stream.read_exact(&mut got))
+            .await
+            .unwrap();
         assert!(
             read_res.is_err(),
             "tampered record ciphertext must be rejected, got: {got:?}"
@@ -5628,9 +5758,14 @@ mod tests {
         assert_eq!(resp, [0, 0]);
         let (_cmd, content) = read_vision_frame(&mut wire, true).await;
         assert_eq!(content, b"inner-client-hello");
-        wire.write_all(&vision_frame(None, VISION_CMD_DIRECT, b"direct-content", 29))
-            .await
-            .unwrap();
+        wire.write_all(&vision_frame(
+            None,
+            VISION_CMD_DIRECT,
+            b"direct-content",
+            29,
+        ))
+        .await
+        .unwrap();
         wire.flush().await.unwrap();
         // Server appends an empty-content direct frame after its queued
         // encrypted echo frame, then switches writes to raw.
@@ -5962,14 +6097,20 @@ mod tests {
             wire.read_exact(&mut resp).await.unwrap();
             assert_eq!(resp, [0, 0]);
             let (cmd, content) = read_vision_frame(&mut wire, true).await;
-            assert_eq!((cmd, content.as_slice()), (VISION_CMD_CONTINUE, ch.as_slice()));
+            assert_eq!(
+                (cmd, content.as_slice()),
+                (VISION_CMD_CONTINUE, ch.as_slice())
+            );
             let sh = inner_server_hello(0x1302, Some(0x0304));
             wire.write_all(&vision_frame(None, VISION_CMD_CONTINUE, &sh, 13))
                 .await
                 .unwrap();
             wire.flush().await.unwrap();
             let (cmd, content) = read_vision_frame(&mut wire, false).await;
-            assert_eq!((cmd, content.as_slice()), (VISION_CMD_CONTINUE, sh.as_slice()));
+            assert_eq!(
+                (cmd, content.as_slice()),
+                (VISION_CMD_CONTINUE, sh.as_slice())
+            );
             // Appdata echo: server's own 0x02 on the wire.
             let app = inner_appdata(b"server-finished");
             wire.write_all(&vision_frame(None, VISION_CMD_CONTINUE, &app, 3))
@@ -5977,7 +6118,10 @@ mod tests {
                 .unwrap();
             wire.flush().await.unwrap();
             let (cmd, content) = read_vision_frame(&mut wire, false).await;
-            assert_eq!((cmd, content.as_slice()), (VISION_CMD_DIRECT, app.as_slice()));
+            assert_eq!(
+                (cmd, content.as_slice()),
+                (VISION_CMD_DIRECT, app.as_slice())
+            );
             // Read direction still encrypted: a continue frame is accepted
             // and its echo now comes back raw, exact bytes.
             wire.write_all(&vision_frame(None, VISION_CMD_CONTINUE, b"still-enc", 9))

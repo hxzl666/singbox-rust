@@ -333,19 +333,14 @@ fn parse_rand_args(args: &[String]) -> Result<(usize, RandEncoding)> {
 
 fn reject_extra_args(subcmd: &str, args: &[String]) -> Result<()> {
     if !args.is_empty() {
-        return Err(anyhow!(
-            "{subcmd}: unexpected argument '{}'",
-            args[0]
-        ));
+        return Err(anyhow!("{subcmd}: unexpected argument '{}'", args[0]));
     }
     Ok(())
 }
 
 fn require_single_server_name<'a>(subcmd: &str, args: &'a [String]) -> Result<&'a str> {
     match args {
-        [] => Err(anyhow!(
-            "{subcmd}: missing required <server_name> argument"
-        )),
+        [] => Err(anyhow!("{subcmd}: missing required <server_name> argument")),
         [name] => Ok(name.as_str()),
         [_, extra, ..] => Err(anyhow!("{subcmd}: unexpected extra argument '{extra}'")),
     }
@@ -524,8 +519,12 @@ mod tests {
         let out = generate_tls_keypair(server_name).expect("tls-keypair");
         let pem = out.format_pem();
 
-        let priv_pos = pem.find("-----BEGIN PRIVATE KEY-----").expect("PRIVATE KEY block");
-        let cert_pos = pem.find("-----BEGIN CERTIFICATE-----").expect("CERTIFICATE block");
+        let priv_pos = pem
+            .find("-----BEGIN PRIVATE KEY-----")
+            .expect("PRIVATE KEY block");
+        let cert_pos = pem
+            .find("-----BEGIN CERTIFICATE-----")
+            .expect("CERTIFICATE block");
         assert!(priv_pos < cert_pos, "PRIVATE KEY must precede CERTIFICATE");
 
         let blocks = parse_pem(&pem);
@@ -546,7 +545,7 @@ mod tests {
 
         // Verify rustls accepts the generated cert + key pair as a server cert.
         #[allow(deprecated)]
-        let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+        let provider = std::sync::Arc::new(crate::tls_util::ring_provider());
         let cert_obj = rustls::pki_types::CertificateDer::from(blocks[1].1.clone());
         let key_obj = rustls::pki_types::PrivateKeyDer::Pkcs8(
             rustls::pki_types::PrivatePkcs8KeyDer::from(blocks[0].1.clone()),
@@ -596,14 +595,22 @@ mod tests {
         let out = generate_ech_keypair(server_name).expect("ech-keypair");
         let pem = out.format_pem();
 
-        let cfg_pos = pem.find("-----BEGIN ECH CONFIGS-----").expect("ECH CONFIGS block");
-        let key_pos = pem.find("-----BEGIN ECH KEYS-----").expect("ECH KEYS block");
+        let cfg_pos = pem
+            .find("-----BEGIN ECH CONFIGS-----")
+            .expect("ECH CONFIGS block");
+        let key_pos = pem
+            .find("-----BEGIN ECH KEYS-----")
+            .expect("ECH KEYS block");
         assert!(cfg_pos < key_pos);
 
         // Verify 64-column wrapping inside PEM blocks.
         for line in pem.lines() {
             if !line.starts_with("-----") {
-                assert!(line.len() <= 64, "PEM line exceeds 64 columns: {}", line.len());
+                assert!(
+                    line.len() <= 64,
+                    "PEM line exceeds 64 columns: {}",
+                    line.len()
+                );
             }
         }
 
@@ -688,7 +695,10 @@ mod tests {
         let err = execute(&args(&["nonexistent"])).unwrap_err().to_string();
         assert!(err.contains("nonexistent"));
         for sub in SUBCOMMANDS {
-            assert!(err.contains(sub), "error must list available subcommand {sub}");
+            assert!(
+                err.contains(sub),
+                "error must list available subcommand {sub}"
+            );
         }
     }
 }

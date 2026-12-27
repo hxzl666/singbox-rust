@@ -292,7 +292,10 @@ fn parse_plugin(v: &Value) -> Result<SsPlugin> {
             }
             if let Some(mux_val) = opts.get("mux") {
                 let disabled = matches!(
-                    mux_val.as_deref().map(|x| x.to_ascii_lowercase()).as_deref(),
+                    mux_val
+                        .as_deref()
+                        .map(|x| x.to_ascii_lowercase())
+                        .as_deref(),
                     Some("0") | Some("false")
                 );
                 if !disabled {
@@ -304,12 +307,14 @@ fn parse_plugin(v: &Value) -> Result<SsPlugin> {
             let tls = match opts.get("tls") {
                 None => false,
                 Some(None) => true,
-                Some(Some(val)) => !matches!(
-                    val.to_ascii_lowercase().as_str(),
-                    "0" | "false" | "no"
-                ),
+                Some(Some(val)) => {
+                    !matches!(val.to_ascii_lowercase().as_str(), "0" | "false" | "no")
+                }
             };
-            let insecure = match opts.get("insecure").or_else(|| opts.get("skip-cert-verify")) {
+            let insecure = match opts
+                .get("insecure")
+                .or_else(|| opts.get("skip-cert-verify"))
+            {
                 None => false,
                 Some(None) => true,
                 Some(Some(val)) => !matches!(val.to_ascii_lowercase().as_str(), "0" | "false"),
@@ -570,7 +575,9 @@ async fn obfs_http_server(mut wire: BoxStream) -> Result<BoxStream> {
     let head = read_http_head(&mut wire).await?;
     let first_line = head.lines().next().unwrap_or("");
     if !first_line.contains("HTTP/1.") {
-        return Err(anyhow!("simple-obfs http: invalid request line '{first_line}'"));
+        return Err(anyhow!(
+            "simple-obfs http: invalid request line '{first_line}'"
+        ));
     }
     let key = head_field(&head, "sec-websocket-key").unwrap_or("dGhlIHNhbXBsZSBub25jZQ==");
     let mut hasher = Sha1::new();
@@ -616,9 +623,7 @@ fn build_obfs_tls_client_hello(host: &str, payload: &[u8]) -> Vec<u8> {
     rand::thread_rng().fill_bytes(&mut sid);
     body.extend_from_slice(&sid);
     // Cipher suites (4 common suites = 8 bytes)
-    let suites: &[u8] = &[
-        0x00, 0x08, 0xc0, 0x2f, 0xc0, 0x30, 0xcc, 0xa9, 0xcc, 0xa8,
-    ];
+    let suites: &[u8] = &[0x00, 0x08, 0xc0, 0x2f, 0xc0, 0x30, 0xcc, 0xa9, 0xcc, 0xa8];
     body.extend_from_slice(suites);
     body.extend_from_slice(&[0x01, 0x00]); // compression: null
     body.extend_from_slice(&(exts.len() as u16).to_be_bytes());
@@ -1298,7 +1303,10 @@ fn ss2022_udp_encode_packet(
     }
     let pad_len: usize = if payload.len() < 900 {
         // Non-zero random padding (1..=32) for short packets (including DNS port 53)
-        std::cmp::min(((rand::random::<u16>() % 32) + 1) as usize, SS2022_UDP_MAX_PADDING)
+        std::cmp::min(
+            ((rand::random::<u16>() % 32) + 1) as usize,
+            SS2022_UDP_MAX_PADDING,
+        )
     } else {
         0
     };
@@ -1346,7 +1354,10 @@ fn ss2022_udp_encode_packet(
             let cipher = chacha20poly1305::XChaCha20Poly1305::new_from_slice(&cfg.key_material)
                 .map_err(|e| anyhow!("xchacha key: {e}"))?;
             let enc_body = cipher
-                .encrypt(chacha20poly1305::XNonce::from_slice(&nonce), plain.as_slice())
+                .encrypt(
+                    chacha20poly1305::XNonce::from_slice(&nonce),
+                    plain.as_slice(),
+                )
                 .map_err(|e| anyhow!("xchacha encrypt: {e}"))?;
             let mut pkt = Vec::with_capacity(24 + enc_body.len());
             pkt.extend_from_slice(&nonce);
@@ -1404,7 +1415,11 @@ fn ss2022_udp_decode_packet(
         }
     };
 
-    let min_hdr = if expect_server { 1 + 8 + 8 + 2 } else { 1 + 8 + 2 };
+    let min_hdr = if expect_server {
+        1 + 8 + 8 + 2
+    } else {
+        1 + 8 + 2
+    };
     if main_plain.len() < min_hdr {
         return Err(anyhow!("ss2022 udp main header truncated"));
     }
@@ -1806,7 +1821,10 @@ pub fn build_outbound(v: &Value, reg: &Registry) -> Result<Option<OutboundRef>> 
     }
     let detour = match s(v, "detour").filter(|x| !x.is_empty()) {
         Some(tag) => Some(reg.get(tag).map_err(|_| {
-            anyhow!("shadowsocks outbound {}: detour outbound not found: {tag}", tag_of(v))
+            anyhow!(
+                "shadowsocks outbound {}: detour outbound not found: {tag}",
+                tag_of(v)
+            )
         })?),
         None => None,
     };
@@ -1919,10 +1937,28 @@ async fn udp_relay_2022(
         Arc::new(tokio::sync::Mutex::new(HashMap::new()));
     let mut buf = vec![0u8; 65536];
     loop {
-        let (n, client) = match sock.recv_from(&mut buf).await {
-            Ok(x) => x,
-            Err(_) => break,
-        };
+        // Tick so idle sessions are reaped even when no packet
+        // ever arrives again (previously eviction only ran on
+        // the next packet, pinning sockets/tasks indefinitely).
+        let (n, client) =
+            match tokio::time::timeout(Duration::from_secs(30), sock.recv_from(&mut buf)).await {
+                Ok(Ok(x)) => x,
+                Ok(Err(_)) => break,
+                Err(_) => {
+                    let mut map = sessions.lock().await;
+                    let expired: Vec<u64> = map
+                        .iter()
+                        .filter(|(_, s)| s.last_active.elapsed() > SS2022_UDP_SESSION_TIMEOUT)
+                        .map(|(k, _)| *k)
+                        .collect();
+                    for k in expired {
+                        if let Some(mut old) = map.remove(&k) {
+                            old.abort_tasks();
+                        }
+                    }
+                    continue;
+                }
+            };
         let dec = match ss2022_udp_decode_packet(&cfg, false, &buf[..n]) {
             Ok(d) => d,
             Err(e) => {
@@ -1935,7 +1971,7 @@ async fn udp_relay_2022(
         let payload = dec.payload;
 
         // Validate replay window + update/create session & get/create upstream
-        let (upstream_opt, server_sid, server_pid, peer_ref) = {
+        let (upstream_opt, server_sid, server_pid, peer_ref, upstream_room) = {
             let mut map = sessions.lock().await;
             // Evict expired idle sessions
             let expired_keys: Vec<u64> = map
@@ -1949,14 +1985,19 @@ async fn udp_relay_2022(
                 }
             }
 
-            let entry = map.entry(client_sid).or_insert_with(|| Ss2022ServerSession {
-                peer: Arc::new(tokio::sync::Mutex::new(client)),
-                server_session_id: rand::random::<u64>(),
-                server_packet_id: Arc::new(AtomicU64::new(0)),
-                replay: ReplayWindow::new(),
-                last_active: Instant::now(),
-                upstreams: HashMap::new(),
-            });
+            if !map.contains_key(&client_sid) && map.len() >= crate::relay::UDP_MAX_SESSIONS * 2 {
+                continue; // refuse new client session past cap
+            }
+            let entry = map
+                .entry(client_sid)
+                .or_insert_with(|| Ss2022ServerSession {
+                    peer: Arc::new(tokio::sync::Mutex::new(client)),
+                    server_session_id: rand::random::<u64>(),
+                    server_packet_id: Arc::new(AtomicU64::new(0)),
+                    replay: ReplayWindow::new(),
+                    last_active: Instant::now(),
+                    upstreams: HashMap::new(),
+                });
             if !entry.replay.check_and_insert(dec.packet_id) {
                 tracing::debug!(
                     "ss2022 udp inbound drop replayed packet sid={client_sid} pid={}",
@@ -1971,11 +2012,13 @@ async fn udp_relay_2022(
                 entry.server_session_id,
                 entry.server_packet_id.clone(),
                 entry.peer.clone(),
+                entry.upstreams.len() < crate::relay::UDP_MAX_SESSIONS,
             )
         };
 
         let upstream = match upstream_opt {
             Some(u) => u,
+            None if !upstream_room => continue, // per-session cap
             None => {
                 let ob = match router.route(&inbound_tag, &dest).await {
                     Ok(o) => o,
@@ -2046,16 +2089,33 @@ async fn udp_relay_2022(
 }
 
 async fn udp_relay(sock: UdpSocket, cfg: SsConfig) {
-    // NAT: client addr -> (upstream socket, last dest)
-    let nat: Arc<tokio::sync::Mutex<HashMap<SocketAddr, Arc<UdpSocket>>>> =
-        Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+    // NAT: client addr -> (upstream socket, last activity, pump).
+    // Capped + idle-reaped like every other UDP session table.
+    let nat: Arc<
+        tokio::sync::Mutex<
+            HashMap<SocketAddr, (Arc<UdpSocket>, Instant, tokio::task::JoinHandle<()>)>,
+        >,
+    > = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
     let sock = Arc::new(sock);
     let mut buf = vec![0u8; 65536];
     loop {
-        let (n, client) = match sock.recv_from(&mut buf).await {
-            Ok(x) => x,
-            Err(_) => break,
-        };
+        let (n, client) =
+            match tokio::time::timeout(Duration::from_secs(30), sock.recv_from(&mut buf)).await {
+                Ok(Ok(x)) => x,
+                Ok(Err(_)) => break,
+                Err(_) => {
+                    let mut map = nat.lock().await;
+                    map.retain(|_, (_, last, task)| {
+                        if last.elapsed() >= crate::relay::UDP_SESSION_IDLE {
+                            task.abort();
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                    continue;
+                }
+            };
         let packet = buf[..n].to_vec();
         let cfg = cfg.clone();
         let sock = sock.clone();
@@ -2083,8 +2143,19 @@ async fn udp_relay(sock: UdpSocket, cfg: SsConfig) {
             };
             let upstream = {
                 let mut map = nat.lock().await;
-                if let Some(u) = map.get(&client) {
+                map.retain(|_, (_, last, task)| {
+                    if last.elapsed() >= crate::relay::UDP_SESSION_IDLE {
+                        task.abort();
+                        false
+                    } else {
+                        true
+                    }
+                });
+                if let Some((u, last, _)) = map.get_mut(&client) {
+                    *last = Instant::now();
                     u.clone()
+                } else if map.len() >= crate::relay::UDP_MAX_SESSIONS * 2 {
+                    return; // refuse new NAT entry past cap
                 } else {
                     let bind: SocketAddr = if dest_addr.is_ipv6() {
                         "[::]:0".parse().unwrap()
@@ -2094,12 +2165,11 @@ async fn udp_relay(sock: UdpSocket, cfg: SsConfig) {
                     match UdpSocket::bind(bind).await {
                         Ok(u) => {
                             let u = Arc::new(u);
-                            map.insert(client, u.clone());
                             // reply pump
                             let u2 = u.clone();
                             let sock2 = sock.clone();
                             let cfg2 = cfg.clone();
-                            tokio::spawn(async move {
+                            let task = tokio::spawn(async move {
                                 let mut rbuf = vec![0u8; 65536];
                                 loop {
                                     match u2.recv_from(&mut rbuf).await {
@@ -2120,6 +2190,7 @@ async fn udp_relay(sock: UdpSocket, cfg: SsConfig) {
                                     }
                                 }
                             });
+                            map.insert(client, (u.clone(), Instant::now(), task));
                             u
                         }
                         Err(_) => return,
@@ -2154,15 +2225,19 @@ pub async fn serve_inbound(v: Value, router: Arc<crate::route::Router>) -> Resul
     }
     loop {
         let (tcp, _peer) = listener.accept().await?;
+        let Some(pending) = crate::relay::try_acquire_pending() else {
+            drop(tcp);
+            continue;
+        };
         let inbound_tag = inbound_tag.clone();
         let cfg = cfg.clone();
         let router = router.clone();
-        tokio::spawn(async move {
+        tokio::spawn(crate::relay::with_pending(pending, async move {
             let wire = Box::pin(tcp) as BoxStream;
             if let Err(e) = handle_tcp_conn(wire, cfg, router, inbound_tag).await {
                 tracing::debug!("ss inbound conn ended: {e}");
             }
-        });
+        }));
     }
 }
 
@@ -2173,9 +2248,13 @@ pub async fn route_and_copy(
     dest: &Addr,
     mut stream: BoxStream,
 ) -> Result<()> {
+    // Established quota before routing/dialling: a full quota
+    // refuses without spending an upstream socket/handshake, and
+    // the dial itself is counted.
+    let permit = crate::relay::try_acquire_established().ok_or_else(crate::relay::quota_error)?;
     let outbound = router.route(inbound_tag, dest).await?;
     let mut upstream = outbound.dial_tcp(dest).await?;
-    tokio::io::copy_bidirectional(&mut stream, &mut upstream).await?;
+    crate::relay::relay_bidirectional_with_permit(&mut stream, &mut upstream, permit).await?;
     Ok(())
 }
 
@@ -2454,8 +2533,8 @@ mod tests {
         };
         let dest = Addr::Socket("127.0.0.1:9999".parse().unwrap());
         let stale_ts = now_secs().saturating_sub(120);
-        let pkt = ss2022_udp_encode_packet(&cfg, false, 42, 0, None, stale_ts, &dest, b"hi")
-            .unwrap();
+        let pkt =
+            ss2022_udp_encode_packet(&cfg, false, 42, 0, None, stale_ts, &dest, b"hi").unwrap();
         let err = ss2022_udp_decode_packet(&cfg, false, &pkt).err().unwrap();
         assert!(err.to_string().contains("timestamp skew"), "got: {err}");
     }
@@ -2600,7 +2679,10 @@ mod tests {
             (d1.clone(), b"hello-ss2022-udp-1".to_vec()),
             (d2.clone(), b"hello-ss2022-udp-2-second-dest".to_vec()),
             (d1.clone(), (0..8192u32).map(|i| (i % 251) as u8).collect()),
-            (Addr::Domain("echo.example.test".into(), 53), b"dns-like".to_vec()),
+            (
+                Addr::Domain("echo.example.test".into(), 53),
+                b"dns-like".to_vec(),
+            ),
         ];
         for (target, data) in &payloads {
             sess.send(target, data).await.unwrap();
@@ -2658,7 +2740,10 @@ mod tests {
         cli_tr.send_to(&pkt0, srv_addr).await.unwrap();
         let replay_res =
             tokio::time::timeout(Duration::from_millis(150), cli_tr.recv_from(&mut rbuf)).await;
-        assert!(replay_res.is_err(), "replayed packet should have been dropped");
+        assert!(
+            replay_res.is_err(),
+            "replayed packet should have been dropped"
+        );
 
         // Next monotonic packet pid=1 -> accepted, server packet_id increments to 1
         let pkt1 = ss2022_udp_encode_packet(&cfg, false, 777, 1, None, now_secs(), &dest, b"twice")
@@ -2828,7 +2913,10 @@ mod tests {
         let clen = u16::from_be_bytes([hdr[3], hdr[4]]) as usize;
         let mut ch_hs = vec![0u8; clen];
         srv_raw.read_exact(&mut ch_hs).await.unwrap();
-        assert_eq!(parse_obfs_tls_client_hello(&ch_hs).unwrap(), b"client-first");
+        assert_eq!(
+            parse_obfs_tls_client_hello(&ch_hs).unwrap(),
+            b"client-first"
+        );
 
         // Server responds per real shadowsocks/simple-obfs:
         //   ServerHello(96B) + CCS(6B) + 0x16(first payload!) + 0x17(second payload)
@@ -2891,7 +2979,9 @@ mod tests {
                 "method": method,
                 "password": psk
             });
-            let ob = build_outbound(&cfg_val, &Registry::default()).unwrap().unwrap();
+            let ob = build_outbound(&cfg_val, &Registry::default())
+                .unwrap()
+                .unwrap();
             let cfg = config_from_value(&cfg_val, true).unwrap();
 
             let dest = Addr::Socket("1.1.1.1:53".parse().unwrap());
@@ -2900,19 +2990,21 @@ mod tests {
             sess.send(&dest, b"real-udp-connect-pkt1").await.unwrap();
 
             let mut rbuf = [0u8; 2048];
-            let (n0, _) = tokio::time::timeout(Duration::from_secs(2), srv_sock.recv_from(&mut rbuf))
-                .await
-                .unwrap()
-                .unwrap();
+            let (n0, _) =
+                tokio::time::timeout(Duration::from_secs(2), srv_sock.recv_from(&mut rbuf))
+                    .await
+                    .unwrap()
+                    .unwrap();
             let d0 = ss2022_udp_decode_packet(&cfg, false, &rbuf[..n0]).unwrap();
             assert_eq!(d0.packet_id, 0);
             assert_eq!(d0.addr, dest);
             assert_eq!(d0.payload, b"real-udp-connect-pkt0");
 
-            let (n1, _) = tokio::time::timeout(Duration::from_secs(2), srv_sock.recv_from(&mut rbuf))
-                .await
-                .unwrap()
-                .unwrap();
+            let (n1, _) =
+                tokio::time::timeout(Duration::from_secs(2), srv_sock.recv_from(&mut rbuf))
+                    .await
+                    .unwrap()
+                    .unwrap();
             let d1 = ss2022_udp_decode_packet(&cfg, false, &rbuf[..n1]).unwrap();
             assert_eq!(d1.session_id, d0.session_id);
             assert_eq!(d1.packet_id, 1);

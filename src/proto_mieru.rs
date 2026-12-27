@@ -306,9 +306,7 @@ fn parse_ports_list(val: &Value, field: &str) -> Result<Vec<u16>> {
                         out.push(parse_port_u16(p, field)?);
                     }
                     other => {
-                        return Err(anyhow!(
-                            "mieru: invalid port entry {other} in {field}"
-                        ));
+                        return Err(anyhow!("mieru: invalid port entry {other} in {field}"));
                     }
                 }
             }
@@ -339,9 +337,7 @@ fn parse_port_bindings(
     transport: Transport,
     first_only: bool,
 ) -> Result<Option<Vec<u16>>> {
-    let bindings_val = v
-        .get("portBindings")
-        .or_else(|| v.get("port_bindings"));
+    let bindings_val = v.get("portBindings").or_else(|| v.get("port_bindings"));
     let Some(bindings_val) = bindings_val else {
         return Ok(None);
     };
@@ -358,18 +354,16 @@ fn parse_port_bindings(
             None | Some(Value::Null) => Transport::Tcp,
             Some(Value::String(p)) => parse_transport_str(p, "portBindings.protocol")?,
             Some(other) => {
-                return Err(anyhow!(
-                    "mieru: invalid portBindings.protocol: {other}"
-                ));
+                return Err(anyhow!("mieru: invalid portBindings.protocol: {other}"));
             }
         };
         let mut binding_ports = Vec::new();
         if let Some(pv) = item.get("port").filter(|x| !x.is_null()) {
             match pv {
                 Value::Number(n) => {
-                    let p = n.as_u64().ok_or_else(|| {
-                        anyhow!("mieru: invalid portBindings.port: {pv}")
-                    })?;
+                    let p = n
+                        .as_u64()
+                        .ok_or_else(|| anyhow!("mieru: invalid portBindings.port: {pv}"))?;
                     binding_ports.push(parse_port_u16(p, "portBindings.port")?);
                 }
                 Value::String(s) if !s.trim().is_empty() => {
@@ -377,9 +371,7 @@ fn parse_port_bindings(
                 }
                 Value::String(_) => {}
                 other => {
-                    return Err(anyhow!(
-                        "mieru: invalid portBindings.port: {other}"
-                    ));
+                    return Err(anyhow!("mieru: invalid portBindings.port: {other}"));
                 }
             }
         }
@@ -394,9 +386,7 @@ fn parse_port_bindings(
                 }
                 Value::String(_) => {}
                 other => {
-                    return Err(anyhow!(
-                        "mieru: invalid portBindings.portRange: {other}"
-                    ));
+                    return Err(anyhow!("mieru: invalid portBindings.portRange: {other}"));
                 }
             }
         }
@@ -502,23 +492,25 @@ fn parse_inbound_config(v: &Value, require_ports: bool) -> Result<InboundConfig>
     check_traffic_pattern(v)?;
     let transport = parse_transport(v)?;
 
-    let listen_str = s(v, "listen").filter(|x| !x.is_empty()).unwrap_or("0.0.0.0");
+    let listen_str = s(v, "listen")
+        .filter(|x| !x.is_empty())
+        .unwrap_or("0.0.0.0");
     let listen: IpAddr = listen_str
         .parse()
         .map_err(|e| anyhow!("mieru inbound: invalid listen address '{listen_str}': {e}"))?;
 
     let users_arr = arr(v, "users");
     if users_arr.is_empty() {
-        return Err(anyhow!("mieru inbound: users is required and must be non-empty"));
+        return Err(anyhow!(
+            "mieru inbound: users is required and must be non-empty"
+        ));
     }
     let mut users = Vec::with_capacity(users_arr.len());
     for (idx, uval) in users_arr.iter().enumerate() {
         let uname = s(uval, "name")
             .or_else(|| s(uval, "username"))
             .filter(|x| !x.is_empty())
-            .ok_or_else(|| {
-                anyhow!("mieru inbound: users[{idx}] missing name/username")
-            })?
+            .ok_or_else(|| anyhow!("mieru inbound: users[{idx}] missing name/username"))?
             .to_string();
         let pass = s(uval, "password")
             .filter(|x| !x.is_empty())
@@ -660,16 +652,16 @@ fn inc_nonce(nonce: &mut [u8; NONCE_LEN]) {
 }
 
 fn aead_encrypt(key: &[u8; 32], nonce: &[u8; NONCE_LEN], plain: &[u8]) -> Result<Vec<u8>> {
-    let cipher = XChaCha20Poly1305::new_from_slice(key)
-        .map_err(|e| anyhow!("mieru cipher init: {e}"))?;
+    let cipher =
+        XChaCha20Poly1305::new_from_slice(key).map_err(|e| anyhow!("mieru cipher init: {e}"))?;
     cipher
         .encrypt(XNonce::from_slice(nonce), plain)
         .map_err(|e| anyhow!("mieru aead encrypt: {e}"))
 }
 
 fn aead_decrypt(key: &[u8; 32], nonce: &[u8; NONCE_LEN], cipher_text: &[u8]) -> Result<Vec<u8>> {
-    let cipher = XChaCha20Poly1305::new_from_slice(key)
-        .map_err(|e| anyhow!("mieru cipher init: {e}"))?;
+    let cipher =
+        XChaCha20Poly1305::new_from_slice(key).map_err(|e| anyhow!("mieru cipher init: {e}"))?;
     cipher
         .decrypt(XNonce::from_slice(nonce), cipher_text)
         .map_err(|_| anyhow!("mieru aead decrypt failed"))
@@ -706,7 +698,10 @@ struct Segment {
 }
 
 fn is_session_type(t: u8) -> bool {
-    matches!(t, SEG_OPEN_REQ | SEG_OPEN_RESP | SEG_CLOSE_REQ | SEG_CLOSE_RESP)
+    matches!(
+        t,
+        SEG_OPEN_REQ | SEG_OPEN_RESP | SEG_CLOSE_REQ | SEG_CLOSE_RESP
+    )
 }
 
 fn is_data_type(t: u8) -> bool {
@@ -714,7 +709,14 @@ fn is_data_type(t: u8) -> bool {
 }
 
 impl Metadata {
-    fn session(seg_type: u8, session_id: u32, seq: u32, status: u8, payload_len: u16, suffix_len: u8) -> Self {
+    fn session(
+        seg_type: u8,
+        session_id: u32,
+        seq: u32,
+        status: u8,
+        payload_len: u16,
+        suffix_len: u8,
+    ) -> Self {
         Self {
             seg_type,
             timestamp_min: (now_unix_secs() / 60) as u32,
@@ -972,9 +974,8 @@ async fn read_tcp_first_segment<R: AsyncRead + Unpin>(
     r.read_exact(&mut nonce).await?;
     let mut enc_meta = [0u8; META_ENC_LEN];
     r.read_exact(&mut enc_meta).await?;
-    let (user_idx, key, bucket, meta) =
-        try_decrypt_metadata(&enc_meta, &nonce, users, None, cache)
-            .ok_or_else(|| anyhow!("mieru: metadata authentication failed"))?;
+    let (user_idx, key, bucket, meta) = try_decrypt_metadata(&enc_meta, &nonce, users, None, cache)
+        .ok_or_else(|| anyhow!("mieru: metadata authentication failed"))?;
     inc_nonce(&mut nonce);
     let seg = read_tcp_segment_body(r, &key, &mut nonce, meta).await?;
     Ok((user_idx, key, bucket, nonce, seg))
@@ -1034,7 +1035,11 @@ fn decode_udp_packet(
 
     let payload_start = NONCE_LEN + META_ENC_LEN + prefix_len;
     let payload = if payload_wire_len > 0 {
-        aead_decrypt(&key, &nonce, &pkt[payload_start..payload_start + payload_wire_len])?
+        aead_decrypt(
+            &key,
+            &nonce,
+            &pkt[payload_start..payload_start + payload_wire_len],
+        )?
     } else {
         Vec::new()
     };
@@ -1061,7 +1066,10 @@ fn encode_open_resp(reply: u8) -> Vec<u8> {
 
 fn parse_open_req(payload: &[u8]) -> Result<(u8, Addr)> {
     if payload.len() < 7 {
-        return Err(anyhow!("mieru: openReq payload too short ({})", payload.len()));
+        return Err(anyhow!(
+            "mieru: openReq payload too short ({})",
+            payload.len()
+        ));
     }
     if payload[0] != 0x05 || payload[2] != 0x00 {
         return Err(anyhow!("mieru: invalid SOCKS5 openReq header"));
@@ -1249,8 +1257,16 @@ fn spawn_session(
     } else {
         MAX_TCP_PAYLOAD
     };
-    let tx_data_type = if is_client { SEG_DATA_C2S } else { SEG_DATA_S2C };
-    let rx_data_type = if is_client { SEG_DATA_S2C } else { SEG_DATA_C2S };
+    let tx_data_type = if is_client {
+        SEG_DATA_C2S
+    } else {
+        SEG_DATA_S2C
+    };
+    let rx_data_type = if is_client {
+        SEG_DATA_S2C
+    } else {
+        SEG_DATA_C2S
+    };
     let tx_ack_type = if is_client { SEG_ACK_C2S } else { SEG_ACK_S2C };
     let rx_ack_type = if is_client { SEG_ACK_S2C } else { SEG_ACK_C2S };
 
@@ -1263,15 +1279,17 @@ fn spawn_session(
         let abort_flag = Arc::new(AtomicBool::new(false));
         let abort_notify = Arc::new(Notify::new());
 
-        if let Some(ext) = external_cancel {
+        // Guarded: dies with the bridged pump instead of
+        // detaching and pinning the notify/flags forever.
+        let _cancel_watch = external_cancel.map(|ext| {
             let af = abort_flag.clone();
             let an = abort_notify.clone();
-            tokio::spawn(async move {
+            crate::transport::AbortOnDrop(tokio::spawn(async move {
                 ext.notified().await;
                 af.store(true, Ordering::Release);
                 an.notify_waiters();
-            });
-        }
+            }))
+        });
 
         // RX future: processes incoming DATA, ACK, CLOSE_REQ, CLOSE_RESP.
         let rx_tx = tx.clone();
@@ -1327,7 +1345,8 @@ fn spawn_session(
                         let mut exp = rx_expected.load(Ordering::Acquire);
                         let sseq = seg.meta.seq;
                         if sseq == exp {
-                            if !seg.payload.is_empty() && far_w.write_all(&seg.payload).await.is_err()
+                            if !seg.payload.is_empty()
+                                && far_w.write_all(&seg.payload).await.is_err()
                             {
                                 rx_abort_flag.store(true, Ordering::Release);
                                 rx_abort_notify.notify_waiters();
@@ -1671,11 +1690,9 @@ impl MieruOutbound {
         match self.cfg.transport {
             Transport::Tcp => {
                 let stream: BoxStream = match &self.cfg.detour {
-                    Some(detour) => {
-                        tokio::time::timeout(CONNECT_TIMEOUT, detour.dial_tcp(&target))
-                            .await
-                            .map_err(|_| anyhow!("mieru detour connect timeout"))??
-                    }
+                    Some(detour) => tokio::time::timeout(CONNECT_TIMEOUT, detour.dial_tcp(&target))
+                        .await
+                        .map_err(|_| anyhow!("mieru detour connect timeout"))??,
                     None => {
                         let resolved = target.resolve().await?;
                         let tcp =
@@ -2034,16 +2051,68 @@ async fn handle_server_udp_associate(
 ) {
     let (mut rd, wr) = tokio::io::split(stream);
     let wr = Arc::new(AsyncMutex::new(wr));
-    let mut assoc: HashMap<Addr, Arc<dyn UdpSession>> = HashMap::new();
-    let mut pump_handles: Vec<tokio::task::JoinHandle<()>> = Vec::new();
-
+    // Capped + idle-reaped: dest -> (session, last activity, pump).
+    // Past the cap new destinations are refused *before* dialling
+    // (previously they dialled + spawned a pump every packet and
+    // were simply not cached: unbounded tasks/sockets).
+    let mut assoc: HashMap<
+        Addr,
+        (
+            Arc<dyn UdpSession>,
+            tokio::time::Instant,
+            tokio::task::JoinHandle<()>,
+        ),
+    > = HashMap::new();
+    // Reader task so idle pruning ticks even when the client is
+    // silent (cancelling a framed read mid-packet would corrupt it).
+    let (pkt_tx, mut pkt_rx) = tokio::sync::mpsc::channel::<(Addr, Vec<u8>)>(64);
+    let reader = tokio::spawn(async move {
+        loop {
+            match read_udp_encap(&mut rd).await {
+                Ok(x) => {
+                    if pkt_tx.send(x).await.is_err() {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    let mut reap = tokio::time::interval(std::time::Duration::from_secs(30));
+    reap.tick().await;
     loop {
-        let (dest, data) = match read_udp_encap(&mut rd).await {
-            Ok(x) => x,
-            Err(_) => break,
+        let (dest, data) = tokio::select! {
+            _ = reap.tick() => {
+                let now = tokio::time::Instant::now();
+                assoc.retain(|_, (_, last, task)| {
+                    if now.duration_since(*last) >= crate::relay::UDP_SESSION_IDLE {
+                        task.abort();
+                        false
+                    } else {
+                        true
+                    }
+                });
+                continue;
+            }
+            pkt = pkt_rx.recv() => match pkt {
+                Some(x) => x,
+                None => break,
+            },
         };
-        let udp_sess = if let Some(existing) = assoc.get(&dest) {
+        let now = tokio::time::Instant::now();
+        assoc.retain(|_, (_, last, task)| {
+            if now.duration_since(*last) >= crate::relay::UDP_SESSION_IDLE {
+                task.abort();
+                false
+            } else {
+                true
+            }
+        });
+        let udp_sess = if let Some((existing, last, _)) = assoc.get_mut(&dest) {
+            *last = now;
             existing.clone()
+        } else if assoc.len() >= MAX_UDP_ASSOC_DESTS.min(crate::relay::UDP_MAX_SESSIONS) {
+            continue; // refuse new destination past cap
         } else {
             let ob = match router.route(&inbound_tag, &dest).await {
                 Ok(o) => o,
@@ -2076,19 +2145,19 @@ async fn handle_server_udp_associate(
                     }
                 }
             });
-            pump_handles.push(handle);
-            if assoc.len() < MAX_UDP_ASSOC_DESTS {
-                assoc.insert(dest.clone(), sess.clone());
-            }
+            assoc.insert(dest.clone(), (sess.clone(), now, handle));
             sess
         };
         if let Err(e) = udp_sess.send(&dest, &data).await {
             tracing::debug!("mieru udp assoc send to {dest} failed: {e}");
+            if let Some((_, _, task)) = assoc.remove(&dest) {
+                task.abort();
+            }
         }
     }
-
-    for h in pump_handles {
-        h.abort();
+    reader.abort();
+    for (_, (_, _, task)) in assoc {
+        task.abort();
     }
 }
 
@@ -2249,10 +2318,7 @@ async fn handle_tcp_underlay(
         }
     }
 
-    sessions
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clear();
+    sessions.lock().unwrap_or_else(|e| e.into_inner()).clear();
     Ok(())
 }
 
@@ -2281,14 +2347,14 @@ async fn serve_udp_socket(
             map.get(&peer_addr).cloned()
         };
         let preferred_user = existing_peer.as_ref().map(|p| p.user_idx);
-        let (user_idx, seg) =
-            match decode_udp_packet(&buf[..n], &cfg.users, preferred_user, &cache) {
-                Ok(x) => x,
-                Err(_) => {
-                    // Wrong credentials or malformed packet: drop silently, no response.
-                    continue;
-                }
-            };
+        let (user_idx, seg) = match decode_udp_packet(&buf[..n], &cfg.users, preferred_user, &cache)
+        {
+            Ok(x) => x,
+            Err(_) => {
+                // Wrong credentials or malformed packet: drop silently, no response.
+                continue;
+            }
+        };
 
         let peer = match existing_peer {
             Some(p) if p.user_idx == user_idx => {
@@ -2401,16 +2467,20 @@ pub async fn serve_inbound(v: Value, router: Arc<crate::route::Router>) -> Resul
                 handles.push(tokio::spawn(async move {
                     loop {
                         let (tcp, _peer) = listener.accept().await?;
+                        let Some(pending) = crate::relay::try_acquire_pending() else {
+                            drop(tcp);
+                            continue;
+                        };
                         let _ = tcp.set_nodelay(true);
                         let cfg = cfg.clone();
                         let cache = cache.clone();
                         let router = router.clone();
-                        tokio::spawn(async move {
+                        tokio::spawn(crate::relay::with_pending(pending, async move {
                             let stream: BoxStream = Box::pin(tcp);
                             if let Err(e) = handle_tcp_underlay(stream, cfg, cache, router).await {
                                 tracing::debug!("mieru inbound tcp conn error: {e}");
                             }
-                        });
+                        }));
                     }
                     #[allow(unreachable_code)]
                     Ok::<(), anyhow::Error>(())
@@ -2452,7 +2522,6 @@ pub async fn serve_inbound(v: Value, router: Arc<crate::route::Router>) -> Resul
 mod tests {
     use super::*;
     use serde_json::json;
-
 
     /// In-memory UDP echo outbound: lets UDP-over-TCP framing be tested
     /// even where the sandbox blocks real UDP sendto (EPERM).
@@ -2519,7 +2588,6 @@ mod tests {
         let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
         l.local_addr().unwrap().port()
     }
-
 
     /// Some sandboxes block UDP sendto entirely (EPERM); probe and skip
     /// rather than fail. On a normal host the full test runs.

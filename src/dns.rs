@@ -36,7 +36,7 @@ static CRYPTO_INIT: Once = Once::new();
 #[allow(deprecated)]
 fn ensure_crypto_provider() {
     CRYPTO_INIT.call_once(|| {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = crate::tls_util::ring_provider().install_default();
     });
 }
 
@@ -45,7 +45,9 @@ fn tls_client_config() -> Arc<ClientConfig> {
     let mut roots = RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     Arc::new(
-        ClientConfig::builder()
+        ClientConfig::builder_with_provider(std::sync::Arc::new(crate::tls_util::ring_provider()))
+            .with_protocol_versions(&[&rustls::version::TLS12, &rustls::version::TLS13])
+            .expect("tls versions")
             .with_root_certificates(roots)
             .with_no_client_auth(),
     )
@@ -63,10 +65,23 @@ struct DnsServer {
 }
 
 enum ServerKind {
-    Udp { host: String, port: u16 },
-    Tcp { host: String, port: u16 },
-    Tls { host: String, port: u16 },
-    Https { host: String, port: u16, path: String },
+    Udp {
+        host: String,
+        port: u16,
+    },
+    Tcp {
+        host: String,
+        port: u16,
+    },
+    Tls {
+        host: String,
+        port: u16,
+    },
+    Https {
+        host: String,
+        port: u16,
+        path: String,
+    },
     Local,
     FakeIp(FakeIpPool),
 }
@@ -292,7 +307,10 @@ impl DnsClient {
     /// raw DNS response wire bytes (preserving the query ID).
     pub async fn exchange(&self, query: &[u8]) -> Result<Vec<u8>> {
         if query.len() < 12 {
-            return Err(anyhow!("dns exchange: query too short ({} bytes)", query.len()));
+            return Err(anyhow!(
+                "dns exchange: query too short ({} bytes)",
+                query.len()
+            ));
         }
         let primary = &self.servers[self.default_idx];
         match &primary.kind {
@@ -332,7 +350,12 @@ impl DnsClient {
                 let (qname, qtype, _qclass, q_end) = parse_dns_query_details(query)?;
                 if qtype == QTYPE_A {
                     let ip = pool.allocate(&qname)?;
-                    Ok(build_synthetic_response(query, q_end, &[IpAddr::V4(ip)], QTYPE_A))
+                    Ok(build_synthetic_response(
+                        query,
+                        q_end,
+                        &[IpAddr::V4(ip)],
+                        QTYPE_A,
+                    ))
                 } else {
                     Ok(build_synthetic_response(query, q_end, &[], qtype))
                 }
@@ -439,8 +462,7 @@ impl DnsServer {
                         }
                     }
                     if ips.is_empty() {
-                        Err(first_err
-                            .unwrap_or_else(|| anyhow!("no A/AAAA records for {host}")))
+                        Err(first_err.unwrap_or_else(|| anyhow!("no A/AAAA records for {host}")))
                     } else {
                         apply_strategy(ips, strategy, host)
                     }
@@ -822,7 +844,9 @@ fn apply_strategy(ips: Vec<IpAddr>, strategy: &str, host: &str) -> Result<Vec<Ip
         }
     };
     if out.is_empty() {
-        Err(anyhow!("no addresses matching strategy '{strategy}' for {host}"))
+        Err(anyhow!(
+            "no addresses matching strategy '{strategy}' for {host}"
+        ))
     } else {
         Ok(out)
     }
@@ -1112,7 +1136,9 @@ mod tests {
 
         // Outside range is not fakeip.
         assert!(!client.is_fakeip(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))));
-        assert!(client.reverse_fakeip(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))).is_none());
+        assert!(client
+            .reverse_fakeip(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)))
+            .is_none());
     }
 
     #[test]
@@ -1131,31 +1157,20 @@ mod tests {
 
         // Answer 1: pointer to offset 12 (0xC00C), TYPE=A(1), CLASS=IN(1), TTL=60, RDLEN=4, 93.184.216.34
         resp.extend_from_slice(&[
-            0xC0, 0x0C,
-            0x00, 0x01,
-            0x00, 0x01,
-            0x00, 0x00, 0x00, 0x3C,
-            0x00, 0x04,
-            93, 184, 216, 34,
+            0xC0, 0x0C, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3C, 0x00, 0x04, 93, 184, 216,
+            34,
         ]);
         // Answer 2: pointer to offset 12, TYPE=AAAA(28), CLASS=IN(1), TTL=60, RDLEN=16, 2606:2800:220:1::1
         let v6: Ipv6Addr = "2606:2800:220:1::1".parse().unwrap();
         resp.extend_from_slice(&[
-            0xC0, 0x0C,
-            0x00, 0x1C,
-            0x00, 0x01,
-            0x00, 0x00, 0x00, 0x3C,
-            0x00, 0x10,
+            0xC0, 0x0C, 0x00, 0x1C, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3C, 0x00, 0x10,
         ]);
         resp.extend_from_slice(&v6.octets());
 
         let ips = parse_response(&resp).unwrap();
         assert_eq!(
             ips,
-            vec![
-                IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)),
-                IpAddr::V6(v6),
-            ]
+            vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)), IpAddr::V6(v6),]
         );
     }
 
@@ -1210,7 +1225,10 @@ mod tests {
         }
         let SocketAddr::V4(v4) = addr else {
             unsafe { libc::close(fd) };
-            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "v4 only"));
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "v4 only",
+            ));
         };
         let mut sa: libc::sockaddr_in = unsafe { std::mem::zeroed() };
         sa.sin_family = libc::AF_INET as libc::sa_family_t;

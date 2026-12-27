@@ -28,6 +28,15 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use tokio::io::{AsyncBufRead, AsyncRead, AsyncWrite, ReadBuf};
 
+/// Ring crypto provider. `default_provider` is deprecated only
+/// because ring has no post-quantum groups; that is deliberate
+/// here (MLKEM key_share stalls Go hy2 peers, see quic_proto),
+/// and REALITY adds its own X25519MLKEM768 group where needed.
+#[allow(deprecated)]
+pub(crate) fn ring_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
+}
+
 pub fn tls_enabled(cfg: &Value) -> bool {
     b(cfg, "enabled")
 }
@@ -173,8 +182,7 @@ impl AsyncRead for RecordGatedStream {
                                 let rec_type = self.header[0];
                                 let rec_major = self.header[1];
                                 let rec_len =
-                                    u16::from_be_bytes([self.header[3], self.header[4]])
-                                        as usize;
+                                    u16::from_be_bytes([self.header[3], self.header[4]]) as usize;
                                 // 20=CCS, 21=alert, 22=handshake, 23=appdata;
                                 // max ciphertext record is 2^14 + 2048.
                                 if !(20..=23).contains(&rec_type)
@@ -644,7 +652,7 @@ fn plain_client_config(
     default_sni: &str,
 ) -> Result<(Arc<ClientConfig>, ServerName<'static>)> {
     check_unsupported(cfg)?;
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(ring_provider());
     let builder = ClientConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()
         .map_err(|e| anyhow!("tls versions: {e}"))?;
@@ -779,7 +787,7 @@ pub fn tls_acceptor(cfg: &Value) -> Result<Option<tokio_rustls::TlsAcceptor>> {
                 (vec![cert], key)
             }
         };
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(ring_provider());
     let mut config = ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|e| anyhow!("tls versions: {e}"))?

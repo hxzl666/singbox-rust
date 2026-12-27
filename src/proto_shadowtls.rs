@@ -49,7 +49,9 @@ use hmac::{Hmac, Mac};
 use rand::RngCore;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, TrustAnchor, UnixTime};
-use rustls::{ClientConfig, ClientConnection, DigitallySignedStruct, RootCertStore, SignatureScheme};
+use rustls::{
+    ClientConfig, ClientConnection, DigitallySignedStruct, RootCertStore, SignatureScheme,
+};
 use serde_json::Value;
 use sha1::{Digest as Sha1Digest, Sha1};
 use sha2::{Sha256, Sha384};
@@ -64,9 +66,8 @@ use tokio::net::{TcpListener, TcpStream};
 
 /// Callback invoked by ShadowTLS inbound to hand an extracted inner stream to
 /// its configured `detour` inbound.
-pub type InjectFn = Arc<
-    dyn Fn(Value, BoxStream, Arc<Router>) -> BoxFuture<'static, Result<()>> + Send + Sync,
->;
+pub type InjectFn =
+    Arc<dyn Fn(Value, BoxStream, Arc<Router>) -> BoxFuture<'static, Result<()>> + Send + Sync>;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_TLS_RECORD_PAYLOAD: usize = 18_432;
@@ -160,7 +161,10 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 }
 
 fn xor_with_key(data: &[u8], key: &[u8; 32]) -> Vec<u8> {
-    data.iter().enumerate().map(|(i, b)| b ^ key[i & 31]).collect()
+    data.iter()
+        .enumerate()
+        .map(|(i, b)| b ^ key[i & 31])
+        .collect()
 }
 
 fn derive_v3_xor_key(password: &str, server_random: &[u8; 32]) -> [u8; 32] {
@@ -757,16 +761,13 @@ pub async fn serve_inbound(
     inject: InjectFn,
 ) -> Result<()> {
     let cfg = Arc::new(parse_inbound_cfg(&v)?);
-    let inner_cfg = inbounds_by_tag
-        .get(&cfg.detour)
-        .cloned()
-        .ok_or_else(|| {
-            anyhow!(
-                "shadowtls inbound '{}': detour inbound '{}' not found",
-                cfg.tag,
-                cfg.detour
-            )
-        })?;
+    let inner_cfg = inbounds_by_tag.get(&cfg.detour).cloned().ok_or_else(|| {
+        anyhow!(
+            "shadowtls inbound '{}': detour inbound '{}' not found",
+            cfg.tag,
+            cfg.detour
+        )
+    })?;
     let bind_addr = format!("{}:{}", cfg.listen, cfg.listen_port);
     let listener = TcpListener::bind(&bind_addr)
         .await
@@ -774,11 +775,15 @@ pub async fn serve_inbound(
 
     loop {
         let (stream, _peer) = listener.accept().await?;
+        let Some(pending) = crate::relay::try_acquire_pending() else {
+            drop(stream);
+            continue;
+        };
         let cfg = cfg.clone();
         let router = router.clone();
         let inner_cfg = inner_cfg.clone();
         let inject = inject.clone();
-        tokio::spawn(async move {
+        tokio::spawn(crate::relay::with_pending(pending, async move {
             let res = match cfg.version {
                 3 => serve_v3_conn(stream, cfg, inner_cfg, router, inject).await,
                 2 => serve_v2_conn(stream, cfg, inner_cfg, router, inject).await,
@@ -788,7 +793,7 @@ pub async fn serve_inbound(
             if let Err(e) = res {
                 tracing::debug!("shadowtls inbound conn error: {e:#}");
             }
-        });
+        }));
     }
 }
 
@@ -841,7 +846,13 @@ impl Tls13Cipher {
         }
     }
 
-    fn hkdf_expand_label(self, secret: &[u8], label: &[u8], context: &[u8], len: usize) -> Result<Vec<u8>> {
+    fn hkdf_expand_label(
+        self,
+        secret: &[u8],
+        label: &[u8],
+        context: &[u8],
+        len: usize,
+    ) -> Result<Vec<u8>> {
         let full_label_len = 6 + label.len();
         if full_label_len > 255 || context.len() > 255 || len > u16::MAX as usize {
             return Err(anyhow!("tls13 hkdf label/context length overflow"));
@@ -957,7 +968,10 @@ impl TrafficKeys {
 
     fn decrypt_record(&mut self, ciphertext: &[u8]) -> Result<(u8, Vec<u8>)> {
         if ciphertext.len() < 17 || ciphertext.len() > MAX_TLS_RECORD_PAYLOAD {
-            return Err(anyhow!("tls13 ciphertext invalid length {}", ciphertext.len()));
+            return Err(anyhow!(
+                "tls13 ciphertext invalid length {}",
+                ciphertext.len()
+            ));
         }
         let nonce = self.make_nonce();
         let len_be = (ciphertext.len() as u16).to_be_bytes();
@@ -1062,8 +1076,8 @@ fn build_v3_client_hello(
     // 1. server_name (0x0000), unless server_name is an IP address
     if !tls.server_name.is_empty() && tls.server_name.parse::<IpAddr>().is_err() {
         let name = tls.server_name.as_bytes();
-        let name_len = u16::try_from(name.len())
-            .map_err(|_| anyhow!("shadowtls v3: server_name too long"))?;
+        let name_len =
+            u16::try_from(name.len()).map_err(|_| anyhow!("shadowtls v3: server_name too long"))?;
         let list_len = name_len + 3;
         let ext_len = list_len + 2;
         exts.extend_from_slice(&0x0000u16.to_be_bytes());
@@ -1159,7 +1173,9 @@ struct ParsedServerHello {
 
 fn parse_tls13_server_hello(payload: &[u8]) -> Result<ParsedServerHello> {
     if payload.len() < 4 || payload[0] != 0x02 {
-        return Err(anyhow!("shadowtls v3: expected ServerHello handshake message"));
+        return Err(anyhow!(
+            "shadowtls v3: expected ServerHello handshake message"
+        ));
     }
     let body_len =
         ((payload[1] as usize) << 16) | ((payload[2] as usize) << 8) | (payload[3] as usize);
@@ -1268,9 +1284,8 @@ fn parse_tls13_certificate(body: &[u8]) -> Result<Vec<CertificateDer<'static>>> 
         .checked_add(ctx_len)
         .filter(|&p| p + 3 <= body.len())
         .ok_or_else(|| anyhow!("shadowtls v3: truncated Certificate context"))?;
-    let list_len = ((body[pos] as usize) << 16)
-        | ((body[pos + 1] as usize) << 8)
-        | (body[pos + 2] as usize);
+    let list_len =
+        ((body[pos] as usize) << 16) | ((body[pos + 1] as usize) << 8) | (body[pos + 2] as usize);
     pos += 3;
     let list_end = pos
         .checked_add(list_len)
@@ -1311,7 +1326,7 @@ fn verify_v3_cert_and_sig(
     if certs.is_empty() {
         return Err(anyhow!("shadowtls v3: server sent empty certificate chain"));
     }
-    let provider = rustls::crypto::ring::default_provider();
+    let provider = crate::tls_util::ring_provider();
     let algs = &provider.signature_verification_algorithms;
     let ee = webpki::EndEntityCert::try_from(&certs[0])
         .map_err(|e| anyhow!("shadowtls v3: invalid server leaf cert: {e:?}"))?;
@@ -1773,6 +1788,11 @@ async fn serve_v3_conn(
             .cloned()
     });
 
+    // Established quota before dialling the handshake server: the
+    // unauthenticated splice is a metered relay, and the dial
+    // itself must be counted. Authenticated conns drop this permit
+    // below; the inner inbound takes its own via route_and_copy.
+    let permit = crate::relay::try_acquire_established().ok_or_else(crate::relay::quota_error)?;
     // Dial handshake server & forward ClientHello
     let hs_stream = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
         let sa = hs_addr.resolve().await?;
@@ -1787,18 +1807,21 @@ async fn serve_v3_conn(
     let Some(password) = matched_pwd else {
         let (leftover, c_rd) = c_reader.into_parts();
         let (mut h_rd, mut h_wr) = tokio::io::split(hs_stream);
-        let mut c_rd_prefixed = tokio::io::AsyncReadExt::chain(std::io::Cursor::new(leftover), c_rd);
-        let c2h = async {
-            let _ = tokio::io::copy(&mut c_rd_prefixed, &mut h_wr).await;
-            let _ = h_wr.shutdown().await;
-        };
-        let h2c = async {
-            let _ = tokio::io::copy(&mut h_rd, &mut c_wr).await;
-            let _ = c_wr.shutdown().await;
-        };
-        let _ = tokio::join!(c2h, h2c);
+        let mut c_rd_prefixed =
+            tokio::io::AsyncReadExt::chain(std::io::Cursor::new(leftover), c_rd);
+        // Unauthenticated splice: metered relay (quota + half-close/idle
+        // bounds), same as reality splice.
+        let _ = crate::relay::relay_split_with_permit(
+            &mut c_rd_prefixed,
+            &mut c_wr,
+            &mut h_rd,
+            &mut h_wr,
+            permit,
+        )
+        .await;
         return Ok(());
     };
+    drop(permit);
 
     // Authenticated v3 relay until client switch frame
     let (h_rd, mut h_wr) = tokio::io::split(hs_stream);
@@ -1874,11 +1897,11 @@ async fn serve_v3_conn(
     // Inject extracted stream into inner inbound
     let (near, far) = tokio::io::duplex(65536);
     let inject_fut = (inject)(inner_cfg, Box::pin(far), router);
-    tokio::spawn(async move {
+    let _inject = crate::transport::AbortOnDrop(tokio::spawn(async move {
         if let Err(e) = inject_fut.await {
             tracing::debug!("shadowtls v3 inner inbound error: {e:#}");
         }
-    });
+    }));
 
     let (mut near_rd, mut near_wr) = tokio::io::split(near);
     if !first_plain.is_empty() {
@@ -1924,7 +1947,27 @@ async fn serve_v3_conn(
         let _ = c_wr.shutdown().await;
     };
 
-    let _ = tokio::join!(c2n, n2c);
+    // Half-close grace, not join-forever: when one direction
+    // ends the other gets the relay half-close bound to drain,
+    // then the handler (and its sockets) are released.
+    tokio::pin!(c2n);
+    tokio::pin!(n2c);
+    tokio::select! {
+        _ = &mut c2n => {
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(120),
+                &mut n2c,
+            )
+            .await;
+        }
+        _ = &mut n2c => {
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(120),
+                &mut c2n,
+            )
+            .await;
+        }
+    }
     Ok(())
 }
 
@@ -1981,7 +2024,7 @@ impl ServerCertVerifier for NoVerify {
 }
 
 fn build_rustls_client_config(tls: &ClientTlsCfg, tls12_only: bool) -> Result<Arc<ClientConfig>> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(crate::tls_util::ring_provider());
     let builder = ClientConfig::builder_with_provider(provider.clone());
     let builder = if tls12_only {
         builder
@@ -2227,11 +2270,11 @@ async fn serve_v2_conn(
 
     let (near, far) = tokio::io::duplex(65536);
     let inject_fut = (inject)(inner_cfg, Box::pin(far), router);
-    tokio::spawn(async move {
+    let _inject = crate::transport::AbortOnDrop(tokio::spawn(async move {
         if let Err(e) = inject_fut.await {
             tracing::debug!("shadowtls v2 inner inbound error: {e:#}");
         }
-    });
+    }));
 
     let (mut near_rd, mut near_wr) = tokio::io::split(near);
     if !first_plain.is_empty() {
@@ -2261,7 +2304,10 @@ async fn serve_v2_conn(
             match near_rd.read(&mut buf).await {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
-                    if write_record(&mut c_wr, REC_APPDATA, &buf[..n]).await.is_err() {
+                    if write_record(&mut c_wr, REC_APPDATA, &buf[..n])
+                        .await
+                        .is_err()
+                    {
                         break;
                     }
                 }
@@ -2270,7 +2316,27 @@ async fn serve_v2_conn(
         let _ = c_wr.shutdown().await;
     };
 
-    let _ = tokio::join!(c2n, n2c);
+    // Half-close grace, not join-forever: when one direction
+    // ends the other gets the relay half-close bound to drain,
+    // then the handler (and its sockets) are released.
+    tokio::pin!(c2n);
+    tokio::pin!(n2c);
+    tokio::select! {
+        _ = &mut c2n => {
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(120),
+                &mut n2c,
+            )
+            .await;
+        }
+        _ = &mut n2c => {
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(120),
+                &mut c2n,
+            )
+            .await;
+        }
+    }
     Ok(())
 }
 
@@ -2432,15 +2498,15 @@ async fn serve_v1_conn(
 
     let (mut near_rd, mut near_wr) = tokio::io::split(near);
     let mut c_rd_prefixed = tokio::io::AsyncReadExt::chain(std::io::Cursor::new(leftover), c_rd);
-    let c2n = async {
-        let _ = tokio::io::copy(&mut c_rd_prefixed, &mut near_wr).await;
-        let _ = near_wr.shutdown().await;
-    };
-    let n2c = async {
-        let _ = tokio::io::copy(&mut near_rd, &mut c_wr).await;
-        let _ = c_wr.shutdown().await;
-    };
-    let _ = tokio::join!(c2n, n2c);
+    // Inner inbound meters via route_and_copy; unmetered here to avoid
+    // double-counting, same lifetime bounds.
+    let _ = crate::relay::relay_split_unmetered(
+        &mut c_rd_prefixed,
+        &mut c_wr,
+        &mut near_rd,
+        &mut near_wr,
+    )
+    .await;
     Ok(())
 }
 
@@ -2462,9 +2528,10 @@ mod tests {
 
     fn make_test_router() -> Arc<Router> {
         let mut reg = Registry::default();
-        let direct = crate::outbound_basic::build(&json!({"type": "direct", "tag": "direct"}), &reg)
-            .unwrap()
-            .unwrap();
+        let direct =
+            crate::outbound_basic::build(&json!({"type": "direct", "tag": "direct"}), &reg)
+                .unwrap()
+                .unwrap();
         reg.order.push("direct".into());
         reg.outbounds.insert("direct".into(), direct);
         Arc::new(Router::new(&json!({}), reg).unwrap())
@@ -2647,7 +2714,10 @@ mod tests {
             let st_port = free_port().await;
 
             let mut inbounds_by_tag = HashMap::new();
-            inbounds_by_tag.insert("inner".to_string(), json!({"type": "inner", "tag": "inner"}));
+            inbounds_by_tag.insert(
+                "inner".to_string(),
+                json!({"type": "inner", "tag": "inner"}),
+            );
             let router = make_test_router();
             let inbound_cfg = json!({
                 "type": "shadowtls",
@@ -2686,7 +2756,10 @@ mod tests {
             .unwrap();
 
             // Small echo
-            let mut s = ob.dial_tcp(&Addr::Domain("ignored.invalid".into(), 1)).await.unwrap();
+            let mut s = ob
+                .dial_tcp(&Addr::Domain("ignored.invalid".into(), 1))
+                .await
+                .unwrap();
             s.write_all(b"hello shadowtls v3 strict").await.unwrap();
             s.flush().await.unwrap();
             let mut got = vec![0u8; 25];
@@ -2722,7 +2795,10 @@ mod tests {
             let st_port = free_port().await;
 
             let mut inbounds_by_tag = HashMap::new();
-            inbounds_by_tag.insert("inner".to_string(), json!({"type": "inner", "tag": "inner"}));
+            inbounds_by_tag.insert(
+                "inner".to_string(),
+                json!({"type": "inner", "tag": "inner"}),
+            );
             let router = make_test_router();
             let inbound_cfg = json!({
                 "type": "shadowtls",
@@ -2760,7 +2836,10 @@ mod tests {
             .unwrap()
             .unwrap();
 
-            let mut s = ob.dial_tcp(&Addr::Domain("ignored".into(), 1)).await.unwrap();
+            let mut s = ob
+                .dial_tcp(&Addr::Domain("ignored".into(), 1))
+                .await
+                .unwrap();
             s.write_all(b"hello v3 lossy").await.unwrap();
             s.flush().await.unwrap();
             let mut got = vec![0u8; 14];
@@ -2783,7 +2862,10 @@ mod tests {
             let st_port = free_port().await;
 
             let mut inbounds_by_tag = HashMap::new();
-            inbounds_by_tag.insert("inner".to_string(), json!({"type": "inner", "tag": "inner"}));
+            inbounds_by_tag.insert(
+                "inner".to_string(),
+                json!({"type": "inner", "tag": "inner"}),
+            );
             let router = make_test_router();
             let inbound_cfg = json!({
                 "type": "shadowtls",
@@ -2834,7 +2916,8 @@ mod tests {
             }
 
             // 2. Raw TLS client (probe) completes handshake directly with handshake server
-            let tcp: BoxStream = Box::pin(TcpStream::connect(("127.0.0.1", st_port)).await.unwrap());
+            let tcp: BoxStream =
+                Box::pin(TcpStream::connect(("127.0.0.1", st_port)).await.unwrap());
             let mut tls = crate::tls_util::tls_client(
                 tcp,
                 &json!({"enabled": true, "server_name": "localhost", "insecure": true}),
@@ -2869,7 +2952,10 @@ mod tests {
             let st_port = free_port().await;
 
             let mut inbounds_by_tag = HashMap::new();
-            inbounds_by_tag.insert("inner".to_string(), json!({"type": "inner", "tag": "inner"}));
+            inbounds_by_tag.insert(
+                "inner".to_string(),
+                json!({"type": "inner", "tag": "inner"}),
+            );
             let router = make_test_router();
             let inbound_cfg = json!({
                 "type": "shadowtls",
@@ -2911,7 +2997,10 @@ mod tests {
             .unwrap()
             .unwrap();
 
-            let mut s = ob.dial_tcp(&Addr::Domain("ignored".into(), 1)).await.unwrap();
+            let mut s = ob
+                .dial_tcp(&Addr::Domain("ignored".into(), 1))
+                .await
+                .unwrap();
             s.write_all(b"verified-ca").await.unwrap();
             s.flush().await.unwrap();
             let mut got = vec![0u8; 11];
@@ -2934,7 +3023,10 @@ mod tests {
             let st_port = free_port().await;
 
             let mut inbounds_by_tag = HashMap::new();
-            inbounds_by_tag.insert("inner".to_string(), json!({"type": "inner", "tag": "inner"}));
+            inbounds_by_tag.insert(
+                "inner".to_string(),
+                json!({"type": "inner", "tag": "inner"}),
+            );
             let router = make_test_router();
             let inbound_cfg = json!({
                 "type": "shadowtls",
@@ -2970,7 +3062,10 @@ mod tests {
             .unwrap()
             .unwrap();
 
-            let mut s = ob.dial_tcp(&Addr::Domain("ignored".into(), 1)).await.unwrap();
+            let mut s = ob
+                .dial_tcp(&Addr::Domain("ignored".into(), 1))
+                .await
+                .unwrap();
             s.write_all(b"hello shadowtls v2").await.unwrap();
             s.flush().await.unwrap();
             let mut got = vec![0u8; 18];
@@ -2993,7 +3088,10 @@ mod tests {
             let st_port = free_port().await;
 
             let mut inbounds_by_tag = HashMap::new();
-            inbounds_by_tag.insert("inner".to_string(), json!({"type": "inner", "tag": "inner"}));
+            inbounds_by_tag.insert(
+                "inner".to_string(),
+                json!({"type": "inner", "tag": "inner"}),
+            );
             let router = make_test_router();
             let inbound_cfg = json!({
                 "type": "shadowtls",
@@ -3027,7 +3125,10 @@ mod tests {
             .unwrap()
             .unwrap();
 
-            let mut s = ob.dial_tcp(&Addr::Domain("ignored".into(), 1)).await.unwrap();
+            let mut s = ob
+                .dial_tcp(&Addr::Domain("ignored".into(), 1))
+                .await
+                .unwrap();
             s.write_all(b"hello shadowtls v1").await.unwrap();
             s.flush().await.unwrap();
             let mut got = vec![0u8; 18];

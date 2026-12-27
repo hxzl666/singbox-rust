@@ -38,6 +38,7 @@
 //! streams (see `proto_vless_trojan`); we never emit `0x02` ourselves.
 
 use crate::core::{b, kind_of, s, u, Addr, BoxStream};
+use crate::tls_util::{RecordGatedStream, VisionWire};
 use anyhow::{anyhow, Result};
 use base64::{
     engine::general_purpose::{STANDARD, URL_SAFE, URL_SAFE_NO_PAD},
@@ -69,7 +70,6 @@ use std::cell::RefCell;
 use std::fmt;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use crate::tls_util::{RecordGatedStream, VisionWire};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use x25519_dalek::{x25519, X25519_BASEPOINT_BYTES};
 
@@ -91,15 +91,18 @@ pub fn reality_enabled(tls_cfg: &Value) -> bool {
 
 fn reality_cfg(tls_cfg: &Value) -> Result<&Value> {
     if !b(tls_cfg, "enabled") {
-        return Err(anyhow!(
-            "tls.reality.enabled requires tls.enabled = true"
-        ));
+        return Err(anyhow!("tls.reality.enabled requires tls.enabled = true"));
     }
     let r = tls_cfg
         .get("reality")
         .filter(|r| b(r, "enabled"))
         .ok_or_else(|| anyhow!("tls.reality is not enabled"))?;
-    for k in ["mldsa65_verify", "mldsa65_seed", "mldsa65Verify", "mldsa65Seed"] {
+    for k in [
+        "mldsa65_verify",
+        "mldsa65_seed",
+        "mldsa65Verify",
+        "mldsa65Seed",
+    ] {
         if let Some(v) = r.get(k) {
             let non_empty = match v {
                 Value::String(x) => !x.trim().is_empty(),
@@ -144,8 +147,8 @@ pub fn parse_short_id(value: &str) -> Result<[u8; 8]> {
             "tls.reality.short_id: '{v}' must have even hex length"
         ));
     }
-    let bytes = hex::decode(v)
-        .map_err(|_| anyhow!("tls.reality.short_id: '{v}' is not valid hex"))?;
+    let bytes =
+        hex::decode(v).map_err(|_| anyhow!("tls.reality.short_id: '{v}' is not valid hex"))?;
     let mut out = [0u8; 8];
     out[..bytes.len()].copy_from_slice(&bytes);
     Ok(out)
@@ -258,7 +261,11 @@ pub fn parse_server_cfg(tls_cfg: &Value) -> Result<ServerCfg> {
             ));
         }
     }
-    if tls_cfg.get("acme").map(|a| b(a, "enabled")).unwrap_or(false) {
+    if tls_cfg
+        .get("acme")
+        .map(|a| b(a, "enabled"))
+        .unwrap_or(false)
+    {
         return Err(anyhow!(
             "tls.acme must not be combined with tls.reality (server)"
         ));
@@ -273,9 +280,9 @@ pub fn parse_server_cfg(tls_cfg: &Value) -> Result<ServerCfg> {
         Some(Value::Array(a)) => {
             let mut out = Vec::new();
             for item in a {
-                let x = item.as_str().ok_or_else(|| {
-                    anyhow!("tls.reality.short_id: entries must be hex strings")
-                })?;
+                let x = item
+                    .as_str()
+                    .ok_or_else(|| anyhow!("tls.reality.short_id: entries must be hex strings"))?;
                 out.push(parse_short_id(x)?);
             }
             out
@@ -305,9 +312,7 @@ pub fn parse_server_cfg(tls_cfg: &Value) -> Result<ServerCfg> {
     };
     let server_name = s(tls_cfg, "server_name")
         .filter(|x| !x.trim().is_empty())
-        .ok_or_else(|| {
-            anyhow!("tls.server_name: required for REALITY server (accepted SNI)")
-        })?
+        .ok_or_else(|| anyhow!("tls.server_name: required for REALITY server (accepted SNI)"))?
         .trim()
         .to_string();
     let max_time_difference = match r.get("max_time_difference") {
@@ -611,7 +616,10 @@ struct ActiveX25519 {
 }
 
 impl ActiveKeyExchange for ActiveX25519 {
-    fn complete(self: Box<Self>, peer_pub_key: &[u8]) -> std::result::Result<SharedSecret, rustls::Error> {
+    fn complete(
+        self: Box<Self>,
+        peer_pub_key: &[u8],
+    ) -> std::result::Result<SharedSecret, rustls::Error> {
         let peer: [u8; 32] = peer_pub_key
             .try_into()
             .map_err(|_| rustls::Error::General("x25519: bad peer share length".into()))?;
@@ -659,7 +667,10 @@ struct ActiveHybrid {
 }
 
 impl ActiveKeyExchange for ActiveHybrid {
-    fn complete(self: Box<Self>, peer_pub_key: &[u8]) -> std::result::Result<SharedSecret, rustls::Error> {
+    fn complete(
+        self: Box<Self>,
+        peer_pub_key: &[u8],
+    ) -> std::result::Result<SharedSecret, rustls::Error> {
         if peer_pub_key.len() != 1088 + 32 {
             return Err(rustls::Error::General(
                 "X25519MLKEM768: bad server share length".into(),
@@ -733,8 +744,9 @@ impl SupportedKxGroup for HybridGroup {
         }
         let ek_arr = MlKemKey::<EncapsulationKey<MlKem768>>::try_from(&peer_pub_key[..1184])
             .map_err(|_| rustls::Error::General("X25519MLKEM768: bad encapsulation key".into()))?;
-        let ek = EncapsulationKey::<MlKem768>::new(&ek_arr)
-            .map_err(|_| rustls::Error::General("X25519MLKEM768: invalid encapsulation key".into()))?;
+        let ek = EncapsulationKey::<MlKem768>::new(&ek_arr).map_err(|_| {
+            rustls::Error::General("X25519MLKEM768: invalid encapsulation key".into())
+        })?;
         let (ct, mlkem_ss) = ek.encapsulate();
         let x25519_priv = fresh_x25519_priv();
         let x25519_pub = x25519(x25519_priv, X25519_BASEPOINT_BYTES);
@@ -768,7 +780,7 @@ impl SupportedKxGroup for HybridGroup {
 
 #[allow(deprecated)] // ring provider + our own X25519MLKEM768 group
 fn provider_with_groups(groups: Vec<&'static dyn SupportedKxGroup>) -> Arc<CryptoProvider> {
-    let mut p = rustls::crypto::ring::default_provider();
+    let mut p = crate::tls_util::ring_provider();
     p.kx_groups = groups;
     p.secure_random = &REALITY_RANDOM;
     Arc::new(p)
@@ -902,10 +914,9 @@ pub fn parse_leaf_ed25519(der: &[u8]) -> Option<([u8; 32], [u8; 64])> {
 pub fn make_temp_cert(auth: &[u8; 32], server_name: &str) -> Result<(Vec<u8>, Vec<u8>)> {
     let key_pair = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519)
         .map_err(|e| anyhow!("reality temp key: {e}"))?;
-    let mut params = rcgen::CertificateParams::new(vec![server_name.to_string()])
-        .unwrap_or_else(|_| {
-            rcgen::CertificateParams::new(Vec::<String>::new())
-                .expect("empty SAN params")
+    let mut params =
+        rcgen::CertificateParams::new(vec![server_name.to_string()]).unwrap_or_else(|_| {
+            rcgen::CertificateParams::new(Vec::<String>::new()).expect("empty SAN params")
         });
     params
         .distinguished_name
@@ -964,7 +975,8 @@ impl ServerCertVerifier for RealityVerifier {
         // Real dest cert (auth failed / MITM): no spider, just error, and
         // never send proxy traffic over this connection.
         Err(rustls::Error::General(
-            "REALITY verification failed (server did not prove REALITY auth; spider unsupported)".into(),
+            "REALITY verification failed (server did not prove REALITY auth; spider unsupported)"
+                .into(),
         ))
     }
     fn verify_tls12_signature(
@@ -1264,9 +1276,7 @@ fn prepare_client(cfg: &ClientCfg, default_sni: &str) -> Result<PreparedClient> 
         .clone()
         .unwrap_or_else(|| default_sni.to_string());
     if sni.is_empty() {
-        return Err(anyhow!(
-            "tls.reality: empty server_name and no default SNI"
-        ));
+        return Err(anyhow!("tls.reality: empty server_name and no default SNI"));
     }
     let server_name =
         ServerName::try_from(sni.clone()).map_err(|_| anyhow!("tls.reality: bad SNI {sni}"))?;
@@ -1401,7 +1411,9 @@ where
 
 /// REALITY client handshake over an already-connected stream.
 pub async fn client(stream: BoxStream, tls_cfg: &Value, default_sni: &str) -> Result<BoxStream> {
-    Ok(Box::pin(client_connect(stream, tls_cfg, default_sni).await?))
+    Ok(Box::pin(
+        client_connect(stream, tls_cfg, default_sni).await?,
+    ))
 }
 
 /// REALITY client handshake for VLESS Vision: rustls over a record-gated
@@ -1520,6 +1532,7 @@ async fn splice_to_dest(mut client: BoxStream, raw: Vec<u8>, cfg: &ServerCfg) ->
     } else {
         Addr::Domain(cfg.dest_host.clone(), cfg.dest_port)
     };
+    let permit = crate::relay::try_acquire_established().ok_or_else(crate::relay::quota_error)?;
     let addr = dest
         .resolve()
         .await
@@ -1533,7 +1546,7 @@ async fn splice_to_dest(mut client: BoxStream, raw: Vec<u8>, cfg: &ServerCfg) ->
     .map_err(|e| anyhow!("reality dest dial {}: {e}", cfg.dest_host))?;
     upstream.write_all(&raw).await?;
     upstream.flush().await?;
-    match tokio::io::copy_bidirectional(&mut client, &mut upstream).await {
+    match crate::relay::relay_bidirectional_with_permit(&mut client, &mut upstream, permit).await {
         Ok(_) => {}
         Err(e) => tracing::debug!("reality splice ended: {e}"),
     }
@@ -1577,10 +1590,10 @@ async fn server_prepare(mut stream: BoxStream, tls_cfg: &Value) -> Result<Server
         }
         let mut buf = [0u8; 8192];
         match tokio::time::timeout_at(deadline, stream.read(&mut buf)).await {
-            Ok(Ok(0)) => break,       // EOF
+            Ok(Ok(0)) => break, // EOF
             Ok(Ok(n)) => raw.extend_from_slice(&buf[..n]),
-            Ok(Err(_)) => break,      // read error: splice what we have
-            Err(_) => break,          // timeout: splice what we have
+            Ok(Err(_)) => break, // read error: splice what we have
+            Err(_) => break,     // timeout: splice what we have
         }
     }
 
@@ -1606,7 +1619,11 @@ async fn server_prepare(mut stream: BoxStream, tls_cfg: &Value) -> Result<Server
     // plain-X25519-only sing-box client whose supported_groups lists the
     // hybrid). When both shares are present, rustls rank prefers hybrid.
     let mut groups: Vec<&'static dyn SupportedKxGroup> = Vec::new();
-    if ch.key_shares.iter().any(|(g, _)| *g == GROUP_X25519MLKEM768) {
+    if ch
+        .key_shares
+        .iter()
+        .any(|(g, _)| *g == GROUP_X25519MLKEM768)
+    {
         groups.push(&HYBRID_GROUP);
     }
     if ch.key_shares.iter().any(|(g, _)| *g == GROUP_X25519) {
@@ -1671,10 +1688,7 @@ pub enum ServerOutcomeVision {
 /// prefix stream. The peeked ClientHello bytes replay through the gate;
 /// any prefix bytes rustls has not consumed stay in the extracted raw
 /// stream (prefix yields them before the socket), so extraction is exact.
-pub async fn server_vision(
-    stream: BoxStream,
-    tls_cfg: &Value,
-) -> Result<ServerOutcomeVision> {
+pub async fn server_vision(stream: BoxStream, tls_cfg: &Value) -> Result<ServerOutcomeVision> {
     match server_prepare(stream, tls_cfg).await? {
         ServerPrepare::Proxied => Ok(ServerOutcomeVision::Proxied),
         ServerPrepare::Accept {
@@ -1799,10 +1813,7 @@ mod tests {
         let mut bad = sealed;
         bad[0] ^= 1;
         assert_eq!(open_session_id(&server_auth, &random, &bad, &hello), None);
-        assert_eq!(
-            open_session_id(&[0u8; 32], &random, &sealed, &hello),
-            None
-        );
+        assert_eq!(open_session_id(&[0u8; 32], &random, &sealed, &hello), None);
     }
 
     #[test]
@@ -2026,10 +2037,15 @@ mod tests {
         let (comp_group, comp_pub) = client_kx.hybrid_component().unwrap();
         assert_eq!(comp_group, NamedGroup::X25519);
         assert_eq!(comp_pub, &client_kx.pub_key()[1184..]);
-        let server_done = HYBRID_GROUP.start_and_complete(client_kx.pub_key()).unwrap();
+        let server_done = HYBRID_GROUP
+            .start_and_complete(client_kx.pub_key())
+            .unwrap();
         assert_eq!(server_done.pub_key.len(), 1088 + 32);
         let client_secret = client_kx.complete(&server_done.pub_key).unwrap();
-        assert_eq!(client_secret.secret_bytes(), server_done.secret.secret_bytes());
+        assert_eq!(
+            client_secret.secret_bytes(),
+            server_done.secret.secret_bytes()
+        );
         assert_eq!(client_secret.secret_bytes().len(), 64);
 
         // Plain component: server picks X25519, client completes via
@@ -2041,7 +2057,10 @@ mod tests {
         let client_secret = client_kx
             .complete_hybrid_component(&server_done.pub_key)
             .unwrap();
-        assert_eq!(client_secret.secret_bytes(), server_done.secret.secret_bytes());
+        assert_eq!(
+            client_secret.secret_bytes(),
+            server_done.secret.secret_bytes()
+        );
         assert_eq!(client_secret.secret_bytes().len(), 32);
     }
 
@@ -2098,7 +2117,7 @@ mod tests {
             let n = sock.read(&mut buf).await.unwrap();
             assert!(n > 100);
             assert_eq!(buf[0], 22); // TLS handshake record replayed verbatim
-            // Close: client handshake then fails.
+                                    // Close: client handshake then fails.
             drop(sock);
         });
         let (cli_raw, srv_raw) = tokio::io::duplex(65536);

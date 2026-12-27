@@ -85,12 +85,16 @@ pub async fn serve(v: Value, router: Arc<Router>) -> Result<()> {
     loop {
         match listener.accept().await {
             Ok((stream, peer)) => {
+                let Some(pending) = crate::relay::try_acquire_pending() else {
+                    drop(stream); // pending quota full: refuse-new
+                    continue;
+                };
                 let ctx = ctx.clone();
-                tokio::spawn(async move {
+                tokio::spawn(crate::relay::with_pending(pending, async move {
                     if let Err(e) = handle_conn(stream, ctx).await {
                         tracing::warn!(%peer, error = %e, "inbound connection error");
                     }
-                });
+                }));
             }
             Err(e) => {
                 tracing::warn!(error = %e, "inbound accept error");
@@ -135,7 +139,9 @@ async fn handle_socks(mut stream: TcpStream, ctx: Arc<InboundCtx>) -> Result<()>
     if !ctx.users.is_empty() {
         if !methods.contains(&0x02) {
             let _ = stream.write_all(&[0x05, 0xFF]).await;
-            return Err(anyhow!("socks5: client does not support username/password auth"));
+            return Err(anyhow!(
+                "socks5: client does not support username/password auth"
+            ));
         }
         stream.write_all(&[0x05, 0x02]).await?;
 
@@ -154,7 +160,10 @@ async fn handle_socks(mut stream: TcpStream, ctx: Arc<InboundCtx>) -> Result<()>
 
         let uname = String::from_utf8_lossy(&ubuf);
         let pass = String::from_utf8_lossy(&pbuf);
-        let valid = ctx.users.iter().any(|(u, p)| u == uname.as_ref() && p == pass.as_ref());
+        let valid = ctx
+            .users
+            .iter()
+            .any(|(u, p)| u == uname.as_ref() && p == pass.as_ref());
         if !valid {
             let _ = stream.write_all(&[0x01, 0x01]).await;
             return Err(anyhow!("socks5: authentication failed for user '{uname}'"));
@@ -195,12 +204,22 @@ async fn handle_socks(mut stream: TcpStream, ctx: Arc<InboundCtx>) -> Result<()>
                     RouteDecision::HijackDns { .. } => {
                         return handle_tcp_dns_hijack(&mut stream, &[], &ctx.router).await;
                     }
-                    RouteDecision::Outbound { outbound, dest: final_dest } => {
+                    RouteDecision::Outbound {
+                        outbound,
+                        dest: final_dest,
+                    } => {
                         if outbound.kind() == "dns" {
                             return handle_tcp_dns_hijack(&mut stream, &[], &ctx.router).await;
                         }
+                        let permit = crate::relay::try_acquire_established()
+                            .ok_or_else(crate::relay::quota_error)?;
                         let mut upstream = outbound.dial_tcp(&final_dest).await?;
-                        let _ = tokio::io::copy_bidirectional(&mut stream, &mut upstream).await?;
+                        let _ = crate::relay::relay_bidirectional_with_permit(
+                            &mut stream,
+                            &mut upstream,
+                            permit,
+                        )
+                        .await?;
                         Ok(())
                     }
                 }
@@ -223,11 +242,16 @@ async fn handle_socks(mut stream: TcpStream, ctx: Arc<InboundCtx>) -> Result<()>
                         send_socks_reply(&mut stream, 0x00, bnd.as_ref()).await?;
                         handle_tcp_dns_hijack(&mut stream, &[], &ctx.router).await
                     }
-                    RouteDecision::Outbound { outbound, dest: final_dest } => {
+                    RouteDecision::Outbound {
+                        outbound,
+                        dest: final_dest,
+                    } => {
                         if outbound.kind() == "dns" {
                             send_socks_reply(&mut stream, 0x00, bnd.as_ref()).await?;
                             return handle_tcp_dns_hijack(&mut stream, &[], &ctx.router).await;
                         }
+                        let permit = crate::relay::try_acquire_established()
+                            .ok_or_else(crate::relay::quota_error)?;
                         let mut upstream = match outbound.dial_tcp(&final_dest).await {
                             Ok(s) => s,
                             Err(e) => {
@@ -236,7 +260,12 @@ async fn handle_socks(mut stream: TcpStream, ctx: Arc<InboundCtx>) -> Result<()>
                             }
                         };
                         send_socks_reply(&mut stream, 0x00, bnd.as_ref()).await?;
-                        let _ = tokio::io::copy_bidirectional(&mut stream, &mut upstream).await?;
+                        let _ = crate::relay::relay_bidirectional_with_permit(
+                            &mut stream,
+                            &mut upstream,
+                            permit,
+                        )
+                        .await?;
                         Ok(())
                     }
                 }
@@ -295,8 +324,8 @@ async fn handle_tcp_dns_hijack(
         pending.drain(..2 + msg_len);
 
         let resp = dns.exchange(&query).await?;
-        let rlen = u16::try_from(resp.len())
-            .map_err(|_| anyhow!("dns tcp hijack response too large"))?;
+        let rlen =
+            u16::try_from(resp.len()).map_err(|_| anyhow!("dns tcp hijack response too large"))?;
         stream.write_all(&rlen.to_be_bytes()).await?;
         stream.write_all(&resp).await?;
         stream.flush().await?;
@@ -335,13 +364,35 @@ async fn handle_socks_udp(mut ctrl: TcpStream, ctx: Arc<InboundCtx>) -> Result<(
     send_socks_reply(&mut ctrl, 0x00, Some(&Addr::Socket(local_udp))).await?;
 
     let client_addr: Arc<Mutex<Option<SocketAddr>>> = Arc::new(Mutex::new(None));
-    let mut sessions: HashMap<Addr, (Arc<dyn UdpSession>, Addr)> = HashMap::new();
-    let mut tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+    // Capped + idle-reaped session table (dest -> session, target,
+    // last activity, reply task).
+    let mut sessions: HashMap<
+        Addr,
+        (
+            Arc<dyn UdpSession>,
+            Addr,
+            tokio::time::Instant,
+            tokio::task::JoinHandle<()>,
+        ),
+    > = HashMap::new();
+    let mut reap = tokio::time::interval(Duration::from_secs(30));
+    reap.tick().await;
     let mut ctrl_buf = [0u8; 64];
     let mut pkt_buf = vec![0u8; 65535];
 
     loop {
         tokio::select! {
+            _ = reap.tick() => {
+                let now = tokio::time::Instant::now();
+                sessions.retain(|_, (_, _, last, task)| {
+                    if now.duration_since(*last) >= crate::relay::UDP_SESSION_IDLE {
+                        task.abort();
+                        false
+                    } else {
+                        true
+                    }
+                });
+            }
             res = ctrl.read(&mut ctrl_buf) => {
                 // Control TCP connection closed or errored -> end association.
                 match res {
@@ -357,7 +408,7 @@ async fn handle_socks_udp(mut ctrl: TcpStream, ctx: Arc<InboundCtx>) -> Result<(
                         continue;
                     }
                 };
-                *client_addr.lock().unwrap() = Some(src_cli);
+                *client_addr.lock().unwrap_or_else(|e| e.into_inner()) = Some(src_cli);
 
                 if n < 4 || pkt_buf[0] != 0 || pkt_buf[1] != 0 || pkt_buf[2] != 0 {
                     // Invalid RSV or fragmented datagram (FRAG != 0): drop.
@@ -369,8 +420,26 @@ async fn handle_socks_udp(mut ctrl: TcpStream, ctx: Arc<InboundCtx>) -> Result<(
                 };
                 let payload = &pkt_buf[3 + consumed..n];
 
-                let (sess, send_dest) = if let Some((existing, target_dest)) = sessions.get(&dest) {
+                // Prune idle before the cap check so a table full
+                // of dead sessions does not refuse live ones.
+                {
+                    let now = tokio::time::Instant::now();
+                    sessions.retain(|_, (_, _, last, task)| {
+                        if now.duration_since(*last) >= crate::relay::UDP_SESSION_IDLE {
+                            task.abort();
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                }
+                let (sess, send_dest) = if let Some((existing, target_dest, last, _)) =
+                    sessions.get_mut(&dest)
+                {
+                    *last = tokio::time::Instant::now();
                     (existing.clone(), target_dest.clone())
+                } else if sessions.len() >= crate::relay::UDP_MAX_SESSIONS {
+                    continue; // refuse new session past cap
                 } else {
                     let rctx = RouteContext {
                         network: "udp".into(),
@@ -445,14 +514,13 @@ async fn handle_socks_udp(mut ctrl: TcpStream, ctx: Arc<InboundCtx>) -> Result<(
                         }
                     };
                     let sess: Arc<dyn UdpSession> = Arc::from(sess_box);
-                    sessions.insert(dest.clone(), (sess.clone(), final_dest.clone()));
 
                     let sess_r = sess.clone();
                     let udp_w = udp.clone();
                     let cli_ref = client_addr.clone();
                     let handle = tokio::spawn(async move {
                         while let Ok((from_addr, data)) = sess_r.recv().await {
-                            let target_cli = *cli_ref.lock().unwrap();
+                            let target_cli = *cli_ref.lock().unwrap_or_else(|e| e.into_inner());
                             if let Some(cli) = target_cli {
                                 let addr_bytes = from_addr.encode_socks();
                                 let mut out = Vec::with_capacity(3 + addr_bytes.len() + data.len());
@@ -465,20 +533,25 @@ async fn handle_socks_udp(mut ctrl: TcpStream, ctx: Arc<InboundCtx>) -> Result<(
                             }
                         }
                     });
-                    tasks.push(handle);
+                    sessions.insert(
+                        dest.clone(),
+                        (sess.clone(), final_dest.clone(), tokio::time::Instant::now(), handle),
+                    );
                     (sess, final_dest)
                 };
 
                 if let Err(e) = sess.send(&send_dest, payload).await {
                     tracing::warn!(dest = %send_dest, error = %e, "socks5 udp send failed");
-                    sessions.remove(&dest);
+                    if let Some((_, _, _, task)) = sessions.remove(&dest) {
+                        task.abort();
+                    }
                 }
             }
         }
     }
 
-    for t in tasks {
-        t.abort();
+    for (_, (_, _, _, task)) in sessions {
+        task.abort();
     }
     Ok(())
 }
@@ -498,7 +571,9 @@ async fn handle_http(mut stream: TcpStream, ctx: Arc<InboundCtx>) -> Result<()> 
         }
         if buf.len() >= MAX_HDR {
             let _ = stream
-                .write_all(b"HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\n\r\n")
+                .write_all(
+                    b"HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\n\r\n",
+                )
                 .await;
             return Err(anyhow!("http inbound: request header too large"));
         }
@@ -572,15 +647,25 @@ async fn handle_http(mut stream: TcpStream, ctx: Arc<InboundCtx>) -> Result<()> 
                 RouteDecision::HijackDns { .. } => {
                     return handle_tcp_dns_hijack(&mut stream, leftover, &ctx.router).await;
                 }
-                RouteDecision::Outbound { outbound, dest: final_dest } => {
+                RouteDecision::Outbound {
+                    outbound,
+                    dest: final_dest,
+                } => {
                     if outbound.kind() == "dns" {
                         return handle_tcp_dns_hijack(&mut stream, leftover, &ctx.router).await;
                     }
+                    let permit = crate::relay::try_acquire_established()
+                        .ok_or_else(crate::relay::quota_error)?;
                     let mut upstream = outbound.dial_tcp(&final_dest).await?;
                     if !leftover.is_empty() {
                         upstream.write_all(leftover).await?;
                     }
-                    let _ = tokio::io::copy_bidirectional(&mut stream, &mut upstream).await?;
+                    let _ = crate::relay::relay_bidirectional_with_permit(
+                        &mut stream,
+                        &mut upstream,
+                        permit,
+                    )
+                    .await?;
                     Ok(())
                 }
             }
@@ -608,7 +693,10 @@ async fn handle_http(mut stream: TcpStream, ctx: Arc<InboundCtx>) -> Result<()> 
                     stream.flush().await?;
                     handle_tcp_dns_hijack(&mut stream, leftover, &ctx.router).await
                 }
-                RouteDecision::Outbound { outbound, dest: final_dest } => {
+                RouteDecision::Outbound {
+                    outbound,
+                    dest: final_dest,
+                } => {
                     if outbound.kind() == "dns" {
                         stream
                             .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
@@ -616,6 +704,8 @@ async fn handle_http(mut stream: TcpStream, ctx: Arc<InboundCtx>) -> Result<()> 
                         stream.flush().await?;
                         return handle_tcp_dns_hijack(&mut stream, leftover, &ctx.router).await;
                     }
+                    let permit = crate::relay::try_acquire_established()
+                        .ok_or_else(crate::relay::quota_error)?;
                     let mut upstream = match outbound.dial_tcp(&final_dest).await {
                         Ok(s) => s,
                         Err(e) => {
@@ -632,7 +722,12 @@ async fn handle_http(mut stream: TcpStream, ctx: Arc<InboundCtx>) -> Result<()> 
                     if !leftover.is_empty() {
                         upstream.write_all(leftover).await?;
                     }
-                    let _ = tokio::io::copy_bidirectional(&mut stream, &mut upstream).await?;
+                    let _ = crate::relay::relay_bidirectional_with_permit(
+                        &mut stream,
+                        &mut upstream,
+                        permit,
+                    )
+                    .await?;
                     Ok(())
                 }
             }
@@ -655,7 +750,9 @@ async fn handle_http(mut stream: TcpStream, ctx: Arc<InboundCtx>) -> Result<()> 
             let _ = stream
                 .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
                 .await;
-            return Err(anyhow!("http inbound: expected absolute-form http:// URL, got '{target}'"));
+            return Err(anyhow!(
+                "http inbound: expected absolute-form http:// URL, got '{target}'"
+            ));
         };
 
         let split_pos = rest.find(['/', '?']).unwrap_or(rest.len());
@@ -711,6 +808,8 @@ async fn handle_http(mut stream: TcpStream, ctx: Arc<InboundCtx>) -> Result<()> 
                 return Err(e);
             }
         };
+        let permit =
+            crate::relay::try_acquire_established().ok_or_else(crate::relay::quota_error)?;
         let mut upstream = match ob.dial_tcp(&final_dest).await {
             Ok(s) => s,
             Err(e) => {
@@ -745,7 +844,8 @@ async fn handle_http(mut stream: TcpStream, ctx: Arc<InboundCtx>) -> Result<()> 
         if !leftover.is_empty() {
             upstream.write_all(leftover).await?;
         }
-        let _ = tokio::io::copy_bidirectional(&mut stream, &mut upstream).await?;
+        let _ = crate::relay::relay_bidirectional_with_permit(&mut stream, &mut upstream, permit)
+            .await?;
         Ok(())
     }
 }
@@ -1003,7 +1103,10 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn bind_reuse_udp_test(addr: SocketAddr, peer: Option<SocketAddr>) -> std::io::Result<UdpSocket> {
+    fn bind_reuse_udp_test(
+        addr: SocketAddr,
+        peer: Option<SocketAddr>,
+    ) -> std::io::Result<UdpSocket> {
         use std::os::unix::io::FromRawFd;
         let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0) };
         if fd < 0 {
@@ -1028,7 +1131,10 @@ mod tests {
         }
         let SocketAddr::V4(v4) = addr else {
             unsafe { libc::close(fd) };
-            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "v4 only"));
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "v4 only",
+            ));
         };
         let mut sa: libc::sockaddr_in = unsafe { std::mem::zeroed() };
         sa.sin_family = libc::AF_INET as libc::sa_family_t;
@@ -1187,7 +1293,9 @@ mod tests {
         let _ = read_socks_addr(&mut tcp).await.unwrap();
 
         let q2 = crate::dns::build_query(0x8888, "tcp-hijack.test", 1).unwrap();
-        tcp.write_all(&(q2.len() as u16).to_be_bytes()).await.unwrap();
+        tcp.write_all(&(q2.len() as u16).to_be_bytes())
+            .await
+            .unwrap();
         tcp.write_all(&q2).await.unwrap();
         tcp.flush().await.unwrap();
 

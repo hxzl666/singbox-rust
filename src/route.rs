@@ -45,7 +45,9 @@ use flate2::read::{GzDecoder, ZlibDecoder};
 use regex::Regex;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
-use rustls::{ClientConfig, ClientConnection, DigitallySignedStruct, RootCertStore, SignatureScheme};
+use rustls::{
+    ClientConfig, ClientConnection, DigitallySignedStruct, RootCertStore, SignatureScheme,
+};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::fmt;
@@ -396,8 +398,7 @@ impl DefaultRuleMatcher {
 
         let mut domain_regex = Vec::new();
         for pat in str_list(v, "domain_regex") {
-            let re = Regex::new(&pat)
-                .map_err(|e| anyhow!("invalid domain_regex '{pat}': {e}"))?;
+            let re = Regex::new(&pat).map_err(|e| anyhow!("invalid domain_regex '{pat}': {e}"))?;
             domain_regex.push(re);
         }
 
@@ -587,7 +588,8 @@ impl DefaultRuleMatcher {
         }
 
         // Source port group (source_port || source_port_range)
-        let has_src_port_filter = !self.source_port.is_empty() || !self.source_port_range.is_empty();
+        let has_src_port_filter =
+            !self.source_port.is_empty() || !self.source_port_range.is_empty();
         if matched && has_src_port_filter {
             let sport_hit = match eval.source {
                 Some(sa) => {
@@ -739,12 +741,7 @@ impl Router {
                         .map(|x| x.to_ascii_lowercase())
                         .collect();
                     if sniffers.is_empty() {
-                        sniffers = vec![
-                            "tls".into(),
-                            "http".into(),
-                            "dns".into(),
-                            "quic".into(),
-                        ];
+                        sniffers = vec!["tls".into(), "http".into(), "dns".into(), "quic".into()];
                     }
                     let override_destination = r
                         .get("override_destination")
@@ -756,9 +753,7 @@ impl Router {
                     }
                 }
                 "resolve" => {
-                    let server = s(r, "server")
-                        .filter(|x| !x.is_empty())
-                        .map(str::to_string);
+                    let server = s(r, "server").filter(|x| !x.is_empty()).map(str::to_string);
                     let strategy = s(r, "strategy")
                         .filter(|x| !x.is_empty())
                         .map(|x| x.to_ascii_lowercase());
@@ -1224,8 +1219,8 @@ fn sniff_quic(data: &[u8], network: &str) -> Option<SniffResult> {
     let version = u32::from_be_bytes([data[1], data[2], data[3], data[4]]);
     let pkt_type = (b0 & 0x30) >> 4;
     let is_initial = match version {
-        0x0000_0001 => pkt_type == 0x00,             // QUIC v1 (RFC 9000)
-        0x6b33_43cf => pkt_type == 0x01,             // QUIC v2 (RFC 9369)
+        0x0000_0001 => pkt_type == 0x00, // QUIC v1 (RFC 9000)
+        0x6b33_43cf => pkt_type == 0x01, // QUIC v2 (RFC 9369)
         v if (v & 0xffff_ff00) == 0xff00_0000 => pkt_type == 0x00, // draft-29..34
         _ => false,
     };
@@ -1571,7 +1566,9 @@ impl<'a> SrsReader<'a> {
         }
         // Minimum per range: 1 (from_len) + 4 + 1 (to_len) + 4 = 10 bytes
         if count.saturating_mul(10) > self.remaining() {
-            return Err(anyhow!("srs: IPSet range_count {count} exceeds remaining bytes"));
+            return Err(anyhow!(
+                "srs: IPSet range_count {count} exceeds remaining bytes"
+            ));
         }
         let mut list = IpRangeList::default();
         for _ in 0..count {
@@ -1625,7 +1622,9 @@ fn parse_srs_binary(tag: &str, bytes: &[u8]) -> Result<Vec<HeadlessRule>> {
         return Err(anyhow!("rule_set '{tag}': binary .srs too short"));
     }
     if &bytes[0..3] != b"SRS" {
-        return Err(anyhow!("rule_set '{tag}': invalid .srs magic (expected 'SRS')"));
+        return Err(anyhow!(
+            "rule_set '{tag}': invalid .srs magic (expected 'SRS')"
+        ));
     }
     let version = bytes[3];
     if version == 0 || version > 4 {
@@ -1696,12 +1695,36 @@ enum SliceField {
 }
 
 const DOMAIN_PERMS: [[SliceField; 3]; 6] = [
-    [SliceField::Leaves, SliceField::LabelBitmap, SliceField::Labels],
-    [SliceField::Leaves, SliceField::Labels, SliceField::LabelBitmap],
-    [SliceField::LabelBitmap, SliceField::Leaves, SliceField::Labels],
-    [SliceField::LabelBitmap, SliceField::Labels, SliceField::Leaves],
-    [SliceField::Labels, SliceField::Leaves, SliceField::LabelBitmap],
-    [SliceField::Labels, SliceField::LabelBitmap, SliceField::Leaves],
+    [
+        SliceField::Leaves,
+        SliceField::LabelBitmap,
+        SliceField::Labels,
+    ],
+    [
+        SliceField::Leaves,
+        SliceField::Labels,
+        SliceField::LabelBitmap,
+    ],
+    [
+        SliceField::LabelBitmap,
+        SliceField::Leaves,
+        SliceField::Labels,
+    ],
+    [
+        SliceField::LabelBitmap,
+        SliceField::Labels,
+        SliceField::Leaves,
+    ],
+    [
+        SliceField::Labels,
+        SliceField::Leaves,
+        SliceField::LabelBitmap,
+    ],
+    [
+        SliceField::Labels,
+        SliceField::LabelBitmap,
+        SliceField::Leaves,
+    ],
 ];
 
 fn read_domain_candidate(
@@ -1953,8 +1976,9 @@ fn load_rule_set(
 
             let interval = match s(v, "update_interval") {
                 None | Some("") => Duration::from_secs(24 * 3600),
-                Some(dur_s) => parse_duration(dur_s)
-                    .map_err(|e| anyhow!("rule_set '{tag}': invalid update_interval '{dur_s}': {e}"))?,
+                Some(dur_s) => parse_duration(dur_s).map_err(|e| {
+                    anyhow!("rule_set '{tag}': invalid update_interval '{dur_s}': {e}")
+                })?,
             };
             let refresh = if interval > Duration::ZERO {
                 Some(RemoteRefreshJob {
@@ -1986,8 +2010,8 @@ fn parse_rule_set_bytes(tag: &str, fmt: &str, bytes: &[u8]) -> Result<Vec<Headle
 }
 
 fn parse_source_rule_set(tag: &str, text: &str) -> Result<Vec<HeadlessRule>> {
-    let val: Value = serde_json::from_str(text)
-        .map_err(|e| anyhow!("rule_set '{tag}': invalid JSON: {e}"))?;
+    let val: Value =
+        serde_json::from_str(text).map_err(|e| anyhow!("rule_set '{tag}': invalid JSON: {e}"))?;
     let mut rules = Vec::new();
     for r in arr(&val, "rules") {
         rules.push(HeadlessRule::from_value(r)?);
@@ -2104,7 +2128,9 @@ fn parse_http_url(url: &str) -> Result<ParsedUrl> {
     } else if let Some(r) = url.strip_prefix("http://") {
         ("http", 80u16, r)
     } else {
-        return Err(anyhow!("only http:// and https:// URLs are supported: {url}"));
+        return Err(anyhow!(
+            "only http:// and https:// URLs are supported: {url}"
+        ));
     };
     let split = rest.find(['/', '?']).unwrap_or(rest.len());
     let authority = &rest[..split];
@@ -2211,7 +2237,7 @@ fn fetch_url_blocking(url: &str, tls_insecure: bool) -> Result<Vec<u8>> {
 
         let raw = if parsed.scheme == "https" {
             #[allow(deprecated)]
-            let provider = Arc::new(rustls::crypto::ring::default_provider());
+            let provider = Arc::new(crate::tls_util::ring_provider());
             let builder = ClientConfig::builder_with_provider(provider.clone())
                 .with_safe_default_protocol_versions()
                 .map_err(|e| anyhow!("https tls versions: {e}"))?;
@@ -2274,8 +2300,8 @@ fn fetch_url_blocking(url: &str, tls_insecure: bool) -> Result<Vec<u8>> {
             if redirect >= MAX_HTTP_REDIRECTS {
                 bail!("HTTP redirect limit ({MAX_HTTP_REDIRECTS}) exceeded for {url}");
             }
-            let loc = location
-                .ok_or_else(|| anyhow!("HTTP {code} redirect missing Location header"))?;
+            let loc =
+                location.ok_or_else(|| anyhow!("HTTP {code} redirect missing Location header"))?;
             current = resolve_redirect_url(&parsed, &loc);
             continue;
         }
@@ -2452,7 +2478,11 @@ fn parse_port_range(s: &str) -> Result<(u16, u16)> {
         .split_once(':')
         .ok_or_else(|| anyhow!("invalid port_range '{s}' (expected a:b)"))?;
     let lo = if a.is_empty() { 0 } else { a.parse::<u16>()? };
-    let hi = if b.is_empty() { 65535 } else { b.parse::<u16>()? };
+    let hi = if b.is_empty() {
+        65535
+    } else {
+        b.parse::<u16>()?
+    };
     if lo > hi {
         return Err(anyhow!("invalid port_range '{s}': start > end"));
     }
@@ -2690,7 +2720,7 @@ mod tests {
 
     fn encode_domain_item(out: &mut Vec<u8>, dm: &DomainMatcher) {
         out.push(2); // item_type = domain
-        // Layout: leaves ([]u64 BE), labelBitmap ([]u64 BE), labels ([]u8)
+                     // Layout: leaves ([]u64 BE), labelBitmap ([]u64 BE), labels ([]u8)
         put_uvarint(out, dm.leaves.len() as u64);
         for &w in &dm.leaves {
             out.extend_from_slice(&w.to_be_bytes());
@@ -2827,7 +2857,11 @@ mod tests {
             dns_query_type: None,
         };
         let dec = router
-            .route_decision("socks-in", &Addr::Socket("1.2.3.4:443".parse().unwrap()), &ctx)
+            .route_decision(
+                "socks-in",
+                &Addr::Socket("1.2.3.4:443".parse().unwrap()),
+                &ctx,
+            )
             .await
             .unwrap();
         match dec {
@@ -2852,7 +2886,11 @@ mod tests {
             dns_query_type: None,
         };
         let dec = router
-            .route_decision("socks-in", &Addr::Socket("5.6.7.8:80".parse().unwrap()), &ctx_http)
+            .route_decision(
+                "socks-in",
+                &Addr::Socket("5.6.7.8:80".parse().unwrap()),
+                &ctx_http,
+            )
             .await
             .unwrap();
         match dec {
@@ -2875,7 +2913,11 @@ mod tests {
             dns_query_type: None,
         };
         let dec = router
-            .route_decision("socks-in", &Addr::Socket("8.8.8.8:53".parse().unwrap()), &ctx_dns)
+            .route_decision(
+                "socks-in",
+                &Addr::Socket("8.8.8.8:53".parse().unwrap()),
+                &ctx_dns,
+            )
             .await
             .unwrap();
         match dec {
@@ -2903,7 +2945,11 @@ mod tests {
             dns_query_type: None,
         };
         let dec = router
-            .route_decision("socks-in", &Addr::Socket("1.1.1.1:443".parse().unwrap()), &ctx_quic)
+            .route_decision(
+                "socks-in",
+                &Addr::Socket("1.1.1.1:443".parse().unwrap()),
+                &ctx_quic,
+            )
             .await
             .unwrap();
         match dec {
@@ -2944,7 +2990,10 @@ mod tests {
         }
         let SocketAddr::V4(v4) = addr else {
             unsafe { libc::close(fd) };
-            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "v4 only"));
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "v4 only",
+            ));
         };
         let mut sa: libc::sockaddr_in = unsafe { std::mem::zeroed() };
         sa.sin_family = libc::AF_INET as libc::sa_family_t;
@@ -2985,7 +3034,9 @@ mod tests {
                     break;
                 };
                 let req = &buf[..n];
-                if let Ok((_qname, qtype, _qclass, q_end)) = crate::dns::parse_dns_query_details(req) {
+                if let Ok((_qname, qtype, _qclass, q_end)) =
+                    crate::dns::parse_dns_query_details(req)
+                {
                     let mut resp = Vec::new();
                     resp.extend_from_slice(&req[0..2]);
                     resp.extend_from_slice(&[0x81, 0x80]);
@@ -2994,7 +3045,9 @@ mod tests {
                         resp.extend_from_slice(&1u16.to_be_bytes());
                         resp.extend_from_slice(&[0, 0, 0, 0]);
                         resp.extend_from_slice(&req[12..q_end]);
-                        resp.extend_from_slice(&[0xC0, 0x0C, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 127, 0, 0, 1]);
+                        resp.extend_from_slice(&[
+                            0xC0, 0x0C, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 127, 0, 0, 1,
+                        ]);
                     } else {
                         resp.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
                         resp.extend_from_slice(&req[12..q_end]);
@@ -3145,7 +3198,11 @@ mod tests {
             dns_query_type: None,
         };
         let dec = router
-            .route_decision("in", &Addr::Domain("corp-42.internal".into(), 443), &ctx_priv)
+            .route_decision(
+                "in",
+                &Addr::Domain("corp-42.internal".into(), 443),
+                &ctx_priv,
+            )
             .await
             .unwrap();
         match dec {
@@ -3166,7 +3223,8 @@ mod tests {
 
         // Rule 0: default with domain succinct matcher
         raw.push(0); // default
-        let dm = build_succinct_domain_matcher(&["exact.test"], &["suf.org", ".onlysub.net"], false);
+        let dm =
+            build_succinct_domain_matcher(&["exact.test"], &["suf.org", ".onlysub.net"], false);
         encode_domain_item(&mut raw, &dm);
         raw.push(0xFF);
         raw.push(0); // invert=false
@@ -3176,7 +3234,10 @@ mod tests {
         raw.push(6); // ip_cidr
         encode_ipset(
             &mut raw,
-            &[(Ipv4Addr::new(198, 51, 100, 0), Ipv4Addr::new(198, 51, 100, 255))],
+            &[(
+                Ipv4Addr::new(198, 51, 100, 0),
+                Ipv4Addr::new(198, 51, 100, 255),
+            )],
         );
         raw.push(0xFF);
         raw.push(0);
@@ -3185,7 +3246,7 @@ mod tests {
         raw.push(1); // logical
         raw.push(0); // mode = AND
         put_uvarint(&mut raw, 2); // 2 sub-rules
-        // Sub 0
+                                  // Sub 0
         raw.push(0);
         raw.push(0); // query_type
         put_u16_slice(&mut raw, &[1]);
@@ -3201,14 +3262,12 @@ mod tests {
         put_u16_slice(&mut raw, &[9999]);
         raw.push(0xFF);
         raw.push(1); // invert=true
-        // Logical invert=false
+                     // Logical invert=false
         raw.push(0);
 
         let srs_bytes = wrap_srs(3, &raw);
-        let tmp_path = std::env::temp_dir().join(format!(
-            "singbox_native_test_{}.srs",
-            std::process::id()
-        ));
+        let tmp_path =
+            std::env::temp_dir().join(format!("singbox_native_test_{}.srs", std::process::id()));
         std::fs::write(&tmp_path, &srs_bytes).unwrap();
 
         let cfg = json!({
@@ -3313,7 +3372,11 @@ mod tests {
             dns_query_type: Some(1),
         };
         match router
-            .route_decision("in", &Addr::Socket("8.8.8.8:5353".parse().unwrap()), &ctx_udp)
+            .route_decision(
+                "in",
+                &Addr::Socket("8.8.8.8:5353".parse().unwrap()),
+                &ctx_udp,
+            )
             .await
             .unwrap()
         {
@@ -3361,7 +3424,7 @@ mod tests {
             rustls::pki_types::PrivatePkcs8KeyDer::from(certified.key_pair.serialize_der()),
         );
         #[allow(deprecated)]
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(crate::tls_util::ring_provider());
         let srv_cfg = Arc::new(
             rustls::ServerConfig::builder_with_provider(provider)
                 .with_safe_default_protocol_versions()
@@ -3428,7 +3491,8 @@ mod tests {
                         let _ = tls.write_all(&bin_srs_c);
                     }
                     _ => {
-                        let _ = tls.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
+                        let _ =
+                            tls.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
                     }
                 }
                 let _ = tls.flush();

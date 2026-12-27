@@ -224,18 +224,164 @@ pub(crate) fn parse_tcp(payload: &[u8]) -> Option<TcpSegment> {
 
 type FlowKey = (SocketAddr, SocketAddr); // (client, server)
 
+/// TUN flow-table bounds, aligned with the relay established quota:
+/// refuse new flows past the cap instead of growing the table (and
+/// per-flow unacked buffers) without limit; reap flows idle past the
+/// relay idle bound (900s) and UDP sessions idle past 300s.
+///
+/// Unacked download data is bounded per-flow AND globally. The
+/// upstream reader task reserves budget (per-flow + global) *before*
+/// reading each chunk from the upstream socket, so a client that
+/// stops ACKing applies real backpressure to the upstream TCP
+/// window instead of buffering without limit or getting FINed:
+/// the flow stays alive, data resumes when ACKs free budget.
+/// Reservations are RAII in the reader (abort-safe) and transfer to
+/// the flow's `sent_unacked` accounting on delivery; ACKs and flow
+/// removal release them and notify waiting readers.
+const TUN_MAX_FLOWS: usize = 512;
+#[cfg(not(test))]
+const TUN_MAX_UNACKED_BYTES: usize = 4 * 1024 * 1024;
+#[cfg(test)]
+const TUN_MAX_UNACKED_BYTES: usize = 64 * 1024;
+#[cfg(not(test))]
+const TUN_GLOBAL_UNACKED_BYTES: usize = 32 * 1024 * 1024;
+#[cfg(test)]
+const TUN_GLOBAL_UNACKED_BYTES: usize = 128 * 1024;
+const TUN_READ_CHUNK: usize = 16 * 1024;
+#[cfg(not(test))]
+const TUN_FLOW_IDLE: std::time::Duration = std::time::Duration::from_secs(900);
+#[cfg(test)]
+const TUN_FLOW_IDLE: std::time::Duration = std::time::Duration::from_secs(10);
+#[cfg(not(test))]
+const TUN_UDP_IDLE: std::time::Duration = std::time::Duration::from_secs(300);
+#[cfg(test)]
+const TUN_UDP_IDLE: std::time::Duration = std::time::Duration::from_millis(400);
+#[cfg(not(test))]
+const TUN_REAP_TICK: std::time::Duration = std::time::Duration::from_secs(30);
+#[cfg(test)]
+const TUN_REAP_TICK: std::time::Duration = std::time::Duration::from_millis(50);
+
+struct TunBudget {
+    used: std::sync::atomic::AtomicUsize,
+    notify: tokio::sync::Notify,
+}
+
+impl TunBudget {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            used: std::sync::atomic::AtomicUsize::new(0),
+            notify: tokio::sync::Notify::new(),
+        })
+    }
+    fn try_reserve(&self, n: usize) -> bool {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.used
+            .try_update(SeqCst, SeqCst, |cur| {
+                cur.checked_add(n)
+                    .filter(|&v| v <= TUN_GLOBAL_UNACKED_BYTES)
+            })
+            .is_ok()
+    }
+    fn release(&self, n: usize) {
+        use std::sync::atomic::Ordering::SeqCst;
+        if n > 0 {
+            let _ = self
+                .used
+                .try_update(SeqCst, SeqCst, |cur| Some(cur.saturating_sub(n)));
+            self.notify.notify_waiters();
+        }
+    }
+}
+
+/// Per-flow unacked counter shared with the upstream reader task:
+/// counts reserved in-flight chunks + `sent_unacked` bytes.
+struct FlowShared {
+    unacked: std::sync::atomic::AtomicUsize,
+}
+
+impl FlowShared {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            unacked: std::sync::atomic::AtomicUsize::new(0),
+        })
+    }
+    fn sub(&self, n: usize) {
+        use std::sync::atomic::Ordering::SeqCst;
+        let _ = self
+            .unacked
+            .try_update(SeqCst, SeqCst, |cur| Some(cur.saturating_sub(n)));
+    }
+}
+
+/// RAII reservation held by the reader task between reserving budget
+/// and delivering the chunk to the packet loop. Dropping it (EOF,
+/// error, task abort on flow removal) releases the budget; delivery
+/// disarms it because accounting transfers to the flow.
+struct TunReservation {
+    budget: Arc<TunBudget>,
+    shared: Arc<FlowShared>,
+    n: usize,
+}
+
+impl TunReservation {
+    fn disarm(mut self) {
+        self.n = 0;
+    }
+}
+
+impl Drop for TunReservation {
+    fn drop(&mut self) {
+        if self.n > 0 {
+            self.shared.sub(self.n);
+            self.budget.release(self.n);
+        }
+    }
+}
+
+/// Wait until both the per-flow cap and the global budget have room
+/// for one read chunk, then reserve it. Notified on every release.
+async fn tun_reserve_chunk(budget: &Arc<TunBudget>, shared: &Arc<FlowShared>) -> TunReservation {
+    use std::sync::atomic::Ordering::SeqCst;
+    loop {
+        let notified = budget.notify.notified();
+        tokio::pin!(notified);
+        let _ = notified.as_mut().enable();
+        if shared.unacked.load(SeqCst) + TUN_READ_CHUNK <= TUN_MAX_UNACKED_BYTES
+            && budget.try_reserve(TUN_READ_CHUNK)
+        {
+            shared.unacked.fetch_add(TUN_READ_CHUNK, SeqCst);
+            return TunReservation {
+                budget: budget.clone(),
+                shared: shared.clone(),
+                n: TUN_READ_CHUNK,
+            };
+        }
+        notified.await;
+    }
+}
+
 struct TcpFlow {
-    isn: u32,              // 我方 ISN
+    generation: u64,
     client_next: u32,      // 期望收到的 client seq
     sent_unacked: Vec<u8>, // 已发未确认数据（重传用，简化为全量保留至 ack）
     sent_base: u32,        // sent_unacked 首字节 seq
     upstream_tx: mpsc::Sender<Vec<u8>>,
-    closed: bool,
+    last_active: tokio::time::Instant,
+    shared: Arc<FlowShared>,
+    reader_task: tokio::task::JoinHandle<()>,
+    writer_task: tokio::task::JoinHandle<()>,
+    /// Established-connection quota slot, taken before dialling.
+    _permit: tokio::sync::OwnedSemaphorePermit,
 }
 
-/// 处理入站 TCP 段，返回要写回 tun 的 IP 包列表。
-/// dial 回调在收到 SYN 时被调用以建立上游连接，返回 (上游写通道, 上游读通道)。
-/// 本函数抽出以便内存单测；真实 tun 路径在 serve_tun 中接线。
+struct TunUdpSession {
+    send_tx: mpsc::Sender<Vec<u8>>,
+    last_active: tokio::time::Instant,
+    generation: u64,
+    recv_task: tokio::task::JoinHandle<()>,
+    send_task: tokio::task::JoinHandle<()>,
+}
+
 struct TunTcpEngine {
     flows: HashMap<FlowKey, TcpFlow>,
 }
@@ -245,20 +391,63 @@ impl TunTcpEngine {
             flows: HashMap::new(),
         }
     }
+    /// Remove a flow: release its unacked budget, abort its
+    /// upstream tasks (reader reservation guard releases any
+    /// in-flight chunk), return the flow for FIN construction.
+    fn remove_flow(&mut self, budget: &TunBudget, key: &FlowKey) -> Option<TcpFlow> {
+        let flow = self.flows.remove(key)?;
+        flow.shared.sub(flow.sent_unacked.len());
+        budget.release(flow.sent_unacked.len());
+        flow.reader_task.abort();
+        flow.writer_task.abort();
+        Some(flow)
+    }
 }
 
 enum TunEvent {
-    TcpData(FlowKey, Vec<u8>),
-    TcpClose(FlowKey),
+    // generation guards every event: a replaced flow (same key,
+    // new SYN) must never receive the old flow's data/close.
+    TcpData(FlowKey, u64, Vec<u8>),
+    TcpClose(FlowKey, u64),
+    TcpDialed {
+        key: FlowKey,
+        generation: u64,
+        client_seq: u32,
+        permit: tokio::sync::OwnedSemaphorePermit,
+        result: std::result::Result<crate::core::BoxStream, String>,
+    },
+    UdpDialed {
+        key: FlowKey,
+        generation: u64,
+        sess: Option<Arc<dyn UdpSession>>,
+    },
     UdpReply {
+        key: Option<FlowKey>,
+        generation: u64,
         client: SocketAddr,
         src: SocketAddr,
         data: Vec<u8>,
     },
+    UdpClosed {
+        key: FlowKey,
+        generation: u64,
+    },
 }
+
+/// Pending dials are bounded in time as well as count: a dial
+/// that never answers must not pin the pending slot (its late
+/// result is dropped by generation mismatch).
+const TUN_DIAL_PENDING_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+const TUN_UDP_PENDING_QUEUE: usize = 16;
 
 /// tun 包处理主循环：in_rx 为 tun 读到的 IP 包，out_tx 为写回 tun 的 IP 包。
 /// 抽出此函数以便内存单测（不依赖真实 tun 设备）。
+///
+/// The packet loop never blocks: route/dial runs in spawned
+/// tasks (results return as generation-tagged events), UDP sends
+/// go through per-session queues, and writes to the tun use
+/// try_send (drop = TCP retransmit / UDP loss semantics). One
+/// slow dial or a full output channel cannot stall every flow.
 async fn tun_packet_loop(
     mut in_rx: mpsc::Receiver<Vec<u8>>,
     out_tx: mpsc::Sender<Vec<u8>>,
@@ -267,9 +456,51 @@ async fn tun_packet_loop(
 ) {
     let (ev_tx, mut ev_rx) = mpsc::channel::<TunEvent>(256);
     let mut engine = TunTcpEngine::new();
-    let mut udp_sessions: HashMap<FlowKey, Arc<dyn UdpSession>> = HashMap::new();
+    let mut udp_sessions: HashMap<FlowKey, TunUdpSession> = HashMap::new();
+    let mut tcp_pending: HashMap<FlowKey, (u64, tokio::time::Instant)> = HashMap::new();
+    let mut udp_pending: HashMap<FlowKey, (u64, tokio::time::Instant, Vec<Vec<u8>>)> =
+        HashMap::new();
+    let mut next_generation: u64 = 1;
+    let budget = TunBudget::new();
+    let mut reap = tokio::time::interval(TUN_REAP_TICK);
+    reap.tick().await; // consume immediate first tick
     loop {
         tokio::select! {
+            _ = reap.tick() => {
+                let now = tokio::time::Instant::now();
+                let stale: Vec<FlowKey> = engine.flows.iter()
+                    .filter(|(_, f)| now.duration_since(f.last_active) >= TUN_FLOW_IDLE)
+                    .map(|(k, _)| *k)
+                    .collect();
+                for key in stale {
+                    if let Some(flow) = engine.remove_flow(&budget, &key) {
+                        let (client, server) = key;
+                        let seq = flow.sent_base.wrapping_add(flow.sent_unacked.len() as u32);
+                        let fin = build_tcp(server, client, seq, flow.client_next,
+                            TCP_FIN | TCP_ACK, &[]);
+                        let _ = out_tx.try_send(fin);
+                    }
+                }
+                // UDP sessions idle past TUN_UDP_IDLE are reaped:
+                // aborting the tasks drops the session/socket
+                // instead of pinning it in the table forever.
+                let stale_udp: Vec<FlowKey> = udp_sessions.iter()
+                    .filter(|(_, s)| now.duration_since(s.last_active) >= TUN_UDP_IDLE)
+                    .map(|(k, _)| *k)
+                    .collect();
+                for key in stale_udp {
+                    if let Some(sess) = udp_sessions.remove(&key) {
+                        sess.recv_task.abort();
+                        sess.send_task.abort();
+                    }
+                }
+                tcp_pending.retain(|_, (_, since)| {
+                    now.duration_since(*since) < TUN_DIAL_PENDING_TIMEOUT
+                });
+                udp_pending.retain(|_, (_, since, _)| {
+                    now.duration_since(*since) < TUN_DIAL_PENDING_TIMEOUT
+                });
+            }
             pkt = in_rx.recv() => {
                 let Some(pkt) = pkt else { break };
                 let Some(ip) = parse_ip(&pkt) else { continue };
@@ -282,7 +513,33 @@ async fn tun_packet_loop(
                         let server = SocketAddr::new(ip.dst, dst_port);
                         let data = ip.payload[8..].to_vec();
                         let key = (client, server);
-                        if !udp_sessions.contains_key(&key) {
+                        if let Some(entry) = udp_sessions.get_mut(&key) {
+                            entry.last_active = tokio::time::Instant::now();
+                            // Per-session send queue: a stalled
+                            // session drops datagrams instead of
+                            // blocking the packet loop.
+                            let _ = entry.send_tx.try_send(data);
+                            continue;
+                        }
+                        if let Some((_, _, queued)) = udp_pending.get_mut(&key) {
+                            if queued.len() < TUN_UDP_PENDING_QUEUE {
+                                queued.push(data);
+                            }
+                            continue;
+                        }
+                        if udp_sessions.len() + udp_pending.len() >= TUN_MAX_FLOWS {
+                            continue;
+                        }
+                        let generation = next_generation;
+                        next_generation += 1;
+                        udp_pending.insert(
+                            key,
+                            (generation, tokio::time::Instant::now(), vec![data.clone()]),
+                        );
+                        let router = router.clone();
+                        let tag = tag.clone();
+                        let ev_tx = ev_tx.clone();
+                        tokio::spawn(async move {
                             let dest = Addr::Socket(server);
                             let rctx = crate::route::RouteContext {
                                 network: "udp".into(),
@@ -290,27 +547,21 @@ async fn tun_packet_loop(
                                 sniff_payload: Some(data.clone()),
                                 dns_query_type: None,
                             };
-                            match router.route_decision(&tag, &dest, &rctx).await {
+                            let sess = match router.route_decision(&tag, &dest, &rctx).await {
                                 Ok(crate::route::RouteDecision::HijackDns { .. }) => {
                                     let dns = router.dns_client();
-                                    let ev_tx = ev_tx.clone();
-                                    tokio::spawn(async move {
-                                        match dns.exchange(&data).await {
-                                            Ok(resp) => {
-                                                let _ = ev_tx
-                                                    .send(TunEvent::UdpReply {
-                                                        client,
-                                                        src: server,
-                                                        data: resp,
-                                                    })
-                                                    .await;
-                                            }
-                                            Err(e) => {
-                                                tracing::warn!("tun udp hijack-dns {server}: {e}");
-                                            }
-                                        }
-                                    });
-                                    continue;
+                                    if let Ok(resp) = dns.exchange(&data).await {
+                                        let _ = ev_tx
+                                            .send(TunEvent::UdpReply {
+                                                key: None,
+                                                generation: 0,
+                                                client,
+                                                src: server,
+                                                data: resp,
+                                            })
+                                            .await;
+                                    }
+                                    None
                                 }
                                 Ok(crate::route::RouteDecision::Outbound {
                                     outbound: ob,
@@ -318,76 +569,43 @@ async fn tun_packet_loop(
                                 }) => {
                                     if ob.kind() == "dns" {
                                         let dns = router.dns_client();
-                                        let ev_tx = ev_tx.clone();
-                                        tokio::spawn(async move {
-                                            match dns.exchange(&data).await {
-                                                Ok(resp) => {
-                                                    let _ = ev_tx
-                                                        .send(TunEvent::UdpReply {
-                                                            client,
-                                                            src: server,
-                                                            data: resp,
-                                                        })
-                                                        .await;
-                                                }
-                                                Err(e) => {
-                                                    tracing::warn!(
-                                                        "tun udp dns outbound {server}: {e}"
-                                                    );
-                                                }
-                                            }
-                                        });
-                                        continue;
-                                    }
-                                    match ob.dial_udp(&final_dest).await {
-                                        Ok(sess) => {
-                                            let sess: Arc<dyn UdpSession> = Arc::from(sess);
-                                            udp_sessions.insert(key, sess.clone());
-                                            let ev_tx = ev_tx.clone();
-                                            tokio::spawn(async move {
-                                                loop {
-                                                    match sess.recv().await {
-                                                        Ok((src, data)) => {
-                                                            let src_sa = match src {
-                                                                Addr::Socket(s) => s,
-                                                                Addr::Domain(_, p) => {
-                                                                    SocketAddr::new(server.ip(), p)
-                                                                }
-                                                            };
-                                                            if ev_tx
-                                                                .send(TunEvent::UdpReply {
-                                                                    client,
-                                                                    src: src_sa,
-                                                                    data,
-                                                                })
-                                                                .await
-                                                                .is_err()
-                                                            {
-                                                                break;
-                                                            }
-                                                        }
-                                                        Err(_) => break,
-                                                    }
-                                                }
-                                            });
+                                        if let Ok(resp) = dns.exchange(&data).await {
+                                            let _ = ev_tx
+                                                .send(TunEvent::UdpReply {
+                                                    key: None,
+                                                    generation: 0,
+                                                    client,
+                                                    src: server,
+                                                    data: resp,
+                                                })
+                                                .await;
                                         }
-                                        Err(e) => {
-                                            tracing::warn!("tun udp dial: {e}");
-                                            continue;
+                                        None
+                                    } else {
+                                        match ob.dial_udp(&final_dest).await {
+                                            Ok(sess) => {
+                                                Some(Arc::from(sess) as Arc<dyn UdpSession>)
+                                            }
+                                            Err(e) => {
+                                                tracing::warn!("tun udp dial: {e}");
+                                                None
+                                            }
                                         }
                                     }
                                 }
                                 Err(e) => {
                                     tracing::warn!("tun udp route: {e}");
-                                    continue;
+                                    None
                                 }
-                            }
-                        }
-                        if let Some(sess) = udp_sessions.get(&key) {
-                            if let Err(e) = sess.send(&Addr::Socket(server), &data).await {
-                                tracing::warn!("tun udp send {server}: {e}");
-                            }
-                        }
+                            };
+                            let _ = ev_tx
+                                .send(TunEvent::UdpDialed {
+                                    key,
+                                    generation,
+                                    sess,
+                                })
+                                .await;
+                        });
                     }
                     6 => { // TCP
                         let Some(seg) = parse_tcp(&ip.payload) else { continue };
@@ -395,97 +613,123 @@ async fn tun_packet_loop(
                         let server = SocketAddr::new(ip.dst, seg.dst_port);
                         let key = (client, server);
                         if seg.flags & TCP_RST != 0 {
-                            engine.flows.remove(&key);
+                            engine.remove_flow(&budget, &key);
+                            tcp_pending.remove(&key);
                             continue;
                         }
                         if seg.flags & TCP_SYN != 0 && seg.flags & TCP_ACK == 0 {
-                            // 新连接
-                            let dest = Addr::Socket(server);
-                            let upstream = match router.route(&tag, &dest).await {
-                                Ok(ob) => ob.dial_tcp(&dest).await,
-                                Err(e) => Err(e),
-                            };
-                            match upstream {
-                                Ok(stream) => {
-                                    let isn: u32 = rand::random();
-                                    let (up_tx, mut up_rx) = mpsc::channel::<Vec<u8>>(64);
-                                    let (mut up_r, mut up_w) = tokio::io::split(stream);
-                                    tokio::spawn(async move {
-                                        while let Some(data) = up_rx.recv().await {
-                                            if up_w.write_all(&data).await.is_err() { break; }
-                                        }
-                                        let _ = up_w.shutdown().await;
-                                    });
-                                    let ev_tx = ev_tx.clone();
-                                    tokio::spawn(async move {
-                                        let mut buf = vec![0u8; 16384];
-                                        loop {
-                                            match up_r.read(&mut buf).await {
-                                                Ok(0) | Err(_) => {
-                                                    let _ = ev_tx.send(TunEvent::TcpClose(key)).await;
-                                                    break;
-                                                }
-                                                Ok(n) => {
-                                                    if ev_tx.send(TunEvent::TcpData(key, buf[..n].to_vec())).await.is_err() { break; }
-                                                }
-                                            }
-                                        }
-                                    });
-                                    engine.flows.insert(key, TcpFlow {
-                                        isn,
-                                        client_next: seg.seq.wrapping_add(1),
-                                        sent_unacked: Vec::new(),
-                                        sent_base: isn.wrapping_add(1),
-                                        upstream_tx: up_tx,
-                                        closed: false,
-                                    });
-                                    let synack = build_tcp(server, client, isn,
-                                        seg.seq.wrapping_add(1), TCP_SYN | TCP_ACK, &[]);
-                                    let _ = out_tx.send(synack).await;
-                                }
-                                Err(e) => {
-                                    tracing::warn!("tun tcp dial {server}: {e}");
-                                    let rst = build_tcp(server, client, 0,
-                                        seg.seq.wrapping_add(1), TCP_RST | TCP_ACK, &[]);
-                                    let _ = out_tx.send(rst).await;
-                                }
+                            if tcp_pending.contains_key(&key) {
+                                continue; // SYN retransmit while dialling
                             }
+                            if !engine.flows.contains_key(&key)
+                                && engine.flows.len() + tcp_pending.len() >= TUN_MAX_FLOWS
+                            {
+                                let rst = build_tcp(server, client, 0,
+                                    seg.seq.wrapping_add(1), TCP_RST | TCP_ACK, &[]);
+                                let _ = out_tx.try_send(rst);
+                                continue;
+                            }
+                            // Established quota before dialling.
+                            let Some(permit) = crate::relay::try_acquire_established() else {
+                                let rst = build_tcp(server, client, 0,
+                                    seg.seq.wrapping_add(1), TCP_RST | TCP_ACK, &[]);
+                                let _ = out_tx.try_send(rst);
+                                continue;
+                            };
+                            // New connection replacing any stale flow
+                            // for the key: release its budget/tasks
+                            // first; its late events are dropped by
+                            // generation mismatch.
+                            engine.remove_flow(&budget, &key);
+                            let generation = next_generation;
+                            next_generation += 1;
+                            tcp_pending
+                                .insert(key, (generation, tokio::time::Instant::now()));
+                            let router = router.clone();
+                            let tag = tag.clone();
+                            let ev_tx = ev_tx.clone();
+                            let client_seq = seg.seq;
+                            tokio::spawn(async move {
+                                let dest = Addr::Socket(server);
+                                let result = match router.route(&tag, &dest).await {
+                                    Ok(ob) => ob
+                                        .dial_tcp(&dest)
+                                        .await
+                                        .map_err(|e| e.to_string()),
+                                    Err(e) => Err(e.to_string()),
+                                };
+                                let _ = ev_tx
+                                    .send(TunEvent::TcpDialed {
+                                        key,
+                                        generation,
+                                        client_seq,
+                                        permit,
+                                        result,
+                                    })
+                                    .await;
+                            });
                             continue;
                         }
                         let Some(flow) = engine.flows.get_mut(&key) else { continue };
-                        // ACK 处理：修剪已确认数据
+                        flow.last_active = tokio::time::Instant::now();
+                        // ACK 处理：修剪已确认数据并释放预算。
+                        // Only ACKs within [sent_base, sent_base+len]
+                        // count; duplicate/old/future ACKs (wrapping
+                        // distance beyond the window) are ignored and
+                        // never release budget twice.
                         if seg.flags & TCP_ACK != 0 {
                             let acked = seg.ack.wrapping_sub(flow.sent_base);
-                            if (acked as usize) <= flow.sent_unacked.len() {
+                            if (acked as usize) <= flow.sent_unacked.len() && acked > 0 {
                                 flow.sent_unacked.drain(..acked as usize);
                                 flow.sent_base = seg.ack;
+                                flow.shared.sub(acked as usize);
+                                budget.release(acked as usize);
+                                if flow.sent_unacked.is_empty()
+                                    && flow.sent_unacked.capacity() > 64 * 1024
+                                {
+                                    flow.sent_unacked.shrink_to_fit();
+                                }
                             }
                         }
                         // 数据
                         if !seg.data.is_empty() {
                             if seg.seq == flow.client_next {
-                                flow.client_next = flow.client_next.wrapping_add(seg.data.len() as u32);
-                                let _ = flow.upstream_tx.send(seg.data.clone()).await;
+                                // try_send: a stalled upstream must not
+                                // block the whole packet loop. On a full
+                                // queue do not advance/ACK, so the client
+                                // retransmits instead of leaving a hole.
+                                if flow.upstream_tx.try_send(seg.data.clone()).is_ok() {
+                                    flow.client_next = flow.client_next.wrapping_add(seg.data.len() as u32);
+                                }
                             }
-                            // 无论是否乱序都回 ACK 当前期望
                             let ack_pkt = build_tcp(server, client,
                                 flow.sent_base.wrapping_add(flow.sent_unacked.len() as u32),
                                 flow.client_next, TCP_ACK, &[]);
-                            let _ = out_tx.send(ack_pkt).await;
+                            let _ = out_tx.try_send(ack_pkt);
                         }
                         if seg.flags & TCP_FIN != 0 {
-                            flow.client_next = flow.client_next.wrapping_add(1);
-                            let ack_pkt = build_tcp(server, client,
-                                flow.sent_base.wrapping_add(flow.sent_unacked.len() as u32),
-                                flow.client_next, TCP_ACK, &[]);
-                            let _ = out_tx.send(ack_pkt).await;
-                            // 关闭上游写端（drop sender 通过移除 flow 实现需保留至 FIN 回复；
-                            // 简化：直接回 FIN 并移除）
-                            let fin = build_tcp(server, client,
-                                flow.sent_base.wrapping_add(flow.sent_unacked.len() as u32),
-                                flow.client_next, TCP_FIN | TCP_ACK, &[]);
-                            let _ = out_tx.send(fin).await;
-                            engine.flows.remove(&key);
+                            // FIN is only valid at the expected seq
+                            // (after its data): an out-of-order or
+                            // queue-dropped FIN must not skip
+                            // client_next over a data hole.
+                            let fin_seq = seg.seq.wrapping_add(seg.data.len() as u32);
+                            if fin_seq == flow.client_next {
+                                flow.client_next = flow.client_next.wrapping_add(1);
+                                let ack_pkt = build_tcp(server, client,
+                                    flow.sent_base.wrapping_add(flow.sent_unacked.len() as u32),
+                                    flow.client_next, TCP_ACK, &[]);
+                                let _ = out_tx.try_send(ack_pkt);
+                                let fin = build_tcp(server, client,
+                                    flow.sent_base.wrapping_add(flow.sent_unacked.len() as u32),
+                                    flow.client_next, TCP_FIN | TCP_ACK, &[]);
+                                let _ = out_tx.try_send(fin);
+                                engine.remove_flow(&budget, &key);
+                            } else {
+                                let ack_pkt = build_tcp(server, client,
+                                    flow.sent_base.wrapping_add(flow.sent_unacked.len() as u32),
+                                    flow.client_next, TCP_ACK, &[]);
+                                let _ = out_tx.try_send(ack_pkt);
+                            }
                         }
                     }
                     1 | 58 => { // ICMP echo 直接回复
@@ -504,7 +748,7 @@ async fn tun_packet_loop(
                                 };
                                 reply[2..4].copy_from_slice(&c.to_be_bytes());
                                 let pkt = build_ip(ip.dst, ip.src, ip.proto, &reply);
-                                let _ = out_tx.send(pkt).await;
+                                let _ = out_tx.try_send(pkt);
                             }
                         }
                     }
@@ -514,34 +758,224 @@ async fn tun_packet_loop(
             ev = ev_rx.recv() => {
                 let Some(ev) = ev else { break };
                 match ev {
-                    TunEvent::TcpData(key, data) => {
+                    TunEvent::TcpDialed { key, generation, client_seq, permit, result } => {
                         let (client, server) = key;
-                        if let Some(flow) = engine.flows.get_mut(&key) {
-                            // 分段发送（MSS 近似 1400）
-                            for chunk in data.chunks(1400) {
-                                let seq = flow.sent_base.wrapping_add(flow.sent_unacked.len() as u32);
-                                flow.sent_unacked.extend_from_slice(chunk);
-                                let pkt = build_tcp(server, client, seq, flow.client_next,
-                                    TCP_PSH | TCP_ACK, chunk);
-                                let _ = out_tx.send(pkt).await;
+                        if tcp_pending.get(&key).map(|(g, _)| *g) != Some(generation) {
+                            continue; // superseded / reaped: drop stream+permit
+                        }
+                        tcp_pending.remove(&key);
+                        match result {
+                            Ok(stream) => {
+                                let isn: u32 = rand::random();
+                                let (up_tx, mut up_rx) = mpsc::channel::<Vec<u8>>(8);
+                                let (mut up_r, mut up_w) = tokio::io::split(stream);
+                                let writer_task = tokio::spawn(async move {
+                                    while let Some(data) = up_rx.recv().await {
+                                        if up_w.write_all(&data).await.is_err() { break; }
+                                    }
+                                    let _ = up_w.shutdown().await;
+                                });
+                                let shared = FlowShared::new();
+                                let reader_task = {
+                                    let ev_tx = ev_tx.clone();
+                                    let budget = budget.clone();
+                                    let shared = shared.clone();
+                                    tokio::spawn(async move {
+                                        let mut buf = vec![0u8; TUN_READ_CHUNK];
+                                        loop {
+                                            let mut reservation =
+                                                tun_reserve_chunk(&budget, &shared).await;
+                                            match up_r.read(&mut buf).await {
+                                                Ok(0) | Err(_) => {
+                                                    drop(reservation);
+                                                    let _ = ev_tx
+                                                        .send(TunEvent::TcpClose(key, generation))
+                                                        .await;
+                                                    break;
+                                                }
+                                                Ok(n) => {
+                                                    if n < TUN_READ_CHUNK {
+                                                        let excess = TUN_READ_CHUNK - n;
+                                                        reservation.n = n;
+                                                        shared.sub(excess);
+                                                        budget.release(excess);
+                                                    }
+                                                    let data = buf[..n].to_vec();
+                                                    if ev_tx
+                                                        .send(TunEvent::TcpData(key, generation, data))
+                                                        .await
+                                                        .is_err()
+                                                    {
+                                                        drop(reservation);
+                                                        break;
+                                                    }
+                                                    reservation.disarm();
+                                                }
+                                            }
+                                        }
+                                    })
+                                };
+                                engine.flows.insert(key, TcpFlow {
+                                    generation,
+                                    client_next: client_seq.wrapping_add(1),
+                                    sent_unacked: Vec::new(),
+                                    sent_base: isn.wrapping_add(1),
+                                    upstream_tx: up_tx,
+                                    last_active: tokio::time::Instant::now(),
+                                    shared,
+                                    reader_task,
+                                    writer_task,
+                                    _permit: permit,
+                                });
+                                let synack = build_tcp(server, client, isn,
+                                    client_seq.wrapping_add(1), TCP_SYN | TCP_ACK, &[]);
+                                let _ = out_tx.try_send(synack);
+                            }
+                            Err(e) => {
+                                tracing::warn!("tun tcp dial {server}: {e}");
+                                let rst = build_tcp(server, client, 0,
+                                    client_seq.wrapping_add(1), TCP_RST | TCP_ACK, &[]);
+                                let _ = out_tx.try_send(rst);
                             }
                         }
                     }
-                    TunEvent::TcpClose(key) => {
+                    TunEvent::UdpDialed { key, generation, sess } => {
                         let (client, server) = key;
-                        if let Some(flow) = engine.flows.get(&key) {
-                            if !flow.closed {
+                        let Some((pending_gen, _, queued)) = udp_pending.remove(&key) else {
+                            continue;
+                        };
+                        if pending_gen != generation {
+                            // Superseded: restore nothing, drop sess.
+                            continue;
+                        }
+                        let Some(sess) = sess else { continue };
+                        let (send_tx, mut send_rx) = mpsc::channel::<Vec<u8>>(64);
+                        let send_task = {
+                            let sess = sess.clone();
+                            let ev_tx = ev_tx.clone();
+                            tokio::spawn(async move {
+                                while let Some(data) = send_rx.recv().await {
+                                    if sess.send(&Addr::Socket(server), &data).await.is_err() {
+                                        let _ = ev_tx
+                                            .send(TunEvent::UdpClosed { key, generation })
+                                            .await;
+                                        break;
+                                    }
+                                }
+                            })
+                        };
+                        let recv_task = {
+                            let ev_tx = ev_tx.clone();
+                            let recv_sess = sess.clone();
+                            tokio::spawn(async move {
+                                loop {
+                                    match recv_sess.recv().await {
+                                        Ok((src, data)) => {
+                                            let src_sa = match src {
+                                                Addr::Socket(s) => s,
+                                                Addr::Domain(_, p) => {
+                                                    SocketAddr::new(server.ip(), p)
+                                                }
+                                            };
+                                            if ev_tx
+                                                .try_send(TunEvent::UdpReply {
+                                                    key: Some(key),
+                                                    generation,
+                                                    client,
+                                                    src: src_sa,
+                                                    data,
+                                                })
+                                                .is_err()
+                                            {
+                                                continue; // drop datagram, not session
+                                            }
+                                        }
+                                        Err(_) => {
+                                            let _ = ev_tx
+                                                .send(TunEvent::UdpClosed { key, generation })
+                                                .await;
+                                            break;
+                                        }
+                                    }
+                                }
+                            })
+                        };
+                        for data in queued {
+                            let _ = send_tx.try_send(data);
+                        }
+                        udp_sessions.insert(key, TunUdpSession {
+                            send_tx,
+                            last_active: tokio::time::Instant::now(),
+                            generation,
+                            recv_task,
+                            send_task,
+                        });
+                    }
+                    TunEvent::TcpData(key, generation, data) => {
+                        let (client, server) = key;
+                        match engine.flows.get_mut(&key) {
+                            Some(flow) if flow.generation == generation => {
+                                flow.last_active = tokio::time::Instant::now();
+                                flow.sent_unacked.reserve_exact(data.len());
+                                for chunk in data.chunks(1400) {
+                                    let seq = flow.sent_base.wrapping_add(flow.sent_unacked.len() as u32);
+                                    flow.sent_unacked.extend_from_slice(chunk);
+                                    let pkt = build_tcp(server, client, seq, flow.client_next,
+                                        TCP_PSH | TCP_ACK, chunk);
+                                    let _ = out_tx.try_send(pkt);
+                                }
+                            }
+                            _ => {
+                                // Stale generation / flow gone: release
+                                // the chunk's reservation accounting,
+                                // never inject into the new flow.
+                                budget.release(data.len());
+                            }
+                        }
+                    }
+                    TunEvent::TcpClose(key, generation) => {
+                        let (client, server) = key;
+                        let current = engine
+                            .flows
+                            .get(&key)
+                            .map(|f| f.generation == generation)
+                            .unwrap_or(false);
+                        if current {
+                            if let Some(flow) = engine.flows.get(&key) {
                                 let seq = flow.sent_base.wrapping_add(flow.sent_unacked.len() as u32);
                                 let fin = build_tcp(server, client, seq, flow.client_next,
                                     TCP_FIN | TCP_ACK, &[]);
-                                let _ = out_tx.send(fin).await;
+                                let _ = out_tx.try_send(fin);
+                            }
+                            engine.remove_flow(&budget, &key);
+                        }
+                    }
+                    TunEvent::UdpReply { key, generation, client, src, data } => {
+                        if let Some(key) = key {
+                            if let Some(entry) = udp_sessions.get_mut(&key) {
+                                if entry.generation == generation {
+                                    entry.last_active = tokio::time::Instant::now();
+                                } else {
+                                    continue; // stale session reply
+                                }
+                            } else {
+                                continue;
                             }
                         }
-                        engine.flows.remove(&key);
-                    }
-                    TunEvent::UdpReply { client, src, data } => {
                         let pkt = build_udp(src, client, &data);
-                        let _ = out_tx.send(pkt).await;
+                        let _ = out_tx.try_send(pkt);
+                    }
+                    TunEvent::UdpClosed { key, generation } => {
+                        if udp_sessions
+                            .get(&key)
+                            .map(|s| s.generation == generation)
+                            .unwrap_or(false)
+                        {
+                            if let Some(sess) = udp_sessions.remove(&key) {
+                                sess.recv_task.abort();
+                                sess.send_task.abort();
+                            }
+                        }
                     }
                 }
             }
@@ -622,7 +1056,9 @@ async fn serve_tun(v: Value, router: Arc<crate::route::Router>) -> Result<()> {
         run_ip(&["-6", "route", "add", "default", "dev", &name]);
     }
     let file = unsafe { std::fs::File::from_raw_fd(fd) };
-    let async_fd = tokio::io::unix::AsyncFd::new(file)?;
+    // SAFETY: fd was opened O_NONBLOCK by create_tun and is owned
+    // exclusively by `file` for the AsyncFd's lifetime.
+    let async_fd = unsafe { tokio::io::unix::AsyncFd::register(file)? };
     let async_fd = Arc::new(async_fd);
     let (in_tx, in_rx) = mpsc::channel::<Vec<u8>>(256);
     let (out_tx, mut out_rx) = mpsc::channel::<Vec<u8>>(256);
@@ -724,13 +1160,17 @@ async fn handle_transparent_tcp(
     tag: String,
 ) {
     let dest_addr = Addr::Socket(dest);
+    let Some(permit) = crate::relay::try_acquire_established() else {
+        return; // quota full: refuse-new before dialling
+    };
     let upstream = match router.route(&tag, &dest_addr).await {
         Ok(ob) => ob.dial_tcp(&dest_addr).await,
         Err(e) => Err(e),
     };
     match upstream {
         Ok(mut up) => {
-            let _ = tokio::io::copy_bidirectional(&mut stream, &mut up).await;
+            let _ =
+                crate::relay::relay_bidirectional_with_permit(&mut stream, &mut up, permit).await;
         }
         Err(e) => tracing::warn!("transparent tcp {dest}: {e}"),
     }
@@ -778,13 +1218,15 @@ async fn serve_transparent(
             loop {
                 match listener.accept().await {
                     Ok((stream, _peer)) => {
+                        let Some(pending) = crate::relay::try_acquire_pending() else {
+                            drop(stream);
+                            continue;
+                        };
                         let dest = original_dst(&stream).or_else(|| stream.local_addr().ok());
                         if let Some(dest) = dest {
-                            tokio::spawn(handle_transparent_tcp(
-                                stream,
-                                dest,
-                                router.clone(),
-                                tag.clone(),
+                            tokio::spawn(crate::relay::with_pending(
+                                pending,
+                                handle_transparent_tcp(stream, dest, router.clone(), tag.clone()),
                             ));
                         }
                     }
@@ -966,12 +1408,7 @@ fn sockaddr_to_socket(storage: &libc::sockaddr_storage) -> Option<SocketAddr> {
 }
 
 #[cfg(target_os = "linux")]
-fn sendmsg_from(
-    _fd: std::os::unix::io::RawFd,
-    from: SocketAddr,
-    to: SocketAddr,
-    data: &[u8],
-) {
+fn sendmsg_from(_fd: std::os::unix::io::RawFd, from: SocketAddr, to: SocketAddr, data: &[u8]) {
     // IP_TRANSPARENT socket bind 到 from 后发送（需 root/CAP_NET_ADMIN，尽力；仅 IPv4）
     if let (SocketAddr::V4(from4), SocketAddr::V4(to4)) = (from, to) {
         unsafe {
@@ -1357,5 +1794,204 @@ mod tests {
         assert_eq!(&resp[0..2], &[0x55, 0xAA]);
         let ips = crate::dns::parse_response(resp).unwrap();
         assert_eq!(ips, vec![IpAddr::V4(Ipv4Addr::new(198, 18, 0, 1))]);
+    }
+    struct CountingUdpOutbound {
+        dials: Arc<std::sync::atomic::AtomicUsize>,
+    }
+    struct CountingUdpSession {
+        tx: mpsc::Sender<(Addr, Vec<u8>)>,
+        rx: Mutex<mpsc::Receiver<(Addr, Vec<u8>)>>,
+    }
+    #[async_trait]
+    impl UdpSession for CountingUdpSession {
+        async fn send(&self, dest: &Addr, data: &[u8]) -> Result<()> {
+            self.tx
+                .send((dest.clone(), data.to_vec()))
+                .await
+                .map_err(|_| anyhow!("echo closed"))
+        }
+        async fn recv(&self) -> Result<(Addr, Vec<u8>)> {
+            self.rx
+                .lock()
+                .await
+                .recv()
+                .await
+                .ok_or_else(|| anyhow!("echo closed"))
+        }
+    }
+    #[async_trait]
+    impl Outbound for CountingUdpOutbound {
+        fn tag(&self) -> &str {
+            "counting"
+        }
+        fn kind(&self) -> &str {
+            "direct"
+        }
+        async fn dial_tcp(&self, _dest: &Addr) -> Result<BoxStream> {
+            Err(anyhow!("counting outbound: tcp unsupported"))
+        }
+        async fn dial_udp(&self, _dest: &Addr) -> Result<Box<dyn UdpSession>> {
+            self.dials
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let (tx, rx) = mpsc::channel(16);
+            Ok(Box::new(CountingUdpSession {
+                tx,
+                rx: Mutex::new(rx),
+            }))
+        }
+    }
+
+    #[tokio::test]
+    async fn tun_udp_session_idle_reaped_and_redialed() {
+        let dials = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut outbounds: HashMap<String, OutboundRef> = HashMap::new();
+        outbounds.insert(
+            "counting".into(),
+            Arc::new(CountingUdpOutbound {
+                dials: dials.clone(),
+            }),
+        );
+        let reg = Registry {
+            outbounds,
+            order: vec!["counting".into()],
+        };
+        let router = Arc::new(crate::route::Router::new(&serde_json::json!({}), reg).unwrap());
+        let (in_tx, in_rx) = mpsc::channel(64);
+        let (out_tx, mut out_rx) = mpsc::channel(64);
+        tokio::spawn(tun_packet_loop(in_rx, out_tx, router, "tun-in".into()));
+        let client: SocketAddr = "10.0.0.2:12345".parse().unwrap();
+        let server: SocketAddr = "8.8.8.8:53".parse().unwrap();
+        for round in 0..3 {
+            in_tx
+                .send(build_udp(client, server, b"ping"))
+                .await
+                .unwrap();
+            let pkt = tokio::time::timeout(std::time::Duration::from_secs(3), out_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let ip = parse_ip(&pkt).unwrap();
+            assert_eq!(&ip.payload[8..], b"ping", "round {round}");
+            if round == 0 {
+                // Immediate second packet reuses the session.
+                assert_eq!(dials.load(std::sync::atomic::Ordering::Relaxed), 1);
+            }
+            if round == 1 {
+                assert_eq!(
+                    dials.load(std::sync::atomic::Ordering::Relaxed),
+                    1,
+                    "active UDP session was reaped early"
+                );
+                // Idle past TUN_UDP_IDLE (400ms test) + reap tick.
+                tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+            }
+        }
+        assert_eq!(
+            dials.load(std::sync::atomic::Ordering::Relaxed),
+            2,
+            "idle UDP session was not reaped/re-dialed"
+        );
+    }
+
+    #[tokio::test]
+    async fn tun_tcp_unacked_backpressure_not_fin_and_resumes_on_ack() {
+        // Upstream floods 256KiB; client ACKs nothing at first.
+        // Test caps: per-flow unacked 64KiB, global 128KiB.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server_addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut s, _)) = listener.accept().await {
+                let _ = s.write_all(&vec![b'd'; 256 * 1024]).await;
+                let _ = s.flush().await;
+                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            }
+        });
+        let (in_tx, in_rx) = mpsc::channel(256);
+        let (out_tx, mut out_rx) = mpsc::channel(4096);
+        tokio::spawn(tun_packet_loop(
+            in_rx,
+            out_tx,
+            test_router(),
+            "tun-in".into(),
+        ));
+        let client: SocketAddr = "10.0.0.2:23456".parse().unwrap();
+        in_tx
+            .send(build_tcp(client, server_addr, 100, 0, TCP_SYN, b""))
+            .await
+            .unwrap();
+        let pkt = tokio::time::timeout(std::time::Duration::from_secs(5), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let synack = parse_tcp(&parse_ip(&pkt).unwrap().payload).unwrap();
+        assert_eq!(synack.flags, TCP_SYN | TCP_ACK);
+        let base = synack.seq.wrapping_add(1);
+        in_tx
+            .send(build_tcp(client, server_addr, 101, base, TCP_ACK, b""))
+            .await
+            .unwrap();
+        let mut received: usize = 0;
+        let mut first_round = true;
+        for _round in 0..12 {
+            // Collect until 600ms of silence (backpressure point).
+            loop {
+                match tokio::time::timeout(std::time::Duration::from_millis(600), out_rx.recv())
+                    .await
+                {
+                    Ok(Some(pkt)) => {
+                        let ip = parse_ip(&pkt).unwrap();
+                        let seg = parse_tcp(&ip.payload).unwrap();
+                        assert_eq!(
+                            seg.flags & TCP_FIN,
+                            0,
+                            "flow FINed for unacked over-cap instead of backpressure"
+                        );
+                        if !seg.data.is_empty() {
+                            assert_eq!(
+                                seg.seq,
+                                base.wrapping_add(received as u32),
+                                "download stream has a hole"
+                            );
+                            received += seg.data.len();
+                        }
+                    }
+                    _ => break,
+                }
+            }
+            if first_round {
+                assert!(
+                    received <= TUN_MAX_UNACKED_BYTES,
+                    "unacked {received} exceeded per-flow cap {TUN_MAX_UNACKED_BYTES}"
+                );
+                assert!(received > 0, "no download data at all");
+                first_round = false;
+            }
+            if received >= 256 * 1024 {
+                break;
+            }
+            // ACK everything received: budget frees, reader resumes.
+            in_tx
+                .send(build_tcp(
+                    client,
+                    server_addr,
+                    101,
+                    base.wrapping_add(received as u32),
+                    TCP_ACK,
+                    b"",
+                ))
+                .await
+                .unwrap();
+        }
+        assert_eq!(received, 256 * 1024, "download did not resume/complete");
+    }
+    #[test]
+    fn tun_global_unacked_budget_cap_and_release() {
+        let budget = TunBudget::new();
+        assert!(budget.try_reserve(TUN_GLOBAL_UNACKED_BYTES));
+        assert!(!budget.try_reserve(1), "global unacked budget exceeded");
+        budget.release(TUN_GLOBAL_UNACKED_BYTES);
+        assert!(budget.try_reserve(TUN_READ_CHUNK));
+        budget.release(TUN_READ_CHUNK);
+        assert_eq!(budget.used.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 }

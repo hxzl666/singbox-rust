@@ -25,10 +25,365 @@ use std::sync::atomic::{AtomicU16, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+#[cfg(test)]
+use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 use tokio::sync::{mpsc, Mutex};
 
 // ---------- 通用小工具 ----------
+
+// ---------- QUIC connection lifetime guards ----------
+//
+// Shared-connection rule: hy2/tuic outbounds cache ONE QUIC connection
+// and multiplex many streams over it. A single stream's failure
+// (stream credit exhausted, peer resets that stream, dest refused)
+// must never close the shared connection and kill every other
+// in-flight stream. Only a truly dead connection (close_reason set /
+// ConnectionError closed variants) is closed and evicted from the
+// cache; a stalled open (timeout with the connection still alive) is
+// evicted from the cache *without* closing, so existing streams keep
+// running while new dials build a fresh connection instead of
+// queueing behind a zombie. Fresh, not-yet-cached connections
+// (handshake/auth, MASQUE per-dial) may be closed on any failure:
+// nothing else shares them yet.
+
+/// Server-side auth deadline: a QUIC connection that has not
+/// authenticated within this window is closed, so handshake-only
+/// scanners cannot pin a full QUIC connection state indefinitely
+/// (keep-alive stays on for compatibility; see transport_config).
+const QUIC_AUTH_TIMEOUT: Duration = Duration::from_secs(10);
+/// open_bi/open_uni deadline. These only block when the peer is dead
+/// or stream credit is exhausted; waiting forever leaks the dial task
+/// and keeps a zombie connection in the outbound cache.
+const QUIC_OPEN_STREAM_TIMEOUT: Duration = Duration::from_secs(10);
+/// Authenticated server connection with no active stream and no
+/// datagram activity for this long is closed by the watchdog. This
+/// bounds abandoned-but-alive clients even though keep-alive pings
+/// keep the QUIC idle timer from firing; active streams are bounded
+/// by the relay idle/half-close clocks instead.
+const QUIC_CONN_IDLE: Duration = Duration::from_secs(900);
+const QUIC_WATCHDOG_TICK: Duration = Duration::from_secs(30);
+
+enum OpenStreamFail {
+    /// Connection is truly dead: close it and evict from cache.
+    Dead(anyhow::Error),
+    /// Open stalled / transient error but connection may be alive:
+    /// do NOT close it (other streams may be fine); evict from the
+    /// cache so new dials do not reuse it.
+    Stalled(anyhow::Error),
+}
+
+impl OpenStreamFail {
+    fn into_error(self) -> anyhow::Error {
+        match self {
+            OpenStreamFail::Dead(e) | OpenStreamFail::Stalled(e) => e,
+        }
+    }
+}
+
+fn classify_open_error(
+    conn: &quinn::Connection,
+    what: &str,
+    e: quinn::ConnectionError,
+) -> OpenStreamFail {
+    use quinn::ConnectionError as CE;
+    let dead = conn.close_reason().is_some()
+        || matches!(
+            e,
+            CE::ConnectionClosed(_)
+                | CE::ApplicationClosed(_)
+                | CE::Reset
+                | CE::TimedOut
+                | CE::LocallyClosed
+        );
+    let err = anyhow!("quic {what} failed: {e}");
+    if dead {
+        OpenStreamFail::Dead(err)
+    } else {
+        OpenStreamFail::Stalled(err)
+    }
+}
+
+async fn open_bi_timed(
+    conn: &quinn::Connection,
+) -> std::result::Result<(quinn::SendStream, quinn::RecvStream), OpenStreamFail> {
+    match tokio::time::timeout(QUIC_OPEN_STREAM_TIMEOUT, conn.open_bi()).await {
+        Ok(Ok(pair)) => Ok(pair),
+        Ok(Err(e)) => Err(classify_open_error(conn, "open_bi", e)),
+        Err(_) if conn.close_reason().is_some() => Err(OpenStreamFail::Dead(anyhow!(
+            "quic open_bi timed out, connection dead: {:?}",
+            conn.close_reason()
+        ))),
+        Err(_) => Err(OpenStreamFail::Stalled(anyhow!(
+            "quic open_bi timed out (stream credit / peer stall)"
+        ))),
+    }
+}
+
+async fn open_uni_timed(
+    conn: &quinn::Connection,
+) -> std::result::Result<quinn::SendStream, OpenStreamFail> {
+    match tokio::time::timeout(QUIC_OPEN_STREAM_TIMEOUT, conn.open_uni()).await {
+        Ok(Ok(s)) => Ok(s),
+        Ok(Err(e)) => Err(classify_open_error(conn, "open_uni", e)),
+        Err(_) if conn.close_reason().is_some() => Err(OpenStreamFail::Dead(anyhow!(
+            "quic open_uni timed out, connection dead: {:?}",
+            conn.close_reason()
+        ))),
+        Err(_) => Err(OpenStreamFail::Stalled(anyhow!(
+            "quic open_uni timed out (stream credit / peer stall)"
+        ))),
+    }
+}
+
+/// Per-connection state cached by a shared-connection outbound.
+/// Everything belonging to one QUIC connection (H3 critical
+/// streams, UDP route table) lives inside this state, never in
+/// outbound-global fields: a reconnect must not drop the previous
+/// connection's critical streams or steal its UDP receiver while
+/// its streams/sessions are still alive.
+trait CachedConnState: Send + Sync {
+    fn conn(&self) -> &quinn::Connection;
+}
+
+/// Handle an open-stream failure on a *shared cached* connection:
+/// close only if truly dead, always evict from cache so the next
+/// dial builds fresh, never kill sibling streams.
+async fn shared_open_fail<T: CachedConnState>(
+    cache: &Mutex<Option<Arc<T>>>,
+    conn: &quinn::Connection,
+    fail: OpenStreamFail,
+) -> anyhow::Error {
+    if matches!(fail, OpenStreamFail::Dead(_)) {
+        conn.close(0u32.into(), b"connection dead");
+    }
+    evict_cached_conn(cache, conn).await;
+    fail.into_error()
+}
+
+/// Handle an open-stream failure on a fresh, unshared connection
+/// (handshake/auth, MASQUE): closing it leaks nothing and kills
+/// nothing else.
+fn fresh_open_fail(conn: &quinn::Connection, fail: OpenStreamFail) -> anyhow::Error {
+    conn.close(0u32.into(), b"open stream failed");
+    fail.into_error()
+}
+
+/// Evict from cache iff the connection is truly dead (used after
+/// stream write errors, which are usually stream-level resets).
+async fn evict_if_dead<T: CachedConnState>(
+    cache: &Mutex<Option<Arc<T>>>,
+    conn: &quinn::Connection,
+) {
+    if conn.close_reason().is_some() {
+        evict_cached_conn(cache, conn).await;
+    }
+}
+
+/// Best-effort uni stream (H3 control/QPACK, TUIC packet replies):
+/// bounded wait so a dead peer cannot hang the caller, but failure
+/// is not fatal here and never closes a shared connection -- the
+/// following open_bi/auth path classifies a truly dead connection.
+async fn open_uni_best_effort(conn: &quinn::Connection) -> Option<quinn::SendStream> {
+    match tokio::time::timeout(QUIC_OPEN_STREAM_TIMEOUT, conn.open_uni()).await {
+        Ok(Ok(s)) => Some(s),
+        _ => None,
+    }
+}
+
+/// Drop a dead/stalled connection from an outbound's cache (only if
+/// the cache still holds this exact connection) so the next dial
+/// builds a fresh one instead of reusing a zombie. Does not close
+/// the connection: existing streams keep their state Arc alive.
+async fn evict_cached_conn<T: CachedConnState>(
+    cache: &Mutex<Option<Arc<T>>>,
+    conn: &quinn::Connection,
+) {
+    let mut guard = cache.lock().await;
+    if guard
+        .as_ref()
+        .map(|c| c.conn().stable_id() == conn.stable_id())
+        .unwrap_or(false)
+    {
+        *guard = None;
+    }
+}
+
+/// UDP session bounds (client routes per connection and server
+/// sessions per connection): refuse new past the cap, reap idle.
+const QUIC_MAX_UDP_SESSIONS: usize = crate::relay::UDP_MAX_SESSIONS;
+const QUIC_UDP_IDLE: Duration = crate::relay::UDP_SESSION_IDLE;
+const QUIC_UDP_REAP_TICK: Duration = Duration::from_secs(30);
+/// Stream head / request write deadline on QUIC streams.
+const QUIC_STREAM_IO_TIMEOUT: Duration = Duration::from_secs(10);
+
+async fn write_all_timed(w: &mut quinn::SendStream, buf: &[u8], what: &str) -> Result<()> {
+    tokio::time::timeout(QUIC_STREAM_IO_TIMEOUT, w.write_all(buf))
+        .await
+        .map_err(|_| anyhow!("quic {what} write timeout"))?
+        .map_err(|e| anyhow!("quic {what} write: {e}"))
+}
+
+/// Client UDP route table for one QUIC connection: session id ->
+/// that session's own receiver. The datagram dispatcher routes by
+/// id (try_send: a full/dead session drops its datagram, never
+/// blocks the dispatcher or steals another session's packets).
+type UdpRoutes<K> = Arc<std::sync::Mutex<HashMap<K, mpsc::Sender<(Addr, Vec<u8>)>>>>;
+
+fn udp_route_register<K: std::hash::Hash + Eq>(
+    routes: &UdpRoutes<K>,
+    id: K,
+) -> Result<mpsc::Receiver<(Addr, Vec<u8>)>> {
+    let mut map = routes.lock().unwrap_or_else(|e| e.into_inner());
+    if map.len() >= QUIC_MAX_UDP_SESSIONS {
+        bail!("quic udp: max sessions per connection exceeded");
+    }
+    let (tx, rx) = mpsc::channel(256);
+    map.insert(id, tx);
+    Ok(rx)
+}
+
+fn udp_route_dispatch<K: std::hash::Hash + Eq>(
+    routes: &UdpRoutes<K>,
+    id: &K,
+    addr: Addr,
+    data: Vec<u8>,
+) {
+    let tx = routes
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(id)
+        .cloned();
+    if let Some(tx) = tx {
+        let _ = tx.try_send((addr, data));
+    }
+}
+
+fn udp_route_unregister<K: std::hash::Hash + Eq>(routes: &UdpRoutes<K>, id: &K) {
+    routes.lock().unwrap_or_else(|e| e.into_inner()).remove(id);
+}
+
+/// Server-side UDP session table for one QUIC connection: capped,
+/// idle-reaped, each session with its own reply pump (the
+/// datagram loop never blocks waiting for one session's reply).
+struct ServerUdpEntry {
+    sess: Arc<dyn UdpSession>,
+    last_ms: u64,
+    _reply_task: crate::transport::AbortOnDrop,
+}
+
+type ServerUdpSessions<K> = Arc<Mutex<HashMap<K, ServerUdpEntry>>>;
+
+/// Prune idle entries; returns nothing (dropping entries aborts
+/// their reply pumps and drops the upstream sessions/sockets).
+async fn server_udp_prune<K: std::hash::Hash + Eq + Clone>(
+    sessions: &ServerUdpSessions<K>,
+    idle: Duration,
+) {
+    let now = crate::relay::monotonic_ms();
+    let mut map = sessions.lock().await;
+    map.retain(|_, e| now.saturating_sub(e.last_ms) < idle.as_millis() as u64);
+}
+
+fn spawn_server_udp_reaper<K: std::hash::Hash + Eq + Clone + Send + 'static>(
+    conn: &quinn::Connection,
+    sessions: &ServerUdpSessions<K>,
+) {
+    let conn = conn.clone();
+    let sessions = sessions.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(QUIC_UDP_REAP_TICK).await;
+            if conn.close_reason().is_some() {
+                sessions.lock().await.clear();
+                break;
+            }
+            server_udp_prune(&sessions, QUIC_UDP_IDLE).await;
+        }
+    });
+}
+
+/// Server connection activity for the idle watchdog (monotonic).
+struct ConnActivity {
+    last_ms: std::sync::atomic::AtomicU64,
+    active_streams: std::sync::atomic::AtomicUsize,
+}
+
+impl ConnActivity {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            last_ms: std::sync::atomic::AtomicU64::new(crate::relay::monotonic_ms()),
+            active_streams: std::sync::atomic::AtomicUsize::new(0),
+        })
+    }
+    fn touch(&self) {
+        self.last_ms
+            .store(crate::relay::monotonic_ms(), Ordering::Relaxed);
+    }
+    fn stream_started(&self) {
+        self.active_streams.fetch_add(1, Ordering::Relaxed);
+        self.touch();
+    }
+    fn stream_ended(&self) {
+        self.active_streams.fetch_sub(1, Ordering::Relaxed);
+        self.touch();
+    }
+    fn should_reap(&self, authed: bool, idle_limit: Duration) -> bool {
+        authed
+            && self.active_streams.load(Ordering::Relaxed) == 0
+            && crate::relay::monotonic_ms().saturating_sub(self.last_ms.load(Ordering::Relaxed))
+                >= idle_limit.as_millis() as u64
+    }
+}
+
+fn spawn_conn_watchdog(
+    conn: &quinn::Connection,
+    authed: &Arc<std::sync::atomic::AtomicBool>,
+    activity: &Arc<ConnActivity>,
+) {
+    let conn = conn.clone();
+    let authed = authed.clone();
+    let activity = activity.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(QUIC_WATCHDOG_TICK).await;
+            if conn.close_reason().is_some() {
+                break;
+            }
+            if activity.should_reap(authed.load(Ordering::Relaxed), QUIC_CONN_IDLE) {
+                conn.close(0u32.into(), b"idle timeout");
+                break;
+            }
+        }
+    });
+}
+
+/// Spawn the server auth deadline for one accepted connection. The
+/// pending permit (quota for not-yet-established connections) is
+/// released as soon as the connection authenticates, or when the
+/// deadline closes it.
+fn spawn_auth_deadline(
+    conn: &quinn::Connection,
+    authed: &Arc<std::sync::atomic::AtomicBool>,
+    pending: Option<tokio::sync::OwnedSemaphorePermit>,
+) {
+    let conn = conn.clone();
+    let authed = authed.clone();
+    tokio::spawn(async move {
+        let _pending = pending;
+        let deadline = tokio::time::Instant::now() + QUIC_AUTH_TIMEOUT;
+        loop {
+            if authed.load(Ordering::Relaxed) || conn.close_reason().is_some() {
+                return; // pending released by drop
+            }
+            if tokio::time::Instant::now() >= deadline {
+                conn.close(0u32.into(), b"auth timeout");
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    });
+}
 
 fn tls_obj<'a>(v: &'a Value) -> Option<&'a Value> {
     v.get("tls")
@@ -200,7 +555,7 @@ impl rustls::client::danger::ServerCertVerifier for InsecureVerifier {
         Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
     }
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        rustls::crypto::ring::default_provider()
+        crate::tls_util::ring_provider()
             .signature_verification_algorithms
             .supported_schemes()
     }
@@ -225,16 +580,13 @@ fn alpn_list(v: &Value, default: &str) -> Vec<Vec<u8>> {
 fn quic_provider() -> Arc<rustls::crypto::CryptoProvider> {
     // Go 客户端（hy2）只给 MLKEM+X25519 key_share 时，rustls 选 MLKEM 后
     // 握手卡住不发 ServerHello；限制为经典组强制选 X25519/secp256/secp384。
-    let mut provider = rustls::crypto::ring::default_provider();
+    let mut provider = crate::tls_util::ring_provider();
     // 顺序关键：ring 默认 secp384r1 排 X25519 前，Go 客户端 key_share 只有
     // MLKEM+X25519 时服务端发 HelloRetryRequest 要 secp384r1，quic-go 不处理
     // QUIC 里的 HRR 只重传 Initial，握手死等。X25519 必须排最前直接选中。
-    provider.kx_groups.retain(|g| {
-        matches!(
-            g.name(),
-            rustls::NamedGroup::X25519
-        )
-    });
+    provider
+        .kx_groups
+        .retain(|g| matches!(g.name(), rustls::NamedGroup::X25519));
     provider.kx_groups.sort_by_key(|g| match g.name() {
         rustls::NamedGroup::X25519 => 0,
         rustls::NamedGroup::secp256r1 => 1,
@@ -275,6 +627,16 @@ fn transport_config() -> quinn::TransportConfig {
     t.max_concurrent_bidi_streams(1024u32.into());
     t.max_concurrent_uni_streams(1024u32.into());
     t.datagram_receive_buffer_size(Some(1 << 20));
+    // Keep-alive on both sides for compatibility: official hy2/tuic
+    // peers expect periodic PINGs (NAT mapping, idle detection), and
+    // disabling it server-side dropped authenticated idle connections
+    // whose clients do not ping. Lifetime is bounded at the
+    // application layer instead: unauthenticated connections die at
+    // the 10s auth deadline, authenticated connections with no
+    // active stream/datagram activity die at the 900s watchdog, and
+    // active streams are bounded by the relay clocks. A silently
+    // dead peer still hits the 60s QUIC idle timeout because its
+    // PINGs go unanswered.
     t.keep_alive_interval(Some(Duration::from_secs(15)));
     if let Ok(idle) = quinn::IdleTimeout::try_from(Duration::from_secs(60)) {
         t.max_idle_timeout(Some(idle));
@@ -342,9 +704,8 @@ fn server_config(v: &Value, default_alpn: &str) -> Result<quinn::ServerConfig> {
             let certified =
                 rcgen::generate_simple_self_signed(vec![sni]).map_err(|e| anyhow!("rcgen: {e}"))?;
             let cert = rustls::pki_types::CertificateDer::from(certified.cert.der().to_vec());
-            let key = rustls::pki_types::PrivateKeyDer::Pkcs8(
-                certified.key_pair.serialize_der().into(),
-            );
+            let key =
+                rustls::pki_types::PrivateKeyDer::Pkcs8(certified.key_pair.serialize_der().into());
             (vec![cert], key)
         }
     };
@@ -828,6 +1189,9 @@ fn make_endpoint(
 struct QuicStream {
     send: quinn::SendStream,
     recv: quinn::RecvStream,
+    /// Per-connection state kept alive for this stream's lifetime
+    /// (H3 critical streams / UDP routes of its connection).
+    _keep: Option<Arc<dyn Send + Sync>>,
 }
 impl AsyncRead for QuicStream {
     fn poll_read(
@@ -853,8 +1217,16 @@ impl AsyncWrite for QuicStream {
         tokio::io::AsyncWrite::poll_shutdown(Pin::new(&mut self.send), cx)
     }
 }
-fn box_quic(send: quinn::SendStream, recv: quinn::RecvStream) -> BoxStream {
-    Box::pin(QuicStream { send, recv })
+fn box_quic_state<T: Send + Sync + 'static>(
+    state: Arc<T>,
+    send: quinn::SendStream,
+    recv: quinn::RecvStream,
+) -> BoxStream {
+    Box::pin(QuicStream {
+        send,
+        recv,
+        _keep: Some(state),
+    })
 }
 
 /// Hysteria2 TCP stream: the server's response head (status, message,
@@ -863,6 +1235,7 @@ fn box_quic(send: quinn::SendStream, recv: quinn::RecvStream) -> BoxStream {
 /// blocking dial on it deadlocks against clients that speak first
 /// (e.g. TLS ClientHello).
 struct Hy2TcpStream {
+    _state: Arc<Hy2ConnState>,
     send: quinn::SendStream,
     recv: quinn::RecvStream,
     head: Vec<u8>,
@@ -939,8 +1312,7 @@ impl AsyncRead for Hy2TcpStream {
                     }
                     let mut chunk = [0u8; 2048];
                     let mut read = ReadBuf::new(&mut chunk);
-                    match tokio::io::AsyncRead::poll_read(Pin::new(&mut self.recv), cx, &mut read)
-                    {
+                    match tokio::io::AsyncRead::poll_read(Pin::new(&mut self.recv), cx, &mut read) {
                         Poll::Ready(Ok(())) => {
                             let got = read.filled();
                             if got.is_empty() {
@@ -991,7 +1363,15 @@ fn router_dialers(router: Arc<crate::route::Router>, tag: String) -> (TcpDialer,
     let tcp: TcpDialer = Arc::new(move |dest| {
         let r = r1.clone();
         let t = t1.clone();
-        Box::pin(async move { r.route(&t, &dest).await?.dial_tcp(&dest).await })
+        Box::pin(async move {
+            // Established quota taken before dialling; the permit
+            // rides inside the returned stream and relay_bidi uses
+            // the unmetered relay entry point (counted once).
+            let permit =
+                crate::relay::try_acquire_established().ok_or_else(crate::relay::quota_error)?;
+            let upstream = r.route(&t, &dest).await?.dial_tcp(&dest).await?;
+            Ok(Box::pin(crate::relay::wrap_with_permit(upstream, permit)) as BoxStream)
+        })
     });
     let udp: UdpDialer = Arc::new(move |dest| {
         let r = router.clone();
@@ -1007,13 +1387,16 @@ async fn relay_bidi(
     upstream: BoxStream,
 ) {
     let (mut up_r, mut up_w) = tokio::io::split(upstream);
-    let t1 = tokio::spawn(async move {
-        let _ = tokio::io::copy(&mut a_recv, &mut up_w).await;
-        let _ = up_w.shutdown().await;
-    });
-    let _ = tokio::io::copy(&mut up_r, &mut a_send).await;
+    // Unified relay: half-close propagation + idle/half-close
+    // reaping. Established quota was taken before dialling and the
+    // permit rides inside `upstream`, hence the unmetered entry
+    // point. Previously paired io::copy tasks waited forever on a
+    // silent half-closed peer, pinning the QUIC stream (and its
+    // flow-control buffers) indefinitely.
+    crate::relay::release_pending();
+    let _ =
+        crate::relay::relay_split_unmetered(&mut a_recv, &mut a_send, &mut up_r, &mut up_w).await;
     let _ = a_send.finish();
-    let _ = t1.await;
 }
 
 // ---------- Hysteria2 ----------
@@ -1028,20 +1411,48 @@ struct Hy2Outbound {
     client_cfg: quinn::ClientConfig,
     obfs: Option<Vec<u8>>,
     down_mbps: u64,
-    conn: Mutex<Option<quinn::Connection>>,
-    // H3 control/QPACK uni streams must stay open for the connection's
-    // lifetime: closing the control stream is H3_CLOSED_CRITICAL_STREAM and
-    // strict servers (h3 crate / Concord) drop the whole connection.
-    h3_streams: Mutex<Vec<quinn::SendStream>>,
-    udp_rx: Mutex<Option<mpsc::Receiver<(u32, Addr, Vec<u8>)>>>,
+    conn: Mutex<Option<Arc<Hy2ConnState>>>,
+    /// Serialises connection establishment only; the cache lock
+    /// itself is never held across handshake/auth, so cache reads
+    /// and eviction are not blocked for seconds by a slow handshake.
+    connecting: Mutex<()>,
     next_session: AtomicU32,
 }
 
+/// Everything owned by one hy2 QUIC connection. Kept alive by
+/// every stream/session using it; a reconnect builds a fresh
+/// state and never touches this one's critical streams or UDP
+/// routes.
+struct Hy2ConnState {
+    conn: quinn::Connection,
+    // H3 control/QPACK uni streams + auth stream must stay open
+    // for the connection's lifetime: closing the control stream
+    // is H3_CLOSED_CRITICAL_STREAM and strict servers drop the
+    // whole connection.
+    _h3_streams: Vec<quinn::SendStream>,
+    udp_routes: UdpRoutes<u32>,
+}
+impl CachedConnState for Hy2ConnState {
+    fn conn(&self) -> &quinn::Connection {
+        &self.conn
+    }
+}
+
 impl Hy2Outbound {
-    async fn connection(&self) -> Result<quinn::Connection> {
-        let mut guard = self.conn.lock().await;
-        if let Some(c) = guard.as_ref() {
-            if c.close_reason().is_none() {
+    async fn connection(&self) -> Result<Arc<Hy2ConnState>> {
+        // Fast path: cache lock held only for the check/clone.
+        if let Some(c) = self.conn.lock().await.as_ref() {
+            if c.conn.close_reason().is_none() {
+                return Ok(c.clone());
+            }
+        }
+        // Slow path: one establisher at a time (connecting mutex),
+        // but the cache lock is dropped across handshake/auth so
+        // eviction and cache reads never block behind it. Waiters
+        // re-check the cache after acquiring `connecting`.
+        let _connecting = self.connecting.lock().await;
+        if let Some(c) = self.conn.lock().await.as_ref() {
+            if c.conn.close_reason().is_none() {
                 return Ok(c.clone());
             }
         }
@@ -1052,16 +1463,20 @@ impl Hy2Outbound {
         };
         let endpoint = make_endpoint(bind, None, self.obfs.clone())?;
         let addr = self.server.resolve().await?;
-        let conn = endpoint
-            .connect_with(self.client_cfg.clone(), addr, &self.sni)
-            .map_err(|e| anyhow!("hy2 connect: {e}"))?
-            .await
-            .map_err(|e| anyhow!("hy2 handshake: {e}"))?;
+        let conn = tokio::time::timeout(
+            Duration::from_secs(10),
+            endpoint
+                .connect_with(self.client_cfg.clone(), addr, &self.sni)
+                .map_err(|e| anyhow!("hy2 connect: {e}"))?,
+        )
+        .await
+        .map_err(|_| anyhow!("hy2 handshake timeout"))?
+        .map_err(|e| anyhow!("hy2 handshake: {e}"))?;
         // HTTP/3 control stream + SETTINGS, plus QPACK encoder/decoder
         // streams. All three are critical streams: keep them open (stored
         // in self.h3_streams) instead of dropping them after writing.
         let mut h3_streams = Vec::new();
-        if let Ok(mut uni) = conn.open_uni().await {
+        if let Some(mut uni) = open_uni_best_effort(&conn).await {
             let mut settings = Vec::new();
             put_varint(&mut settings, 0x01); // QPACK_MAX_TABLE_CAPACITY
             put_varint(&mut settings, 0);
@@ -1072,21 +1487,24 @@ impl Hy2Outbound {
             let mut buf = Vec::new();
             put_varint(&mut buf, 0x00); // control stream type
             buf.extend_from_slice(&h3_frame(0x04, &settings));
-            let _ = uni.write_all(&buf).await;
+            let _ = write_all_timed(&mut uni, &buf, "uni").await;
             h3_streams.push(uni);
         }
         for ty in [0x02u64, 0x03] {
             // QPACK encoder (0x02) / decoder (0x03) stream type
-            if let Ok(mut uni) = conn.open_uni().await {
+            if let Some(mut uni) = open_uni_best_effort(&conn).await {
                 let mut buf = Vec::new();
                 put_varint(&mut buf, ty);
-                let _ = uni.write_all(&buf).await;
+                let _ = write_all_timed(&mut uni, &buf, "uni").await;
                 h3_streams.push(uni);
             }
         }
-        *self.h3_streams.lock().await = h3_streams;
-        // Auth: POST https://hysteria/auth
-        let (mut send, mut recv) = conn.open_bi().await?;
+        // Auth: POST https://hysteria/auth (fresh unshared conn:
+        // closing it on failure kills nothing else)
+        let (mut send, mut recv) = match open_bi_timed(&conn).await {
+            Ok(pair) => pair,
+            Err(f) => return Err(fresh_open_fail(&conn, f)),
+        };
         let mut headers = vec![
             (":method".into(), "POST".into()),
             (":scheme".into(), "https".into()),
@@ -1101,37 +1519,64 @@ impl Hy2Outbound {
             (self.down_mbps * 125_000).to_string(),
         ));
         headers.push(("hysteria-padding".into(), "x".repeat(64)));
-        send.write_all(&h3_frame(0x01, &qpack_encode(&headers)))
-            .await?;
+        if let Err(e) = write_all_timed(
+            &mut send,
+            &h3_frame(0x01, &qpack_encode(&headers)),
+            "hy2 auth",
+        )
+        .await
+        {
+            conn.close(0u32.into(), b"hy2 auth write failed");
+            return Err(e);
+        }
         // Finish the request stream like official clients do; some H3
         // servers only dispatch the request once it is half-closed.
         let _ = send.finish();
-        let resp = tokio::time::timeout(Duration::from_secs(10), h3_read_headers(&mut recv))
-            .await
-            .map_err(|_| anyhow!("hy2 auth timeout"))?
-            .map_err(|e| anyhow!("hy2 auth read: {e} (close: {:?})", conn.close_reason()))?;
+        let resp =
+            match tokio::time::timeout(Duration::from_secs(10), h3_read_headers(&mut recv)).await {
+                Ok(Ok(r)) => r,
+                Ok(Err(e)) => {
+                    let reason = conn.close_reason();
+                    conn.close(0u32.into(), b"hy2 auth read failed");
+                    bail!("hy2 auth read: {e} (close: {reason:?})");
+                }
+                Err(_) => {
+                    conn.close(0u32.into(), b"hy2 auth timeout");
+                    bail!("hy2 auth timeout");
+                }
+            };
         let status = header_get(&resp, ":status").unwrap_or("");
         tracing::debug!("hy2 auth status={status} headers={resp:?}");
         if status != "233" {
+            conn.close(0u32.into(), b"hy2 auth rejected");
             bail!("hy2 auth rejected: status {status}");
         }
-        // Keep the auth stream halves alive with the H3 streams.
-        self.h3_streams.lock().await.push(send);
-        // UDP datagram 分发任务
-        let (tx, rx) = mpsc::channel::<(u32, Addr, Vec<u8>)>(256);
-        let conn2 = conn.clone();
-        tokio::spawn(async move {
-            while let Ok(dgram) = conn2.read_datagram().await {
-                if let Some((sid, addr, payload)) = hy2_udp_decode(&dgram) {
-                    if tx.send((sid, addr, payload)).await.is_err() {
-                        break;
+        // Keep the auth stream halves alive with the H3 streams,
+        // inside this connection's own state.
+        h3_streams.push(send);
+        let _ = recv;
+        // UDP datagram dispatcher for THIS connection only: routes
+        // by session id to each session's own receiver.
+        let udp_routes: UdpRoutes<u32> = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        {
+            let conn2 = conn.clone();
+            let routes = udp_routes.clone();
+            tokio::spawn(async move {
+                while let Ok(dgram) = conn2.read_datagram().await {
+                    if let Some((sid, addr, payload)) = hy2_udp_decode(&dgram) {
+                        udp_route_dispatch(&routes, &sid, addr, payload);
                     }
                 }
-            }
+                routes.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            });
+        }
+        let state = Arc::new(Hy2ConnState {
+            conn,
+            _h3_streams: h3_streams,
+            udp_routes,
         });
-        *self.udp_rx.lock().await = Some(rx);
-        *guard = Some(conn.clone());
-        Ok(conn)
+        *self.conn.lock().await = Some(state.clone());
+        Ok(state)
     }
 }
 
@@ -1174,29 +1619,34 @@ fn hy2_udp_decode(buf: &[u8]) -> Option<(u32, Addr, Vec<u8>)> {
 }
 
 struct Hy2UdpSession {
-    conn: quinn::Connection,
+    state: Arc<Hy2ConnState>,
     session: u32,
     packet: AtomicU16,
-    rx: Mutex<mpsc::Receiver<(u32, Addr, Vec<u8>)>>,
+    rx: Mutex<mpsc::Receiver<(Addr, Vec<u8>)>>,
+}
+impl Drop for Hy2UdpSession {
+    fn drop(&mut self) {
+        udp_route_unregister(&self.state.udp_routes, &self.session);
+    }
 }
 #[async_trait]
 impl UdpSession for Hy2UdpSession {
     async fn send(&self, dest: &Addr, data: &[u8]) -> Result<()> {
         let pkt = self.packet.fetch_add(1, Ordering::Relaxed);
         let buf = hy2_udp_encode(self.session, pkt, dest, data);
-        self.conn
+        self.state
+            .conn
             .send_datagram(bytes::Bytes::from(buf))
             .map_err(|e| anyhow!("hy2 udp send: {e}"))
     }
     async fn recv(&self) -> Result<(Addr, Vec<u8>)> {
-        // 单 session 占用分发通道；多 session 并发时按 session id 过滤丢弃不匹配包（尽力）
-        let mut rx = self.rx.lock().await;
-        loop {
-            let (sid, addr, data) = rx.recv().await.ok_or_else(|| anyhow!("hy2 udp closed"))?;
-            if sid == self.session {
-                return Ok((addr, data));
-            }
-        }
+        // Own receiver: dispatcher already routed by session id.
+        self.rx
+            .lock()
+            .await
+            .recv()
+            .await
+            .ok_or_else(|| anyhow!("hy2 udp closed"))
     }
 }
 
@@ -1209,17 +1659,28 @@ impl Outbound for Hy2Outbound {
         "hysteria2"
     }
     async fn dial_tcp(&self, dest: &Addr) -> Result<BoxStream> {
-        let conn = self.connection().await?;
-        let (mut send, mut recv) = conn.open_bi().await?;
+        let state = self.connection().await?;
+        let conn = &state.conn;
+        let (mut send, recv) = match open_bi_timed(conn).await {
+            Ok(pair) => pair,
+            // Shared connection: close only if truly dead, evict
+            // from cache either way, never kill sibling streams.
+            Err(f) => return Err(shared_open_fail(&self.conn, conn, f).await),
+        };
         let mut req = Vec::new();
         put_varint(&mut req, HY2_TCP_REQUEST);
         let a = dest.to_string();
         put_varint(&mut req, a.len() as u64);
         req.extend_from_slice(a.as_bytes());
         put_varint(&mut req, 0); // padding len
-        send.write_all(&req).await?;
+        if let Err(e) = write_all_timed(&mut send, &req, "hy2 tcp request").await {
+            // Stream-level reset is not connection death.
+            evict_if_dead(&self.conn, conn).await;
+            return Err(e);
+        }
         // Do not wait for the response head here (see Hy2TcpStream).
         Ok(Box::pin(Hy2TcpStream {
+            _state: state,
             send,
             recv,
             head: Vec::new(),
@@ -1229,16 +1690,11 @@ impl Outbound for Hy2Outbound {
         }))
     }
     async fn dial_udp(&self, _dest: &Addr) -> Result<Box<dyn UdpSession>> {
-        let conn = self.connection().await?;
+        let state = self.connection().await?;
         let session = self.next_session.fetch_add(1, Ordering::Relaxed);
-        let rx = self
-            .udp_rx
-            .lock()
-            .await
-            .take()
-            .ok_or_else(|| anyhow!("hy2 udp channel already in use"))?;
+        let rx = udp_route_register(&state.udp_routes, session)?;
         Ok(Box::new(Hy2UdpSession {
-            conn,
+            state,
             session,
             packet: AtomicU16::new(0),
             rx: Mutex::new(rx),
@@ -1251,16 +1707,23 @@ async fn hy2_serve_conn(
     passwords: Arc<Vec<String>>,
     tcp_dial: TcpDialer,
     udp_dial: UdpDialer,
+    pending: Option<tokio::sync::OwnedSemaphorePermit>,
 ) {
     let authed = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    // datagram 转发
+    let activity = ConnActivity::new();
+    spawn_auth_deadline(&conn, &authed, pending);
+    spawn_conn_watchdog(&conn, &authed, &activity);
+    // datagram 转发: capped + idle-reaped session table, each
+    // session with its own reply pump (datagram loop never blocks
+    // 5s waiting for one session's reply).
     {
         let conn = conn.clone();
         let authed = authed.clone();
+        let activity = activity.clone();
         let udp_dial = udp_dial.clone();
+        let sessions: ServerUdpSessions<u32> = Arc::new(Mutex::new(HashMap::new()));
+        spawn_server_udp_reaper(&conn, &sessions);
         tokio::spawn(async move {
-            let sessions: Arc<Mutex<HashMap<u32, Box<dyn UdpSession>>>> =
-                Arc::new(Mutex::new(HashMap::new()));
             while let Ok(dgram) = conn.read_datagram().await {
                 if !authed.load(Ordering::Relaxed) {
                     continue;
@@ -1268,26 +1731,74 @@ async fn hy2_serve_conn(
                 let Some((sid, addr, payload)) = hy2_udp_decode(&dgram) else {
                     continue;
                 };
-                let mut map = sessions.lock().await;
-                if !map.contains_key(&sid) {
-                    match udp_dial(addr.clone()).await {
-                        Ok(sess) => {
-                            map.insert(sid, sess);
+                activity.touch();
+                let sess = {
+                    let mut map = sessions.lock().await;
+                    if let Some(e) = map.get_mut(&sid) {
+                        e.last_ms = crate::relay::monotonic_ms();
+                        e.sess.clone()
+                    } else if map.len() >= QUIC_MAX_UDP_SESSIONS {
+                        continue; // refuse new session past cap
+                    } else {
+                        match udp_dial(addr.clone()).await {
+                            Ok(sess_box) => {
+                                let sess: Arc<dyn UdpSession> = Arc::from(sess_box);
+                                let reply_sess = sess.clone();
+                                let reply_conn = conn.clone();
+                                let reply_sessions = sessions.clone();
+                                let task = tokio::spawn(async move {
+                                    loop {
+                                        match reply_sess.recv().await {
+                                            Ok((src, data)) => {
+                                                let out = hy2_udp_encode(sid, 0, &src, &data);
+                                                if reply_conn
+                                                    .send_datagram(bytes::Bytes::from(out))
+                                                    .is_err()
+                                                {
+                                                    break;
+                                                }
+                                            }
+                                            Err(_) => break,
+                                        }
+                                    }
+                                    // Dead session: remove so the next
+                                    // packet re-dials (only if still
+                                    // the same entry).
+                                    let mut map = reply_sessions.lock().await;
+                                    if map
+                                        .get(&sid)
+                                        .map(|e| Arc::ptr_eq(&e.sess, &reply_sess))
+                                        .unwrap_or(false)
+                                    {
+                                        map.remove(&sid);
+                                    }
+                                });
+                                map.insert(
+                                    sid,
+                                    ServerUdpEntry {
+                                        sess: sess.clone(),
+                                        last_ms: crate::relay::monotonic_ms(),
+                                        _reply_task: crate::transport::AbortOnDrop(task),
+                                    },
+                                );
+                                sess
+                            }
+                            Err(_) => continue,
                         }
-                        Err(_) => continue,
+                    }
+                };
+                if sess.send(&addr, &payload).await.is_err() {
+                    let mut map = sessions.lock().await;
+                    if map
+                        .get(&sid)
+                        .map(|e| Arc::ptr_eq(&e.sess, &sess))
+                        .unwrap_or(false)
+                    {
+                        map.remove(&sid);
                     }
                 }
-                let sess = map.get(&sid).unwrap();
-                let _ = sess.send(&addr, &payload).await;
-                // 回包任务：每 session 只起一次（用 sid 标记近似：收到首包时启动）
-                // 简化：此处同步等一包回包（超时 5s），适合请求-响应型 UDP
-                if let Ok(Ok((src, data))) =
-                    tokio::time::timeout(Duration::from_secs(5), sess.recv()).await
-                {
-                    let out = hy2_udp_encode(sid, 0, &src, &data);
-                    let _ = conn.send_datagram(bytes::Bytes::from(out));
-                }
             }
+            sessions.lock().await.clear();
         });
     }
     // uni streams（control 等）直接丢弃
@@ -1312,7 +1823,7 @@ async fn hy2_serve_conn(
     {
         let conn = conn.clone();
         tokio::spawn(async move {
-            if let Ok(mut uni) = conn.open_uni().await {
+            if let Some(mut uni) = open_uni_best_effort(&conn).await {
                 let mut buf = Vec::new();
                 put_varint(&mut buf, 0x00); // control stream
                 let mut settings = Vec::new();
@@ -1323,29 +1834,40 @@ async fn hy2_serve_conn(
                 put_varint(&mut settings, 0x06); // MAX_FIELD_SECTION_SIZE
                 put_varint(&mut settings, 1 << 20);
                 buf.extend_from_slice(&h3_frame(0x04, &settings));
-                let _ = uni.write_all(&buf).await;
+                let _ = write_all_timed(&mut uni, &buf, "uni").await;
                 // 保持 control stream 打开
                 std::future::pending::<()>().await;
             }
         });
     }
     while let Ok((mut send, mut recv)) = conn.accept_bi().await {
+        activity.touch();
         let passwords = passwords.clone();
         let tcp_dial = tcp_dial.clone();
         let authed = authed.clone();
+        let activity = activity.clone();
         tokio::spawn(async move {
             // 首字节区分：H3 HEADERS 帧 0x01 vs hy2 TCP 请求 varint 0x401(编码 0x44 0x01)
-            let first = match recv.read_u8().await {
-                Ok(b) => b,
-                Err(_) => return,
+            // Bounded head read: an authed peer opening streams and
+            // never sending must not pin stream tasks.
+            let first = match tokio::time::timeout(QUIC_STREAM_IO_TIMEOUT, recv.read_u8()).await {
+                Ok(Ok(b)) => b,
+                _ => return,
             };
             if first == 0x01 {
                 // H3 请求（auth）
-                let Ok(len) = read_varint(&mut recv).await else {
-                    return;
+                let len = match tokio::time::timeout(QUIC_STREAM_IO_TIMEOUT, read_varint(&mut recv))
+                    .await
+                {
+                    Ok(Ok(len)) if len <= 1 << 20 => len,
+                    _ => return,
                 };
                 let mut payload = vec![0u8; len as usize];
-                if recv.read_exact(&mut payload).await.is_err() {
+                if tokio::time::timeout(QUIC_STREAM_IO_TIMEOUT, recv.read_exact(&mut payload))
+                    .await
+                    .map(|r| r.is_err())
+                    .unwrap_or(true)
+                {
                     return;
                 }
                 let headers = match qpack_decode(&payload) {
@@ -1364,7 +1886,7 @@ async fn hy2_serve_conn(
                 }
                 let status = if ok { "233" } else { "404" };
                 let resp = h3_frame(0x01, &qpack_encode(&[(":status".into(), status.into())]));
-                let _ = send.write_all(&resp).await;
+                let _ = write_all_timed(&mut send, &resp, "resp").await;
                 // 保持 auth stream 打开直到客户端关闭
                 let mut buf = [0u8; 1024];
                 loop {
@@ -1374,47 +1896,52 @@ async fn hy2_serve_conn(
                     }
                 }
             } else {
-                // hy2 TCP 请求：已读首字节，需拼回 varint
-                let mut head = vec![first];
-                let need = varint_len(first);
-                while head.len() < need {
-                    match recv.read_u8().await {
-                        Ok(b) => head.push(b),
-                        Err(_) => return,
+                // hy2 TCP 请求：已读首字节，需拼回 varint。
+                // Whole head under one deadline with length caps:
+                // unbounded alen/pad allocations from a peer
+                // varint are an OOM/panic vector.
+                let dest = match tokio::time::timeout(QUIC_STREAM_IO_TIMEOUT, async {
+                    let mut head = vec![first];
+                    let need = varint_len(first);
+                    while head.len() < need {
+                        head.push(recv.read_u8().await.map_err(|e| anyhow!("{e}"))?);
                     }
-                }
-                let Some((ty, _)) = get_varint(&head) else {
-                    return;
-                };
-                if ty != HY2_TCP_REQUEST || !authed.load(Ordering::Relaxed) {
-                    let _ = send.write_all(&[1, 0, 0]).await;
-                    return;
-                }
-                let Ok(alen) = read_varint(&mut recv).await else {
-                    return;
-                };
-                let mut abuf = vec![0u8; alen as usize];
-                if recv.read_exact(&mut abuf).await.is_err() {
-                    return;
-                }
-                let Ok(pad) = read_varint(&mut recv).await else {
-                    return;
-                };
-                if pad > 0 {
-                    let mut p = vec![0u8; pad as usize];
-                    let _ = recv.read_exact(&mut p).await;
-                }
-                let dest = match parse_host_port(&String::from_utf8_lossy(&abuf)) {
-                    Ok(d) => d,
-                    Err(_) => {
-                        let _ = send.write_all(&[1, 0, 0]).await;
+                    let (ty, _) = get_varint(&head).ok_or_else(|| anyhow!("bad varint"))?;
+                    if ty != HY2_TCP_REQUEST {
+                        bail!("bad hy2 tcp request type");
+                    }
+                    let alen = read_varint(&mut recv).await?;
+                    if alen > 1024 {
+                        bail!("hy2 tcp addr too long");
+                    }
+                    let mut abuf = vec![0u8; alen as usize];
+                    recv.read_exact(&mut abuf)
+                        .await
+                        .map_err(|e| anyhow!("{e}"))?;
+                    let pad = read_varint(&mut recv).await?;
+                    if pad > 65536 {
+                        bail!("hy2 tcp padding too long");
+                    }
+                    if pad > 0 {
+                        let mut p = vec![0u8; pad as usize];
+                        recv.read_exact(&mut p).await.map_err(|e| anyhow!("{e}"))?;
+                    }
+                    parse_host_port(&String::from_utf8_lossy(&abuf))
+                })
+                .await
+                {
+                    Ok(Ok(dest)) if authed.load(Ordering::Relaxed) => dest,
+                    _ => {
+                        let _ = write_all_timed(&mut send, &[1, 0, 0], "hy2 tcp resp").await;
                         return;
                     }
                 };
                 match tcp_dial(dest).await {
                     Ok(upstream) => {
-                        let _ = send.write_all(&[0, 0, 0]).await; // status ok, msg "", pad 0
+                        let _ = write_all_timed(&mut send, &[0, 0, 0], "hy2 tcp resp").await; // status ok
+                        activity.stream_started();
                         relay_bidi(send, recv, upstream).await;
+                        activity.stream_ended();
                     }
                     Err(e) => {
                         let msg = e.to_string();
@@ -1422,7 +1949,7 @@ async fn hy2_serve_conn(
                         put_varint(&mut resp, msg.len() as u64);
                         resp.extend_from_slice(msg.as_bytes());
                         resp.push(0);
-                        let _ = send.write_all(&resp).await;
+                        let _ = write_all_timed(&mut send, &resp, "resp").await;
                     }
                 }
             }
@@ -1525,16 +2052,34 @@ struct TuicOutbound {
     sni: String,
     client_cfg: quinn::ClientConfig,
     udp_native: bool,
-    conn: Mutex<Option<quinn::Connection>>,
-    udp_rx: Mutex<Option<mpsc::Receiver<(u16, Addr, Vec<u8>)>>>,
+    conn: Mutex<Option<Arc<TuicConnState>>>,
+    connecting: Mutex<()>,
     next_assoc: AtomicU16,
 }
 
+/// Everything owned by one tuic QUIC connection (see
+/// Hy2ConnState): UDP routes are per-connection, never shared
+/// across a reconnect.
+struct TuicConnState {
+    conn: quinn::Connection,
+    udp_routes: UdpRoutes<u16>,
+}
+impl CachedConnState for TuicConnState {
+    fn conn(&self) -> &quinn::Connection {
+        &self.conn
+    }
+}
+
 impl TuicOutbound {
-    async fn connection(&self) -> Result<quinn::Connection> {
-        let mut guard = self.conn.lock().await;
-        if let Some(c) = guard.as_ref() {
-            if c.close_reason().is_none() {
+    async fn connection(&self) -> Result<Arc<TuicConnState>> {
+        if let Some(c) = self.conn.lock().await.as_ref() {
+            if c.conn.close_reason().is_none() {
+                return Ok(c.clone());
+            }
+        }
+        let _connecting = self.connecting.lock().await;
+        if let Some(c) = self.conn.lock().await.as_ref() {
+            if c.conn.close_reason().is_none() {
                 return Ok(c.clone());
             }
         }
@@ -1545,38 +2090,58 @@ impl TuicOutbound {
             "0.0.0.0:0".parse().unwrap()
         };
         let endpoint = make_endpoint(bind, None, None)?;
-        let conn = endpoint
-            .connect_with(self.client_cfg.clone(), addr, &self.sni)
-            .map_err(|e| anyhow!("tuic connect: {e}"))?
-            .await
-            .map_err(|e| anyhow!("tuic handshake: {e}"))?;
-        // Authenticate uni stream
-        let mut uni = conn.open_uni().await?;
+        let conn = tokio::time::timeout(
+            Duration::from_secs(10),
+            endpoint
+                .connect_with(self.client_cfg.clone(), addr, &self.sni)
+                .map_err(|e| anyhow!("tuic connect: {e}"))?,
+        )
+        .await
+        .map_err(|_| anyhow!("tuic handshake timeout"))?
+        .map_err(|e| anyhow!("tuic handshake: {e}"))?;
+        // Authenticate uni stream (fresh unshared conn)
+        let mut uni = match open_uni_timed(&conn).await {
+            Ok(u) => u,
+            Err(f) => return Err(fresh_open_fail(&conn, f)),
+        };
         let mut buf = vec![5u8, 0u8];
         buf.extend_from_slice(&self.uuid);
         buf.extend_from_slice(&tuic_token(&conn, &self.uuid, &self.password));
-        uni.write_all(&buf).await?;
+        if let Err(e) = write_all_timed(&mut uni, &buf, "tuic auth").await {
+            conn.close(0u32.into(), b"tuic auth write failed");
+            return Err(e);
+        }
         let _ = uni.finish();
-        // UDP 回包分发（uni stream Packet + datagram 两种）
-        let (tx, rx) = mpsc::channel::<(u16, Addr, Vec<u8>)>(256);
+        // UDP reply dispatchers for THIS connection (uni stream
+        // Packet + datagram): route by assoc id to each session's
+        // own receiver; a stalled session drops its datagram
+        // instead of blocking dispatch for everyone.
+        let udp_routes: UdpRoutes<u16> = Arc::new(std::sync::Mutex::new(HashMap::new()));
         {
             let conn2 = conn.clone();
-            let tx = tx.clone();
+            let routes = udp_routes.clone();
             tokio::spawn(async move {
                 while let Ok(mut uni) = conn2.accept_uni().await {
-                    let tx = tx.clone();
+                    let routes = routes.clone();
                     tokio::spawn(async move {
                         let mut head = [0u8; 8];
-                        if uni.read_exact(&mut head).await.is_err() {
-                            return;
-                        }
-                        if head[0] != 5 || head[1] != 2 {
-                            return;
-                        }
+                        // Bounded head/body read: a peer that opens
+                        // a uni stream and drips must not pin it.
+                        let read = async {
+                            uni.read_exact(&mut head).await.map_err(io::Error::other)?;
+                            if head[0] != 5 || head[1] != 2 {
+                                return Ok::<_, io::Error>(None);
+                            }
+                            let rest = uni.read_to_end(65536).await.map_err(io::Error::other)?;
+                            Ok(Some(rest))
+                        };
+                        let rest = match tokio::time::timeout(QUIC_STREAM_IO_TIMEOUT, read).await {
+                            Ok(Ok(Some(rest))) => rest,
+                            _ => return,
+                        };
                         let assoc = u16::from_be_bytes([head[2], head[3]]);
-                        let rest = uni.read_to_end(65536).await.unwrap_or_default();
                         if let Some((addr, n)) = tuic_parse_addr(&rest) {
-                            let _ = tx.send((assoc, addr, rest[n..].to_vec())).await;
+                            udp_route_dispatch(&routes, &assoc, addr, rest[n..].to_vec());
                         }
                     });
                 }
@@ -1584,6 +2149,7 @@ impl TuicOutbound {
         }
         {
             let conn2 = conn.clone();
+            let routes = udp_routes.clone();
             tokio::spawn(async move {
                 while let Ok(dgram) = conn2.read_datagram().await {
                     if dgram.len() < 8 || dgram[0] != 5 || dgram[1] != 2 {
@@ -1591,29 +2157,29 @@ impl TuicOutbound {
                     }
                     let assoc = u16::from_be_bytes([dgram[2], dgram[3]]);
                     if let Some((addr, n)) = tuic_parse_addr(&dgram[8..]) {
-                        if tx
-                            .send((assoc, addr, dgram[8 + n..].to_vec()))
-                            .await
-                            .is_err()
-                        {
-                            break;
-                        }
+                        udp_route_dispatch(&routes, &assoc, addr, dgram[8 + n..].to_vec());
                     }
                 }
+                routes.lock().unwrap_or_else(|e| e.into_inner()).clear();
             });
         }
-        *self.udp_rx.lock().await = Some(rx);
-        *guard = Some(conn.clone());
-        Ok(conn)
+        let state = Arc::new(TuicConnState { conn, udp_routes });
+        *self.conn.lock().await = Some(state.clone());
+        Ok(state)
     }
 }
 
 struct TuicUdpSession {
-    conn: quinn::Connection,
+    state: Arc<TuicConnState>,
     assoc: u16,
     pkt: AtomicU16,
     native: bool,
-    rx: Mutex<mpsc::Receiver<(u16, Addr, Vec<u8>)>>,
+    rx: Mutex<mpsc::Receiver<(Addr, Vec<u8>)>>,
+}
+impl Drop for TuicUdpSession {
+    fn drop(&mut self) {
+        udp_route_unregister(&self.state.udp_routes, &self.assoc);
+    }
 }
 #[async_trait]
 impl UdpSession for TuicUdpSession {
@@ -1626,24 +2192,30 @@ impl UdpSession for TuicUdpSession {
         tuic_write_addr(&mut buf, dest);
         buf.extend_from_slice(data);
         if self.native {
-            self.conn
+            self.state
+                .conn
                 .send_datagram(bytes::Bytes::from(buf))
                 .map_err(|e| anyhow!("tuic udp send: {e}"))
         } else {
-            let mut uni = self.conn.open_uni().await?;
-            uni.write_all(&buf).await?;
+            // Shared connection: a failed packet stream must not
+            // close it. If truly dead, close_reason is set and the
+            // next connection() call rebuilds the cache entry.
+            let mut uni = match open_uni_timed(&self.state.conn).await {
+                Ok(u) => u,
+                Err(f) => return Err(f.into_error()),
+            };
+            write_all_timed(&mut uni, &buf, "tuic udp packet").await?;
             let _ = uni.finish();
             Ok(())
         }
     }
     async fn recv(&self) -> Result<(Addr, Vec<u8>)> {
-        let mut rx = self.rx.lock().await;
-        loop {
-            let (assoc, addr, data) = rx.recv().await.ok_or_else(|| anyhow!("tuic udp closed"))?;
-            if assoc == self.assoc {
-                return Ok((addr, data));
-            }
-        }
+        self.rx
+            .lock()
+            .await
+            .recv()
+            .await
+            .ok_or_else(|| anyhow!("tuic udp closed"))
     }
 }
 
@@ -1656,24 +2228,26 @@ impl Outbound for TuicOutbound {
         "tuic"
     }
     async fn dial_tcp(&self, dest: &Addr) -> Result<BoxStream> {
-        let conn = self.connection().await?;
-        let (mut send, recv) = conn.open_bi().await?;
+        let state = self.connection().await?;
+        let conn = &state.conn;
+        let (mut send, recv) = match open_bi_timed(conn).await {
+            Ok(pair) => pair,
+            Err(f) => return Err(shared_open_fail(&self.conn, conn, f).await),
+        };
         let mut buf = vec![5u8, 1u8];
         tuic_write_addr(&mut buf, dest);
-        send.write_all(&buf).await?;
-        Ok(box_quic(send, recv))
+        if let Err(e) = write_all_timed(&mut send, &buf, "tuic connect").await {
+            evict_if_dead(&self.conn, conn).await;
+            return Err(e);
+        }
+        Ok(box_quic_state(state, send, recv))
     }
     async fn dial_udp(&self, _dest: &Addr) -> Result<Box<dyn UdpSession>> {
-        let conn = self.connection().await?;
+        let state = self.connection().await?;
         let assoc = self.next_assoc.fetch_add(1, Ordering::Relaxed);
-        let rx = self
-            .udp_rx
-            .lock()
-            .await
-            .take()
-            .ok_or_else(|| anyhow!("tuic udp channel already in use"))?;
+        let rx = udp_route_register(&state.udp_routes, assoc)?;
         Ok(Box::new(TuicUdpSession {
-            conn,
+            state,
             assoc,
             pkt: AtomicU16::new(0),
             native: self.udp_native,
@@ -1687,14 +2261,18 @@ async fn tuic_serve_conn(
     users: Arc<Vec<([u8; 16], String)>>,
     tcp_dial: TcpDialer,
     udp_dial: UdpDialer,
+    pending: Option<tokio::sync::OwnedSemaphorePermit>,
 ) {
     let authed = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let udp_sessions: Arc<Mutex<HashMap<u16, Box<dyn UdpSession>>>> =
-        Arc::new(Mutex::new(HashMap::new()));
+    let activity = ConnActivity::new();
+    spawn_auth_deadline(&conn, &authed, pending);
+    spawn_conn_watchdog(&conn, &authed, &activity);
+    let udp_sessions: ServerUdpSessions<u16> = Arc::new(Mutex::new(HashMap::new()));
+    spawn_server_udp_reaper(&conn, &udp_sessions);
     // 处理一个 Packet 包并回包（uni 或 datagram 形态由 native 决定）
     async fn tuic_handle_packet(
         conn: &quinn::Connection,
-        sessions: &Arc<Mutex<HashMap<u16, Box<dyn UdpSession>>>>,
+        sessions: &ServerUdpSessions<u16>,
         udp_dial: &UdpDialer,
         buf: &[u8],
         native: bool,
@@ -1707,41 +2285,98 @@ async fn tuic_serve_conn(
             return;
         };
         let payload = &buf[8 + n..];
-        let mut map = sessions.lock().await;
-        if !map.contains_key(&assoc) {
-            match udp_dial(addr.clone()).await {
-                Ok(s) => {
-                    map.insert(assoc, s);
+        let sess = {
+            let mut map = sessions.lock().await;
+            if let Some(e) = map.get_mut(&assoc) {
+                e.last_ms = crate::relay::monotonic_ms();
+                e.sess.clone()
+            } else if map.len() >= QUIC_MAX_UDP_SESSIONS {
+                return; // refuse new session past cap
+            } else {
+                match udp_dial(addr.clone()).await {
+                    Ok(sess_box) => {
+                        let sess: Arc<dyn UdpSession> = Arc::from(sess_box);
+                        let reply_sess = sess.clone();
+                        let reply_conn = conn.clone();
+                        let reply_sessions = sessions.clone();
+                        let task = tokio::spawn(async move {
+                            loop {
+                                match reply_sess.recv().await {
+                                    Ok((src, data)) => {
+                                        let mut out = vec![5u8, 2u8];
+                                        out.extend_from_slice(&assoc.to_be_bytes());
+                                        out.extend_from_slice(&0u16.to_be_bytes());
+                                        out.push(1);
+                                        out.push(0);
+                                        tuic_write_addr(&mut out, &src);
+                                        out.extend_from_slice(&data);
+                                        if native {
+                                            if reply_conn
+                                                .send_datagram(bytes::Bytes::from(out))
+                                                .is_err()
+                                            {
+                                                break;
+                                            }
+                                        } else if let Some(mut uni) =
+                                            open_uni_best_effort(&reply_conn).await
+                                        {
+                                            if write_all_timed(&mut uni, &out, "tuic udp reply")
+                                                .await
+                                                .is_err()
+                                            {
+                                                break;
+                                            }
+                                            let _ = uni.finish();
+                                        } else {
+                                            break;
+                                        }
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
+                            let mut map = reply_sessions.lock().await;
+                            if map
+                                .get(&assoc)
+                                .map(|e| Arc::ptr_eq(&e.sess, &reply_sess))
+                                .unwrap_or(false)
+                            {
+                                map.remove(&assoc);
+                            }
+                        });
+                        map.insert(
+                            assoc,
+                            ServerUdpEntry {
+                                sess: sess.clone(),
+                                last_ms: crate::relay::monotonic_ms(),
+                                _reply_task: crate::transport::AbortOnDrop(task),
+                            },
+                        );
+                        sess
+                    }
+                    Err(_) => return,
                 }
-                Err(_) => return,
             }
-        }
-        let sess = map.get(&assoc).unwrap();
-        let _ = sess.send(&addr, payload).await;
-        if let Ok(Ok((src, data))) = tokio::time::timeout(Duration::from_secs(5), sess.recv()).await
-        {
-            let mut out = vec![5u8, 2u8];
-            out.extend_from_slice(&assoc.to_be_bytes());
-            out.extend_from_slice(&0u16.to_be_bytes());
-            out.push(1);
-            out.push(0);
-            tuic_write_addr(&mut out, &src);
-            out.extend_from_slice(&data);
-            if native {
-                let _ = conn.send_datagram(bytes::Bytes::from(out));
-            } else if let Ok(mut uni) = conn.open_uni().await {
-                let _ = uni.write_all(&out).await;
-                let _ = uni.finish();
+        };
+        if sess.send(&addr, payload).await.is_err() {
+            let mut map = sessions.lock().await;
+            if map
+                .get(&assoc)
+                .map(|e| Arc::ptr_eq(&e.sess, &sess))
+                .unwrap_or(false)
+            {
+                map.remove(&assoc);
             }
         }
     }
     {
         let conn = conn.clone();
         let authed = authed.clone();
+        let activity = activity.clone();
         let sessions = udp_sessions.clone();
         let udp_dial = udp_dial.clone();
         tokio::spawn(async move {
             while let Ok(dgram) = conn.read_datagram().await {
+                activity.touch();
                 if authed.load(Ordering::Relaxed)
                     && dgram.len() >= 2
                     && dgram[0] == 5
@@ -1755,11 +2390,13 @@ async fn tuic_serve_conn(
     {
         let conn = conn.clone();
         let authed = authed.clone();
+        let activity = activity.clone();
         let users = users.clone();
         let sessions = udp_sessions.clone();
         let udp_dial = udp_dial.clone();
         tokio::spawn(async move {
             while let Ok(mut uni) = conn.accept_uni().await {
+                activity.touch();
                 let conn = conn.clone();
                 let authed = authed.clone();
                 let users = users.clone();
@@ -1767,14 +2404,26 @@ async fn tuic_serve_conn(
                 let udp_dial = udp_dial.clone();
                 tokio::spawn(async move {
                     let mut head = [0u8; 2];
-                    if uni.read_exact(&mut head).await.is_err() || head[0] != 5 {
+                    if tokio::time::timeout(QUIC_STREAM_IO_TIMEOUT, uni.read_exact(&mut head))
+                        .await
+                        .map(|r| r.is_err())
+                        .unwrap_or(true)
+                        || head[0] != 5
+                    {
                         return;
                     }
                     match head[1] {
                         0 => {
                             // Authenticate
                             let mut rest = [0u8; 48];
-                            if uni.read_exact(&mut rest).await.is_err() {
+                            if tokio::time::timeout(
+                                QUIC_STREAM_IO_TIMEOUT,
+                                uni.read_exact(&mut rest),
+                            )
+                            .await
+                            .map(|r| r.is_err())
+                            .unwrap_or(true)
+                            {
                                 return;
                             }
                             let uuid: [u8; 16] = rest[..16].try_into().unwrap();
@@ -1793,10 +2442,19 @@ async fn tuic_serve_conn(
                                 return;
                             }
                             let mut h = [0u8; 6];
-                            if uni.read_exact(&mut h).await.is_err() {
-                                return;
-                            }
-                            let rest = uni.read_to_end(65536).await.unwrap_or_default();
+                            let rest = match tokio::time::timeout(QUIC_STREAM_IO_TIMEOUT, async {
+                                uni.read_exact(&mut h)
+                                    .await
+                                    .map_err(|e| io::Error::other(e.to_string()))?;
+                                uni.read_to_end(65536)
+                                    .await
+                                    .map_err(|e| io::Error::other(e.to_string()))
+                            })
+                            .await
+                            {
+                                Ok(Ok(rest)) => rest,
+                                _ => return,
+                            };
                             let mut buf = vec![5u8, 2u8];
                             buf.extend_from_slice(&h);
                             buf.extend_from_slice(&rest);
@@ -1815,8 +2473,10 @@ async fn tuic_serve_conn(
         });
     }
     while let Ok((send, mut recv)) = conn.accept_bi().await {
+        activity.touch();
         let tcp_dial = tcp_dial.clone();
         let authed = authed.clone();
+        let activity = activity.clone();
         tokio::spawn(async move {
             // 等 auth 完成（最多 5s）
             for _ in 0..50 {
@@ -1829,14 +2489,24 @@ async fn tuic_serve_conn(
                 return;
             }
             let mut head = [0u8; 2];
-            if recv.read_exact(&mut head).await.is_err() || head != [5, 1] {
-                return;
-            }
-            let Ok(dest) = tuic_read_addr(&mut recv).await else {
-                return;
+            let dest = match tokio::time::timeout(QUIC_STREAM_IO_TIMEOUT, async {
+                recv.read_exact(&mut head)
+                    .await
+                    .map_err(|e| anyhow!("{e}"))?;
+                if head != [5, 1] {
+                    return Err(anyhow!("tuic bad connect head"));
+                }
+                tuic_read_addr(&mut recv).await
+            })
+            .await
+            {
+                Ok(Ok(dest)) => dest,
+                _ => return,
             };
             if let Ok(upstream) = tcp_dial(dest).await {
+                activity.stream_started();
                 relay_bidi(send, recv, upstream).await;
+                activity.stream_ended();
             }
         });
     }
@@ -2089,14 +2759,18 @@ async fn masque_open_connect(
         "0.0.0.0:0".parse().unwrap()
     };
     let endpoint = make_endpoint(bind, None, None)?;
-    let conn = endpoint
-        .connect_with(client_cfg.clone(), addr, sni)
-        .map_err(|e| anyhow!("masque connect: {e}"))?
-        .await
-        .map_err(|e| anyhow!("masque handshake: {e}"))?;
+    let conn = tokio::time::timeout(
+        Duration::from_secs(10),
+        endpoint
+            .connect_with(client_cfg.clone(), addr, sni)
+            .map_err(|e| anyhow!("masque connect: {e}"))?,
+    )
+    .await
+    .map_err(|_| anyhow!("masque handshake timeout"))?
+    .map_err(|e| anyhow!("masque handshake: {e}"))?;
     // 发送 H3 control stream SETTINGS：ENABLE_CONNECT_PROTOCOL(0x08)=1, H3_DATAGRAM(0x33)=1
     // 保留 uni 发送端不提前 drop，避免关闭关键 control stream
-    let ctrl_uni = if let Ok(mut uni) = conn.open_uni().await {
+    let ctrl_uni = if let Some(mut uni) = open_uni_best_effort(&conn).await {
         let mut buf = Vec::new();
         put_varint(&mut buf, 0x00);
         let mut settings = Vec::new();
@@ -2105,12 +2779,15 @@ async fn masque_open_connect(
         put_varint(&mut settings, 0x33);
         put_varint(&mut settings, 1);
         buf.extend_from_slice(&h3_frame(0x04, &settings));
-        let _ = uni.write_all(&buf).await;
+        let _ = write_all_timed(&mut uni, &buf, "uni").await;
         Some(uni)
     } else {
         None
     };
-    let (mut send, mut recv) = conn.open_bi().await?;
+    let (mut send, mut recv) = match open_bi_timed(&conn).await {
+        Ok(pair) => pair,
+        Err(f) => return Err(fresh_open_fail(&conn, f)),
+    };
     // RFC 9297 Section 2.1: Quarter Stream ID = client bidi stream_id / 4。
     // 先打开 uni control stream (stream id 2) 不影响 client bidi 编号（0, 4, 8, ...），
     // 此处直接按实际 bidi stream_id 计算，避免硬编码为 0。
@@ -2123,8 +2800,12 @@ async fn masque_open_connect(
         (":path".into(), path),
         ("capsule-protocol".into(), "?1".into()),
     ];
-    send.write_all(&h3_frame(0x01, &qpack_encode(&headers)))
-        .await?;
+    write_all_timed(
+        &mut send,
+        &h3_frame(0x01, &qpack_encode(&headers)),
+        "masque connect",
+    )
+    .await?;
     let resp = tokio::time::timeout(Duration::from_secs(10), h3_read_headers(&mut recv))
         .await
         .map_err(|_| anyhow!("masque {protocol} timeout"))??;
@@ -2361,9 +3042,7 @@ struct MasqueIpUdpSession {
 #[async_trait]
 impl UdpSession for MasqueIpUdpSession {
     async fn send(&self, dest: &Addr, data: &[u8]) -> Result<()> {
-        if self.state.conn.close_reason().is_some()
-            || self.state.closed.load(Ordering::Relaxed)
-        {
+        if self.state.conn.close_reason().is_some() || self.state.closed.load(Ordering::Relaxed) {
             bail!("masque connect-ip tunnel closed");
         }
         let sa = resolve_for_tunnel(dest, &self.state.local_addrs).await?;
@@ -2426,9 +3105,7 @@ impl MasqueOutbound {
                 }
             }
             "connect-ip" => match &self.path_template {
-                Some(t) => t
-                    .replace("{target}", "*")
-                    .replace("{ipproto}", "*"),
+                Some(t) => t.replace("{target}", "*").replace("{ipproto}", "*"),
                 None => "/.well-known/masque/ip/*/*/".to_string(),
             },
             _ => "/".to_string(),
@@ -2438,17 +3115,27 @@ impl MasqueOutbound {
     async fn dial_connect_tcp(&self, dest: &Addr) -> Result<BoxStream> {
         // dest 为域名时 dest.host() 直接保留域名，不预解析
         let path = self.expand_path("connect-tcp", Some(dest));
-        let (conn, ctrl, send, recv, _qid) =
-            masque_open_connect(&self.server, &self.sni, &self.client_cfg, "connect-tcp", path)
-                .await?;
+        let (conn, ctrl, send, recv, _qid) = masque_open_connect(
+            &self.server,
+            &self.sni,
+            &self.client_cfg,
+            "connect-tcp",
+            path,
+        )
+        .await?;
         Ok(Box::pin(MasqueTcpStream::new(conn, ctrl, send, recv)))
     }
 
     async fn dial_connect_udp(&self, dest: &Addr) -> Result<Box<dyn UdpSession>> {
         let path = self.expand_path("connect-udp", Some(dest));
-        let (conn, ctrl, send, mut recv, quarter_stream_id) =
-            masque_open_connect(&self.server, &self.sni, &self.client_cfg, "connect-udp", path)
-                .await?;
+        let (conn, ctrl, send, mut recv, quarter_stream_id) = masque_open_connect(
+            &self.server,
+            &self.sni,
+            &self.client_cfg,
+            "connect-udp",
+            path,
+        )
+        .await?;
         // 保持 CONNECT stream 与 H3 control stream 打开
         tokio::spawn(async move {
             let _ctrl = ctrl;
@@ -2506,9 +3193,14 @@ impl MasqueOutbound {
             }
         }
         let path = self.expand_path("connect-ip", None);
-        let (conn, ctrl, mut send, recv, quarter_stream_id) =
-            masque_open_connect(&self.server, &self.sni, &self.client_cfg, "connect-ip", path)
-                .await?;
+        let (conn, ctrl, mut send, recv, quarter_stream_id) = masque_open_connect(
+            &self.server,
+            &self.sni,
+            &self.client_cfg,
+            "connect-ip",
+            path,
+        )
+        .await?;
         // 发送 ADDRESS_REQUEST (0x02) capsule：若配置了静态 ip/ipv6 则携带告知服务端，否则用 request_id=0 请求动态地址
         let req_entries: Vec<MasqueIpAddrEntry> = if !self.static_addrs.is_empty() {
             self.static_addrs
@@ -2533,10 +3225,14 @@ impl MasqueOutbound {
                 },
             ]
         };
-        send.write_all(&h3_capsule_frame(
-            CAPSULE_ADDRESS_REQUEST,
-            &encode_masque_ip_entries(&req_entries),
-        ))
+        write_all_timed(
+            &mut send,
+            &h3_capsule_frame(
+                CAPSULE_ADDRESS_REQUEST,
+                &encode_masque_ip_entries(&req_entries),
+            ),
+            "masque address request",
+        )
         .await?;
 
         let mut cap_reader = H3CapsuleReader::new(recv);
@@ -2642,7 +3338,8 @@ impl MasqueOutbound {
                         );
                         continue;
                     }
-                    let mut buf = Vec::with_capacity(varint_encoded_len(quarter_stream_id) + 1 + pkt.len());
+                    let mut buf =
+                        Vec::with_capacity(varint_encoded_len(quarter_stream_id) + 1 + pkt.len());
                     put_varint(&mut buf, quarter_stream_id);
                     put_varint(&mut buf, 0); // context_id = 0
                     buf.extend_from_slice(&pkt);
@@ -2728,7 +3425,8 @@ struct MasqueUdpSession {
 #[async_trait]
 impl UdpSession for MasqueUdpSession {
     async fn send(&self, _dest: &Addr, data: &[u8]) -> Result<()> {
-        let mut buf = Vec::with_capacity(varint_encoded_len(self.quarter_stream_id) + 1 + data.len());
+        let mut buf =
+            Vec::with_capacity(varint_encoded_len(self.quarter_stream_id) + 1 + data.len());
         put_varint(&mut buf, self.quarter_stream_id);
         put_varint(&mut buf, 0);
         buf.extend_from_slice(data);
@@ -2773,8 +3471,7 @@ pub fn build_outbound(v: &Value) -> Result<Option<OutboundRef>> {
                 obfs: obfs_password(v),
                 down_mbps: core::u(v, "down_mbps").unwrap_or(0),
                 conn: Mutex::new(None),
-                h3_streams: Mutex::new(Vec::new()),
-                udp_rx: Mutex::new(None),
+                connecting: Mutex::new(()),
                 next_session: AtomicU32::new(1),
             })))
         }
@@ -2795,7 +3492,7 @@ pub fn build_outbound(v: &Value) -> Result<Option<OutboundRef>> {
                 client_cfg: client_config(v, "h3")?,
                 udp_native: core::s(v, "udp_relay_mode") == Some("native"),
                 conn: Mutex::new(None),
-                udp_rx: Mutex::new(None),
+                connecting: Mutex::new(()),
                 next_assoc: AtomicU16::new(1),
             })))
         }
@@ -2860,12 +3557,18 @@ pub async fn serve_inbound(v: Value, router: Arc<crate::route::Router>) -> Resul
             {
                 let passwords = Arc::new(passwords);
                 while let Some(incoming) = endpoint.accept().await {
+                    // Pending quota: refuse before handshake work.
+                    let Some(pending) = crate::relay::try_acquire_pending() else {
+                        incoming.refuse();
+                        continue;
+                    };
                     let passwords = passwords.clone();
                     let tcp_dial = tcp_dial.clone();
                     let udp_dial = udp_dial.clone();
                     tokio::spawn(async move {
                         if let Ok(conn) = incoming.await {
-                            hy2_serve_conn(conn, passwords, tcp_dial, udp_dial).await;
+                            hy2_serve_conn(conn, passwords, tcp_dial, udp_dial, Some(pending))
+                                .await;
                         }
                     });
                 }
@@ -2897,12 +3600,16 @@ pub async fn serve_inbound(v: Value, router: Arc<crate::route::Router>) -> Resul
             {
                 let users = Arc::new(users);
                 while let Some(incoming) = endpoint.accept().await {
+                    let Some(pending) = crate::relay::try_acquire_pending() else {
+                        incoming.refuse();
+                        continue;
+                    };
                     let users = users.clone();
                     let tcp_dial = tcp_dial.clone();
                     let udp_dial = udp_dial.clone();
                     tokio::spawn(async move {
                         if let Ok(conn) = incoming.await {
-                            tuic_serve_conn(conn, users, tcp_dial, udp_dial).await;
+                            tuic_serve_conn(conn, users, tcp_dial, udp_dial, Some(pending)).await;
                         }
                     });
                 }
@@ -3183,7 +3890,7 @@ mod tests {
                                     0x01,
                                     &qpack_encode(&[(":status".into(), "405".into())]),
                                 );
-                                let _ = send.write_all(&resp).await;
+                                let _ = write_all_timed(&mut send, &resp, "resp").await;
                                 return;
                             }
                             let qid = u64::from(send.id()) / 4;
@@ -3219,11 +3926,14 @@ mod tests {
                                         return;
                                     }
                                     // 注入一条未知 capsule (0x2a) 测试客户端跳过未知类型
-                                    let _ = send.write_all(&h3_capsule_frame(0x2a, b"ignored")).await;
+                                    let _ =
+                                        send.write_all(&h3_capsule_frame(0x2a, b"ignored")).await;
                                     let (mut up_r, mut up_w) = tokio::io::split(up);
                                     let up_task = tokio::spawn(async move {
                                         let mut cap_r = H3CapsuleReader::new(recv);
-                                        while let Ok(Some((ty, payload))) = cap_r.next_capsule().await {
+                                        while let Ok(Some((ty, payload))) =
+                                            cap_r.next_capsule().await
+                                        {
                                             match ty {
                                                 CAPSULE_DATA => {
                                                     if !payload.is_empty()
@@ -3251,14 +3961,20 @@ mod tests {
                                                 // 故意将单个 DATA capsule 拆到两帧 H3 DATA 中发送，验证跨帧流式解析
                                                 let cap = encode_capsule(CAPSULE_DATA, &buf[..n]);
                                                 let split = (cap.len() / 2).max(1);
-                                                let _ = send.write_all(&h3_frame(0x00, &cap[..split])).await;
+                                                let _ = send
+                                                    .write_all(&h3_frame(0x00, &cap[..split]))
+                                                    .await;
                                                 if split < cap.len() {
-                                                    let _ = send.write_all(&h3_frame(0x00, &cap[split..])).await;
+                                                    let _ = send
+                                                        .write_all(&h3_frame(0x00, &cap[split..]))
+                                                        .await;
                                                 }
                                             }
                                         }
                                     }
-                                    let _ = send.write_all(&h3_capsule_frame(CAPSULE_FINAL_DATA, &[])).await;
+                                    let _ = send
+                                        .write_all(&h3_capsule_frame(CAPSULE_FINAL_DATA, &[]))
+                                        .await;
                                     let _ = send.finish();
                                     let _ = up_task.await;
                                 }
@@ -3266,7 +3982,10 @@ mod tests {
                                     if send.write_all(&ok_resp).await.is_err() {
                                         return;
                                     }
-                                    let udp = DirectOutbound.dial_udp(&Addr::Socket(udp_echo)).await.unwrap();
+                                    let udp = DirectOutbound
+                                        .dial_udp(&Addr::Socket(udp_echo))
+                                        .await
+                                        .unwrap();
                                     let conn_dg = conn.clone();
                                     let dg_task = tokio::spawn(async move {
                                         while let Ok(dgram) = conn_dg.read_datagram().await {
@@ -3297,7 +4016,8 @@ mod tests {
                                                     put_varint(&mut out, qid);
                                                     put_varint(&mut out, 0);
                                                     out.extend_from_slice(&reply);
-                                                    let _ = conn_dg.send_datagram(bytes::Bytes::from(out));
+                                                    let _ = conn_dg
+                                                        .send_datagram(bytes::Bytes::from(out));
                                                 }
                                             }
                                         }
@@ -3318,14 +4038,20 @@ mod tests {
                                         prefix_len: 32,
                                     }]);
                                     let _ = send
-                                        .write_all(&h3_capsule_frame(CAPSULE_ADDRESS_ASSIGN, &assign))
+                                        .write_all(&h3_capsule_frame(
+                                            CAPSULE_ADDRESS_ASSIGN,
+                                            &assign,
+                                        ))
                                         .await;
                                     let mut route = vec![4u8];
                                     route.extend_from_slice(&[0, 0, 0, 0]);
                                     route.extend_from_slice(&[255, 255, 255, 255]);
                                     route.push(0); // all protocols
                                     let _ = send
-                                        .write_all(&h3_capsule_frame(CAPSULE_ROUTE_ADVERTISEMENT, &route))
+                                        .write_all(&h3_capsule_frame(
+                                            CAPSULE_ROUTE_ADVERTISEMENT,
+                                            &route,
+                                        ))
                                         .await;
 
                                     // 服务端侧复用 vpn::spawn_stack（本端 10.99.0.1），同时提供 UDP:9090 与 TCP:8080 echo
@@ -3371,7 +4097,8 @@ mod tests {
                                             if ctx != 0 {
                                                 continue;
                                             }
-                                            if in_tx.send(dgram[n1 + n2..].to_vec()).await.is_err() {
+                                            if in_tx.send(dgram[n1 + n2..].to_vec()).await.is_err()
+                                            {
                                                 break;
                                             }
                                         }
@@ -3384,7 +4111,10 @@ mod tests {
                                             put_varint(&mut out, qid);
                                             put_varint(&mut out, 0);
                                             out.extend_from_slice(&pkt);
-                                            if conn_tx.send_datagram(bytes::Bytes::from(out)).is_err() {
+                                            if conn_tx
+                                                .send_datagram(bytes::Bytes::from(out))
+                                                .is_err()
+                                            {
                                                 break;
                                             }
                                         }
@@ -3401,7 +4131,7 @@ mod tests {
                                         0x01,
                                         &qpack_encode(&[(":status".into(), "400".into())]),
                                     );
-                                    let _ = send.write_all(&resp).await;
+                                    let _ = write_all_timed(&mut send, &resp, "resp").await;
                                 }
                             }
                         });
@@ -3553,10 +4283,13 @@ mod tests {
         domain_stream.write_all(b"domain-ok").await.unwrap();
         domain_stream.shutdown().await.unwrap();
         let mut dom_echo = Vec::new();
-        tokio::time::timeout(Duration::from_secs(5), domain_stream.read_to_end(&mut dom_echo))
-            .await
-            .unwrap()
-            .unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            domain_stream.read_to_end(&mut dom_echo),
+        )
+        .await
+        .unwrap()
+        .unwrap();
         assert_eq!(dom_echo, b"domain-ok");
         let paths = seen_paths.lock().await;
         assert!(
@@ -3649,7 +4382,11 @@ mod tests {
 
         // 验证只建立了一次 connect-ip CONNECT（第二次 dial 复用了连接与栈）
         let paths = seen_paths.lock().await;
-        assert_eq!(paths.len(), 1, "connect-ip should be reused, paths={paths:?}");
+        assert_eq!(
+            paths.len(),
+            1,
+            "connect-ip should be reused, paths={paths:?}"
+        );
         assert_eq!(paths[0], "/.well-known/masque/ip/*/*/");
     }
 
@@ -3667,5 +4404,127 @@ mod tests {
         // refusal surfaces the server message
         let err = parse_hy2_tcp_response(&[1, 3, b'n', b'o', b'!', 0]).unwrap_err();
         assert!(err.to_string().contains("no!"));
+    }
+    #[test]
+    fn conn_activity_watchdog_reap_rules() {
+        let activity = ConnActivity::new();
+        // Fresh activity: not reaped even if authed and idle limit 0
+        // is not used; use a limit already exceeded by backdating.
+        activity.last_ms.store(0, Ordering::Relaxed);
+        assert!(
+            !activity.should_reap(false, Duration::ZERO),
+            "unauthenticated conn is the auth deadline's job"
+        );
+        assert!(
+            activity.should_reap(true, Duration::ZERO),
+            "authed, no streams, idle past limit must reap"
+        );
+        activity.stream_started();
+        assert!(
+            !activity.should_reap(true, Duration::ZERO),
+            "active stream must never be watchdog-reaped"
+        );
+        activity.stream_ended();
+        assert!(
+            !activity.should_reap(true, Duration::from_secs(900)),
+            "stream end refreshes activity"
+        );
+    }
+
+    #[tokio::test]
+    async fn hy2_single_stream_failure_keeps_shared_connection() {
+        let (tcp_echo, _udp_echo) = echo_servers().await;
+        let port = free_udp_port();
+        tokio::spawn(serve_inbound(
+            serde_json::json!({"type":"hysteria2","tag":"hy2-in2","listen":"127.0.0.1",
+                "listen_port":port,"password":"secret",
+                "obfs":{"type":"salamander","password":"obfs-pw"}}),
+            test_router(),
+        ));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let client = build_outbound(&serde_json::json!({"type":"hysteria2","tag":"hy2-out2",
+            "server":"127.0.0.1","server_port":port,"password":"secret",
+            "tls":{"insecure":true,"server_name":"localhost"},
+            "obfs":{"type":"salamander","password":"obfs-pw"}}))
+        .unwrap()
+        .unwrap();
+        // Stream 1: established and held open.
+        let mut s1 = tokio::time::timeout(
+            Duration::from_secs(10),
+            client.dial_tcp(&Addr::Socket(tcp_echo)),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        s1.write_all(b"one").await.unwrap();
+        let mut buf = [0u8; 3];
+        tokio::time::timeout(Duration::from_secs(5), s1.read_exact(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf, b"one");
+        // Stream 2: dest refused server-side. This single-stream
+        // failure must not close the shared QUIC connection.
+        let refused: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        if let Ok(mut s2) = client.dial_tcp(&Addr::Socket(refused)).await {
+            let mut b = [0u8; 1];
+            let _ = tokio::time::timeout(Duration::from_secs(5), s2.read(&mut b)).await;
+        }
+        // Stream 1 still works, and a fresh stream 3 works on the
+        // same cached connection.
+        s1.write_all(b"two").await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), s1.read_exact(&mut buf))
+            .await
+            .expect("sibling stream killed by single-stream failure")
+            .unwrap();
+        assert_eq!(&buf, b"two");
+        let mut s3 = tokio::time::timeout(
+            Duration::from_secs(10),
+            client.dial_tcp(&Addr::Socket(tcp_echo)),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        s3.write_all(b"three").await.unwrap();
+        let mut buf5 = [0u8; 5];
+        tokio::time::timeout(Duration::from_secs(5), s3.read_exact(&mut buf5))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf5, b"three");
+    }
+
+    #[tokio::test]
+    async fn udp_routes_isolated_per_connection_and_session() {
+        // Two connections (route tables), same session id on both:
+        // dispatch on one must never deliver to the other, and
+        // sessions on one connection get only their own packets.
+        let routes_a: UdpRoutes<u32> = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let routes_b: UdpRoutes<u32> = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let mut a1 = udp_route_register(&routes_a, 1).unwrap();
+        let mut a2 = udp_route_register(&routes_a, 2).unwrap();
+        let mut b1 = udp_route_register(&routes_b, 1).unwrap();
+        let addr = Addr::Socket("127.0.0.1:53".parse().unwrap());
+        udp_route_dispatch(&routes_a, &1, addr.clone(), b"for-a1".to_vec());
+        udp_route_dispatch(&routes_a, &2, addr.clone(), b"for-a2".to_vec());
+        udp_route_dispatch(&routes_b, &1, addr.clone(), b"for-b1".to_vec());
+        assert_eq!(a1.recv().await.unwrap().1, b"for-a1");
+        assert_eq!(a2.recv().await.unwrap().1, b"for-a2");
+        assert_eq!(b1.recv().await.unwrap().1, b"for-b1");
+        // Unregister (session drop) frees the slot; dispatch to a
+        // dead id is dropped, not delivered elsewhere.
+        udp_route_unregister(&routes_a, &1);
+        udp_route_dispatch(&routes_a, &1, addr, b"dead".to_vec());
+        assert!(a1.try_recv().is_err());
+    }
+
+    #[test]
+    fn udp_route_cap_enforced() {
+        let routes: UdpRoutes<u32> = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let mut held = Vec::new();
+        for i in 0..QUIC_MAX_UDP_SESSIONS as u32 {
+            held.push(udp_route_register(&routes, i).unwrap());
+        }
+        assert!(udp_route_register(&routes, 9999).is_err());
     }
 }
