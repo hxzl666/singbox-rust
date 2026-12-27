@@ -81,7 +81,7 @@
 - **SeedHistory 淘汰近似**：实现为按插入时间 FIFO、无读/重复刷新 recency 或 TTL；上游用 LRU cache，混合流量下淘汰对象可能不同（已在 `src/ossh.rs:1268-1290` 文档说明）。
 - **prefix 补齐随机源**：仅复刻上游 `ApplyPrefix` 对字面量 prefix 的 RNG 消耗（生成器先取一次 `Int63` 再 `Bytes`），golden 4B 逐字节验证通过；对会额外消耗 RNG 的复杂上游正则 transform 未建模（本 crate API 输入是具体 prefix 字节）。
 - `Instance::dial_tcp` 状态语义已由“成功即 Connected”改为“成功置 Connecting（仅传输连通）”，相应原测试已同步修改；如外部曾依赖旧语义需同步调整。
-- `start_reconnect` 任务仍是裸 `tokio::spawn`，未提供 Concord `ctx.tasks` 注入点（本任务未要求，沿用 SPIKE2_RESULT 遗留记录）。
+- `start_reconnect` 任务仍是裸 `tokio::spawn`，未提供任务注入点（本任务未要求，沿用 SPIKE2_RESULT 遗留记录）。
 - RSA-2048 hostkey pin 的单元测试未新增（现有单测用 Ed25519；真实 psiphond RSA-2048 pin 已在之前 loopback 实测，仍需监工复跑确认）。
 - 未做 `sha2`/`hmac` 重复依赖去重（按指示风险>收益，保留 `sha2 0.11`、`sha2_10`（package sha2 0.10）与 `hmac 0.12` 现状）。
 - `InstanceSession::disconnect()` 在 `stop()` 中为 best-effort 后台 spawn（无 Tokio runtime 时仅置 closed 标记），未阻塞同步 `stop()`。
@@ -143,4 +143,4 @@
 - Hermes ember 只读复审（`../CROSS3_HERMES_EMBER_REVIEW_SESSION.md`）：无 P0，5 项 P1 + 10 项 P2；Hermes deepseek 二轮已修全部 5 P1 与 P2-2/P2-3/P2-6/P2-7（见第 5 节）。
 - `cargo test --offline` 独立复跑：**87 passed; 0 failed**（Doc-tests 0）；`cargo build --offline --examples` 通过。
 - 真实 psiphond 双实例（a-echo/b-echo）复跑：并发 **RESULT=PASS ok=2/2**（双 echo_match=true，kex=mlkem768x25519-sha256/hostkey=rsa-sha2-512/chacha20-poly1305）；`--kill-first` **RESULT=PASS (a stopped after handshake, b echo verified)**。
-- 收尾：psiphond 已停，19001/19002 无监听。剩余已知项：ctx.tasks 注入未做、SeedHistory FIFO 近似、sha2/hmac 未去重、其余 P2 见 CROSS3 报告；官方网络准入不承诺，Concord 合入前仍须收口 ctx.tasks。
+- 收尾：psiphond 已停，19001/19002 无监听。剩余已知项：ctx.tasks 注入未做、SeedHistory FIFO 近似、sha2/hmac 未去重、其余 P2 见 CROSS3 报告；官方网络准入不承诺，合入前仍须收口任务注入。

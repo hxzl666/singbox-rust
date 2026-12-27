@@ -29,4 +29,4 @@
 - fronted meek、QUIC-OSSH、Shadowsocks-OSSH、inproxy、tactics（transformed SNI/hostname、cookie padding 参数）、obfuscated session ticket、udpgw/UDP、server entry 签名（Ed25519）校验、列表持久化/ETag/定时刷新、discovery/DSL。
 - meek P2：固定 100ms 轮询无退避/jitter、重试固定 3 次、cookie max padding 8192（上游默认 256）、alternate cookie-name/content-type 未实现、NaCl 临时密钥未 zeroize、header 总量/mpsc 背压上限。
 - TLS session ticket 缓存未实现（重连全握手）；SecureRandom 注入耦合 rustls 0.23.49 fill 序列，升级须重验抓包测试。
-- 长稳/吞吐/多实例并发压力未测；Concord/singbox 集成未接本批新协议。
+- 长稳/吞吐/多实例并发压力未测；上层集成未接本批新协议。
