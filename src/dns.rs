@@ -62,6 +62,10 @@ pub struct DnsClient {
     /// unbounded sockets/tasks. Excess queues briefly (burst
     /// absorption) then fails, rather than failing instantly.
     sem: Arc<tokio::sync::Semaphore>,
+    /// Bound on tasks queued for `sem`: without it a flood parks
+    /// unbounded caller tasks for the 1s queue window. Excess
+    /// beyond the waiter cap fails fast instead of queueing.
+    waiters: Arc<tokio::sync::Semaphore>,
 }
 
 struct DnsServer {
@@ -275,6 +279,7 @@ impl DnsClient {
             default_idx,
             default_strategy,
             sem: Arc::new(tokio::sync::Semaphore::new(256)),
+            waiters: Arc::new(tokio::sync::Semaphore::new(256)),
         })
     }
 
@@ -287,17 +292,26 @@ impl DnsClient {
             default_idx: 0,
             default_strategy: "prefer_ipv4".into(),
             sem: Arc::new(tokio::sync::Semaphore::new(256)),
+            waiters: Arc::new(tokio::sync::Semaphore::new(256)),
         }
     }
 
-    async fn acquire_permit(
-        &self,
-        what: &str,
-    ) -> Result<tokio::sync::OwnedSemaphorePermit> {
-        // Queue up to 1s for a slot: a legitimate burst (page load
-        // resolving dozens of hosts) should not fail instantly and
-        // rely on client retry; a sustained flood still fails fast
-        // enough and waiter tasks are the callers' own.
+    async fn acquire_permit(&self, what: &str) -> Result<tokio::sync::OwnedSemaphorePermit> {
+        // Fast path (try_acquire may barge ahead of a waiter in
+        // the tiny race where a slot just freed; the waiter still
+        // has its 1s window), then queue up to 1s for a slot: a legitimate
+        // burst (page load resolving dozens of hosts) should not
+        // fail instantly and rely on client retry. The waiter cap
+        // bounds how many caller tasks a flood can park in that
+        // window; beyond it, fail fast.
+        if let Ok(permit) = self.sem.clone().try_acquire_owned() {
+            return Ok(permit);
+        }
+        let _waiter = self
+            .waiters
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| anyhow!("dns {what} concurrency limit exceeded"))?;
         tokio::time::timeout(Duration::from_secs(1), self.sem.clone().acquire_owned())
             .await
             .map_err(|_| anyhow!("dns {what} concurrency limit exceeded"))?
@@ -1482,12 +1496,7 @@ mod tests {
     #[tokio::test]
     async fn dns_permit_queues_briefly_instead_of_failing_fast() {
         let client = Arc::new(DnsClient::default_local());
-        let held = client
-            .sem
-            .clone()
-            .acquire_many_owned(256)
-            .await
-            .unwrap();
+        let held = client.sem.clone().acquire_many_owned(256).await.unwrap();
         let waiter = {
             let client = client.clone();
             tokio::spawn(async move { client.acquire_permit("lookup").await })
@@ -1501,4 +1510,21 @@ mod tests {
         assert!(permit.is_ok(), "queued dns permit should succeed");
     }
 
+    #[tokio::test]
+    async fn dns_waiter_cap_fails_fast_beyond_bound() {
+        let client = Arc::new(DnsClient::default_local());
+        let _held = client.sem.clone().acquire_many_owned(256).await.unwrap();
+        let _waiters_held = client
+            .waiters
+            .clone()
+            .acquire_many_owned(256)
+            .await
+            .unwrap();
+        // No slot and no waiter room: must fail immediately, not
+        // park another task for the 1s queue window.
+        let got = tokio::time::timeout(Duration::from_millis(200), client.acquire_permit("lookup"))
+            .await
+            .expect("dns permit queued past waiter cap");
+        assert!(got.is_err());
+    }
 }

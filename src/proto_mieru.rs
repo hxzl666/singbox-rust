@@ -729,20 +729,34 @@ impl Drop for QueuedGuard {
 
 fn global_queued_bytes() -> Arc<AtomicUsize> {
     static GLOBAL: std::sync::OnceLock<Arc<AtomicUsize>> = std::sync::OnceLock::new();
-    GLOBAL
-        .get_or_init(|| Arc::new(AtomicUsize::new(0)))
-        .clone()
+    GLOBAL.get_or_init(|| Arc::new(AtomicUsize::new(0))).clone()
 }
 
 type SegQueueTx = mpsc::Sender<(Segment, Option<QueuedGuard>)>;
 type SegQueueRx = mpsc::Receiver<(Segment, Option<QueuedGuard>)>;
 
+/// UDP reorder buffer: payloads parked here keep their queue
+/// byte-budget guard until delivered, so 256 x 32KiB parked
+/// segments stay inside the session/global budgets instead of
+/// becoming 8MiB/session of uncharged memory once dequeued.
+type ReorderBuf = BTreeMap<u32, (Vec<u8>, Option<QueuedGuard>)>;
+
+/// Park one out-of-order segment (first copy wins; a duplicate's
+/// payload + guard drop here, releasing its charge).
+fn reorder_insert(buf: &mut ReorderBuf, seq: u32, payload: Vec<u8>, guard: Option<QueuedGuard>) {
+    buf.entry(seq).or_insert((payload, guard));
+}
+
 /// Queue one segment under the per-session + global byte budgets.
-/// Control segments (open/close/ack, tiny payloads) are exempt so a
-/// CLOSE can always get through. `Err(seg)` = budget/channel full:
-/// caller must close the session and notify the peer (CLOSE_REQ),
-/// never drop a DATA segment silently (stream desync) and never
-/// block the underlay reader (head-of-line for every session).
+/// *Every* payload is charged, control segments included: a normal
+/// CLOSE/ACK payload is empty/tiny and always fits, while exempting
+/// control types let an authenticated peer park 1024 x 32KiB
+/// CLOSE_REQs (~32MiB/session) outside both budgets. Budget-full on
+/// a control segment closes the session, which is the correct
+/// outcome anyway. `Err(seg)` = budget/channel full: caller must
+/// close the session and notify the peer (CLOSE_REQ), never drop a
+/// DATA segment silently (stream desync) and never block the
+/// underlay reader (head-of-line for every session).
 fn try_queue_segment(
     tx: &SegQueueTx,
     session_queued: &Arc<AtomicUsize>,
@@ -767,7 +781,7 @@ fn try_queue_segment_with(
     global_cap: usize,
 ) -> std::result::Result<(), Segment> {
     let n = seg.payload.len();
-    let guard = if is_data_type(seg.meta.seg_type) && n > 0 {
+    let guard = if n > 0 {
         if session_queued.fetch_add(n, Ordering::Relaxed) + n > session_cap {
             session_queued.fetch_sub(n, Ordering::Relaxed);
             return Err(seg);
@@ -792,16 +806,47 @@ fn try_queue_segment_with(
     }
 }
 
-/// Best-effort CLOSE_REQ so the peer learns the session died instead
-/// of hanging until its relay idle timeout.
-fn notify_session_closed(tx: UnderlayTx, sid: u32) {
-    if let Ok(handle) = tokio::runtime::Handle::try_current() {
-        handle.spawn(async move {
-            let _ = tx
-                .send_session_seg(SEG_CLOSE_REQ, sid, 0, 0, &[])
-                .await;
-        });
+/// Bound on in-flight CLOSE_REQ notifications. Each one can block
+/// on the TCP underlay writer mutex + write_all with a peer that
+/// stopped reading; unbounded spawning (budget-full closes,
+/// SessionSlotGuard drops under probe/urltest churn) piled up
+/// waiters forever. Excess notifications are dropped: the peer
+/// still learns via its relay idle timeout.
+const NOTIFY_GATE: usize = 64;
+const NOTIFY_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn notify_gate() -> Arc<tokio::sync::Semaphore> {
+    static GATE: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
+    GATE.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(NOTIFY_GATE)))
+        .clone()
+}
+
+/// Spawn `fut` only if a gate permit is free, and abandon it after
+/// `timeout`. Returns whether it was spawned.
+fn spawn_bounded_notify<Fut>(gate: Arc<tokio::sync::Semaphore>, timeout: Duration, fut: Fut) -> bool
+where
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    let Ok(permit) = gate.try_acquire_owned() else {
+        return false;
+    };
+    if tokio::runtime::Handle::try_current().is_err() {
+        return false;
     }
+    tokio::spawn(async move {
+        let _permit = permit;
+        let _ = tokio::time::timeout(timeout, fut).await;
+    });
+    true
+}
+
+/// Best-effort CLOSE_REQ so the peer learns the session died instead
+/// of hanging until its relay idle timeout. Gate + timeout bounded
+/// (see `NOTIFY_GATE`): a wedged writer must not accumulate tasks.
+fn notify_session_closed(tx: UnderlayTx, sid: u32) {
+    spawn_bounded_notify(notify_gate(), NOTIFY_TIMEOUT, async move {
+        let _ = tx.send_session_seg(SEG_CLOSE_REQ, sid, 0, 0, &[]).await;
+    });
 }
 
 fn is_session_type(t: u8) -> bool {
@@ -1406,7 +1451,7 @@ fn spawn_session(
         let rx_abort_flag = abort_flag.clone();
         let rx_abort_notify = abort_notify.clone();
         let rx_fut = async move {
-            let mut reorder_buf: BTreeMap<u32, Vec<u8>> = BTreeMap::new();
+            let mut reorder_buf: ReorderBuf = BTreeMap::new();
             let mut remote_close_seq: Option<u32> = None;
             let mut close_deadline: Option<tokio::time::Instant> = None;
             let mut peer_acked: u32 = 0;
@@ -1429,7 +1474,7 @@ fn spawn_session(
                         res = seg_rx.recv() => res,
                     }
                 };
-                let Some((seg, _queued_guard)) = maybe_seg else {
+                let Some((seg, queued_guard)) = maybe_seg else {
                     // Underlay closed; signal abort so TX also stops.
                     rx_abort_flag.store(true, Ordering::Release);
                     rx_abort_notify.notify_waiters();
@@ -1460,7 +1505,7 @@ fn spawn_session(
                                 break;
                             }
                             exp = exp.wrapping_add(1);
-                            while let Some(buf) = reorder_buf.remove(&exp) {
+                            while let Some((buf, _guard)) = reorder_buf.remove(&exp) {
                                 if !buf.is_empty() && far_w.write_all(&buf).await.is_err() {
                                     rx_abort_flag.store(true, Ordering::Release);
                                     rx_abort_notify.notify_waiters();
@@ -1473,7 +1518,7 @@ fn spawn_session(
                             if reorder_buf.len() < UDP_MAX_REORDER
                                 && sseq.wrapping_sub(exp) < (UDP_MAX_REORDER as u32 * 2)
                             {
-                                reorder_buf.entry(sseq).or_insert(seg.payload);
+                                reorder_insert(&mut reorder_buf, sseq, seg.payload, queued_guard);
                             }
                         }
                         let _ = rx_tx
@@ -1517,8 +1562,7 @@ fn spawn_session(
                     // First CLOSE_REQ sets the deadline; repeats
                     // must not extend it forever (drip-feed).
                     if close_deadline.is_none() {
-                        close_deadline =
-                            Some(tokio::time::Instant::now() + UDP_CLOSE_GRACE);
+                        close_deadline = Some(tokio::time::Instant::now() + UDP_CLOSE_GRACE);
                     }
                 } else if t == SEG_CLOSE_RESP {
                     // Close acknowledged by peer.
@@ -1817,8 +1861,7 @@ impl ClientUnderlay {
         }
         let slot = {
             let map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-            map.get(&sid)
-                .map(|s| (s.seg_tx.clone(), s.queued.clone()))
+            map.get(&sid).map(|s| (s.seg_tx.clone(), s.queued.clone()))
         };
         if let Some((tx, queued)) = slot {
             if try_queue_segment(&tx, &queued, seg).is_err() && !is_udp {
@@ -2031,18 +2074,12 @@ impl MieruOutbound {
 
     async fn acquire_session(
         &self,
-    ) -> Result<(
-        Arc<ClientUnderlay>,
-        u32,
-        SegQueueRx,
-        oneshot::Receiver<u8>,
-    )> {
+    ) -> Result<(Arc<ClientUnderlay>, u32, SegQueueRx, oneshot::Receiver<u8>)> {
         {
             let mut pool = self.pool.lock().await;
             pool.retain(|u| !u.closed.load(Ordering::Acquire));
             for ul in pool.iter() {
-                if let Some((sid, seg_rx, open_rx)) = ul.reserve_session(self.cfg.max_sessions)
-                {
+                if let Some((sid, seg_rx, open_rx)) = ul.reserve_session(self.cfg.max_sessions) {
                     return Ok((ul.clone(), sid, seg_rx, open_rx));
                 }
             }
@@ -2058,9 +2095,7 @@ impl MieruOutbound {
             let mut pool = self.pool.lock().await;
             pool.retain(|u| !u.closed.load(Ordering::Acquire));
             for ul in pool.iter() {
-                if let Some((sid, seg_rx, open_rx)) =
-                    ul.reserve_session(self.cfg.max_sessions)
-                {
+                if let Some((sid, seg_rx, open_rx)) = ul.reserve_session(self.cfg.max_sessions) {
                     return Ok((ul.clone(), sid, seg_rx, open_rx));
                 }
             }
@@ -2296,8 +2331,7 @@ async fn handle_server_udp_associate(
     inbound_tag: String,
     established: tokio::sync::OwnedSemaphorePermit,
 ) {
-    handle_server_udp_associate_idle(stream, router, inbound_tag, established, UDP_ASSOC_IDLE)
-        .await
+    handle_server_udp_associate_idle(stream, router, inbound_tag, established, UDP_ASSOC_IDLE).await
 }
 
 async fn handle_server_udp_associate_idle(
@@ -2508,9 +2542,7 @@ async fn handle_server_segment(
                     Some(p) => Some(p),
                     None => {
                         let resp = encode_open_resp(1);
-                        let _ = tx
-                            .send_session_seg(SEG_OPEN_RESP, sid, 0, 0, &resp)
-                            .await;
+                        let _ = tx.send_session_seg(SEG_OPEN_RESP, sid, 0, 0, &resp).await;
                         return;
                     }
                 }
@@ -2588,8 +2620,7 @@ async fn handle_server_segment(
         SEG_DATA_C2S | SEG_ACK_C2S | SEG_CLOSE_REQ | SEG_CLOSE_RESP => {
             let slot = {
                 let map = sessions.lock().unwrap_or_else(|e| e.into_inner());
-                map.get(&sid)
-                    .map(|s| (s.seg_tx.clone(), s.queued.clone()))
+                map.get(&sid).map(|s| (s.seg_tx.clone(), s.queued.clone()))
             };
             if let Some((chan, queued)) = slot {
                 if try_queue_segment(&chan, &queued, seg).is_err() && !is_udp {
@@ -3515,15 +3546,27 @@ mod tests {
         assert!(try_queue_segment_with(&tx, &queued, &global, seg(80), 100, 1000).is_err());
         assert_eq!(queued.load(Ordering::Relaxed), 80);
         assert_eq!(global.load(Ordering::Relaxed), 80);
-        // Control segment exempt even with budget full.
+        // Empty control segment still queues (zero charge), but a
+        // control segment carrying payload is charged like data:
+        // 80 queued + 80 control payload exceeds the 100 cap.
         let close = Segment {
             meta: Metadata::session(SEG_CLOSE_REQ, 7, 0, 0, 0, 0),
             payload: Vec::new(),
         };
         assert!(try_queue_segment_with(&tx, &queued, &global, close, 100, 1000).is_ok());
+        let fat_close = Segment {
+            meta: Metadata::session(SEG_CLOSE_REQ, 7, 0, 0, 80, 0),
+            payload: vec![0u8; 80],
+        };
+        assert!(
+            try_queue_segment_with(&tx, &queued, &global, fat_close, 100, 1000).is_err(),
+            "control payload bypassed the byte budget"
+        );
+        assert_eq!(queued.load(Ordering::Relaxed), 80);
         // Consuming releases both budgets via the guard.
         let (_s, guard) = rx.try_recv().unwrap();
         drop(guard);
+        let (_close, _g) = rx.try_recv().unwrap();
         assert_eq!(queued.load(Ordering::Relaxed), 0);
         assert_eq!(global.load(Ordering::Relaxed), 0);
         // Global cap binds across sessions.
@@ -3549,6 +3592,59 @@ mod tests {
         )
         .await
         .expect("idle UDP association not reaped");
+    }
+
+    #[tokio::test]
+    async fn notify_spawn_is_gate_and_timeout_bounded() {
+        let gate = Arc::new(tokio::sync::Semaphore::new(1));
+        // First (hung) notification takes the only permit...
+        assert!(spawn_bounded_notify(
+            gate.clone(),
+            Duration::from_millis(100),
+            std::future::pending::<()>(),
+        ));
+        // ...the second is dropped, not queued as another waiter.
+        assert!(!spawn_bounded_notify(
+            gate.clone(),
+            Duration::from_millis(100),
+            std::future::pending::<()>(),
+        ));
+        // Timeout abandons the hung send and releases the permit.
+        for _ in 0..40 {
+            if gate.available_permits() == 1 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("hung notify task not abandoned at timeout");
+    }
+
+    #[test]
+    fn reorder_buffer_keeps_byte_charge_until_delivered() {
+        let queued = Arc::new(AtomicUsize::new(0));
+        let global = Arc::new(AtomicUsize::new(0));
+        let guard = |n: usize| {
+            queued.fetch_add(n, Ordering::Relaxed);
+            global.fetch_add(n, Ordering::Relaxed);
+            Some(QueuedGuard {
+                bytes: n,
+                session: queued.clone(),
+                global: global.clone(),
+            })
+        };
+        let mut buf: ReorderBuf = BTreeMap::new();
+        reorder_insert(&mut buf, 5, vec![0u8; 80], guard(80));
+        // Parked: charge retained, not released on dequeue.
+        assert_eq!(queued.load(Ordering::Relaxed), 80);
+        assert_eq!(global.load(Ordering::Relaxed), 80);
+        // Duplicate seq: first copy wins, duplicate charge released.
+        reorder_insert(&mut buf, 5, vec![0u8; 80], guard(80));
+        assert_eq!(queued.load(Ordering::Relaxed), 80);
+        // Delivery (remove + drop) releases both budgets.
+        let (_payload, g) = buf.remove(&5).unwrap();
+        drop(g);
+        assert_eq!(queued.load(Ordering::Relaxed), 0);
+        assert_eq!(global.load(Ordering::Relaxed), 0);
     }
 
     #[tokio::test]
@@ -3581,5 +3677,4 @@ mod tests {
         } // drop: underlay closed, reader would exit
         assert!(ul.closed.load(Ordering::Acquire));
     }
-
 }

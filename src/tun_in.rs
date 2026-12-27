@@ -399,8 +399,7 @@ struct TcpFlow {
 
 impl TcpFlow {
     fn next_seq(&self) -> u32 {
-        self.sent_base
-            .wrapping_add(self.sent_unacked.len() as u32)
+        self.sent_base.wrapping_add(self.sent_unacked.len() as u32)
     }
     fn fully_closed(&self) -> bool {
         self.client_fin && self.upstream_eof && self.fin_acked && self.sent_unacked.is_empty()
@@ -1504,15 +1503,25 @@ async fn serve_tproxy_udp(listen: SocketAddr, router: Arc<crate::route::Router>,
     struct TproxyUdpEntry {
         sess: Option<Arc<dyn UdpSession>>,
         activity: crate::relay::UdpActivity,
+        /// Ordered send queue drained by one sender task per flow:
+        /// a slow upstream send must not stall the receive loop,
+        /// and per-packet spawned sends reordered datagrams
+        /// (QUIC-over-tproxy suffers). Bounded count + bytes;
+        /// excess drops (UDP senders retransmit). Datagrams
+        /// arriving during dial queue in order behind the first.
+        send_tx: mpsc::Sender<(Vec<u8>, crate::relay::QueuedUdpBytes)>,
+        queued: Arc<std::sync::atomic::AtomicUsize>,
+        _send_task: Option<crate::transport::AbortOnDrop>,
         _reply_task: Option<crate::transport::AbortOnDrop>,
         _permit: tokio::sync::OwnedSemaphorePermit,
     }
+    fn tproxy_enqueue(e: &TproxyUdpEntry, data: Vec<u8>) {
+        if let Some(charge) = crate::relay::try_charge_udp_queued(&e.queued, data.len()) {
+            let _ = e.send_tx.try_send((data, charge));
+        }
+    }
     let sessions: Arc<Mutex<HashMap<(SocketAddr, SocketAddr), TproxyUdpEntry>>> =
         Arc::new(Mutex::new(HashMap::new()));
-    // Bounds spawned per-packet sends (a slow upstream send must not
-    // stall the receive loop, nor spawn unbounded tasks under flood:
-    // excess datagrams drop, UDP senders retransmit).
-    let send_gate = Arc::new(tokio::sync::Semaphore::new(256));
     let mut buf = vec![0u8; 65536];
     loop {
         // Periodic wakeup for idle reap even with no traffic.
@@ -1520,10 +1529,7 @@ async fn serve_tproxy_udp(listen: SocketAddr, router: Arc<crate::route::Router>,
             Ok(Ok(())) => {}
             Ok(Err(_)) => break,
             Err(_) => {
-                sessions
-                    .lock()
-                    .await
-                    .retain(|_, e| !e.activity.expired());
+                sessions.lock().await.retain(|_, e| !e.activity.expired());
                 continue;
             }
         }
@@ -1538,29 +1544,13 @@ async fn serve_tproxy_udp(listen: SocketAddr, router: Arc<crate::route::Router>,
         // must not block every other UDP flow (previously route,
         // dial and send all ran under the table lock, and the
         // table had no cap or idle reap at all).
-        let activity = {
+        let (activity, mut send_rx) = {
             let mut map = sessions.lock().await;
             map.retain(|_, e| !e.activity.expired());
             if let Some(e) = map.get(&key) {
                 e.activity.touch();
-                match &e.sess {
-                    Some(sess) => {
-                        let sess = sess.clone();
-                        drop(map);
-                        if let Ok(permit) = send_gate.clone().try_acquire_owned() {
-                            tokio::spawn(async move {
-                                let _permit = permit;
-                                let _ = tokio::time::timeout(
-                                    std::time::Duration::from_secs(5),
-                                    sess.send(&Addr::Socket(orig_dst), &data),
-                                )
-                                .await;
-                            });
-                        }
-                        continue;
-                    }
-                    None => continue, // dial in flight: drop, sender retransmits
-                }
+                tproxy_enqueue(e, data);
+                continue;
             }
             if map.len() >= TUN_MAX_FLOWS {
                 continue;
@@ -1569,18 +1559,21 @@ async fn serve_tproxy_udp(listen: SocketAddr, router: Arc<crate::route::Router>,
                 continue;
             };
             let activity = crate::relay::UdpActivity::new();
-            map.insert(
-                key,
-                TproxyUdpEntry {
-                    sess: None,
-                    activity: activity.clone(),
-                    _reply_task: None,
-                    _permit: permit,
-                },
-            );
-            activity
+            let (send_tx, send_rx) = mpsc::channel(crate::relay::UDP_SEND_QUEUE_CAP);
+            let entry = TproxyUdpEntry {
+                sess: None,
+                activity: activity.clone(),
+                send_tx,
+                queued: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                _send_task: None,
+                _reply_task: None,
+                _permit: permit,
+            };
+            tproxy_enqueue(&entry, data);
+            map.insert(key, entry);
+            (activity, send_rx)
         };
-        // Dial + first send in a spawned task: a slow dest (route +
+        // Dial in a spawned task (first datagram already queued): a slow dest (route +
         // dial up to the timed wrapper bound) must not head-of-line
         // block every other tproxy UDP flow in the receive loop.
         // Bounded by the placeholder table cap.
@@ -1606,6 +1599,31 @@ async fn serve_tproxy_udp(listen: SocketAddr, router: Arc<crate::route::Router>,
                 return;
             };
             let sess: Arc<dyn UdpSession> = Arc::from(sess);
+            // Sender pump: ordered queue drain; send error / 5s
+            // stall removes the flow instead of pinning it.
+            let send_sess = sess.clone();
+            let send_sessions = sessions2.clone();
+            let send_task = crate::transport::AbortOnDrop(tokio::spawn(async move {
+                while let Some((data, _charge)) = send_rx.recv().await {
+                    let sent = tokio::time::timeout(
+                        std::time::Duration::from_secs(5),
+                        send_sess.send(&Addr::Socket(orig_dst), &data),
+                    )
+                    .await;
+                    if !matches!(sent, Ok(Ok(()))) {
+                        let mut map = send_sessions.lock().await;
+                        if map
+                            .get(&key)
+                            .and_then(|e| e.sess.as_ref())
+                            .map(|s| Arc::ptr_eq(s, &send_sess))
+                            .unwrap_or(false)
+                        {
+                            map.remove(&key);
+                        }
+                        break;
+                    }
+                }
+            }));
             {
                 let mut map = sessions2.lock().await;
                 match map.get_mut(&key) {
@@ -1620,9 +1638,7 @@ async fn serve_tproxy_udp(listen: SocketAddr, router: Arc<crate::route::Router>,
                                         reply_activity.touch();
                                         let from_sa = match from {
                                             Addr::Socket(s) => s,
-                                            Addr::Domain(_, p) => {
-                                                SocketAddr::new(orig_dst.ip(), p)
-                                            }
+                                            Addr::Domain(_, p) => SocketAddr::new(orig_dst.ip(), p),
                                         };
                                         sendmsg_from(sock2.as_raw_fd(), from_sa, src, &data);
                                     }
@@ -1641,15 +1657,11 @@ async fn serve_tproxy_udp(listen: SocketAddr, router: Arc<crate::route::Router>,
                         });
                         e.sess = Some(sess.clone());
                         e._reply_task = Some(crate::transport::AbortOnDrop(task));
+                        e._send_task = Some(send_task);
                     }
-                    _ => return, // reaped while dialling
+                    _ => return, // reaped while dialling (send_task aborts on drop)
                 }
             }
-            let _ = tokio::time::timeout(
-                std::time::Duration::from_secs(5),
-                sess.send(&Addr::Socket(orig_dst), &data),
-            )
-            .await;
         });
     }
 }
@@ -2356,11 +2368,14 @@ mod tests {
         });
         let (in_tx, in_rx) = mpsc::channel(64);
         let (out_tx, mut out_rx) = mpsc::channel(64);
-        tokio::spawn(tun_packet_loop(in_rx, out_tx, test_router(), "tun-in".into()));
+        tokio::spawn(tun_packet_loop(
+            in_rx,
+            out_tx,
+            test_router(),
+            "tun-in".into(),
+        ));
         let client: SocketAddr = "10.0.0.2:23456".parse().unwrap();
-        async fn recv_seg(
-            out_rx: &mut mpsc::Receiver<Vec<u8>>,
-        ) -> TcpSegment {
+        async fn recv_seg(out_rx: &mut mpsc::Receiver<Vec<u8>>) -> TcpSegment {
             let pkt = tokio::time::timeout(std::time::Duration::from_secs(5), out_rx.recv())
                 .await
                 .expect("timed out waiting for tun packet")
@@ -2408,5 +2423,4 @@ mod tests {
             }
         }
     }
-
 }

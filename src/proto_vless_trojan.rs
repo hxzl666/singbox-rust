@@ -4051,13 +4051,10 @@ async fn handle_trojan_udp(
                     // half-frame may be on the wire: poison + close
                     // the whole association instead of letting other
                     // pumps desync framing silently.
-                    let written = tokio::time::timeout(
-                        std::time::Duration::from_secs(30),
-                        async {
-                            writer.write_all(&frame).await?;
-                            writer.flush().await
-                        },
-                    )
+                    let written = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+                        writer.write_all(&frame).await?;
+                        writer.flush().await
+                    })
                     .await;
                     if !matches!(written, Ok(Ok(()))) {
                         *w = None;
@@ -4067,7 +4064,10 @@ async fn handle_trojan_udp(
                     }
                 }
             });
-            sessions.insert(pkt_dest.clone(), (sess.clone(), activity, handle, udp_permit));
+            sessions.insert(
+                pkt_dest.clone(),
+                (sess.clone(), activity, handle, udp_permit),
+            );
             sess
         };
 
@@ -4085,11 +4085,30 @@ async fn handle_trojan_udp(
     Ok(())
 }
 
+/// Absolute pre-PSH pool deadline: a session-pool connection may
+/// heartbeat while idle, but heartbeats must not renew its
+/// established permit forever (512 heartbeating pool conns would
+/// crowd out real traffic indefinitely). Past this bound from
+/// authentication with no PSH, the connection closes and the
+/// client pool redials.
+const ANYTLS_POOL_DEADLINE: std::time::Duration = std::time::Duration::from_secs(900);
+
 async fn handle_anytls(
+    stream: BoxStream,
+    inbound_tag: &str,
+    passwords: Vec<String>,
+    router: Arc<crate::route::Router>,
+) -> Result<()> {
+    handle_anytls_with_pool_deadline(stream, inbound_tag, passwords, router, ANYTLS_POOL_DEADLINE)
+        .await
+}
+
+async fn handle_anytls_with_pool_deadline(
     mut stream: BoxStream,
     inbound_tag: &str,
     passwords: Vec<String>,
     router: Arc<crate::route::Router>,
+    pool_deadline: std::time::Duration,
 ) -> Result<()> {
     let mut auth = [0u8; 32];
     stream.read_exact(&mut auth).await?;
@@ -4107,20 +4126,21 @@ async fn handle_anytls(
     // Authenticated: established permit + release pending, so an
     // idle session-pool connection heartbeating past the 180s
     // pending deadline is not killed; the permit transfers to the
-    // metered relay on PSH (counted once). Frame idle bound below
-    // (900s without any frame) caps silent pool connections.
+    // metered relay on PSH (counted once). The pool deadline is
+    // absolute from here: heartbeat/SYN/settings frames do not
+    // renew it, so a pool connection cannot pin the permit
+    // indefinitely.
     let established =
         crate::relay::try_acquire_established().ok_or_else(crate::relay::quota_error)?;
     crate::relay::release_pending();
+    let deadline = tokio::time::Instant::now() + pool_deadline;
     // frames until first PSH carrying dest addr
     loop {
-        let (cmd, _sid, payload) = tokio::time::timeout(
-            std::time::Duration::from_secs(900),
-            anytls_read_frame(&mut stream),
-        )
-        .await
-        .map_err(|_| anyhow!("anytls idle before SYN/PSH"))??
-        .ok_or_else(|| anyhow!("anytls eof before SYN/PSH"))?;
+        let (cmd, _sid, payload) =
+            tokio::time::timeout_at(deadline, anytls_read_frame(&mut stream))
+                .await
+                .map_err(|_| anyhow!("anytls pool deadline before SYN/PSH"))??
+                .ok_or_else(|| anyhow!("anytls eof before SYN/PSH"))?;
         match cmd {
             ANYTLS_PSH => {
                 let mut cur = std::io::Cursor::new(payload);
@@ -6690,5 +6710,44 @@ mod tests {
         ts.read_exact(&mut tgot).await.unwrap();
         assert_eq!(&tgot, b"trojan-plain-tcp");
         tsrv.abort();
+    }
+
+    #[tokio::test]
+    async fn anytls_heartbeat_does_not_renew_pool_deadline() {
+        let (mut client, server) = tokio::io::duplex(65536);
+        let handler = tokio::spawn(handle_anytls_with_pool_deadline(
+            Box::pin(server),
+            "anytls-in",
+            vec!["pool-pw".to_string()],
+            direct_router(),
+            Duration::from_millis(300),
+        ));
+        // Auth: sha256(password) + padding_len 0.
+        client.write_all(&Sha256::digest(b"pool-pw")).await.unwrap();
+        client.write_all(&0u16.to_be_bytes()).await.unwrap();
+        client.flush().await.unwrap();
+        // Heartbeat every 50ms: each gets a response, but the
+        // absolute 300ms pool deadline must still close it.
+        let heartbeats = tokio::spawn(async move {
+            loop {
+                if anytls_write_frame(&mut client, ANYTLS_HEARTBEAT_REQ, 0, &[])
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+                let mut buf = [0u8; 7];
+                if client.read_exact(&mut buf).await.is_err() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        });
+        let got = tokio::time::timeout(Duration::from_secs(2), handler)
+            .await
+            .expect("heartbeating pool connection not closed at deadline")
+            .unwrap();
+        assert!(got.is_err(), "pool deadline must error, got {got:?}");
+        heartbeats.abort();
     }
 }

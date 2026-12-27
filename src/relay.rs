@@ -159,8 +159,11 @@ fn buffer_budget_semaphore() -> &'static Arc<Semaphore> {
 pub struct BufferReservation(#[allow(dead_code)] OwnedSemaphorePermit);
 /// Reserve `bytes` (rounded up to KiB) against the global buffer
 /// budget. `None` = budget exhausted: caller must refuse/close
-/// rather than allocate. Small buffers (<4KiB) are exempt (covered
-/// by per-connection accounting) and always succeed.
+/// rather than allocate. Small buffers (<4KiB) are exempt for a
+/// single in-flight frame (covered by per-connection accounting);
+/// anything *accumulated* across frames must coalesce its charge
+/// instead of stacking exempt reservations (see transport's
+/// CoalescedReservation).
 pub fn try_reserve_buffer(bytes: usize) -> Option<BufferReservation> {
     if bytes < 4096 {
         return Some(BufferReservation(
@@ -178,6 +181,57 @@ pub fn try_reserve_buffer(bytes: usize) -> Option<BufferReservation> {
         .map(BufferReservation)
 }
 
+/// Byte budget for ordered per-session UDP send queues (QUIC
+/// server sessions, tproxy): datagrams wait in a bounded mpsc
+/// drained by one sender task per session, preserving order
+/// without blocking the receive/datagram loop on a slow upstream
+/// send. Per-session cap stops one wedged session queueing
+/// without limit; the global cap stops 1024 sessions multiplying
+/// it. Excess datagrams drop (UDP senders retransmit).
+pub(crate) const UDP_SEND_QUEUE_CAP: usize = 32;
+const UDP_SEND_QUEUE_SESSION_BYTES: usize = 256 * 1024;
+const UDP_SEND_QUEUE_GLOBAL_BYTES: usize = 16 * 1024 * 1024;
+
+fn udp_send_queued_global() -> &'static std::sync::atomic::AtomicUsize {
+    static GLOBAL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    &GLOBAL
+}
+
+/// RAII charge for one queued UDP datagram; hold it in the queue
+/// entry until the sender task has sent (or dropped) it.
+pub struct QueuedUdpBytes {
+    n: usize,
+    session: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Drop for QueuedUdpBytes {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.session.fetch_sub(self.n, Relaxed);
+        udp_send_queued_global().fetch_sub(self.n, Relaxed);
+    }
+}
+
+pub fn try_charge_udp_queued(
+    session: &Arc<std::sync::atomic::AtomicUsize>,
+    n: usize,
+) -> Option<QueuedUdpBytes> {
+    use std::sync::atomic::Ordering::Relaxed;
+    if session.fetch_add(n, Relaxed) + n > UDP_SEND_QUEUE_SESSION_BYTES {
+        session.fetch_sub(n, Relaxed);
+        return None;
+    }
+    if udp_send_queued_global().fetch_add(n, Relaxed) + n > UDP_SEND_QUEUE_GLOBAL_BYTES {
+        udp_send_queued_global().fetch_sub(n, Relaxed);
+        session.fetch_sub(n, Relaxed);
+        return None;
+    }
+    Some(QueuedUdpBytes {
+        n,
+        session: session.clone(),
+    })
+}
+
 fn established_semaphore() -> &'static Arc<Semaphore> {
     static SEM: OnceLock<Arc<Semaphore>> = OnceLock::new();
     SEM.get_or_init(|| quota_semaphore("SINGBOX_MAX_ESTABLISHED", MAX_ESTABLISHED_DEFAULT))
@@ -190,9 +244,7 @@ fn pending_semaphore() -> &'static Arc<Semaphore> {
 
 fn udp_session_semaphore() -> &'static Arc<Semaphore> {
     static SEM: OnceLock<Arc<Semaphore>> = OnceLock::new();
-    SEM.get_or_init(|| {
-        quota_semaphore("SINGBOX_MAX_UDP_SESSIONS", MAX_UDP_SESSIONS_GLOBAL_DEFAULT)
-    })
+    SEM.get_or_init(|| quota_semaphore("SINGBOX_MAX_UDP_SESSIONS", MAX_UDP_SESSIONS_GLOBAL_DEFAULT))
 }
 
 /// Try to take one global UDP-session slot (see
@@ -280,10 +332,7 @@ tokio::task_local! {
 /// bytes forever must not pin a pending slot (and 256 of them must
 /// not pin the whole quota). Note the permit does not propagate
 /// into `tokio::spawn`ed sub-tasks.
-pub async fn with_pending<F: Future>(
-    permit: OwnedSemaphorePermit,
-    fut: F,
-) -> Option<F::Output> {
+pub async fn with_pending<F: Future>(permit: OwnedSemaphorePermit, fut: F) -> Option<F::Output> {
     with_pending_deadline(permit, fut, PENDING_HANDSHAKE_DEADLINE).await
 }
 
@@ -1370,6 +1419,22 @@ mod tests {
     }
 
     #[test]
+    fn udp_send_queue_charge_bounds_and_releases() {
+        let session = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        // Per-session cap: 256KiB total.
+        let a = try_charge_udp_queued(&session, 200 * 1024).unwrap();
+        assert!(try_charge_udp_queued(&session, 100 * 1024).is_none());
+        assert_eq!(
+            session.load(std::sync::atomic::Ordering::Relaxed),
+            200 * 1024
+        );
+        drop(a);
+        assert_eq!(session.load(std::sync::atomic::Ordering::Relaxed), 0);
+        // Released charge is reusable.
+        assert!(try_charge_udp_queued(&session, 256 * 1024).is_some());
+    }
+
+    #[test]
     fn global_buffer_budget_bounds_large_frames() {
         // Larger than the whole budget: always refused.
         assert!(try_reserve_buffer(65 * 1024 * 1024).is_none());
@@ -1380,5 +1445,4 @@ mod tests {
         drop(r);
         assert!(try_reserve_buffer(1024 * 1024).is_some());
     }
-
 }

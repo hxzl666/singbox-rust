@@ -3164,11 +3164,11 @@ mod tests {
         .unwrap();
     }
 
-    #[tokio::test]
-    async fn test_v2_authenticated_conn_survives_pending_deadline() {
+    async fn authenticated_conn_survives_pending_deadline(version: u8) {
         // Regression: inner inbound is spawned (pending task-local does
         // not propagate); if the outer handler does not release pending
         // at switch, the deadline kills authenticated conns at 180s.
+        // Covers v1/v2/v3 switch paths (same pattern, separate code).
         tokio::time::timeout(Duration::from_secs(10), async {
             let echo_dest = spawn_tcp_echo().await;
             let hs_port = spawn_tls_handshake_server(json!({
@@ -3182,12 +3182,21 @@ mod tests {
                 "inner".to_string(),
                 json!({"type": "inner", "tag": "inner"}),
             );
-            let inbound_cfg = json!({
+            let mut inbound_cfg = json!({
                 "type": "shadowtls", "tag": "st-in", "listen": "127.0.0.1",
-                "listen_port": st_port, "version": 2, "password": "secret-v2",
+                "listen_port": st_port, "version": version,
                 "handshake": {"server": "127.0.0.1", "server_port": hs_port},
                 "detour": "inner"
             });
+            let mut outbound_cfg = json!({
+                "type": "shadowtls", "tag": "st-out", "server": "127.0.0.1",
+                "server_port": st_port, "version": version,
+                "tls": {"enabled": true, "server_name": "localhost", "insecure": true}
+            });
+            if version >= 2 {
+                inbound_cfg["password"] = json!("secret-deadline");
+                outbound_cfg["password"] = json!("secret-deadline");
+            }
             tokio::spawn(serve_inbound_with_deadline(
                 inbound_cfg,
                 make_test_router(),
@@ -3197,17 +3206,11 @@ mod tests {
             ));
             wait_port_ready(st_port).await;
             let reg = Registry::default();
-            let ob = build_outbound(
-                &json!({
-                    "type": "shadowtls", "tag": "st-out", "server": "127.0.0.1",
-                    "server_port": st_port, "version": 2, "password": "secret-v2",
-                    "tls": {"enabled": true, "server_name": "localhost", "insecure": true}
-                }),
-                &reg,
-            )
-            .unwrap()
-            .unwrap();
-            let mut s = ob.dial_tcp(&Addr::Domain("ignored".into(), 1)).await.unwrap();
+            let ob = build_outbound(&outbound_cfg, &reg).unwrap().unwrap();
+            let mut s = ob
+                .dial_tcp(&Addr::Domain("ignored".into(), 1))
+                .await
+                .unwrap();
             s.write_all(b"before").await.unwrap();
             s.flush().await.unwrap();
             let mut got = vec![0u8; 6];
@@ -3221,5 +3224,20 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_v1_authenticated_conn_survives_pending_deadline() {
+        authenticated_conn_survives_pending_deadline(1).await;
+    }
+
+    #[tokio::test]
+    async fn test_v2_authenticated_conn_survives_pending_deadline() {
+        authenticated_conn_survives_pending_deadline(2).await;
+    }
+
+    #[tokio::test]
+    async fn test_v3_authenticated_conn_survives_pending_deadline() {
+        authenticated_conn_survives_pending_deadline(3).await;
     }
 }

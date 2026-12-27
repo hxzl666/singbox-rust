@@ -216,6 +216,9 @@ const QUIC_UDP_IDLE: Duration = crate::relay::UDP_SESSION_IDLE;
 const QUIC_UDP_REAP_TICK: Duration = Duration::from_secs(30);
 /// Stream head / request write deadline on QUIC streams.
 const QUIC_STREAM_IO_TIMEOUT: Duration = Duration::from_secs(10);
+/// Per-connection QUIC datagram receive buffer (see transport_config
+/// for the aggregate bound: 512 conns x 128KiB = 64MiB).
+const QUIC_DATAGRAM_RECV_BUFFER: usize = 128 << 10;
 
 async fn write_all_timed(w: &mut quinn::SendStream, buf: &[u8], what: &str) -> Result<()> {
     tokio::time::timeout(QUIC_STREAM_IO_TIMEOUT, w.write_all(buf))
@@ -271,40 +274,42 @@ fn udp_route_unregister<K: std::hash::Hash + Eq>(routes: &UdpRoutes<K>, id: &K) 
 }
 
 /// Server-side UDP session table for one QUIC connection: capped,
-/// idle-reaped, each session with its own reply pump (the
-/// datagram loop never blocks waiting for one session's reply).
+/// idle-reaped, each session with its own reply pump and ordered
+/// send queue (the datagram loop never blocks on one session's
+/// reply *or* on a slow upstream send).
 struct ServerUdpEntry {
     /// `None` while the upstream dial is in flight (placeholder):
     /// the dial runs *outside* the table lock so one slow dial
     /// cannot block every other session, the reaper, or reply-pump
-    /// cleanup. Packets arriving during dial are dropped (UDP
-    /// senders retransmit).
+    /// cleanup. Datagrams arriving during dial queue (bounded) in
+    /// order behind the first.
     sess: Option<Arc<dyn UdpSession>>,
     activity: crate::relay::UdpActivity,
+    /// Ordered send queue drained by the per-session sender task.
+    /// Inline `sess.send().await` on the datagram loop let one
+    /// slow upstream (e.g. mieru writer lock + write_all, no
+    /// timeout) stall every session on the connection; spawning
+    /// per datagram would reorder. Queue full / byte budget full
+    /// drops the datagram (UDP senders retransmit).
+    send_tx: mpsc::Sender<(Addr, Vec<u8>, crate::relay::QueuedUdpBytes)>,
+    queued: Arc<std::sync::atomic::AtomicUsize>,
+    _send_task: Option<crate::transport::AbortOnDrop>,
     _reply_task: Option<crate::transport::AbortOnDrop>,
     _permit: tokio::sync::OwnedSemaphorePermit,
 }
 
-/// Outcome of a server UDP session lookup for one datagram.
-enum ServerUdpLookup {
-    /// Session exists: caller sends `payload` inline (preserves
-    /// per-session packet order on the fast path).
-    Existing(Arc<dyn UdpSession>, Vec<u8>),
-    /// New session: placeholder inserted and the dial + first send
-    /// spawned off the datagram loop. One slow dial must not stall
-    /// every other session's datagrams behind it (they would only
-    /// pile into the quinn receive buffer and drop). Bounded by the
-    /// session-table cap (one placeholder per in-flight dial).
-    DialSpawned,
-    /// Placeholder already dialling / table or quota full: drop this
-    /// datagram (UDP senders retransmit).
-    Drop,
+fn server_udp_enqueue(entry: &ServerUdpEntry, addr: Addr, payload: Vec<u8>) {
+    let Some(charge) = crate::relay::try_charge_udp_queued(&entry.queued, payload.len()) else {
+        return;
+    };
+    // try_send: full/dead queue drops, never blocks the loop.
+    let _ = entry.send_tx.try_send((addr, payload, charge));
 }
 
-/// Get-or-spawn-dial one server UDP session. Only the table lock is
-/// awaited on the datagram loop; the dial itself runs in a spawned
-/// task that back-fills the placeholder, starts the reply pump and
-/// sends the first payload.
+/// Get-or-spawn-dial one server UDP session and enqueue `payload`
+/// in per-session order. Only the table lock is awaited on the
+/// datagram loop; the dial itself runs in a spawned task that
+/// back-fills the placeholder and starts the reply + sender pumps.
 async fn server_udp_session<K, F>(
     sessions: &ServerUdpSessions<K>,
     key: K,
@@ -312,44 +317,44 @@ async fn server_udp_session<K, F>(
     payload: Vec<u8>,
     udp_dial: &UdpDialer,
     spawn_reply: F,
-) -> ServerUdpLookup
-where
+) where
     K: std::hash::Hash + Eq + Clone + Send + Sync + 'static,
     F: FnOnce(Arc<dyn UdpSession>, crate::relay::UdpActivity) -> crate::transport::AbortOnDrop
         + Send
         + 'static,
 {
-    let activity = {
+    let (activity, mut send_rx) = {
         let mut map = sessions.lock().await;
         if let Some(e) = map.get(&key) {
             e.activity.touch();
-            return match &e.sess {
-                Some(sess) => ServerUdpLookup::Existing(sess.clone(), payload),
-                None => ServerUdpLookup::Drop,
-            };
+            server_udp_enqueue(e, addr, payload);
+            return;
         }
         if map.len() >= QUIC_MAX_UDP_SESSIONS {
-            return ServerUdpLookup::Drop;
+            return;
         }
         let Some(permit) = crate::relay::try_acquire_udp_session() else {
-            return ServerUdpLookup::Drop;
+            return;
         };
         let activity = crate::relay::UdpActivity::new();
-        map.insert(
-            key.clone(),
-            ServerUdpEntry {
-                sess: None,
-                activity: activity.clone(),
-                _reply_task: None,
-                _permit: permit,
-            },
-        );
-        activity
+        let (send_tx, send_rx) = mpsc::channel(crate::relay::UDP_SEND_QUEUE_CAP);
+        let entry = ServerUdpEntry {
+            sess: None,
+            activity: activity.clone(),
+            send_tx,
+            queued: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            _send_task: None,
+            _reply_task: None,
+            _permit: permit,
+        };
+        server_udp_enqueue(&entry, addr.clone(), payload);
+        map.insert(key.clone(), entry);
+        (activity, send_rx)
     };
     let sessions = sessions.clone();
     let udp_dial = udp_dial.clone();
     tokio::spawn(async move {
-        let sess: Arc<dyn UdpSession> = match udp_dial(addr.clone()).await {
+        let sess: Arc<dyn UdpSession> = match udp_dial(addr).await {
             Ok(s) => Arc::from(s),
             Err(_) => {
                 let mut map = sessions.lock().await;
@@ -363,24 +368,37 @@ where
                 return;
             }
         };
-        {
-            let mut map = sessions.lock().await;
-            match map.get_mut(&key) {
-                Some(e) if e.activity.ptr_eq(&activity) && e.sess.is_none() => {
-                    let task = spawn_reply(sess.clone(), activity.clone());
-                    e.sess = Some(sess.clone());
-                    e._reply_task = Some(task);
-                    activity.touch();
+        // Sender pump: drains the ordered queue; a send error or
+        // 5s stall (wedged upstream writer) removes the session
+        // instead of pinning the queue/task.
+        let send_sess = sess.clone();
+        let send_sessions = sessions.clone();
+        let send_key = key.clone();
+        let send_task = crate::transport::AbortOnDrop(tokio::spawn(async move {
+            while let Some((dest, data, _charge)) = send_rx.recv().await {
+                let sent =
+                    tokio::time::timeout(Duration::from_secs(5), send_sess.send(&dest, &data))
+                        .await;
+                if !matches!(sent, Ok(Ok(()))) {
+                    server_udp_remove_if(&send_sessions, &send_key, &send_sess).await;
+                    break;
                 }
-                // Reaped/replaced while dialling: drop fresh session.
-                _ => return,
             }
-        }
-        if sess.send(&addr, &payload).await.is_err() {
-            server_udp_remove_if(&sessions, &key, &sess).await;
+        }));
+        let mut map = sessions.lock().await;
+        match map.get_mut(&key) {
+            Some(e) if e.activity.ptr_eq(&activity) && e.sess.is_none() => {
+                let task = spawn_reply(sess.clone(), activity.clone());
+                e.sess = Some(sess);
+                e._reply_task = Some(task);
+                e._send_task = Some(send_task);
+                activity.touch();
+            }
+            // Reaped/replaced while dialling: drop fresh session
+            // (send_task aborts with its AbortOnDrop).
+            _ => return,
         }
     });
-    ServerUdpLookup::DialSpawned
 }
 
 /// Remove a server UDP entry only if it still holds `sess`.
@@ -760,12 +778,14 @@ fn transport_config() -> quinn::TransportConfig {
     t.max_concurrent_bidi_streams(512u32.into());
     t.max_concurrent_uni_streams(256u32.into());
     // Aggregate product bound (512MB box, up to 512 QUIC conns):
-    // datagram 64KiB x 512 = 32MiB, receive window 1MiB/conn is the
-    // flow-control ceiling a peer can actually fill (stream window
-    // 128KiB keeps one stream from monopolising it). Quinn buffers
-    // only materialise as data arrives; these caps are the worst
-    // case a flooding peer can force per connection.
-    t.datagram_receive_buffer_size(Some(64 << 10));
+    // datagram 128KiB x 512 = 64MiB, receive window 1MiB/conn is
+    // the flow-control ceiling a peer can actually fill (stream
+    // window 128KiB keeps one stream from monopolising it). 64KiB
+    // dropped burst datagrams too readily (~50 full-size packets);
+    // 128KiB doubles burst headroom within the aggregate bound.
+    // Quinn buffers only materialise as data arrives; these caps
+    // are the worst case a flooding peer can force per connection.
+    t.datagram_receive_buffer_size(Some(QUIC_DATAGRAM_RECV_BUFFER));
     t.receive_window((1u32 << 20).into());
     t.stream_receive_window((128u32 << 10).into());
     // Keep-alive on both sides for compatibility: official hy2/tuic
@@ -1905,7 +1925,7 @@ async fn hy2_serve_conn(
                 let reply_conn = conn.clone();
                 let reply_sessions = sessions.clone();
                 let reply_activity = activity.clone();
-                let lookup = server_udp_session(
+                server_udp_session(
                     &sessions,
                     sid,
                     addr.clone(),
@@ -1934,11 +1954,6 @@ async fn hy2_serve_conn(
                     },
                 )
                 .await;
-                if let ServerUdpLookup::Existing(sess, payload) = lookup {
-                    if sess.send(&addr, &payload).await.is_err() {
-                        server_udp_remove_if(&sessions, &sid, &sess).await;
-                    }
-                }
             }
             sessions.lock().await.clear();
         });
@@ -1951,11 +1966,8 @@ async fn hy2_serve_conn(
                 tokio::spawn(async move {
                     let mut buf = [0u8; 4096];
                     loop {
-                        match tokio::time::timeout(
-                            Duration::from_secs(900),
-                            uni.read(&mut buf),
-                        )
-                        .await
+                        match tokio::time::timeout(Duration::from_secs(900), uni.read(&mut buf))
+                            .await
                         {
                             Ok(Ok(Some(_))) => continue,
                             _ => break,
@@ -2039,8 +2051,7 @@ async fn hy2_serve_conn(
                 // 保持 auth stream 打开直到客户端关闭
                 let mut buf = [0u8; 1024];
                 loop {
-                    match tokio::time::timeout(Duration::from_secs(900), recv.read(&mut buf))
-                        .await
+                    match tokio::time::timeout(Duration::from_secs(900), recv.read(&mut buf)).await
                     {
                         Ok(Ok(Some(_))) => continue,
                         _ => break,
@@ -2451,7 +2462,7 @@ async fn tuic_serve_conn(
         let reply_conn = conn.clone();
         let reply_sessions = sessions.clone();
         let reply_activity = conn_activity.clone();
-        let lookup = server_udp_session(
+        server_udp_session(
             sessions,
             assoc,
             addr.clone(),
@@ -2472,10 +2483,7 @@ async fn tuic_serve_conn(
                                 tuic_write_addr(&mut out, &src);
                                 out.extend_from_slice(&data);
                                 if native {
-                                    if reply_conn
-                                        .send_datagram(bytes::Bytes::from(out))
-                                        .is_err()
-                                    {
+                                    if reply_conn.send_datagram(bytes::Bytes::from(out)).is_err() {
                                         break;
                                     }
                                 } else if let Some(mut uni) =
@@ -2500,11 +2508,6 @@ async fn tuic_serve_conn(
             },
         )
         .await;
-        if let ServerUdpLookup::Existing(sess, payload) = lookup {
-            if sess.send(&addr, &payload).await.is_err() {
-                server_udp_remove_if(sessions, &assoc, &sess).await;
-            }
-        }
     }
     {
         let conn = conn.clone();
@@ -2597,17 +2600,15 @@ async fn tuic_serve_conn(
                             let mut buf = vec![5u8, 2u8];
                             buf.extend_from_slice(&h);
                             buf.extend_from_slice(&rest);
-                            tuic_handle_packet(&conn, &sessions, &udp_dial, &buf, false, &activity).await;
+                            tuic_handle_packet(&conn, &sessions, &udp_dial, &buf, false, &activity)
+                                .await;
                         }
                         3 => {
                             let mut a = [0u8; 2];
-                            if tokio::time::timeout(
-                                QUIC_STREAM_IO_TIMEOUT,
-                                uni.read_exact(&mut a),
-                            )
-                            .await
-                            .map(|r| r.is_ok())
-                            .unwrap_or(false)
+                            if tokio::time::timeout(QUIC_STREAM_IO_TIMEOUT, uni.read_exact(&mut a))
+                                .await
+                                .map(|r| r.is_ok())
+                                .unwrap_or(false)
                             {
                                 sessions.lock().await.remove(&u16::from_be_bytes(a));
                             }
@@ -3738,8 +3739,7 @@ pub async fn serve_inbound(v: Value, router: Arc<crate::route::Router>) -> Resul
                         incoming.refuse();
                         continue;
                     };
-                    let Some(conn_permit) = crate::relay::try_acquire_quic_connection()
-                    else {
+                    let Some(conn_permit) = crate::relay::try_acquire_quic_connection() else {
                         incoming.refuse();
                         continue;
                     };
@@ -3786,8 +3786,7 @@ pub async fn serve_inbound(v: Value, router: Arc<crate::route::Router>) -> Resul
                         incoming.refuse();
                         continue;
                     };
-                    let Some(conn_permit) = crate::relay::try_acquire_quic_connection()
-                    else {
+                    let Some(conn_permit) = crate::relay::try_acquire_quic_connection() else {
                         incoming.refuse();
                         continue;
                     };
@@ -3904,6 +3903,75 @@ mod tests {
             .local_addr()
             .unwrap()
             .port()
+    }
+
+    #[test]
+    fn datagram_buffer_aggregate_bound() {
+        // 512 conns x buffer must stay within 64MiB aggregate.
+        assert_eq!(QUIC_DATAGRAM_RECV_BUFFER, 128 << 10);
+        assert!(512 * QUIC_DATAGRAM_RECV_BUFFER <= 64 * 1024 * 1024);
+    }
+
+    #[tokio::test]
+    async fn server_udp_send_queue_ordered_and_nonblocking() {
+        struct SlowSession {
+            released: Arc<std::sync::atomic::AtomicBool>,
+            recorded: Arc<Mutex<Vec<Vec<u8>>>>,
+        }
+        #[async_trait]
+        impl UdpSession for SlowSession {
+            async fn send(&self, _dest: &Addr, data: &[u8]) -> Result<()> {
+                while !self.released.load(Ordering::Relaxed) {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                self.recorded.lock().await.push(data.to_vec());
+                Ok(())
+            }
+            async fn recv(&self) -> Result<(Addr, Vec<u8>)> {
+                std::future::pending().await
+            }
+        }
+        let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let dialer: UdpDialer = {
+            let released = released.clone();
+            let recorded = recorded.clone();
+            Arc::new(move |_addr| {
+                let released = released.clone();
+                let recorded = recorded.clone();
+                Box::pin(async move {
+                    Ok(Box::new(SlowSession { released, recorded }) as Box<dyn UdpSession>)
+                })
+            })
+        };
+        let sessions: ServerUdpSessions<u32> = Arc::new(Mutex::new(HashMap::new()));
+        let dest = Addr::Domain("example.com".into(), 53);
+        // Enqueueing must return promptly even though the upstream
+        // send is wedged (datagram loop never blocks inline).
+        for i in 1..=3u8 {
+            tokio::time::timeout(
+                Duration::from_millis(500),
+                server_udp_session(&sessions, 7u32, dest.clone(), vec![i], &dialer, |_, _| {
+                    crate::transport::AbortOnDrop(tokio::spawn(async {}))
+                }),
+            )
+            .await
+            .expect("enqueue blocked on slow upstream send");
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(recorded.lock().await.is_empty());
+        released.store(true, Ordering::Relaxed);
+        for _ in 0..40 {
+            if recorded.lock().await.len() == 3 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(
+            *recorded.lock().await,
+            vec![vec![1u8], vec![2u8], vec![3u8]],
+            "queued datagrams reordered"
+        );
     }
 
     #[test]
