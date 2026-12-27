@@ -1345,8 +1345,9 @@ enum ChunkedRead {
     /// Over budget: caller may refuse (packet-up 503) -- nothing was
     /// read for this slice, but the connection cannot be reused.
     OverBudget,
-    /// Leg dropped cleanly at a chunk boundary (EOF before any
-    /// byte of the next chunk-size line): everything sent so far
+    /// Leg dropped cleanly at a chunk boundary (EOF / read error
+    /// such as RST before any byte of the next chunk-size line):
+    /// everything sent so far
     /// was whole chunks, so a reconnected stream-up leg can
     /// resume where this one stopped.
     Dropped,
@@ -1373,10 +1374,11 @@ impl ChunkedBodyReader {
         }
     }
 
-    /// `Ok(line)` = a full CRLF line; `Err(true)` = clean EOF or
-    /// idle stall before any byte of the line (leg dropped /
-    /// went idle exactly at a chunk boundary -- stream position
-    /// is known, a reconnected leg can resume); `Err(false)` =
+    /// `Ok(line)` = a full CRLF line; `Err(true)` = clean EOF,
+    /// read error (e.g. RST), or idle stall before any byte of
+    /// the line (leg dropped / went idle exactly at a chunk
+    /// boundary -- zero bytes consumed, stream position is
+    /// known, a reconnected leg can resume); `Err(false)` =
     /// stall / error / EOF mid-line / overlong.
     async fn read_line<R: AsyncRead + Unpin>(&self, r: &mut R) -> Result<Vec<u8>, bool> {
         let deadline = tokio::time::Instant::now() + XHTTP_STALL_TIMEOUT;
@@ -1394,6 +1396,9 @@ impl ChunkedBodyReader {
                     }
                 }
                 Ok(Ok(0)) => return Err(line.is_empty()),
+                // Read error (RST / middlebox reset) at a chunk
+                // boundary consumes zero bytes, same as FIN.
+                Ok(Err(_)) => return Err(line.is_empty()),
                 // Idle stall with nothing of this line read yet.
                 Err(_) => return Err(line.is_empty()),
                 _ => return Err(false),
@@ -1438,9 +1443,14 @@ impl ChunkedBodyReader {
                                 return ChunkedRead::Broken;
                             }
                         }
-                        // Terminal chunk seen but trailer cut off:
-                        // not a clean resume point.
-                        Err(_) => return ChunkedRead::Broken,
+                        // Terminal chunk seen and the trailer ends
+                        // cleanly at a line boundary (EOF / RST /
+                        // stall with zero bytes of the next trailer
+                        // line read): all data is delivered, the
+                        // upload is complete -- End, not Broken.
+                        Err(true) => break,
+                        // Trailer cut off mid-line: framing broken.
+                        Err(false) => return ChunkedRead::Broken,
                     }
                 }
                 self.done = true;
@@ -2719,6 +2729,100 @@ mod xhttp_tests {
         .expect("trailer drip pinned reader");
         assert!(matches!(res, ChunkedRead::Broken));
         let _ = &mut wire;
+    }
+
+    /// Reader that yields `data` then fails every read with a
+    /// connection-reset error (RST / middlebox reset shape).
+    struct ResetAfter {
+        data: Vec<u8>,
+        pos: usize,
+    }
+    impl AsyncRead for ResetAfter {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            if self.pos >= self.data.len() {
+                return std::task::Poll::Ready(Err(std::io::Error::from(
+                    std::io::ErrorKind::ConnectionReset,
+                )));
+            }
+            let n = (self.data.len() - self.pos).min(buf.remaining());
+            buf.put_slice(&self.data[self.pos..self.pos + n]);
+            self.pos += n;
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn xhttp_chunked_boundary_reset_is_dropped_trailer_reset_is_end() {
+        let budget = XhttpBudget::new();
+        // RST before any byte of the chunk-size line: clean
+        // boundary drop, same as FIN -- reconnect may resume.
+        let mut reader = ChunkedBodyReader::new();
+        let mut wire = ResetAfter {
+            data: Vec::new(),
+            pos: 0,
+        };
+        assert!(matches!(
+            reader.next_slice(&mut wire, &budget, false).await,
+            ChunkedRead::Dropped
+        ));
+        // RST after a delivered slice, exactly at the next chunk
+        // boundary: still Dropped (must not kill the session).
+        let mut reader = ChunkedBodyReader::new();
+        let mut wire = ResetAfter {
+            data: b"1\r\na\r\n".to_vec(),
+            pos: 0,
+        };
+        assert!(matches!(
+            reader.next_slice(&mut wire, &budget, false).await,
+            ChunkedRead::Slice(..)
+        ));
+        assert!(matches!(
+            reader.next_slice(&mut wire, &budget, false).await,
+            ChunkedRead::Dropped
+        ));
+        // RST mid size-line: position unknowable, Broken.
+        let mut reader = ChunkedBodyReader::new();
+        let mut wire = ResetAfter {
+            data: b"a".to_vec(),
+            pos: 0,
+        };
+        assert!(matches!(
+            reader.next_slice(&mut wire, &budget, false).await,
+            ChunkedRead::Broken
+        ));
+        // Terminal chunk seen, trailer cut at a line boundary
+        // (RST or EOF): all data delivered, End.
+        for data in [&b"0\r\n"[..], b"0\r\nX-T: y\r\n"] {
+            let mut reader = ChunkedBodyReader::new();
+            let mut wire = ResetAfter {
+                data: data.to_vec(),
+                pos: 0,
+            };
+            assert!(matches!(
+                reader.next_slice(&mut wire, &budget, false).await,
+                ChunkedRead::End
+            ));
+            let mut reader = ChunkedBodyReader::new();
+            let mut eof: &[u8] = data;
+            assert!(matches!(
+                reader.next_slice(&mut eof, &budget, false).await,
+                ChunkedRead::End
+            ));
+        }
+        // Trailer cut mid-line: Broken.
+        let mut reader = ChunkedBodyReader::new();
+        let mut wire = ResetAfter {
+            data: b"0\r\nX".to_vec(),
+            pos: 0,
+        };
+        assert!(matches!(
+            reader.next_slice(&mut wire, &budget, false).await,
+            ChunkedRead::Broken
+        ));
     }
 
     #[tokio::test]

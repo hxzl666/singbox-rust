@@ -1643,20 +1643,28 @@ async fn serve_tproxy_udp(listen: SocketAddr, router: Arc<crate::route::Router>,
             // redials) instead of pinning it.
             let send_sess = sess.clone();
             let send_sessions = sessions2.clone();
+            let send_activity = activity.clone();
             let send_task = crate::transport::AbortOnDrop(tokio::spawn(async move {
                 let dead = tproxy_send_pump(
-                    send_sess.clone(),
+                    send_sess,
                     orig_dst,
                     send_rx,
                     std::time::Duration::from_secs(5),
                 )
                 .await;
                 if dead {
+                    // Remove by activity identity, not sess: the
+                    // pump can die before the dial task installs
+                    // `sess` (placeholder still `None`), and a
+                    // sess-ptr check would miss, leaving a flow
+                    // whose send queue is gone but whose activity
+                    // keeps being touched -- a permanent black
+                    // hole. Activity is unique per entry, so a
+                    // replaced entry is never removed.
                     let mut map = send_sessions.lock().await;
                     if map
                         .get(&key)
-                        .and_then(|e| e.sess.as_ref())
-                        .map(|s| Arc::ptr_eq(s, &send_sess))
+                        .map(|e| e.activity.ptr_eq(&send_activity))
                         .unwrap_or(false)
                     {
                         map.remove(&key);
@@ -1666,6 +1674,17 @@ async fn serve_tproxy_udp(listen: SocketAddr, router: Arc<crate::route::Router>,
             {
                 let mut map = sessions2.lock().await;
                 match map.get_mut(&key) {
+                    // Pump already finished (died and its removal
+                    // is queued behind this lock): remove the
+                    // placeholder instead of installing a dead
+                    // send queue.
+                    Some(e)
+                        if e.activity.ptr_eq(&activity)
+                            && e.sess.is_none()
+                            && send_task.0.is_finished() =>
+                    {
+                        map.remove(&key);
+                    }
                     Some(e) if e.activity.ptr_eq(&activity) && e.sess.is_none() => {
                         let reply_sess = sess.clone();
                         let reply_activity = activity.clone();

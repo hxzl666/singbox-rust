@@ -374,19 +374,35 @@ async fn server_udp_session<K, F>(
         let send_sess = sess.clone();
         let send_sessions = sessions.clone();
         let send_key = key.clone();
+        let send_activity = activity.clone();
         let send_task = crate::transport::AbortOnDrop(tokio::spawn(async move {
             while let Some((dest, data, _charge)) = send_rx.recv().await {
                 let sent =
                     tokio::time::timeout(Duration::from_secs(5), send_sess.send(&dest, &data))
                         .await;
                 if !matches!(sent, Ok(Ok(()))) {
-                    server_udp_remove_if(&send_sessions, &send_key, &send_sess).await;
+                    // By activity, not sess: the pump can die
+                    // before `sess` is installed (placeholder
+                    // still `None`); a sess-ptr check would miss
+                    // and leave a permanently black-holed entry
+                    // whose activity keeps being touched.
+                    server_udp_remove_if_activity(&send_sessions, &send_key, &send_activity).await;
                     break;
                 }
             }
         }));
         let mut map = sessions.lock().await;
         match map.get_mut(&key) {
+            // Pump already finished (died, removal queued behind
+            // this lock): remove the placeholder instead of
+            // installing a dead send queue.
+            Some(e)
+                if e.activity.ptr_eq(&activity)
+                    && e.sess.is_none()
+                    && send_task.0.is_finished() =>
+            {
+                map.remove(&key);
+            }
             Some(e) if e.activity.ptr_eq(&activity) && e.sess.is_none() => {
                 let task = spawn_reply(sess.clone(), activity.clone());
                 e.sess = Some(sess);
@@ -399,6 +415,23 @@ async fn server_udp_session<K, F>(
             _ => return,
         }
     });
+}
+
+/// Remove a server UDP entry only if it is still the entry that
+/// owns `activity` (unique per entry, installed or placeholder).
+async fn server_udp_remove_if_activity<K: std::hash::Hash + Eq + Sync>(
+    sessions: &ServerUdpSessions<K>,
+    key: &K,
+    activity: &crate::relay::UdpActivity,
+) {
+    let mut map = sessions.lock().await;
+    if map
+        .get(key)
+        .map(|e| e.activity.ptr_eq(activity))
+        .unwrap_or(false)
+    {
+        map.remove(key);
+    }
 }
 
 /// Remove a server UDP entry only if it still holds `sess`.
@@ -3972,6 +4005,67 @@ mod tests {
             vec![vec![1u8], vec![2u8], vec![3u8]],
             "queued datagrams reordered"
         );
+    }
+
+    #[tokio::test]
+    async fn server_udp_dead_pump_removes_entry_even_before_install() {
+        // Placeholder (sess still None) must be removable by
+        // activity identity: the send pump can die before the
+        // dial task installs `sess`, and a sess-ptr check would
+        // leave a permanently black-holed entry.
+        let sessions: ServerUdpSessions<u32> = Arc::new(Mutex::new(HashMap::new()));
+        let activity = crate::relay::UdpActivity::new();
+        let (send_tx, _send_rx) = mpsc::channel(crate::relay::UDP_SEND_QUEUE_CAP);
+        sessions.lock().await.insert(
+            9u32,
+            ServerUdpEntry {
+                sess: None,
+                activity: activity.clone(),
+                send_tx,
+                queued: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                _send_task: None,
+                _reply_task: None,
+                _permit: crate::relay::try_acquire_udp_session().unwrap(),
+            },
+        );
+        // A different entry's activity must not remove it.
+        server_udp_remove_if_activity(&sessions, &9u32, &crate::relay::UdpActivity::new()).await;
+        assert!(sessions.lock().await.contains_key(&9u32));
+        server_udp_remove_if_activity(&sessions, &9u32, &activity).await;
+        assert!(!sessions.lock().await.contains_key(&9u32));
+
+        // End to end: a session whose send fails immediately
+        // must not leave an entry behind, whichever of pump
+        // removal / dial install wins the lock race.
+        struct FailSession;
+        #[async_trait]
+        impl UdpSession for FailSession {
+            async fn send(&self, _dest: &Addr, _data: &[u8]) -> Result<()> {
+                anyhow::bail!("send failed")
+            }
+            async fn recv(&self) -> Result<(Addr, Vec<u8>)> {
+                std::future::pending().await
+            }
+        }
+        let dialer: UdpDialer =
+            Arc::new(|_addr| Box::pin(async { Ok(Box::new(FailSession) as Box<dyn UdpSession>) }));
+        let sessions: ServerUdpSessions<u32> = Arc::new(Mutex::new(HashMap::new()));
+        server_udp_session(
+            &sessions,
+            7u32,
+            Addr::Domain("example.com".into(), 53),
+            vec![1],
+            &dialer,
+            |_, _| crate::transport::AbortOnDrop(tokio::spawn(async {})),
+        )
+        .await;
+        for _ in 0..40 {
+            if sessions.lock().await.is_empty() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("dead send pump left a black-holed entry installed");
     }
 
     #[test]
