@@ -1345,7 +1345,15 @@ enum ChunkedRead {
     /// Over budget: caller may refuse (packet-up 503) -- nothing was
     /// read for this slice, but the connection cannot be reused.
     OverBudget,
-    /// Stall timeout / EOF / malformed framing mid-body.
+    /// Leg dropped cleanly at a chunk boundary (EOF before any
+    /// byte of the next chunk-size line): everything sent so far
+    /// was whole chunks, so a reconnected stream-up leg can
+    /// resume where this one stopped.
+    Dropped,
+    /// Stall timeout / EOF mid-chunk / malformed framing. The
+    /// byte stream's position is unknowable: if any slice was
+    /// already delivered, a reconnected leg restarting from
+    /// scratch would splice duplicates onto delivered bytes.
     Broken,
 }
 
@@ -1365,7 +1373,12 @@ impl ChunkedBodyReader {
         }
     }
 
-    async fn read_line<R: AsyncRead + Unpin>(&self, r: &mut R) -> Option<Vec<u8>> {
+    /// `Ok(line)` = a full CRLF line; `Err(true)` = clean EOF or
+    /// idle stall before any byte of the line (leg dropped /
+    /// went idle exactly at a chunk boundary -- stream position
+    /// is known, a reconnected leg can resume); `Err(false)` =
+    /// stall / error / EOF mid-line / overlong.
+    async fn read_line<R: AsyncRead + Unpin>(&self, r: &mut R) -> Result<Vec<u8>, bool> {
         let deadline = tokio::time::Instant::now() + XHTTP_STALL_TIMEOUT;
         let mut line = Vec::new();
         let mut byte = [0u8; 1];
@@ -1374,13 +1387,16 @@ impl ChunkedBodyReader {
                 Ok(Ok(1)) => {
                     line.push(byte[0]);
                     if line.ends_with(b"\r\n") {
-                        return Some(line);
+                        return Ok(line);
                     }
                     if line.len() > 128 {
-                        return None;
+                        return Err(false);
                     }
                 }
-                _ => return None,
+                Ok(Ok(0)) => return Err(line.is_empty()),
+                // Idle stall with nothing of this line read yet.
+                Err(_) => return Err(line.is_empty()),
+                _ => return Err(false),
             }
         }
     }
@@ -1395,8 +1411,11 @@ impl ChunkedBodyReader {
             return ChunkedRead::End;
         }
         if self.remaining_in_chunk == 0 {
-            let Some(line) = self.read_line(r).await else {
-                return ChunkedRead::Broken;
+            let line = match self.read_line(r).await {
+                Ok(line) => line,
+                // EOF exactly at a chunk boundary: clean drop.
+                Err(true) => return ChunkedRead::Dropped,
+                Err(false) => return ChunkedRead::Broken,
             };
             let size_str = String::from_utf8_lossy(&line);
             let Some(size) =
@@ -1412,14 +1431,16 @@ impl ChunkedBodyReader {
                 let mut trailer_bytes = 0usize;
                 loop {
                     match self.read_line(r).await {
-                        Some(l) if l == b"\r\n" => break,
-                        Some(l) => {
+                        Ok(l) if l == b"\r\n" => break,
+                        Ok(l) => {
                             trailer_bytes += l.len();
                             if trailer_bytes > 8192 {
                                 return ChunkedRead::Broken;
                             }
                         }
-                        None => return ChunkedRead::Broken,
+                        // Terminal chunk seen but trailer cut off:
+                        // not a clean resume point.
+                        Err(_) => return ChunkedRead::Broken,
                     }
                 }
                 self.done = true;
@@ -1899,7 +1920,10 @@ async fn xhttp_server(mut stream: BoxStream, cfg: &Value) -> Result<BoxStream> {
                                 status = "503 Service Unavailable";
                                 break;
                             }
-                            ChunkedRead::Broken => {
+                            // Packet-up queues nothing until End, so
+                            // a dropped/broken packet is simply
+                            // not acked and can be retried by seq.
+                            ChunkedRead::Broken | ChunkedRead::Dropped => {
                                 status = "408 Request Timeout";
                                 break;
                             }
@@ -2009,12 +2033,18 @@ async fn xhttp_server(mut stream: BoxStream, cfg: &Value) -> Result<BoxStream> {
                     let mut wire = stream;
                     let mut reader = ChunkedBodyReader::new();
                     let mut clean_eof = false;
-                    // Server-side stall (budget pinned / session
-                    // channel wedged): kill the session instead of
-                    // resetting `taken` for a reconnected leg, which
-                    // has no offset and would splice a from-scratch
-                    // re-upload onto already-delivered bytes.
-                    let mut fatal_stall = false;
+                    // Kill the session instead of resetting
+                    // `taken` for a reconnected leg, which has no
+                    // offset and would splice a from-scratch
+                    // re-upload onto already-delivered bytes:
+                    // server-side stall (budget pinned / session
+                    // channel wedged), or broken chunked framing
+                    // after any slice was delivered (stream
+                    // position unknowable). Only a clean drop at
+                    // a chunk boundary -- or breakage before
+                    // anything was delivered -- may resume.
+                    let mut fatal = false;
+                    let mut delivered_any = false;
                     loop {
                         match reader.next_slice(&mut wire, &budget, true).await {
                             ChunkedRead::Slice(data, reservation) => {
@@ -2028,9 +2058,10 @@ async fn xhttp_server(mut stream: BoxStream, cfg: &Value) -> Result<BoxStream> {
                                 )
                                 .await;
                                 if !matches!(sent, Ok(Ok(()))) {
-                                    fatal_stall = true;
+                                    fatal = true;
                                     break;
                                 }
+                                delivered_any = true;
                             }
                             ChunkedRead::End => {
                                 clean_eof = true;
@@ -2039,20 +2070,26 @@ async fn xhttp_server(mut stream: BoxStream, cfg: &Value) -> Result<BoxStream> {
                             // reserve_wait already waited the full
                             // stall timeout: consumer is dead/stalled.
                             ChunkedRead::OverBudget => {
-                                fatal_stall = true;
+                                fatal = true;
                                 break;
                             }
-                            ChunkedRead::Broken => break,
+                            ChunkedRead::Broken => {
+                                fatal = delivered_any;
+                                break;
+                            }
+                            ChunkedRead::Dropped => break,
                         }
                     }
                     if clean_eof {
                         let _ = up_tx.send(XhttpServerEvent::Eof).await;
-                    } else if fatal_stall {
+                    } else if fatal {
                         let _ = up_tx.send(XhttpServerEvent::Kill).await;
                     } else {
-                        // Leg dropped mid-stream: allow a reconnected
-                        // stream-up leg to resume instead of 503ing
-                        // it forever, and do not fake an upload EOF.
+                        // Leg dropped at a chunk boundary (or
+                        // broke before delivering anything): allow
+                        // a reconnected stream-up leg to resume
+                        // instead of 503ing it forever, and do not
+                        // fake an upload EOF.
                         taken.store(false, std::sync::atomic::Ordering::SeqCst);
                         let _ = up_tx.send(XhttpServerEvent::UploadLegDropped).await;
                     }
@@ -3130,6 +3167,99 @@ mod xhttp_tests {
         tokio::time::timeout(std::time::Duration::from_secs(2), near.read_exact(&mut buf))
             .await
             .expect("reconnected stream-up leg did not deliver")
+            .unwrap();
+        assert_eq!(&buf, b"cd");
+        drop(client2);
+        drop(get_client);
+    }
+
+    #[tokio::test]
+    async fn xhttp_stream_up_broken_framing_after_delivery_kills_session() {
+        let sess = uuid::Uuid::new_v4().to_string();
+        let cfg = json!({"type":"xhttp","path":"/xh"});
+        let (mut get_client, get_server) = tokio::io::duplex(256 * 1024);
+        get_client
+            .write_all(format!("GET /xh/{sess} HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes())
+            .await
+            .unwrap();
+        get_client.flush().await.unwrap();
+        let mut near = xhttp_server(Box::pin(get_server), &cfg).await.unwrap();
+        // Leg: one good chunk (delivered), then malformed
+        // chunk-size. Stream position is unknowable, so the
+        // session must die instead of resetting `taken` for a
+        // from-scratch reconnect that would splice duplicates.
+        let (mut client, server) = tokio::io::duplex(256 * 1024);
+        client
+            .write_all(
+                format!(
+                    "POST /xh/{sess} HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nab\r\nzz\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        client.flush().await.unwrap();
+        let _ = xhttp_server(Box::pin(server), &cfg).await.unwrap();
+        let mut buf = [0u8; 2];
+        tokio::time::timeout(std::time::Duration::from_secs(2), near.read_exact(&mut buf))
+            .await
+            .expect("first chunk not delivered")
+            .unwrap();
+        assert_eq!(&buf, b"ab");
+        let n = tokio::time::timeout(std::time::Duration::from_secs(2), near.read(&mut buf))
+            .await
+            .expect("broken framing after delivery did not kill session")
+            .unwrap();
+        assert_eq!(n, 0, "near must EOF on session kill");
+        drop(client);
+        drop(get_client);
+    }
+
+    #[tokio::test]
+    async fn xhttp_stream_up_broken_before_delivery_allows_reconnect() {
+        let sess = uuid::Uuid::new_v4().to_string();
+        let cfg = json!({"type":"xhttp","path":"/xh"});
+        let (mut get_client, get_server) = tokio::io::duplex(256 * 1024);
+        get_client
+            .write_all(format!("GET /xh/{sess} HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes())
+            .await
+            .unwrap();
+        get_client.flush().await.unwrap();
+        let mut near = xhttp_server(Box::pin(get_server), &cfg).await.unwrap();
+        // Leg 1 breaks before delivering anything: a from-scratch
+        // reconnect cannot duplicate, so it must be accepted.
+        {
+            let (mut client, server) = tokio::io::duplex(256 * 1024);
+            client
+                .write_all(
+                    format!(
+                        "POST /xh/{sess} HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n"
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+            client.flush().await.unwrap();
+            let _ = xhttp_server(Box::pin(server), &cfg).await.unwrap();
+            drop(client);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let (mut client2, server2) = tokio::io::duplex(256 * 1024);
+        client2
+            .write_all(
+                format!(
+                    "POST /xh/{sess} HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n2\r\ncd\r\n0\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        client2.flush().await.unwrap();
+        let _ = xhttp_server(Box::pin(server2), &cfg).await.unwrap();
+        let mut buf = [0u8; 2];
+        tokio::time::timeout(std::time::Duration::from_secs(2), near.read_exact(&mut buf))
+            .await
+            .expect("reconnect after pre-delivery breakage did not deliver")
             .unwrap();
         assert_eq!(&buf, b"cd");
         drop(client2);

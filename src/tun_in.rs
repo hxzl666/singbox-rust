@@ -1456,6 +1456,44 @@ async fn serve_transparent(
     Ok(())
 }
 
+/// Consecutive tproxy send errors tolerated before the flow is
+/// declared dead. A single transient error (ENOBUFS under burst,
+/// a momentary route flap) drops one datagram -- UDP senders
+/// retransmit -- instead of killing the flow and forcing a
+/// redial; a persistently broken session still dies promptly.
+#[cfg(target_os = "linux")]
+const TPROXY_SEND_MAX_CONSEC_ERRORS: u32 = 8;
+
+/// Drain one tproxy flow's ordered send queue. Returns `true`
+/// when the flow is dead (a send stalled past `send_timeout`, or
+/// `TPROXY_SEND_MAX_CONSEC_ERRORS` sends failed in a row) and the
+/// caller should remove it so the next datagram redials;
+/// `false` when the queue simply closed.
+#[cfg(target_os = "linux")]
+async fn tproxy_send_pump(
+    sess: Arc<dyn UdpSession>,
+    dest: SocketAddr,
+    mut rx: mpsc::Receiver<(Vec<u8>, crate::relay::QueuedUdpBytes)>,
+    send_timeout: std::time::Duration,
+) -> bool {
+    let mut consec_errors = 0u32;
+    while let Some((data, _charge)) = rx.recv().await {
+        match tokio::time::timeout(send_timeout, sess.send(&Addr::Socket(dest), &data)).await {
+            Ok(Ok(())) => consec_errors = 0,
+            Ok(Err(_)) => {
+                consec_errors += 1;
+                if consec_errors >= TPROXY_SEND_MAX_CONSEC_ERRORS {
+                    return true;
+                }
+            }
+            // Wedged send: the session itself is stuck, not a
+            // transient error -- kill the flow now.
+            Err(_) => return true,
+        }
+    }
+    false
+}
+
 #[cfg(target_os = "linux")]
 async fn serve_tproxy_udp(listen: SocketAddr, router: Arc<crate::route::Router>, tag: String) {
     use std::os::unix::io::AsRawFd;
@@ -1544,7 +1582,7 @@ async fn serve_tproxy_udp(listen: SocketAddr, router: Arc<crate::route::Router>,
         // must not block every other UDP flow (previously route,
         // dial and send all ran under the table lock, and the
         // table had no cap or idle reap at all).
-        let (activity, mut send_rx) = {
+        let (activity, send_rx) = {
             let mut map = sessions.lock().await;
             map.retain(|_, e| !e.activity.expired());
             if let Some(e) = map.get(&key) {
@@ -1599,28 +1637,29 @@ async fn serve_tproxy_udp(listen: SocketAddr, router: Arc<crate::route::Router>,
                 return;
             };
             let sess: Arc<dyn UdpSession> = Arc::from(sess);
-            // Sender pump: ordered queue drain; send error / 5s
-            // stall removes the flow instead of pinning it.
+            // Sender pump: ordered queue drain. Transient send
+            // errors drop single datagrams; only a 5s stall or
+            // persistent errors remove the flow (next datagram
+            // redials) instead of pinning it.
             let send_sess = sess.clone();
             let send_sessions = sessions2.clone();
             let send_task = crate::transport::AbortOnDrop(tokio::spawn(async move {
-                while let Some((data, _charge)) = send_rx.recv().await {
-                    let sent = tokio::time::timeout(
-                        std::time::Duration::from_secs(5),
-                        send_sess.send(&Addr::Socket(orig_dst), &data),
-                    )
-                    .await;
-                    if !matches!(sent, Ok(Ok(()))) {
-                        let mut map = send_sessions.lock().await;
-                        if map
-                            .get(&key)
-                            .and_then(|e| e.sess.as_ref())
-                            .map(|s| Arc::ptr_eq(s, &send_sess))
-                            .unwrap_or(false)
-                        {
-                            map.remove(&key);
-                        }
-                        break;
+                let dead = tproxy_send_pump(
+                    send_sess.clone(),
+                    orig_dst,
+                    send_rx,
+                    std::time::Duration::from_secs(5),
+                )
+                .await;
+                if dead {
+                    let mut map = send_sessions.lock().await;
+                    if map
+                        .get(&key)
+                        .and_then(|e| e.sess.as_ref())
+                        .map(|s| Arc::ptr_eq(s, &send_sess))
+                        .unwrap_or(false)
+                    {
+                        map.remove(&key);
                     }
                 }
             }));
@@ -2422,5 +2461,112 @@ mod tests {
                 fin_count += 1;
             }
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    struct FlakyUdp {
+        /// Fail this many sends first (usize::MAX = always).
+        fail_first: std::sync::atomic::AtomicUsize,
+        stall: bool,
+        attempted: std::sync::Mutex<Vec<Vec<u8>>>,
+    }
+    #[cfg(target_os = "linux")]
+    #[async_trait]
+    impl UdpSession for FlakyUdp {
+        async fn send(&self, _dest: &Addr, data: &[u8]) -> Result<()> {
+            self.attempted.lock().unwrap().push(data.to_vec());
+            if self.stall {
+                std::future::pending::<()>().await;
+            }
+            if self
+                .fail_first
+                .try_update(
+                    std::sync::atomic::Ordering::SeqCst,
+                    std::sync::atomic::Ordering::SeqCst,
+                    |n| n.checked_sub(1),
+                )
+                .is_ok()
+            {
+                anyhow::bail!("transient send error (ENOBUFS)");
+            }
+            Ok(())
+        }
+        async fn recv(&self) -> Result<(Addr, Vec<u8>)> {
+            std::future::pending().await
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn pump_queue(payloads: &[&[u8]]) -> mpsc::Receiver<(Vec<u8>, crate::relay::QueuedUdpBytes)> {
+        let (tx, rx) = mpsc::channel(64);
+        let queued = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        for p in payloads {
+            let charge = crate::relay::try_charge_udp_queued(&queued, p.len()).unwrap();
+            tx.try_send((p.to_vec(), charge)).unwrap();
+        }
+        rx
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn tproxy_pump_tolerates_transient_errors_kills_on_persistent_or_stall() {
+        let dest: SocketAddr = "127.0.0.1:53".parse().unwrap();
+        // Two transient errors then success: flow survives, every
+        // datagram attempted in order, queue close ends the pump.
+        let sess = Arc::new(FlakyUdp {
+            fail_first: std::sync::atomic::AtomicUsize::new(2),
+            stall: false,
+            attempted: std::sync::Mutex::new(Vec::new()),
+        });
+        let dead = tproxy_send_pump(
+            sess.clone(),
+            dest,
+            pump_queue(&[b"a", b"b", b"c", b"d"]),
+            std::time::Duration::from_secs(5),
+        )
+        .await;
+        assert!(!dead, "transient errors killed the flow");
+        assert_eq!(
+            *sess.attempted.lock().unwrap(),
+            vec![b"a".to_vec(), b"b".to_vec(), b"c".to_vec(), b"d".to_vec()]
+        );
+        // Persistent errors: dead after exactly the threshold,
+        // later datagrams not attempted.
+        let sess = Arc::new(FlakyUdp {
+            fail_first: std::sync::atomic::AtomicUsize::new(usize::MAX),
+            stall: false,
+            attempted: std::sync::Mutex::new(Vec::new()),
+        });
+        let payloads: Vec<&[u8]> = vec![b"x"; 20];
+        let dead = tproxy_send_pump(
+            sess.clone(),
+            dest,
+            pump_queue(&payloads),
+            std::time::Duration::from_secs(5),
+        )
+        .await;
+        assert!(dead, "persistent errors did not kill the flow");
+        assert_eq!(
+            sess.attempted.lock().unwrap().len(),
+            TPROXY_SEND_MAX_CONSEC_ERRORS as usize
+        );
+        // A wedged send still kills immediately at the timeout.
+        let sess = Arc::new(FlakyUdp {
+            fail_first: std::sync::atomic::AtomicUsize::new(0),
+            stall: true,
+            attempted: std::sync::Mutex::new(Vec::new()),
+        });
+        let dead = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            tproxy_send_pump(
+                sess,
+                dest,
+                pump_queue(&[b"a"]),
+                std::time::Duration::from_millis(50),
+            ),
+        )
+        .await
+        .expect("stalled pump not killed at timeout");
+        assert!(dead);
     }
 }

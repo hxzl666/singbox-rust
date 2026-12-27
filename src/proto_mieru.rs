@@ -813,6 +813,13 @@ fn try_queue_segment_with(
 /// waiters forever. Excess notifications are dropped: the peer
 /// still learns via its relay idle timeout.
 const NOTIFY_GATE: usize = 64;
+/// Bound on waiting for the TCP writer lock (or on the single UDP
+/// datagram send). Deliberately NOT a bound on the TCP write
+/// itself: `send_raw` advances the shared nonce before write_all,
+/// so cancelling mid-write would leave a half frame + nonce gap
+/// and desync every session on the underlay. Once the lock is
+/// held the frame is written to completion, exactly like a data
+/// sender; the gate bounds how many such tasks can exist.
 const NOTIFY_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn notify_gate() -> Arc<tokio::sync::Semaphore> {
@@ -821,9 +828,11 @@ fn notify_gate() -> Arc<tokio::sync::Semaphore> {
         .clone()
 }
 
-/// Spawn `fut` only if a gate permit is free, and abandon it after
-/// `timeout`. Returns whether it was spawned.
-fn spawn_bounded_notify<Fut>(gate: Arc<tokio::sync::Semaphore>, timeout: Duration, fut: Fut) -> bool
+/// Spawn `fut` only if a gate permit is free. Returns whether it
+/// was spawned. No timeout wraps `fut` here (see `NOTIFY_TIMEOUT`):
+/// the future bounds its own lock wait, and a write already in
+/// progress must never be cancelled.
+fn spawn_bounded_notify<Fut>(gate: Arc<tokio::sync::Semaphore>, fut: Fut) -> bool
 where
     Fut: std::future::Future<Output = ()> + Send + 'static,
 {
@@ -835,17 +844,20 @@ where
     }
     tokio::spawn(async move {
         let _permit = permit;
-        let _ = tokio::time::timeout(timeout, fut).await;
+        fut.await;
     });
     true
 }
 
 /// Best-effort CLOSE_REQ so the peer learns the session died instead
-/// of hanging until its relay idle timeout. Gate + timeout bounded
-/// (see `NOTIFY_GATE`): a wedged writer must not accumulate tasks.
+/// of hanging until its relay idle timeout. Gate + lock-wait
+/// bounded (see `NOTIFY_GATE` / `NOTIFY_TIMEOUT`): a wedged writer
+/// must not accumulate tasks, and a started write is never cut.
 fn notify_session_closed(tx: UnderlayTx, sid: u32) {
-    spawn_bounded_notify(notify_gate(), NOTIFY_TIMEOUT, async move {
-        let _ = tx.send_session_seg(SEG_CLOSE_REQ, sid, 0, 0, &[]).await;
+    spawn_bounded_notify(notify_gate(), async move {
+        let _ = tx
+            .send_session_seg_lock_bounded(SEG_CLOSE_REQ, sid, 0, 0, &[], NOTIFY_TIMEOUT)
+            .await;
     });
 }
 
@@ -1354,19 +1366,67 @@ impl UnderlayTx {
         self.send_raw(&meta, payload).await
     }
 
+    /// Like `send_session_seg`, but the wait for the TCP writer
+    /// lock is bounded by `lock_timeout`. Once the lock is held
+    /// the write runs to completion with no deadline: the shared
+    /// nonce advances before write_all, so cancelling mid-write
+    /// would desync the whole underlay (half frame + nonce gap).
+    /// UDP sends one self-contained datagram (random nonce sent
+    /// in-band), so bounding the send itself is cancellation-safe.
+    async fn send_session_seg_lock_bounded(
+        &self,
+        seg_type: u8,
+        session_id: u32,
+        seq: u32,
+        status: u8,
+        payload: &[u8],
+        lock_timeout: Duration,
+    ) -> Result<()> {
+        let suffix_len: u8 = rand::thread_rng().gen_range(0..=MAX_PADDING_SEND);
+        let meta = Metadata::session(
+            seg_type,
+            session_id,
+            seq,
+            status,
+            payload.len() as u16,
+            suffix_len,
+        );
+        match self {
+            UnderlayTx::Tcp(state) => {
+                let mut guard = tokio::time::timeout(lock_timeout, state.lock())
+                    .await
+                    .map_err(|_| anyhow!("mieru: notify writer lock wait timed out"))?;
+                Self::write_tcp_locked(&mut guard, &meta, payload).await
+            }
+            UnderlayTx::Udp { .. } => {
+                tokio::time::timeout(lock_timeout, self.send_raw(&meta, payload))
+                    .await
+                    .map_err(|_| anyhow!("mieru: notify udp send timed out"))?
+            }
+        }
+    }
+
+    async fn write_tcp_locked(
+        guard: &mut TcpTxState,
+        meta: &Metadata,
+        payload: &[u8],
+    ) -> Result<()> {
+        let include_nonce = !guard.sent_first;
+        let key = guard.key;
+        let mut nonce = guard.nonce;
+        let wire = encrypt_segment_wire(&key, &mut nonce, meta, payload, include_nonce)?;
+        guard.nonce = nonce;
+        guard.sent_first = true;
+        guard.writer.write_all(&wire).await?;
+        guard.writer.flush().await?;
+        Ok(())
+    }
+
     async fn send_raw(&self, meta: &Metadata, payload: &[u8]) -> Result<()> {
         match self {
             UnderlayTx::Tcp(state) => {
                 let mut guard = state.lock().await;
-                let include_nonce = !guard.sent_first;
-                let key = guard.key;
-                let mut nonce = guard.nonce;
-                let wire = encrypt_segment_wire(&key, &mut nonce, meta, payload, include_nonce)?;
-                guard.nonce = nonce;
-                guard.sent_first = true;
-                guard.writer.write_all(&wire).await?;
-                guard.writer.flush().await?;
-                Ok(())
+                Self::write_tcp_locked(&mut guard, meta, payload).await
             }
             UnderlayTx::Udp {
                 sock,
@@ -3594,29 +3654,129 @@ mod tests {
         .expect("idle UDP association not reaped");
     }
 
+    fn tcp_underlay(buf: usize) -> (UnderlayTx, tokio::io::DuplexStream) {
+        let (near, far) = tokio::io::duplex(buf);
+        let (_rd, wr) = tokio::io::split(Box::pin(near) as BoxStream);
+        (
+            UnderlayTx::Tcp(Arc::new(AsyncMutex::new(TcpTxState {
+                writer: wr,
+                key: [0u8; 32],
+                nonce: [0u8; NONCE_LEN],
+                sent_first: false,
+            }))),
+            far,
+        )
+    }
+
     #[tokio::test]
-    async fn notify_spawn_is_gate_and_timeout_bounded() {
+    async fn notify_spawn_is_gate_bounded_and_lock_wait_times_out() {
         let gate = Arc::new(tokio::sync::Semaphore::new(1));
         // First (hung) notification takes the only permit...
         assert!(spawn_bounded_notify(
             gate.clone(),
-            Duration::from_millis(100),
             std::future::pending::<()>(),
         ));
         // ...the second is dropped, not queued as another waiter.
         assert!(!spawn_bounded_notify(
             gate.clone(),
-            Duration::from_millis(100),
             std::future::pending::<()>(),
         ));
-        // Timeout abandons the hung send and releases the permit.
+        // A notify stuck waiting for the writer lock (held by a
+        // wedged data sender) abandons at the lock timeout and
+        // writes nothing: no nonce advance, no half frame.
+        let (tx, mut far) = tcp_underlay(65536);
+        let UnderlayTx::Tcp(state) = &tx else {
+            unreachable!()
+        };
+        let held = state.lock().await;
+        let gate2 = Arc::new(tokio::sync::Semaphore::new(1));
+        let tx2 = tx.clone();
+        assert!(spawn_bounded_notify(gate2.clone(), async move {
+            let _ = tx2
+                .send_session_seg_lock_bounded(
+                    SEG_CLOSE_REQ,
+                    7,
+                    0,
+                    0,
+                    &[],
+                    Duration::from_millis(100),
+                )
+                .await;
+        }));
         for _ in 0..40 {
-            if gate.available_permits() == 1 {
-                return;
+            if gate2.available_permits() == 1 {
+                break;
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
-        panic!("hung notify task not abandoned at timeout");
+        assert_eq!(
+            gate2.available_permits(),
+            1,
+            "lock-waiting notify not abandoned at timeout"
+        );
+        assert!(!held.sent_first, "abandoned notify advanced the nonce");
+        drop(held);
+        let mut byte = [0u8; 1];
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), far.read(&mut byte))
+                .await
+                .is_err(),
+            "abandoned notify wrote bytes"
+        );
+    }
+
+    #[tokio::test]
+    async fn notify_write_in_progress_is_never_cancelled() {
+        // Tiny wire buffer: the CLOSE_REQ frame cannot fit, so
+        // write_all partial-writes then pends with the lock held
+        // and the nonce already advanced. Past the lock timeout
+        // the task must still be writing (cancelling here would
+        // desync the underlay); once the peer drains, the whole
+        // frame lands and the permit releases.
+        let (tx, mut far) = tcp_underlay(16);
+        let gate = Arc::new(tokio::sync::Semaphore::new(1));
+        let tx2 = tx.clone();
+        assert!(spawn_bounded_notify(gate.clone(), async move {
+            let _ = tx2
+                .send_session_seg_lock_bounded(
+                    SEG_CLOSE_REQ,
+                    7,
+                    0,
+                    0,
+                    &[],
+                    Duration::from_millis(100),
+                )
+                .await;
+        }));
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert_eq!(
+            gate.available_permits(),
+            0,
+            "in-progress notify write was cancelled at lock timeout"
+        );
+        // Drain: full frame arrives, task completes.
+        let mut got = Vec::new();
+        let mut chunk = [0u8; 256];
+        while gate.available_permits() == 0 {
+            let n = tokio::time::timeout(Duration::from_secs(2), far.read(&mut chunk))
+                .await
+                .expect("notify frame never completed after drain")
+                .unwrap();
+            assert!(n > 0, "wire closed mid-frame");
+            got.extend_from_slice(&chunk[..n]);
+        }
+        // Rest of the frame may still be buffered on the peer.
+        loop {
+            match tokio::time::timeout(Duration::from_millis(100), far.read(&mut chunk)).await {
+                Ok(Ok(n)) if n > 0 => got.extend_from_slice(&chunk[..n]),
+                _ => break,
+            }
+        }
+        assert!(
+            got.len() > 16,
+            "frame truncated to the initial buffer: {} bytes",
+            got.len()
+        );
     }
 
     #[test]
