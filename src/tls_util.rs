@@ -573,7 +573,7 @@ pub fn parse_pem(data: &str) -> Vec<(String, Vec<u8>)> {
     out
 }
 
-fn pem_from_cfg(cfg: &Value, inline_key: &str, path_key: &str) -> Result<Option<String>> {
+pub(crate) fn pem_from_cfg(cfg: &Value, inline_key: &str, path_key: &str) -> Result<Option<String>> {
     if let Some(p) = s(cfg, path_key) {
         return Ok(Some(std::fs::read_to_string(p)?));
     }
@@ -593,7 +593,7 @@ fn pem_from_cfg(cfg: &Value, inline_key: &str, path_key: &str) -> Result<Option<
 }
 
 #[derive(Debug)]
-struct NoVerify(Arc<rustls::crypto::CryptoProvider>);
+pub(crate) struct NoVerify(pub(crate) Arc<rustls::crypto::CryptoProvider>);
 impl ServerCertVerifier for NoVerify {
     fn verify_server_cert(
         &self,
@@ -714,6 +714,66 @@ pub async fn tls_client(stream: BoxStream, cfg: &Value, default_sni: &str) -> Re
     .await
     .map_err(|_| anyhow!("tls client handshake timeout"))??;
     Ok(Box::pin(tls))
+}
+
+
+/// Client TLS wrap reporting negotiated ALPN (xhttp H2/H1 decision).
+/// REALITY returns `None` (server selects no ALPN; xhttp forces H2).
+pub async fn tls_client_alpn(
+    stream: BoxStream,
+    cfg: &Value,
+    default_sni: &str,
+) -> Result<(BoxStream, Option<Vec<u8>>)> {
+    if cfg.is_null() || (!reality_enabled_pub(cfg) && !tls_enabled(cfg)) {
+        return Ok((stream, None));
+    }
+    if reality_enabled_pub(cfg) {
+        check_unsupported(cfg)?;
+        let s = crate::reality::client(stream, cfg, default_sni).await?;
+        return Ok((s, None));
+    }
+    let (config, server_name) = plain_client_config(cfg, default_sni)?;
+    let connector = tokio_rustls::TlsConnector::from(config);
+    let tls = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        connector.connect(server_name, stream),
+    )
+    .await
+    .map_err(|_| anyhow!("tls client handshake timeout"))??;
+    let alpn = tls.get_ref().1.alpn_protocol().map(|a| a.to_vec());
+    Ok((Box::pin(tls), alpn))
+}
+
+fn reality_enabled_pub(cfg: &Value) -> bool {
+    crate::reality::reality_enabled(cfg)
+}
+
+/// Accept-side TLS reporting negotiated ALPN. `Ok((None, _))` =
+/// REALITY unauthenticated connection spliced to dest.
+pub async fn tls_accept_alpn(
+    stream: BoxStream,
+    cfg: &Value,
+) -> Result<(Option<BoxStream>, Option<Vec<u8>>)> {
+    if crate::reality::reality_enabled(cfg) {
+        check_unsupported(cfg)?;
+        return Ok(match crate::reality::server(stream, cfg).await? {
+            crate::reality::ServerOutcome::Stream(s) => (Some(s), None),
+            crate::reality::ServerOutcome::Proxied => (None, None),
+        });
+    }
+    match tls_acceptor(cfg)? {
+        None => Ok((Some(stream), None)),
+        Some(acc) => {
+            let tls = tokio::time::timeout(
+                std::time::Duration::from_secs(30),
+                acc.accept(stream),
+            )
+            .await
+            .map_err(|_| anyhow!("tls server handshake timeout"))??;
+            let alpn = tls.get_ref().1.alpn_protocol().map(|a| a.to_vec());
+            Ok((Some(Box::pin(tls)), alpn))
+        }
+    }
 }
 
 /// Client TLS wrap for VLESS Vision: same as [`tls_client`], but the rustls

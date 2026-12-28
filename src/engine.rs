@@ -27,9 +27,21 @@ impl Engine {
         // only `check` (unsupported kinds/transports are explicit errors).
         for v in &all {
             crate::reality::validate_outbound(v)?;
+            if crate::xhttp::is_xhttp_transport(&v.get("transport").cloned().unwrap_or(Value::Null)) {
+                crate::xhttp::validate(
+                    &v.get("transport").cloned().unwrap_or(Value::Null),
+                    &v.get("tls").cloned().unwrap_or(Value::Null),
+                )?;
+            }
         }
         for v in arr(cfg, "inbounds") {
             crate::reality::validate_inbound(v)?;
+            if crate::xhttp::is_xhttp_transport(&v.get("transport").cloned().unwrap_or(Value::Null)) {
+                crate::xhttp::validate(
+                    &v.get("transport").cloned().unwrap_or(Value::Null),
+                    &v.get("tls").cloned().unwrap_or(Value::Null),
+                )?;
+            }
         }
         if all.is_empty() {
             let v = serde_json::json!({"type":"direct","tag":"direct"});

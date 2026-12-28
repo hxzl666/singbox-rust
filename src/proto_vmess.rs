@@ -483,20 +483,25 @@ impl VmessOutbound {
                 return Err(anyhow!("vmess domain too long: {} > 255", h.len()));
             }
         }
-        let addr = self.server.resolve().await?;
-        let mut wire = Box::pin(connect_tcp(addr).await?) as BoxStream;
-        wire = tls_client(
-            wire,
-            &self.cfg.get("tls").cloned().unwrap_or(Value::Null),
-            &self.server.host(),
-        )
-        .await?;
-        wire = wrap_client(
-            wire,
-            &self.cfg.get("transport").cloned().unwrap_or(Value::Null),
-            &self.server,
-        )
-        .await?;
+        let transport = self.cfg.get("transport").cloned().unwrap_or(Value::Null);
+        let mut wire = if crate::xhttp::is_xhttp_transport(&transport) {
+            crate::xhttp::dial(
+                &transport,
+                &self.cfg.get("tls").cloned().unwrap_or(Value::Null),
+                &self.server,
+            )
+            .await?
+        } else {
+            let addr = self.server.resolve().await?;
+            let mut wire = Box::pin(connect_tcp(addr).await?) as BoxStream;
+            wire = tls_client(
+                wire,
+                &self.cfg.get("tls").cloned().unwrap_or(Value::Null),
+                &self.server.host(),
+            )
+            .await?;
+            wrap_client(wire, &transport, &self.server).await?
+        };
 
         let ck = cmd_key(&self.uuid);
         let auth_id = make_auth_id(&ck);
@@ -990,6 +995,32 @@ pub async fn serve_inbound(v: Value, router: Arc<crate::route::Router>) -> Resul
     if uuids.is_empty() {
         return Err(anyhow!("vmess inbound: no users"));
     }
+    if crate::xhttp::is_xhttp_transport(&v.get("transport").cloned().unwrap_or(Value::Null)) {
+        crate::xhttp::validate(
+            &v.get("transport").cloned().unwrap_or(Value::Null),
+            &v.get("tls").cloned().unwrap_or(Value::Null),
+        )?;
+        let inbound_tag = tag_of(&v);
+        let scope = format!("inbound:{inbound_tag}");
+        let on_session: crate::xhttp::SessionCallback = {
+            let router = router.clone();
+            std::sync::Arc::new(move |stream: BoxStream| {
+                let Some(pending) = crate::relay::try_acquire_pending() else {
+                    return;
+                };
+                let router = router.clone();
+                let uuids = uuids.clone();
+                let inbound_tag = inbound_tag.clone();
+                tokio::spawn(crate::relay::with_pending(pending, async move {
+                    if let Err(e) = handle_vmess(stream, &inbound_tag, uuids, router).await {
+                        tracing::debug!("vmess xhttp session ended: {e}");
+                    }
+                }));
+            })
+        };
+        crate::xhttp::serve_inbound(&v, scope, on_session).await?;
+        return Ok(Some(()));
+    }
     let listen = s(&v, "listen").unwrap_or("0.0.0.0");
     let port =
         u(&v, "listen_port").ok_or_else(|| anyhow!("vmess inbound: missing listen_port"))? as u16;
@@ -1048,11 +1079,17 @@ pub async fn handle_stream(
         return Err(anyhow!("vmess inbound: no users"));
     }
     crate::reality::validate_inbound(v)?;
-    let mut stream = match tls_accept(stream, &v.get("tls").cloned().unwrap_or(Value::Null)).await? {
+    let transport = v.get("transport").cloned().unwrap_or(Value::Null);
+    let tls = if crate::xhttp::is_xhttp_transport(&transport) {
+        crate::xhttp::server_tls_for_xhttp(&v.get("tls").cloned().unwrap_or(Value::Null))
+    } else {
+        v.get("tls").cloned().unwrap_or(Value::Null)
+    };
+    let mut stream = match tls_accept(stream, &tls).await? {
         TlsAccept::Stream(s) => s,
         TlsAccept::Proxied => return Ok(()),
     };
-    stream = wrap_server(stream, &v.get("transport").cloned().unwrap_or(Value::Null)).await?;
+    stream = wrap_server(stream, &transport).await?;
     handle_vmess(stream, &tag_of(v), uuids, router).await
 }
 

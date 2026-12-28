@@ -149,6 +149,10 @@ fn transport_cfg(v: &Value) -> Value {
 
 async fn dial_wire(v: &Value, server: &Addr) -> Result<BoxStream> {
     crate::reality::validate_outbound(v)?;
+    if crate::xhttp::is_xhttp_transport(&transport_cfg(v)) {
+        // xhttp owns the whole dial (H1/H2/H3 decision, XMUX pooling).
+        return crate::xhttp::dial(&transport_cfg(v), &tls_cfg(v), server).await;
+    }
     let addr = server.resolve().await?;
     let mut stream = Box::pin(connect_tcp(addr).await?) as BoxStream;
     stream = tls_client(stream, &tls_cfg(v), &server.host()).await?;
@@ -167,6 +171,38 @@ async fn dial_wire(v: &Value, server: &Addr) -> Result<BoxStream> {
 /// dest; caller must not run proxy parsing.
 async fn accept_wire(stream: BoxStream, v: &Value) -> Result<Option<BoxStream>> {
     crate::reality::validate_inbound(v)?;
+    if crate::xhttp::is_xhttp_transport(&transport_cfg(v)) {
+        // Detour-injected stream: TLS/REALITY + xhttp first session.
+        // The listener path (serve_inbound) multiplexes properly.
+        let tls = crate::xhttp::server_tls_for_xhttp(&tls_cfg(v));
+        let (stream, alpn) = crate::tls_util::tls_accept_alpn(stream, &tls).await?;
+        return match stream {
+            None => Ok(None),
+            Some(stream) => {
+                let cfg = std::sync::Arc::new(crate::xhttp::parse_config(&transport_cfg(v))?);
+                let scope = format!("accept:{}", tag_of(v));
+                let (tx, rx) = tokio::sync::oneshot::channel::<BoxStream>();
+                let tx = std::sync::Arc::new(std::sync::Mutex::new(Some(tx)));
+                let on_session: crate::xhttp::SessionCallback =
+                    std::sync::Arc::new(move |near| {
+                        if let Some(tx) = tx.lock().unwrap().take() {
+                            let _ = tx.send(near);
+                        }
+                    });
+                let task = tokio::spawn(async move {
+                    let _ = crate::xhttp::serve_conn(stream, alpn, cfg, scope, on_session).await;
+                });
+                let near = tokio::time::timeout(std::time::Duration::from_secs(60), rx)
+                    .await
+                    .map_err(|_| anyhow!("xhttp accept: no session within 60s"))?
+                    .map_err(|_| anyhow!("xhttp accept: connection ended before session"))?;
+                Ok(Some(Box::pin(crate::xhttp::GuardStream {
+                    inner: near,
+                    on_drop: Some(Box::new(move || task.abort())),
+                })))
+            }
+        };
+    }
     match tls_accept(stream, &tls_cfg(v)).await? {
         TlsAccept::Proxied => Ok(None),
         TlsAccept::Stream(stream) => Ok(Some(wrap_server(stream, &transport_cfg(v)).await?)),
@@ -4208,6 +4244,72 @@ pub async fn serve_inbound(v: Value, router: Arc<crate::route::Router>) -> Resul
         }
         (None, None)
     };
+
+    if crate::xhttp::is_xhttp_transport(&transport_cfg(&v)) {
+        // xhttp listener: TCP H1/H2 or UDP H3, one callback per
+        // logical session (XMUX multiplexing on the server side).
+        crate::xhttp::validate(&transport_cfg(&v), &tls_cfg(&v))?;
+        let inbound_tag = tag_of(&v);
+        let scope = format!("inbound:{inbound_tag}");
+        let on_session: crate::xhttp::SessionCallback = {
+            let router = router.clone();
+            let kind = kind.clone();
+            let vless_users_cfg = vless_users_cfg.clone();
+            let vless_dec_cfg = vless_dec_cfg.clone();
+            let v = v.clone();
+            std::sync::Arc::new(move |stream: BoxStream| {
+                let Some(pending) = crate::relay::try_acquire_pending() else {
+                    return;
+                };
+                let router = router.clone();
+                let kind = kind.clone();
+                let vless_users_cfg = vless_users_cfg.clone();
+                let vless_dec_cfg = vless_dec_cfg.clone();
+                let v = v.clone();
+                let inbound_tag = inbound_tag.clone();
+                tokio::spawn(crate::relay::with_pending(pending, async move {
+                    let result: Result<()> = async {
+                        match kind.as_str() {
+                            "vless" => {
+                                let users = vless_users_cfg.unwrap();
+                                let mut wire = VisionWire::boxed(stream);
+                                if let Some(ref dec) = vless_dec_cfg {
+                                    wire = VisionWire::boxed(
+                                        dec.handshake(Box::pin(wire)).await?,
+                                    );
+                                }
+                                handle_vless(wire, &inbound_tag, users, router).await
+                            }
+                            "trojan" => {
+                                handle_trojan(
+                                    stream,
+                                    &inbound_tag,
+                                    user_passwords(&v),
+                                    router,
+                                )
+                                .await
+                            }
+                            _ => {
+                                handle_anytls(
+                                    stream,
+                                    &inbound_tag,
+                                    user_passwords(&v),
+                                    router,
+                                )
+                                .await
+                            }
+                        }
+                    }
+                    .await;
+                    if let Err(e) = result {
+                        tracing::debug!("{kind} xhttp session ended: {e}");
+                    }
+                }));
+            })
+        };
+        crate::xhttp::serve_inbound(&v, scope, on_session).await?;
+        return Ok(Some(()));
+    }
 
     let listener = TcpListener::bind(listen_addr(&v)?).await?;
     loop {
