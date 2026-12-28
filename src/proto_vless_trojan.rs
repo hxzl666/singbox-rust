@@ -147,12 +147,13 @@ async fn dial_wire(v: &Value, server: &Addr) -> Result<BoxStream> {
     crate::reality::validate_outbound(v)?;
     let addr = server.resolve().await?;
     let mut stream = Box::pin(connect_tcp(addr).await?) as BoxStream;
-    stream = tls_client(stream, &tls_cfg(v), &server.host()).await?;
     let mut tr = transport_cfg(v);
+    let tls = crate::transport::client_tls_for_transport(&tls_cfg(v), &tr);
+    stream = tls_client(stream, &tls, &server.host()).await?;
     // xhttp stream-up/packet-up open extra connections; give the transport
     // what it needs to repeat TCP+TLS for those legs.
     if let Some(obj) = tr.as_object_mut() {
-        obj.insert("_tls_cfg".into(), tls_cfg(v));
+        obj.insert("_tls_cfg".into(), tls);
         obj.insert("_sni".into(), Value::String(server.host()));
     }
     stream = wrap_client(stream, &tr, server).await?;
@@ -177,8 +178,9 @@ async fn dial_wire_vision(v: &Value, server: &Addr) -> Result<VisionWire> {
     crate::reality::validate_outbound(v)?;
     let addr = server.resolve().await?;
     let stream = Box::pin(connect_tcp(addr).await?) as BoxStream;
-    let wire = tls_client_vision(stream, &tls_cfg(v), &server.host()).await?;
     let tr = transport_cfg(v);
+    let tls = crate::transport::client_tls_for_transport(&tls_cfg(v), &tr);
+    let wire = tls_client_vision(stream, &tls, &server.host()).await?;
     let tr_type = s(&tr, "type").unwrap_or("").trim();
     if tr_type.is_empty() || tr_type == "tcp" {
         Ok(wire)

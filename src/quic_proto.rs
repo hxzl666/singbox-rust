@@ -780,6 +780,10 @@ fn quic_provider() -> Arc<rustls::crypto::CryptoProvider> {
 }
 
 fn client_config(v: &Value, default_alpn: &str) -> Result<quinn::ClientConfig> {
+    if let Some(tls) = tls_obj(v) {
+        crate::tls_util::validate_utls(tls)?;
+        crate::tls_util::warn_utls_quic_if_enabled(tls);
+    }
     let insecure = tls_obj(v).map(|t| core::b(t, "insecure")).unwrap_or(false);
     let provider = quic_provider();
     let mut cfg = if insecure {
@@ -4905,5 +4909,27 @@ mod tests {
             held.push(udp_route_register(&routes, i).unwrap());
         }
         assert!(udp_route_register(&routes, 9999).is_err());
+    }
+
+    #[test]
+    fn quic_client_config_validates_and_warns_utls() {
+        let valid = serde_json::json!({
+            "tls": {
+                "enabled": true,
+                "insecure": true,
+                "utls": {"enabled": true, "fingerprint": "chrome"}
+            }
+        });
+        assert!(client_config(&valid, "h3").is_ok());
+
+        let invalid = serde_json::json!({
+            "tls": {
+                "enabled": true,
+                "insecure": true,
+                "utls": {"enabled": true, "fingerprint": "bogus-quic-fp"}
+            }
+        });
+        let err = client_config(&invalid, "h3").unwrap_err().to_string();
+        assert_eq!(err, "unknown uTLS fingerprint: bogus-quic-fp");
     }
 }

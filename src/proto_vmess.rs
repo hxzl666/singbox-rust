@@ -485,18 +485,13 @@ impl VmessOutbound {
         }
         let addr = self.server.resolve().await?;
         let mut wire = Box::pin(connect_tcp(addr).await?) as BoxStream;
-        wire = tls_client(
-            wire,
+        let tr = self.cfg.get("transport").cloned().unwrap_or(Value::Null);
+        let tls = crate::transport::client_tls_for_transport(
             &self.cfg.get("tls").cloned().unwrap_or(Value::Null),
-            &self.server.host(),
-        )
-        .await?;
-        wire = wrap_client(
-            wire,
-            &self.cfg.get("transport").cloned().unwrap_or(Value::Null),
-            &self.server,
-        )
-        .await?;
+            &tr,
+        );
+        wire = tls_client(wire, &tls, &self.server.host()).await?;
+        wire = wrap_client(wire, &tr, &self.server).await?;
 
         let ck = cmd_key(&self.uuid);
         let auth_id = make_auth_id(&ck);

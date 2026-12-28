@@ -1388,6 +1388,8 @@ async fn client_connect<IO>(
 where
     IO: AsyncRead + AsyncWrite + Unpin,
 {
+    crate::tls_util::validate_utls(tls_cfg)?;
+    crate::tls_util::warn_utls_reality_if_enabled(tls_cfg);
     let cfg = parse_client_cfg(tls_cfg)?;
     let prepared = prepare_client(&cfg, default_sni)?;
     let connector = tokio_rustls::TlsConnector::from(prepared.config);

@@ -329,30 +329,66 @@ fn utls_profile(effective_fp: &str) -> UtlsProfile {
     }
 }
 
-/// Emit a one-time warning per effective uTLS fingerprint explaining rustls
-/// shaping limits so uTLS is never silently ignored or misrepresented.
-fn warn_utls_once(effective_fp: &str) {
-    static WARNED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+/// Record `(scope, effective_fp)` once per process so uTLS warnings fire once
+/// per (scope, fingerprint) without spamming logs.
+fn claim_utls_warn_slot(scope: &str, effective_fp: &str) -> bool {
+    static WARNED: OnceLock<Mutex<HashSet<(String, String)>>> = OnceLock::new();
     let set = WARNED.get_or_init(|| Mutex::new(HashSet::new()));
-    let first_time = match set.lock() {
-        Ok(mut guard) => guard.insert(effective_fp.to_string()),
-        Err(poisoned) => poisoned.into_inner().insert(effective_fp.to_string()),
-    };
-    if first_time {
+    let key = (scope.to_string(), effective_fp.to_string());
+    match set.lock() {
+        Ok(mut guard) => guard.insert(key),
+        Err(poisoned) => poisoned.into_inner().insert(key),
+    }
+}
+
+/// Emit a one-time warning per effective uTLS fingerprint explaining rustls
+/// shaping limits on plain TLS so uTLS is never silently ignored or misrepresented.
+fn warn_utls_once(effective_fp: &str) {
+    if claim_utls_warn_slot("plain", effective_fp) {
         tracing::warn!(
             fingerprint = effective_fp,
             "tls.utls fingerprint shaping is best-effort within rustls \
-             (cipher/kx/ALPN/version order on plain TLS; stock rustls ClientHello \
-             on REALITY), not a byte-identical browser ClientHello \
-             (no GREASE/extension-order/ALPS mimicry)"
+             (cipher/kx/ALPN/version order on plain TLS), not a byte-identical \
+             browser ClientHello (no GREASE/extension-order/ALPS mimicry)"
         );
     }
 }
 
-/// If `tls.utls.enabled` is true with a valid fingerprint, emit the one-time
-/// best-effort warning for its effective fingerprint.
-pub fn warn_utls_if_enabled(tls_cfg: &Value) {
+/// If `tls.utls.enabled` is true with a valid fingerprint, emit a one-time
+/// warning that uTLS fingerprint shaping is ignored / not applied for REALITY.
+pub fn warn_utls_reality_if_enabled(tls_cfg: &Value) {
     if let Some(fp) = utls_fingerprint(tls_cfg) {
+        if claim_utls_warn_slot("reality", &fp) {
+            tracing::warn!(
+                fingerprint = fp.as_str(),
+                "tls.utls fingerprint is ignored and not applied for REALITY \
+                 (REALITY keeps its fixed two-pass stock rustls ClientHello)"
+            );
+        }
+    }
+}
+
+/// If `tls.utls.enabled` is true with a valid fingerprint, emit a one-time
+/// warning that uTLS shaping is not applied on QUIC outbounds.
+pub fn warn_utls_quic_if_enabled(tls_cfg: &Value) {
+    if let Some(fp) = utls_fingerprint(tls_cfg) {
+        if claim_utls_warn_slot("quic", &fp) {
+            tracing::warn!(
+                fingerprint = fp.as_str(),
+                "tls.utls fingerprint shaping is not applied on QUIC outbounds \
+                 (uses standard quinn/rustls TLS 1.3 ClientHello)"
+            );
+        }
+    }
+}
+
+/// If `tls.utls.enabled` is true with a valid fingerprint, emit the appropriate
+/// one-time warning for its effective fingerprint (REALITY ignored vs plain-TLS
+/// best-effort shaping).
+pub fn warn_utls_if_enabled(tls_cfg: &Value) {
+    if crate::reality::reality_enabled(tls_cfg) {
+        warn_utls_reality_if_enabled(tls_cfg);
+    } else if let Some(fp) = utls_fingerprint(tls_cfg) {
         warn_utls_once(&fp);
     }
 }
@@ -1589,5 +1625,16 @@ mod tests {
         });
         let err = plain_client_config(&bad_cfg, "example.com").unwrap_err();
         assert_eq!(err.to_string(), "unknown uTLS fingerprint: nonexistent");
+    }
+
+    #[test]
+    fn utls_warn_scopes_are_deduped_independently() {
+        // Distinct scopes ("plain", "quic", "reality") each claim once per fingerprint.
+        assert!(claim_utls_warn_slot("plain", "test-scope-fp"));
+        assert!(!claim_utls_warn_slot("plain", "test-scope-fp"));
+        assert!(claim_utls_warn_slot("quic", "test-scope-fp"));
+        assert!(!claim_utls_warn_slot("quic", "test-scope-fp"));
+        assert!(claim_utls_warn_slot("reality", "test-scope-fp"));
+        assert!(!claim_utls_warn_slot("reality", "test-scope-fp"));
     }
 }
