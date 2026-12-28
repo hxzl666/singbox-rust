@@ -2619,21 +2619,17 @@ fn ss2022_udp_relay_transform(cfg: &SsConfig, pkt: &[u8]) -> Result<(usize, Vec<
     Ok((idx, fwd))
 }
 
+type Ss2022RelaySession = (
+    Arc<UdpSocket>,
+    crate::relay::UdpActivity,
+    tokio::task::JoinHandle<()>,
+    tokio::sync::OwnedSemaphorePermit,
+);
+
 async fn udp_relay_2022_destinations(sock: Arc<dyn Ss2022UdpTransport>, cfg: SsConfig) {
     // (client addr, destination index) -> connected upstream socket.
-    let sessions: Arc<
-        tokio::sync::Mutex<
-            HashMap<
-                (SocketAddr, usize),
-                (
-                    Arc<UdpSocket>,
-                    crate::relay::UdpActivity,
-                    tokio::task::JoinHandle<()>,
-                    tokio::sync::OwnedSemaphorePermit,
-                ),
-            >,
-        >,
-    > = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+    let sessions: Arc<tokio::sync::Mutex<HashMap<(SocketAddr, usize), Ss2022RelaySession>>> =
+        Arc::new(tokio::sync::Mutex::new(HashMap::new()));
     let mut buf = vec![0u8; 65536];
     loop {
         let (n, client) =
