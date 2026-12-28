@@ -66,6 +66,14 @@ const DEFAULT_ROTATION_INTERVAL: Duration = Duration::from_secs(30 * 60);
 const H2_MIN_WINDOW: u32 = 65_535;
 const H2_MAX_WINDOW: u32 = (1u32 << 31) - 1;
 const H3_MAX_NON_DATA_FRAME: u64 = 1 << 20;
+const H3_MAX_HEADER_FRAME: usize = 64 * 1024;
+const H3_MAX_PRE_HEADERS_FRAMES: usize = 8;
+const H3_MAX_PRE_HEADERS_BYTES: u64 = 16 * 1024;
+const H3_MAX_PRE_AUTH_STREAMS: usize = 32;
+const H3_SERVER_MAX_CONCURRENT_BIDI: u32 = 256;
+const H3_SERVER_MAX_CONCURRENT_UNI: u32 = 64;
+const H3_MAX_UNI_DRAIN_TASKS: usize = 16;
+const UOT_MAX_DEST_SESSIONS: usize = 64;
 
 // ============================================================================
 // Padding Header & 8-Frame PaddingStream
@@ -627,7 +635,7 @@ fn qpack_encode(headers: &[(String, String)]) -> Vec<u8> {
 }
 
 fn qpack_decode(buf: &[u8]) -> Result<Vec<(String, String)>> {
-    let mut dec = simoom_qpack::Decoder::new(0, 0, 1 << 20);
+    let mut dec = simoom_qpack::Decoder::new(0, 0, H3_MAX_HEADER_FRAME as u64);
     match dec.decode(0, buf) {
         Ok(simoom_qpack::Decoded::Fields(fields)) => Ok(fields
             .into_iter()
@@ -658,21 +666,71 @@ fn h3_frame(ty: u64, payload: &[u8]) -> Vec<u8> {
     out
 }
 
+async fn read_exact_incremental<R: AsyncRead + Unpin>(
+    r: &mut R,
+    len: usize,
+) -> Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(len.min(4096));
+    let mut chunk = [0u8; 4096];
+    let mut remaining = len;
+    while remaining > 0 {
+        let want = remaining.min(chunk.len());
+        let n = r.read(&mut chunk[..want]).await?;
+        if n == 0 {
+            bail!("unexpected eof reading h3 frame payload");
+        }
+        out.extend_from_slice(&chunk[..n]);
+        remaining -= n;
+    }
+    Ok(out)
+}
+
+async fn skip_exact_incremental<R: AsyncRead + Unpin>(
+    r: &mut R,
+    mut remaining: u64,
+) -> Result<()> {
+    let mut discard = [0u8; 4096];
+    while remaining > 0 {
+        let want = remaining.min(discard.len() as u64) as usize;
+        let n = r.read(&mut discard[..want]).await?;
+        if n == 0 {
+            bail!("unexpected eof skipping h3 pre-headers frame");
+        }
+        remaining -= n as u64;
+    }
+    Ok(())
+}
+
 async fn h3_read_headers<R: AsyncRead + Unpin>(r: &mut R) -> Result<Vec<(String, String)>> {
+    let mut skipped_frames: usize = 0;
+    let mut skipped_bytes: u64 = 0;
     loop {
         let ty = read_varint(r).await?;
         let len = read_varint(r).await?;
-        if len > H3_MAX_NON_DATA_FRAME {
-            bail!("h3 frame too large: {len}");
+        match ty {
+            0x00 => {
+                bail!("unexpected h3 DATA frame before HEADERS");
+            }
+            0x01 => {
+                if len > H3_MAX_HEADER_FRAME as u64 {
+                    bail!("h3 HEADERS frame too large: {len}");
+                }
+                let payload = read_exact_incremental(r, len as usize).await?;
+                return qpack_decode(&payload);
+            }
+            _ => {
+                // Skip GREASE / unknown frames before HEADERS within strict bounds.
+                skipped_frames += 1;
+                if skipped_frames > H3_MAX_PRE_HEADERS_FRAMES {
+                    bail!("too many h3 frames before HEADERS");
+                }
+                skipped_bytes = skipped_bytes.saturating_add(len);
+                if skipped_bytes > H3_MAX_PRE_HEADERS_BYTES {
+                    bail!("h3 pre-HEADERS skipped bytes exceeded: {skipped_bytes}");
+                }
+                skip_exact_incremental(r, len).await?;
+            }
         }
-        let mut payload = vec![0u8; len as usize];
-        if len > 0 {
-            r.read_exact(&mut payload).await?;
-        }
-        if ty == 0x01 {
-            return qpack_decode(&payload);
-        }
-        // Skip GREASE / unknown frames before HEADERS.
     }
 }
 
@@ -683,7 +741,7 @@ fn h3_settings_payload() -> Vec<u8> {
     put_varint(&mut settings, 0x07); // QPACK_BLOCKED_STREAMS
     put_varint(&mut settings, 0);
     put_varint(&mut settings, 0x06); // MAX_FIELD_SECTION_SIZE
-    put_varint(&mut settings, 1 << 20);
+    put_varint(&mut settings, H3_MAX_HEADER_FRAME as u64);
     settings
 }
 
@@ -717,10 +775,23 @@ async fn open_h3_critical_streams(conn: &quinn::Connection) -> Vec<quinn::SendSt
     streams
 }
 
-fn spawn_h3_uni_drainer(conn: quinn::Connection) {
-    tokio::spawn(async move {
-        while let Ok(mut uni) = conn.accept_uni().await {
-            tokio::spawn(async move {
+fn spawn_h3_uni_drainer(conn: quinn::Connection) -> crate::transport::AbortOnDrop {
+    crate::transport::AbortOnDrop(tokio::spawn(async move {
+        let mut tasks = tokio::task::JoinSet::new();
+        loop {
+            while tasks.try_join_next().is_some() {}
+            let mut uni = tokio::select! {
+                res = conn.accept_uni() => match res {
+                    Ok(u) => u,
+                    Err(_) => break,
+                },
+                Some(_) = tasks.join_next(), if !tasks.is_empty() => continue,
+            };
+            if tasks.len() >= H3_MAX_UNI_DRAIN_TASKS {
+                let _ = uni.stop(0u32.into());
+                continue;
+            }
+            tasks.spawn(async move {
                 let mut buf = [0u8; 4096];
                 loop {
                     match tokio::time::timeout(Duration::from_secs(900), uni.read(&mut buf)).await {
@@ -730,7 +801,8 @@ fn spawn_h3_uni_drainer(conn: quinn::Connection) {
                 }
             });
         }
-    });
+        tasks.abort_all();
+    }))
 }
 
 enum H3ReadState {
@@ -1738,6 +1810,13 @@ impl UdpSession for UotUdpSession {
     }
 }
 
+struct UotDestSession {
+    upstream: Arc<dyn UdpSession>,
+    activity: crate::relay::UdpActivity,
+    _reply_task: crate::transport::AbortOnDrop,
+    _udp_permit: tokio::sync::OwnedSemaphorePermit,
+}
+
 async fn handle_uot_inbound(
     mut stream: BoxStream,
     inbound_tag: &str,
@@ -1746,8 +1825,6 @@ async fn handle_uot_inbound(
 ) -> Result<()> {
     let _established =
         crate::relay::try_acquire_established().ok_or_else(crate::relay::quota_error)?;
-    let _udp_permit = crate::relay::try_acquire_udp_session()
-        .ok_or_else(|| anyhow!("global UDP session quota exceeded"))?;
 
     let (is_connect, fixed_dest) = if is_v2 {
         let flag = tokio::time::timeout(HEAD_READ_TIMEOUT, stream.read_u8())
@@ -1762,6 +1839,8 @@ async fn handle_uot_inbound(
     };
 
     if is_connect {
+        let _udp_permit = crate::relay::try_acquire_udp_session()
+            .ok_or_else(|| anyhow!("global UDP session quota exceeded"))?;
         let dest = fixed_dest.expect("v2 connect always has destination");
         let outbound = router.route(inbound_tag, &dest).await?;
         let upstream: Arc<dyn UdpSession> = Arc::from(outbound.dial_udp(&dest).await?);
@@ -1827,47 +1906,18 @@ async fn handle_uot_inbound(
         drop(down);
         Ok(())
     } else {
-        // Non-connect UoT (v1 or v2 isConnect=false): the first packet establishes the
-        // outbound UDP session via router.route(), and subsequent packets pass their own
-        // per-packet destination to upstream.send(dest, data).
-        let (first_dest, first_data) = tokio::time::timeout(HEAD_READ_TIMEOUT, async {
-            let dest = read_uot_addr(&mut stream).await?;
-            let len = stream.read_u16().await? as usize;
-            let mut data = vec![0u8; len];
-            if len > 0 {
-                stream.read_exact(&mut data).await?;
-            }
-            Ok::<_, anyhow::Error>((dest, data))
-        })
-        .await
-        .map_err(|_| anyhow!("UoT first packet timeout"))??;
-
-        let outbound = router.route(inbound_tag, &first_dest).await?;
-        let upstream: Arc<dyn UdpSession> = Arc::from(outbound.dial_udp(&first_dest).await?);
+        // Non-connect UoT (v1 or v2 isConnect=false): route and dial per-destination
+        // UDP sessions with per-association cap, global UDP permits, idle reaping,
+        // and AbortOnDrop reply tasks so routing rules apply to every destination.
         crate::relay::release_pending();
 
-        upstream.send(&first_dest, &first_data).await?;
-
-        let activity = crate::relay::UdpActivity::new();
-        let (mut r, mut w) = tokio::io::split(stream);
-        let up_recv = upstream.clone();
-        let act_down = activity.clone();
-        let down = crate::transport::AbortOnDrop(tokio::spawn(async move {
-            while let Ok((from, data)) = up_recv.recv().await {
-                act_down.touch();
-                if data.len() > u16::MAX as usize {
-                    continue;
-                }
-                let mut frame = Vec::with_capacity(32 + data.len());
-                frame.extend_from_slice(&encode_uot_addr(&from));
-                frame.extend_from_slice(&(data.len() as u16).to_be_bytes());
-                frame.extend_from_slice(&data);
-                if w.write_all(&frame).await.is_err() || w.flush().await.is_err() {
-                    break;
-                }
-            }
-            let _ = w.shutdown().await;
-        }));
+        let (mut r, w) = tokio::io::split(stream);
+        let writer = Arc::new(Mutex::new(Some(w)));
+        let poisoned = Arc::new(tokio::sync::Notify::new());
+        let poison_flag = Arc::new(AtomicBool::new(false));
+        let assoc_activity = crate::relay::UdpActivity::new();
+        let mut sessions: HashMap<Addr, UotDestSession> = HashMap::new();
+        let max_dests = UOT_MAX_DEST_SESSIONS.min(crate::relay::UDP_MAX_SESSIONS);
 
         let (pkt_tx, mut pkt_rx) = tokio::sync::mpsc::channel::<(Addr, Vec<u8>)>(64);
         let _reader = crate::transport::AbortOnDrop(tokio::spawn(async move {
@@ -1894,10 +1944,12 @@ async fn handle_uot_inbound(
         reap.tick().await;
         loop {
             let (dest, pkt) = tokio::select! {
+                _ = poisoned.notified() => break,
                 _ = reap.tick() => {
-                    if activity.expired() {
+                    if poison_flag.load(Ordering::Acquire) || assoc_activity.expired() {
                         break;
                     }
+                    sessions.retain(|_, entry| !entry.activity.expired());
                     continue;
                 }
                 pkt = pkt_rx.recv() => match pkt {
@@ -1905,12 +1957,120 @@ async fn handle_uot_inbound(
                     None => break,
                 },
             };
-            activity.touch();
-            if upstream.send(&dest, &pkt).await.is_err() {
-                break;
+            assoc_activity.touch();
+            sessions.retain(|_, entry| !entry.activity.expired());
+
+            let upstream = if let Some(entry) = sessions.get(&dest) {
+                entry.activity.touch();
+                entry.upstream.clone()
+            } else if sessions.len() >= max_dests {
+                tracing::debug!(
+                    dest = %dest,
+                    "naive uot inbound: per-association dest cap reached, skipping packet"
+                );
+                continue;
+            } else {
+                let Some(udp_permit) = crate::relay::try_acquire_udp_session() else {
+                    tracing::debug!(
+                        dest = %dest,
+                        "naive uot inbound: global UDP session quota exceeded, skipping packet"
+                    );
+                    continue;
+                };
+                let outbound = match router.route(inbound_tag, &dest).await {
+                    Ok(o) => o,
+                    Err(e) => {
+                        tracing::debug!(
+                            dest = %dest,
+                            error = %e,
+                            "naive uot inbound: route failed, skipping packet"
+                        );
+                        continue;
+                    }
+                };
+                let sess_box = match tokio::time::timeout(DIAL_TIMEOUT, outbound.dial_udp(&dest))
+                    .await
+                {
+                    Ok(Ok(s)) => s,
+                    Ok(Err(e)) => {
+                        tracing::debug!(
+                            dest = %dest,
+                            outbound = %outbound.tag(),
+                            error = %e,
+                            "naive uot inbound: dial_udp failed, skipping packet"
+                        );
+                        continue;
+                    }
+                    Err(_) => {
+                        tracing::debug!(
+                            dest = %dest,
+                            outbound = %outbound.tag(),
+                            "naive uot inbound: dial_udp timeout, skipping packet"
+                        );
+                        continue;
+                    }
+                };
+                let upstream: Arc<dyn UdpSession> = Arc::from(sess_box);
+                let activity = crate::relay::UdpActivity::new();
+                let act_down = activity.clone();
+                let assoc_act_down = assoc_activity.clone();
+                let up_recv = upstream.clone();
+                let writer_c = writer.clone();
+                let poison_c = poisoned.clone();
+                let poison_flag_c = poison_flag.clone();
+                let reply_task = crate::transport::AbortOnDrop(tokio::spawn(async move {
+                    while let Ok((from, data)) = up_recv.recv().await {
+                        act_down.touch();
+                        assoc_act_down.touch();
+                        if data.len() > u16::MAX as usize {
+                            continue;
+                        }
+                        let mut frame = Vec::with_capacity(32 + data.len());
+                        frame.extend_from_slice(&encode_uot_addr(&from));
+                        frame.extend_from_slice(&(data.len() as u16).to_be_bytes());
+                        frame.extend_from_slice(&data);
+                        let mut w_guard = writer_c.lock().await;
+                        let Some(w) = w_guard.as_mut() else {
+                            break;
+                        };
+                        let written = tokio::time::timeout(Duration::from_secs(30), async {
+                            w.write_all(&frame).await?;
+                            w.flush().await
+                        })
+                        .await;
+                        if !matches!(written, Ok(Ok(()))) {
+                            *w_guard = None;
+                            poison_flag_c.store(true, Ordering::Release);
+                            poison_c.notify_waiters();
+                            break;
+                        }
+                    }
+                }));
+                sessions.insert(
+                    dest.clone(),
+                    UotDestSession {
+                        upstream: upstream.clone(),
+                        activity,
+                        _reply_task: reply_task,
+                        _udp_permit: udp_permit,
+                    },
+                );
+                upstream
+            };
+
+            if let Err(e) = upstream.send(&dest, &pkt).await {
+                tracing::debug!(
+                    dest = %dest,
+                    error = %e,
+                    "naive uot inbound: send failed, dropping dest session"
+                );
+                sessions.remove(&dest);
             }
         }
-        drop(down);
+        drop(sessions);
+        if let Some(mut w) = writer.lock().await.take() {
+            let _ = w.shutdown().await;
+        }
         Ok(())
     }
 }
@@ -2156,8 +2316,8 @@ fn build_h3_server_config(
     let mut sc = quinn::ServerConfig::with_crypto(Arc::new(quic_cfg));
 
     let mut transport = quinn::TransportConfig::default();
-    transport.max_concurrent_bidi_streams(65_536u32.into());
-    transport.max_concurrent_uni_streams(1024u32.into());
+    transport.max_concurrent_bidi_streams(H3_SERVER_MAX_CONCURRENT_BIDI.into());
+    transport.max_concurrent_uni_streams(H3_SERVER_MAX_CONCURRENT_UNI.into());
     transport.receive_window((2u32 << 20).into());
     transport.stream_receive_window((512u32 << 10).into());
     transport.keep_alive_interval(Some(Duration::from_secs(15)));
@@ -2207,10 +2367,10 @@ async fn run_bound_inbound(
 ) -> Result<()> {
     match (tcp_listener, udp_endpoint) {
         (Some(ln), Some(ep)) => {
-            let tcp_fut = serve_tcp_loop(ln, cfg.clone(), tcp_tls_cfg, router.clone());
-            let udp_fut = serve_h3_loop(ep, cfg, router);
-            tokio::try_join!(tcp_fut, udp_fut)?;
-            Ok(())
+            tokio::select! {
+                res = serve_tcp_loop(ln, cfg.clone(), tcp_tls_cfg, router.clone()) => res,
+                res = serve_h3_loop(ep, cfg, router) => res,
+            }
         }
         (Some(ln), None) => serve_tcp_loop(ln, cfg, tcp_tls_cfg, router).await,
         (None, Some(ep)) => serve_h3_loop(ep, cfg, router).await,
@@ -2283,8 +2443,11 @@ async fn handle_tcp_conn(
     }
 
     if is_h2 {
-        // Release pending permit before entering long-lived H2 multiplex loop;
-        // each proxied stream acquires its own established permit.
+        // Hold an established permit for the H2 connection lifetime before
+        // releasing pending so unauthenticated H2 connections cannot bypass
+        // connection quotas; each proxied stream still acquires its own permit.
+        let _established =
+            crate::relay::try_acquire_established().ok_or_else(crate::relay::quota_error)?;
         crate::relay::release_pending();
         let prefixed = PrefixedStream::new(prefix, stream);
         handle_h2_conn(prefixed, cfg, router).await
@@ -2509,14 +2672,13 @@ async fn serve_h3_loop(
     router: Arc<Router>,
 ) -> Result<()> {
     while let Some(incoming) = endpoint.accept().await {
-        let Some(_quic_permit) = crate::relay::try_acquire_quic_connection() else {
+        let Some(quic_permit) = crate::relay::try_acquire_quic_connection() else {
             incoming.refuse();
             continue;
         };
         let cfg = cfg.clone();
         let router = router.clone();
         tokio::spawn(async move {
-            let _permit = _quic_permit;
             let connecting = match incoming.accept() {
                 Ok(c) => c,
                 Err(_) => return,
@@ -2531,6 +2693,7 @@ async fn serve_h3_loop(
                 }
             };
             handle_h3_conn(conn, cfg, router).await;
+            drop(quic_permit);
         });
     }
     Ok(())
@@ -2542,17 +2705,26 @@ async fn handle_h3_conn(
     router: Arc<Router>,
 ) {
     // Keep server HTTP/3 control + QPACK uni streams open for the connection lifetime.
-    let _critical = {
-        let conn2 = conn.clone();
-        let streams = open_h3_critical_streams(&conn2).await;
-        streams
-    };
-    spawn_h3_uni_drainer(conn.clone());
+    let _critical = open_h3_critical_streams(&conn).await;
+    let _uni_drainer = spawn_h3_uni_drainer(conn.clone());
+    let pre_auth_sem = Arc::new(tokio::sync::Semaphore::new(H3_MAX_PRE_AUTH_STREAMS));
 
-    while let Ok((mut send, mut recv)) = conn.accept_bi().await {
+    loop {
+        let pre_auth_permit = tokio::select! {
+            _ = conn.closed() => break,
+            res = pre_auth_sem.clone().acquire_owned() => match res {
+                Ok(p) => p,
+                Err(_) => break,
+            },
+        };
+        let (mut send, mut recv) = match conn.accept_bi().await {
+            Ok(pair) => pair,
+            Err(_) => break,
+        };
         let cfg = cfg.clone();
         let router = router.clone();
         tokio::spawn(async move {
+            let pre_auth_permit = pre_auth_permit;
             let headers =
                 match tokio::time::timeout(HEAD_READ_TIMEOUT, h3_read_headers(&mut recv)).await {
                     Ok(Ok(h)) => h,
@@ -2561,14 +2733,14 @@ async fn handle_h3_conn(
             let method = header_get(&headers, ":method").unwrap_or("");
             if method.eq_ignore_ascii_case("GET") || method.eq_ignore_ascii_case("HEAD") {
                 let frame = h3_frame(0x01, &qpack_encode(&[(":status".into(), "404".into())]));
-                let _ = send.write_all(&frame).await;
+                let _ = tokio::time::timeout(HEAD_READ_TIMEOUT, send.write_all(&frame)).await;
                 let _ = send.finish();
                 return;
             }
             let has_padding = header_get(&headers, "padding").is_some_and(|v| !v.trim().is_empty());
             if !method.eq_ignore_ascii_case("CONNECT") || !has_padding {
                 let frame = h3_frame(0x01, &qpack_encode(&[(":status".into(), "400".into())]));
-                let _ = send.write_all(&frame).await;
+                let _ = tokio::time::timeout(HEAD_READ_TIMEOUT, send.write_all(&frame)).await;
                 let _ = send.finish();
                 return;
             }
@@ -2577,7 +2749,7 @@ async fn handle_h3_conn(
                 .is_some_and(|(u, p)| cfg.verify_user(&u, &p));
             if !auth_ok {
                 let frame = h3_frame(0x01, &qpack_encode(&[(":status".into(), "407".into())]));
-                let _ = send.write_all(&frame).await;
+                let _ = tokio::time::timeout(HEAD_READ_TIMEOUT, send.write_all(&frame)).await;
                 let _ = send.finish();
                 return;
             }
@@ -2588,18 +2760,22 @@ async fn handle_h3_conn(
                 .unwrap_or("");
             if authority.is_empty() {
                 let frame = h3_frame(0x01, &qpack_encode(&[(":status".into(), "400".into())]));
-                let _ = send.write_all(&frame).await;
+                let _ = tokio::time::timeout(HEAD_READ_TIMEOUT, send.write_all(&frame)).await;
                 let _ = send.finish();
                 return;
             }
             let authority = authority.to_string();
+            drop(pre_auth_permit);
 
             let resp_headers = vec![
                 (":status".into(), "200".into()),
                 ("padding".into(), generate_padding_header()),
             ];
             let frame = h3_frame(0x01, &qpack_encode(&resp_headers));
-            if send.write_all(&frame).await.is_err() {
+            if !matches!(
+                tokio::time::timeout(HEAD_READ_TIMEOUT, send.write_all(&frame)).await,
+                Ok(Ok(()))
+            ) {
                 return;
             }
 
@@ -2610,6 +2786,7 @@ async fn handle_h3_conn(
             }
         });
     }
+    drop(_uni_drainer);
     drop(_critical);
 }
 
@@ -2633,7 +2810,14 @@ struct H3ClientConn {
     conn: quinn::Connection,
     _endpoint: quinn::Endpoint,
     _h3_streams: Vec<quinn::SendStream>,
+    _uni_drainer: crate::transport::AbortOnDrop,
     created_at: Instant,
+}
+
+impl Drop for H3ClientConn {
+    fn drop(&mut self) {
+        self.conn.close(0u32.into(), b"");
+    }
 }
 
 enum NaivePool {
@@ -3173,12 +3357,13 @@ impl NaiveOutbound {
             .map_err(|e| anyhow!("naive h3 handshake: {e}"))?;
 
         let h3_streams = open_h3_critical_streams(&conn).await;
-        spawn_h3_uni_drainer(conn.clone());
+        let uni_drainer = spawn_h3_uni_drainer(conn.clone());
 
         Ok(Arc::new(H3ClientConn {
             conn,
             _endpoint: endpoint,
             _h3_streams: h3_streams,
+            _uni_drainer: uni_drainer,
             created_at: Instant::now(),
         }))
     }
@@ -4535,5 +4720,299 @@ mod tests {
         assert_eq!(got_h3, b"dual-h3-echo");
 
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn test_h3_read_headers_bounds_and_incremental() {
+        // 1. DATA (0x00) before HEADERS is rejected immediately.
+        let data_first = h3_frame(0x00, b"nope");
+        let mut cur = std::io::Cursor::new(data_first);
+        let err = h3_read_headers(&mut cur).await.unwrap_err().to_string();
+        assert!(err.contains("DATA"), "expected DATA rejection, got: {err}");
+
+        // 2. Claimed HEADERS length > H3_MAX_HEADER_FRAME is rejected without reading body.
+        let mut oversized = Vec::new();
+        put_varint(&mut oversized, 0x01);
+        put_varint(&mut oversized, (H3_MAX_HEADER_FRAME + 1) as u64);
+        let mut cur = std::io::Cursor::new(oversized);
+        let err = h3_read_headers(&mut cur).await.unwrap_err().to_string();
+        assert!(err.contains("too large"), "expected too large, got: {err}");
+
+        // 3. Truncated HEADERS claiming full 64KiB fails early on EOF via incremental read.
+        let mut trunc = Vec::new();
+        put_varint(&mut trunc, 0x01);
+        put_varint(&mut trunc, H3_MAX_HEADER_FRAME as u64);
+        trunc.extend_from_slice(b"short");
+        let mut cur = std::io::Cursor::new(trunc);
+        let err = h3_read_headers(&mut cur).await.unwrap_err().to_string();
+        assert!(err.contains("eof"), "expected eof error, got: {err}");
+
+        // 4. Too many pre-HEADERS frames rejected.
+        let mut many = Vec::new();
+        for _ in 0..=H3_MAX_PRE_HEADERS_FRAMES {
+            many.extend_from_slice(&h3_frame(0x21, b"x"));
+        }
+        let mut cur = std::io::Cursor::new(many);
+        let err = h3_read_headers(&mut cur).await.unwrap_err().to_string();
+        assert!(err.contains("too many"), "expected too many, got: {err}");
+
+        // 5. Excessive pre-HEADERS skipped bytes rejected before reading body.
+        let mut big_skip = Vec::new();
+        put_varint(&mut big_skip, 0x21);
+        put_varint(&mut big_skip, H3_MAX_PRE_HEADERS_BYTES + 1);
+        let mut cur = std::io::Cursor::new(big_skip);
+        let err = h3_read_headers(&mut cur).await.unwrap_err().to_string();
+        assert!(
+            err.contains("skipped bytes exceeded"),
+            "expected skipped bytes exceeded, got: {err}"
+        );
+
+        // 6. Valid GREASE frame within bounds followed by valid HEADERS succeeds.
+        let mut ok_wire = h3_frame(0x21, b"grease");
+        let hdrs = vec![(":status".into(), "200".into())];
+        ok_wire.extend_from_slice(&h3_frame(0x01, &qpack_encode(&hdrs)));
+        let mut cur = std::io::Cursor::new(ok_wire);
+        let got = h3_read_headers(&mut cur).await.unwrap();
+        assert_eq!(header_get(&got, ":status"), Some("200"));
+    }
+
+    #[tokio::test]
+    async fn test_h3_client_conn_drop_closes_and_stream_keeps_alive() {
+        let (cert_pem, key_pem) = gen_test_cert();
+        let cfg = Arc::new(
+            parse_inbound_config(&json!({
+                "type": "naive",
+                "tag": "naive-h3-drop",
+                "listen": "127.0.0.1",
+                "listen_port": 0,
+                "network": "udp",
+                "users": [{"username": "u", "password": "p"}],
+                "tls": {
+                    "enabled": true,
+                    "certificate": cert_pem,
+                    "key": key_pem
+                }
+            }))
+            .unwrap(),
+        );
+        let sc = build_h3_server_config(&cfg, &cert_pem, &key_pem).unwrap();
+        let ep = make_quic_endpoint("127.0.0.1:0".parse().unwrap(), Some(sc)).unwrap();
+        let srv_addr = ep.local_addr().unwrap();
+
+        let (closed_tx, closed_rx) = tokio::sync::oneshot::channel::<()>();
+        let srv = tokio::spawn(async move {
+            if let Some(incoming) = ep.accept().await {
+                let conn = incoming.await.unwrap();
+                let _crit = open_h3_critical_streams(&conn).await;
+                let _drainer = spawn_h3_uni_drainer(conn.clone());
+                let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+                let _req = h3_read_headers(&mut recv).await.unwrap();
+                let resp = h3_frame(
+                    0x01,
+                    &qpack_encode(&[
+                        (":status".into(), "200".into()),
+                        ("padding".into(), generate_padding_header()),
+                    ]),
+                );
+                send.write_all(&resp).await.unwrap();
+                let mut stream = PaddingStream::new(H3DataStream::new(send, recv, None));
+                let mut buf = [0u8; 64];
+                if let Ok(n) = stream.read(&mut buf).await {
+                    if n > 0 {
+                        let _ = stream.write_all(&buf[..n]).await;
+                        let _ = stream.flush().await;
+                    }
+                }
+                drop(stream);
+                let _ = conn.closed().await;
+                let _ = closed_tx.send(());
+            }
+        });
+
+        let reg = Registry::default();
+        let ob = build_outbound(
+            &json!({
+                "type": "naive",
+                "tag": "naive-h3-out",
+                "server": "127.0.0.1",
+                "server_port": srv_addr.port(),
+                "username": "u",
+                "password": "p",
+                "quic": true,
+                "tls": {
+                    "enabled": true,
+                    "server_name": "localhost",
+                    "certificate": cert_pem
+                }
+            }),
+            &reg,
+        )
+        .unwrap()
+        .unwrap();
+
+        let mut s = ob
+            .dial_tcp(&Addr::Domain("example.com".into(), 443))
+            .await
+            .unwrap();
+        // Dropping the outbound releases the pool reference, but `s` keeps the
+        // H3ClientConn alive via `_keepalive: Option<Arc<H3ClientConn>>`.
+        drop(ob);
+
+        s.write_all(b"still-alive").await.unwrap();
+        s.flush().await.unwrap();
+        let mut echoed = [0u8; 11];
+        s.read_exact(&mut echoed).await.unwrap();
+        assert_eq!(&echoed, b"still-alive");
+
+        // Dropping the last stream drops H3ClientConn, closing the QUIC conn
+        // and aborting the uni drainer promptly (well before 60s idle timeout).
+        drop(s);
+        tokio::time::timeout(Duration::from_secs(5), closed_rx)
+            .await
+            .expect("H3ClientConn drop should close QUIC connection promptly")
+            .unwrap();
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn test_uot_non_connect_per_dest_routing_and_error_skip() {
+        let mut reg = Registry::default();
+        let echo_ob: OutboundRef = Arc::new(MockUdpEchoOutbound);
+        reg.order.push("udp-echo".into());
+        reg.outbounds.insert("udp-echo".into(), echo_ob);
+        let block_ob = outbound_basic::build(&json!({"type": "block", "tag": "block"}), &reg)
+            .unwrap()
+            .unwrap();
+        reg.order.push("block".into());
+        reg.outbounds.insert("block".into(), block_ob);
+
+        let router = Arc::new(
+            Router::new(
+                &json!({
+                    "route": {
+                        "rules": [
+                            {"domain": ["blocked.test"], "outbound": "block"}
+                        ],
+                        "final": "udp-echo"
+                    }
+                }),
+                reg,
+            )
+            .unwrap(),
+        );
+
+        let (client_io, server_io) = tokio::io::duplex(16 * 1024);
+        let srv = tokio::spawn(async move {
+            handle_uot_inbound(Box::pin(server_io), "naive-in", false, router).await
+        });
+
+        let dest_a = Addr::Socket("127.0.0.1:5301".parse().unwrap());
+        let dest_blocked = Addr::Domain("blocked.test".into(), 53);
+        let dest_c = Addr::Socket("127.0.0.1:5302".parse().unwrap());
+
+        let sess = UotUdpSession::new(Box::pin(client_io), false, dest_a.clone());
+
+        // 1. Packet to dest A routed to udp-echo -> echoed back.
+        sess.send(&dest_a, b"pkt-a1").await.unwrap();
+        let (from, data) = tokio::time::timeout(Duration::from_secs(3), sess.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(from, dest_a);
+        assert_eq!(data, b"pkt-a1");
+
+        // 2. Packet to blocked.test hits `block` outbound (dial_udp fails) -> skipped,
+        //    association must remain alive!
+        sess.send(&dest_blocked, b"pkt-blocked").await.unwrap();
+
+        // 3. Packet to dest C routed independently to udp-echo -> echoed back.
+        sess.send(&dest_c, b"pkt-c1").await.unwrap();
+        let (from, data) = tokio::time::timeout(Duration::from_secs(3), sess.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(from, dest_c);
+        assert_eq!(data, b"pkt-c1");
+
+        // 4. Subsequent packet to dest A reuses its session cleanly.
+        sess.send(&dest_a, b"pkt-a2").await.unwrap();
+        let (from, data) = tokio::time::timeout(Duration::from_secs(3), sess.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(from, dest_a);
+        assert_eq!(data, b"pkt-a2");
+
+        drop(sess);
+        tokio::time::timeout(Duration::from_secs(3), srv)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_serve_inbound_bind_error_and_sibling_abort() {
+        let (cert_pem, key_pem) = gen_test_cert();
+
+        // 1. Bind error on occupied TCP port surfaces immediately from serve_inbound.
+        let occupied = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let busy_port = occupied.local_addr().unwrap().port();
+        let err = serve_inbound(
+            json!({
+                "type": "naive",
+                "tag": "naive-busy",
+                "listen": "127.0.0.1",
+                "listen_port": busy_port,
+                "network": "tcp",
+                "users": [{"username": "u", "password": "p"}]
+            }),
+            direct_router(),
+        )
+        .await;
+        assert!(err.is_err(), "expected bind error on occupied TCP port");
+        drop(occupied);
+
+        // 2. In dual-stack run_bound_inbound, when UDP loop exits, TCP sibling is aborted.
+        let cfg = Arc::new(
+            parse_inbound_config(&json!({
+                "type": "naive",
+                "tag": "naive-sibling",
+                "listen": "127.0.0.1",
+                "listen_port": 0,
+                "users": [{"username": "u", "password": "p"}],
+                "tls": {
+                    "enabled": true,
+                    "certificate": cert_pem,
+                    "key": key_pem
+                }
+            }))
+            .unwrap(),
+        );
+        let tcp_tls = Some(Arc::new(build_tcp_tls_cfg(
+            &cfg.tls_raw,
+            &cert_pem,
+            &key_pem,
+        )));
+        let sc = build_h3_server_config(&cfg, &cert_pem, &key_pem).unwrap();
+        let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ep = make_quic_endpoint("127.0.0.1:0".parse().unwrap(), Some(sc)).unwrap();
+        let ep_closer = ep.clone();
+
+        let task = tokio::spawn(run_bound_inbound(
+            cfg,
+            tcp_tls,
+            Some(ln),
+            Some(ep),
+            direct_router(),
+        ));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        ep_closer.close(0u32.into(), b"shutdown");
+
+        tokio::time::timeout(Duration::from_secs(3), task)
+            .await
+            .expect("run_bound_inbound must exit and abort TCP sibling when UDP loop exits")
+            .unwrap()
+            .unwrap();
     }
 }
