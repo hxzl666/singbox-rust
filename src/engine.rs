@@ -14,7 +14,7 @@ pub struct Engine {
 const GROUP_KINDS: &[&str] = &["selector", "urltest"];
 /// Outbound types that honour the sing-box `detour` dial field in this
 /// kernel. `detour` on any other type is an explicit error, never ignored.
-const DETOUR_KINDS: &[&str] = &["shadowsocks", "shadowtls", "snell", "mieru"];
+const DETOUR_KINDS: &[&str] = &["shadowsocks", "shadowtls", "snell", "mieru", "naive"];
 
 impl Engine {
     pub fn new(cfg: &Value) -> Result<Self> {
@@ -165,6 +165,9 @@ fn build_outbound(v: &Value, reg: &Registry) -> Result<OutboundRef> {
     if let Some(o) = crate::proto_mieru::build_outbound(v, reg)? {
         return Ok(o);
     }
+    if let Some(o) = crate::proto_naive::build_outbound(v, reg)? {
+        return Ok(o);
+    }
     if let Some(o) = crate::proto_vless_trojan::build_outbound(v)? {
         return Ok(o);
     }
@@ -217,6 +220,7 @@ async fn serve_inbound(
         }
         "snell" => crate::proto_snell::serve_inbound(v, router).await,
         "mieru" => crate::proto_mieru::serve_inbound(v, router).await,
+        "naive" => crate::proto_naive::serve_inbound(v, router).await,
         "vmess" => crate::proto_vmess::serve_inbound(v, router).await.map(|_| ()),
         "tun" | "tproxy" | "redirect" => {
             crate::tun_in::serve_inbound(v, router).await.map(|_| ())
@@ -258,7 +262,10 @@ pub fn check(cfg: &Value) -> Result<Vec<String>> {
             }
             "snell" => crate::proto_snell::validate_inbound(v)?,
             "mieru" => crate::proto_mieru::validate_inbound(v)?,
-            _ => {}
+            "naive" => crate::proto_naive::validate_inbound(v)?,
+            "socks" | "http" | "mixed" | "shadowsocks" | "vmess" | "vless" | "trojan"
+            | "anytls" | "hysteria2" | "tuic" | "tun" | "tproxy" | "redirect" => {}
+            other => return Err(anyhow!("unsupported inbound type: {other}")),
         }
         lines.push(format!("inbound {} ({})", tag_of(v), kind_of(v)));
     }

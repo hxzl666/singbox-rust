@@ -5,6 +5,7 @@ pub mod generate;
 pub mod inbound_local;
 pub mod outbound_basic;
 pub mod proto_mieru;
+pub mod proto_naive;
 pub mod proto_shadowtls;
 pub mod proto_snell;
 pub mod proto_ss;
