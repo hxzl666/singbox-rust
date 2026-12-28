@@ -36,7 +36,9 @@ use base64::Engine;
 use bytes::Bytes;
 use http::{HeaderName, HeaderValue, Method, Request, Response, StatusCode};
 use rand::Rng;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs1KeyDer, PrivatePkcs8KeyDer, PrivateSec1KeyDer};
+use rustls::pki_types::{
+    CertificateDer, PrivateKeyDer, PrivatePkcs1KeyDer, PrivatePkcs8KeyDer, PrivateSec1KeyDer,
+};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::io;
@@ -64,6 +66,11 @@ const DIAL_TIMEOUT: Duration = Duration::from_secs(15);
 const DEFAULT_ROTATION_INTERVAL: Duration = Duration::from_secs(30 * 60);
 
 const H2_MIN_WINDOW: u32 = 65_535;
+/// Per-stream h2 send-buffer cap (H2-01): explicitly wired into both the
+/// client and server `h2::Builder::max_send_buffer_size` below instead of
+/// silently inheriting the h2 crate default (400 KiB). Bounds DATA queued
+/// per stream while waiting for flow-control capacity.
+const MAX_SEND_BUFFER: usize = 256 * 1024;
 const H2_MAX_WINDOW: u32 = (1u32 << 31) - 1;
 const H3_MAX_NON_DATA_FRAME: u64 = 1 << 20;
 const H3_MAX_HEADER_FRAME: usize = 64 * 1024;
@@ -74,6 +81,30 @@ const H3_SERVER_MAX_CONCURRENT_BIDI: u32 = 256;
 const H3_SERVER_MAX_CONCURRENT_UNI: u32 = 64;
 const H3_MAX_UNI_DRAIN_TASKS: usize = 16;
 const UOT_MAX_DEST_SESSIONS: usize = 64;
+
+// HTTP/3 (RFC 9114 §8.1) and QPACK (RFC 9204 §6) application error codes.
+// Used for CONNECTION_CLOSE / RESET_STREAM / STOP_SENDING so peers see the
+// real failure class instead of a silent drop or a generic code.
+const H3_NO_ERROR: u32 = 0x100;
+const H3_INTERNAL_ERROR: u32 = 0x102;
+const H3_STREAM_CREATION_ERROR: u32 = 0x103;
+const H3_CLOSED_CRITICAL_STREAM: u32 = 0x104;
+const H3_FRAME_UNEXPECTED: u32 = 0x105;
+const H3_FRAME_ERROR: u32 = 0x106;
+const H3_SETTINGS_ERROR: u32 = 0x109;
+const H3_MISSING_SETTINGS: u32 = 0x10a;
+const H3_REQUEST_CANCELLED: u32 = 0x10c;
+const H3_MESSAGE_ERROR: u32 = 0x10e;
+const QPACK_DECOMPRESSION_FAILED: u32 = 0x200;
+const QPACK_ENCODER_STREAM_ERROR: u32 = 0x201;
+const QPACK_DECODER_STREAM_ERROR: u32 = 0x202;
+/// How long a peer may take to open its control stream and send SETTINGS
+/// before the connection is treated as a broken HTTP/3 peer (RFC 9114
+/// §6.2.1: the control stream is opened at the start of the connection and
+/// SETTINGS is its first frame).
+const H3_PEER_SETTINGS_TIMEOUT: Duration = Duration::from_secs(15);
+const H3_MAX_SETTINGS_FRAME: u64 = 16 * 1024;
+const H3_MAX_CONTROL_FRAME: u64 = 64 * 1024;
 
 // ============================================================================
 // Padding Header & 8-Frame PaddingStream
@@ -108,7 +139,6 @@ pub struct PaddingStream<S> {
     write_padding: usize,
     write_buf: Vec<u8>,
     write_pos: usize,
-    pending_payload_len: usize,
 }
 
 impl<S> PaddingStream<S> {
@@ -123,7 +153,6 @@ impl<S> PaddingStream<S> {
             write_padding: 0,
             write_buf: Vec::new(),
             write_pos: 0,
-            pending_payload_len: 0,
         }
     }
 
@@ -131,10 +160,7 @@ impl<S> PaddingStream<S> {
         self.inner
     }
 
-    fn poll_drain_write_buf(
-        &mut self,
-        cx: &mut Context<'_>,
-    ) -> Poll<io::Result<()>>
+    fn poll_drain_write_buf(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>>
     where
         S: AsyncWrite + Unpin,
     {
@@ -255,39 +281,37 @@ impl<S: AsyncRead + Unpin> AsyncRead for PaddingStream<S> {
 }
 
 impl<S: AsyncWrite + Unpin> AsyncWrite for PaddingStream<S> {
+    /// Accept-into-buffer semantics: a framed payload is reported written
+    /// once it is queued (drain is attempted immediately, so the common
+    /// case still reaches the wire synchronously). This avoids the
+    /// Pending-then-retry hazard where a retry with a different buffer
+    /// could be answered with the previous payload's length, and the
+    /// flush-after-Pending hazard where the same payload gets framed
+    /// twice. Callers that need wire delivery use flush/shutdown, which
+    /// drain the queue first.
     fn poll_write(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         data: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
-
-        // Finish draining an in-flight framed write before accepting new data.
-        if this.pending_payload_len > 0 {
+        if this.write_pos < this.write_buf.len() {
             match this.poll_drain_write_buf(cx) {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Err(e)) => {
-                    this.pending_payload_len = 0;
                     this.write_buf.clear();
                     this.write_pos = 0;
                     return Poll::Ready(Err(e));
                 }
-                Poll::Ready(Ok(())) => {
-                    let n = this.pending_payload_len;
-                    this.pending_payload_len = 0;
-                    return Poll::Ready(Ok(n));
-                }
+                Poll::Ready(Ok(())) => {}
             }
         }
-
         if data.is_empty() {
             return Poll::Ready(Ok(0));
         }
-
         if this.write_padding >= PADDING_COUNT {
             return Pin::new(&mut this.inner).poll_write(cx, data);
         }
-
         let chunk_len = data.len().min(u16::MAX as usize);
         let pad_len: u8 = rand::thread_rng().gen();
         this.write_buf.clear();
@@ -300,20 +324,16 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for PaddingStream<S> {
             .resize(this.write_buf.len() + pad_len as usize, 0);
         this.write_pos = 0;
         this.write_padding += 1;
-        this.pending_payload_len = chunk_len;
-
+        // Best-effort immediate drain; a short write leaves the remainder
+        // queued for the next poll_write/flush/shutdown.
         match this.poll_drain_write_buf(cx) {
-            Poll::Pending => Poll::Pending,
+            Poll::Pending => Poll::Ready(Ok(chunk_len)),
             Poll::Ready(Err(e)) => {
-                this.pending_payload_len = 0;
                 this.write_buf.clear();
                 this.write_pos = 0;
                 Poll::Ready(Err(e))
             }
-            Poll::Ready(Ok(())) => {
-                this.pending_payload_len = 0;
-                Poll::Ready(Ok(chunk_len))
-            }
+            Poll::Ready(Ok(())) => Poll::Ready(Ok(chunk_len)),
         }
     }
 
@@ -323,9 +343,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for PaddingStream<S> {
             match this.poll_drain_write_buf(cx) {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                Poll::Ready(Ok(())) => {
-                    this.pending_payload_len = 0;
-                }
+                Poll::Ready(Ok(())) => {}
             }
         }
         Pin::new(&mut this.inner).poll_flush(cx)
@@ -337,9 +355,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for PaddingStream<S> {
             match this.poll_drain_write_buf(cx) {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                Poll::Ready(Ok(())) => {
-                    this.pending_payload_len = 0;
-                }
+                Poll::Ready(Ok(())) => {}
             }
         }
         Pin::new(&mut this.inner).poll_shutdown(cx)
@@ -650,19 +666,106 @@ fn qpack_encode(headers: &[(String, String)]) -> Vec<u8> {
 }
 
 fn qpack_decode(buf: &[u8]) -> Result<Vec<(String, String)>> {
+    // Dynamic table capacity / blocked streams are advertised as 0, so any
+    // dynamic-table reference is either blocked or a decompression failure;
+    // simoom-qpack handles Huffman decoding, the static table, and illegal
+    // indexes. What it does not enforce is HTTP/3 field-section validity
+    // (RFC 9114 §4.1.1/§4.2), checked below instead of lossy-converting.
     let mut dec = simoom_qpack::Decoder::new(0, 0, H3_MAX_HEADER_FRAME as u64);
-    match dec.decode(0, buf) {
-        Ok(simoom_qpack::Decoded::Fields(fields)) => Ok(fields
-            .into_iter()
-            .map(|f| {
-                (
-                    String::from_utf8_lossy(&f.name).into_owned(),
-                    String::from_utf8_lossy(&f.value).into_owned(),
-                )
+    let fields = match dec.decode(0, buf) {
+        Ok(simoom_qpack::Decoded::Fields(fields)) => fields,
+        Ok(simoom_qpack::Decoded::Blocked) => {
+            bail!("h3 qpack blocked (dynamic table reference with capacity 0)")
+        }
+        Err(e) => bail!("h3 qpack decode: {e}"),
+    };
+    let mut out: Vec<(String, String)> = Vec::with_capacity(fields.len());
+    let mut seen_regular = false;
+    for f in fields {
+        let name = String::from_utf8(f.name)
+            .map_err(|_| anyhow!("h3 qpack field name is not valid UTF-8"))?;
+        let value = String::from_utf8(f.value)
+            .map_err(|_| anyhow!("h3 qpack field value is not valid UTF-8"))?;
+        if name.is_empty() {
+            bail!("h3 qpack empty field name");
+        }
+        // Field names must be lowercase token characters (pseudo-headers
+        // carry one leading ':'); uppercase or separators are malformed.
+        let bare = name.strip_prefix(':').unwrap_or(&name);
+        if bare.is_empty()
+            || !bare.bytes().all(|c| {
+                c.is_ascii_lowercase()
+                    || c.is_ascii_digit()
+                    || matches!(
+                        c,
+                        b'!' | b'#'
+                            | b'$'
+                            | b'%'
+                            | b'&'
+                            | b'\''
+                            | b'*'
+                            | b'+'
+                            | b'-'
+                            | b'.'
+                            | b'^'
+                            | b'_'
+                            | b'`'
+                            | b'|'
+                            | b'~'
+                    )
             })
-            .collect()),
-        Ok(simoom_qpack::Decoded::Blocked) => bail!("qpack blocked (dynamic table)"),
-        Err(e) => bail!("qpack decode: {e}"),
+        {
+            bail!("h3 qpack invalid field name: {name:?}");
+        }
+        if value.bytes().any(|c| (c < 0x20 && c != b'\t') || c == 0x7f) {
+            bail!("h3 qpack control character in field value for {name:?}");
+        }
+        if name.starts_with(':') {
+            if seen_regular {
+                bail!("h3 qpack pseudo-header after regular field: {name}");
+            }
+            if out.iter().any(|(n, _)| n == &name) {
+                bail!("h3 qpack duplicate pseudo-header: {name}");
+            }
+        } else {
+            seen_regular = true;
+            // Connection-specific fields are forbidden in HTTP/3 (§4.2);
+            // `te` is only allowed with the value `trailers`.
+            match name.as_str() {
+                "connection" | "keep-alive" | "proxy-connection" | "transfer-encoding"
+                | "upgrade" => bail!("h3 qpack connection-specific field: {name}"),
+                "te" if value.trim() != "trailers" => {
+                    bail!("h3 qpack te field with non-trailers value")
+                }
+                _ => {}
+            }
+        }
+        out.push((name, value));
+    }
+    Ok(out)
+}
+
+/// Frame types that must never appear on a request stream: HTTP/2-reserved
+/// types (PRIORITY/PING/WINDOW_UPDATE/CONTINUATION) and control-stream-only
+/// types (CANCEL_PUSH/SETTINGS/GOAWAY/MAX_PUSH_ID). RFC 9114 §7.2/§11.2.1:
+/// receiving one is a connection error of type H3_FRAME_UNEXPECTED, not a
+/// frame to silently skip. Unknown/GREASE types (0x1f*N+0x21) stay skippable.
+fn h3_frame_unexpected_on_request(ty: u64) -> bool {
+    matches!(ty, 0x02 | 0x03 | 0x04 | 0x06 | 0x07 | 0x08 | 0x09 | 0x0d)
+}
+
+/// Map an internal H3 header-read failure to the stream error code that
+/// should be sent in RESET_STREAM/STOP_SENDING for that stream.
+fn h3_stream_error_code(err: &anyhow::Error) -> u32 {
+    let msg = err.to_string();
+    if msg.contains("qpack decode") || msg.contains("qpack blocked") {
+        QPACK_DECOMPRESSION_FAILED
+    } else if msg.contains("frame unexpected") {
+        H3_FRAME_UNEXPECTED
+    } else if msg.contains("DATA frame before HEADERS") {
+        H3_FRAME_UNEXPECTED
+    } else {
+        H3_MESSAGE_ERROR
     }
 }
 
@@ -681,10 +784,7 @@ fn h3_frame(ty: u64, payload: &[u8]) -> Vec<u8> {
     out
 }
 
-async fn read_exact_incremental<R: AsyncRead + Unpin>(
-    r: &mut R,
-    len: usize,
-) -> Result<Vec<u8>> {
+async fn read_exact_incremental<R: AsyncRead + Unpin>(r: &mut R, len: usize) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(len.min(4096));
     let mut chunk = [0u8; 4096];
     let mut remaining = len;
@@ -700,10 +800,7 @@ async fn read_exact_incremental<R: AsyncRead + Unpin>(
     Ok(out)
 }
 
-async fn skip_exact_incremental<R: AsyncRead + Unpin>(
-    r: &mut R,
-    mut remaining: u64,
-) -> Result<()> {
+async fn skip_exact_incremental<R: AsyncRead + Unpin>(r: &mut R, mut remaining: u64) -> Result<()> {
     let mut discard = [0u8; 4096];
     while remaining > 0 {
         let want = remaining.min(discard.len() as u64) as usize;
@@ -733,6 +830,9 @@ async fn h3_read_headers<R: AsyncRead + Unpin>(r: &mut R) -> Result<Vec<(String,
                 let payload = read_exact_incremental(r, len as usize).await?;
                 return qpack_decode(&payload);
             }
+            ty if h3_frame_unexpected_on_request(ty) => {
+                bail!("h3 frame unexpected on request stream: type {ty:#x}");
+            }
             _ => {
                 // Skip GREASE / unknown frames before HEADERS within strict bounds.
                 skipped_frames += 1;
@@ -760,39 +860,341 @@ fn h3_settings_payload() -> Vec<u8> {
     settings
 }
 
-async fn open_h3_critical_streams(conn: &quinn::Connection) -> Vec<quinn::SendStream> {
-    let mut streams = Vec::new();
-    if let Ok(Ok(mut uni)) = tokio::time::timeout(Duration::from_secs(5), conn.open_uni()).await {
-        let mut buf = Vec::new();
-        put_varint(&mut buf, 0x00); // HTTP/3 control stream
-        buf.extend_from_slice(&h3_frame(0x04, &h3_settings_payload()));
-        if tokio::time::timeout(Duration::from_secs(5), uni.write_all(&buf))
+/// Open our three critical unidirectional streams (control + SETTINGS,
+/// QPACK encoder, QPACK decoder). Any failure is fatal to the connection:
+/// a partially established HTTP/3 connection must not be treated as a
+/// normal one (the peer is entitled to close it with
+/// H3_CLOSED_CRITICAL_STREAM / H3_MISSING_SETTINGS).
+async fn open_h3_critical_streams(conn: &quinn::Connection) -> Result<Vec<quinn::SendStream>> {
+    let mut streams = Vec::with_capacity(3);
+    for ty in [0x00u64, 0x02, 0x03] {
+        let mut uni = tokio::time::timeout(Duration::from_secs(5), conn.open_uni())
             .await
-            .is_ok_and(|r| r.is_ok())
-        {
-            streams.push(uni);
+            .map_err(|_| anyhow!("h3 open critical uni stream type {ty:#x} timeout"))?
+            .map_err(|e| anyhow!("h3 open critical uni stream type {ty:#x}: {e}"))?;
+        let mut buf = Vec::new();
+        put_varint(&mut buf, ty);
+        if ty == 0x00 {
+            // HTTP/3 control stream: SETTINGS must be the first frame.
+            buf.extend_from_slice(&h3_frame(0x04, &h3_settings_payload()));
         }
+        tokio::time::timeout(Duration::from_secs(5), uni.write_all(&buf))
+            .await
+            .map_err(|_| anyhow!("h3 write critical uni stream type {ty:#x} timeout"))?
+            .map_err(|e| anyhow!("h3 write critical uni stream type {ty:#x}: {e}"))?;
+        streams.push(uni);
     }
-    for ty in [0x02u64, 0x03] {
-        // QPACK encoder (0x02) & decoder (0x03) streams
-        if let Ok(Ok(mut uni)) = tokio::time::timeout(Duration::from_secs(5), conn.open_uni()).await
-        {
-            let mut buf = Vec::new();
-            put_varint(&mut buf, ty);
-            if tokio::time::timeout(Duration::from_secs(5), uni.write_all(&buf))
-                .await
-                .is_ok_and(|r| r.is_ok())
-            {
-                streams.push(uni);
+    Ok(streams)
+}
+
+/// Observable state of the peer's critical streams, shared between the
+/// uni-stream validator task and connection owners (pool reuse, watchdogs).
+#[derive(Default)]
+struct H3PeerState {
+    settings_seen: AtomicBool,
+    settings_notify: tokio::sync::Notify,
+    goaway_seen: AtomicBool,
+}
+
+impl H3PeerState {
+    async fn wait_settings(&self, timeout: Duration) -> Result<()> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            if self.settings_seen.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            let notified = self.settings_notify.notified();
+            tokio::pin!(notified);
+            // Register before re-checking so a concurrent SETTINGS cannot
+            // slip between the check and the wait.
+            notified.as_mut().enable();
+            if self.settings_seen.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            match tokio::time::timeout_at(deadline, notified).await {
+                Ok(()) => {}
+                Err(_) => bail!("h3 peer did not send control stream SETTINGS within {timeout:?}"),
             }
         }
     }
-    streams
 }
 
-fn spawn_h3_uni_drainer(conn: quinn::Connection) -> crate::transport::AbortOnDrop {
-    crate::transport::AbortOnDrop(tokio::spawn(async move {
+/// Validate a peer SETTINGS payload (RFC 9114 §7.2.4): identifier/value
+/// varint pairs, no duplicates, no HTTP/2-reserved identifiers
+/// (0x02..=0x05), boolean settings must be 0/1. Unknown/GREASE ids ignored.
+fn validate_h3_settings(payload: &[u8]) -> Result<()> {
+    let mut pos = 0usize;
+    let mut seen: Vec<u64> = Vec::new();
+    let read = |pos: &mut usize| -> Result<u64> {
+        if *pos >= payload.len() {
+            bail!("h3 SETTINGS truncated");
+        }
+        let len = varint_len(payload[*pos]);
+        if *pos + len > payload.len() {
+            bail!("h3 SETTINGS truncated varint");
+        }
+        let v = decode_varint_exact(&payload[*pos..*pos + len]);
+        *pos += len;
+        Ok(v)
+    };
+    while pos < payload.len() {
+        let id = read(&mut pos)?;
+        let value = read(&mut pos)?;
+        if seen.contains(&id) {
+            bail!("h3 SETTINGS duplicate identifier {id:#x}");
+        }
+        seen.push(id);
+        match id {
+            0x02..=0x05 => bail!("h3 SETTINGS reserved HTTP/2 identifier {id:#x}"),
+            // ENABLE_CONNECT_PROTOCOL / H3_DATAGRAM are boolean settings.
+            0x08 | 0x33 if value > 1 => {
+                bail!("h3 SETTINGS boolean identifier {id:#x} has value {value}")
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Read one frame header (type+length varints) from a uni stream.
+/// `Ok(None)` means clean EOF exactly at a frame boundary.
+async fn h3_read_frame_header<R: AsyncRead + Unpin>(r: &mut R) -> Result<Option<(u64, u64)>> {
+    let first = match r.read_u8().await {
+        Ok(b) => b,
+        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let mut buf = vec![first];
+    for _ in 1..varint_len(first) {
+        buf.push(r.read_u8().await?);
+    }
+    let ty = decode_varint_exact(&buf);
+    let len = read_varint(r).await?;
+    Ok(Some((ty, len)))
+}
+
+fn h3_close_conn(conn: &quinn::Connection, code: u32, reason: &str) {
+    tracing::debug!("naive h3 closing connection code={code:#x}: {reason}");
+    conn.close(code.into(), reason.as_bytes());
+}
+
+/// Validate the peer control stream: first frame must be SETTINGS, a second
+/// SETTINGS or a request-stream frame type is H3_FRAME_UNEXPECTED, reserved
+/// HTTP/2 frame types likewise; GOAWAY is recorded so pooled connections
+/// stop taking new streams. EOF before connection close is
+/// H3_CLOSED_CRITICAL_STREAM. Returns after closing the connection on error.
+async fn h3_validate_control_stream(
+    conn: quinn::Connection,
+    mut recv: quinn::RecvStream,
+    state: Arc<H3PeerState>,
+) {
+    let mut first = true;
+    loop {
+        let (ty, len) = match h3_read_frame_header(&mut recv).await {
+            Ok(Some(h)) => h,
+            Ok(None) => {
+                if conn.close_reason().is_none() {
+                    h3_close_conn(
+                        &conn,
+                        H3_CLOSED_CRITICAL_STREAM,
+                        "peer closed HTTP/3 control stream",
+                    );
+                }
+                return;
+            }
+            Err(_) => return, // stream reset / connection lost: nothing to add
+        };
+        if first && ty != 0x04 {
+            h3_close_conn(
+                &conn,
+                H3_MISSING_SETTINGS,
+                "first control stream frame is not SETTINGS",
+            );
+            return;
+        }
+        let cap = if ty == 0x04 {
+            H3_MAX_SETTINGS_FRAME
+        } else {
+            H3_MAX_CONTROL_FRAME
+        };
+        if len > cap {
+            h3_close_conn(&conn, H3_FRAME_ERROR, "oversized control stream frame");
+            return;
+        }
+        let payload = match read_exact_incremental(&mut recv, len as usize).await {
+            Ok(p) => p,
+            Err(_) => return,
+        };
+        match ty {
+            0x04 => {
+                if !first {
+                    h3_close_conn(
+                        &conn,
+                        H3_FRAME_UNEXPECTED,
+                        "second SETTINGS frame on control stream",
+                    );
+                    return;
+                }
+                if let Err(e) = validate_h3_settings(&payload) {
+                    h3_close_conn(&conn, H3_SETTINGS_ERROR, &e.to_string());
+                    return;
+                }
+                state.settings_seen.store(true, Ordering::Release);
+                state.settings_notify.notify_waiters();
+            }
+            0x07 => {
+                // GOAWAY: payload is a single stream/push ID varint.
+                if payload.is_empty() || varint_len(payload[0]) != payload.len() {
+                    h3_close_conn(&conn, H3_FRAME_ERROR, "malformed GOAWAY frame");
+                    return;
+                }
+                state.goaway_seen.store(true, Ordering::Release);
+                tracing::debug!("naive h3 peer GOAWAY id={}", decode_varint_exact(&payload));
+            }
+            // DATA/HEADERS belong on request streams; CANCEL_PUSH (0x03) and
+            // MAX_PUSH_ID (0x0d) are accepted and ignored (we never push).
+            0x00 | 0x01 | 0x02 | 0x06 | 0x08 | 0x09 => {
+                h3_close_conn(
+                    &conn,
+                    H3_FRAME_UNEXPECTED,
+                    "unexpected frame type on control stream",
+                );
+                return;
+            }
+            _ => {} // GREASE / unknown: ignored per RFC 9114 §9
+        }
+        first = false;
+    }
+}
+
+/// Validate a peer QPACK encoder/decoder stream. We advertise capacity 0
+/// and 0 blocked streams, so inserts / capacity raises / insert-count
+/// increments are protocol errors; a bare Set-Capacity(0) is tolerated.
+/// EOF before connection close is H3_CLOSED_CRITICAL_STREAM.
+async fn h3_validate_qpack_stream(
+    conn: quinn::Connection,
+    mut recv: quinn::RecvStream,
+    encoder: bool,
+) {
+    let code = if encoder {
+        QPACK_ENCODER_STREAM_ERROR
+    } else {
+        QPACK_DECODER_STREAM_ERROR
+    };
+    let mut buf = [0u8; 1024];
+    let mut pending: Vec<u8> = Vec::new();
+    loop {
+        let n = match recv.read(&mut buf).await {
+            Ok(Some(n)) => n,
+            Ok(None) => {
+                if conn.close_reason().is_none() {
+                    h3_close_conn(
+                        &conn,
+                        H3_CLOSED_CRITICAL_STREAM,
+                        "peer closed QPACK critical stream",
+                    );
+                }
+                return;
+            }
+            Err(_) => return,
+        };
+        pending.extend_from_slice(&buf[..n]);
+        // Consume whole instructions; keep a trailing partial varint.
+        let mut pos = 0usize;
+        let mut bad: Option<&str> = None;
+        while pos < pending.len() {
+            let b = pending[pos];
+            // Instruction forms (RFC 9204 §4.3/§4.4) by top bits. Every
+            // form except encoder Set-Capacity(0) / decoder ack-cancel of
+            // already-sent sections implies dynamic-table use we forbade.
+            if encoder && b & 0xe0 == 0x20 {
+                // Set Dynamic Table Capacity: 001 + 5-bit prefix integer.
+                match decode_prefixed_int(&pending[pos..], 5) {
+                    Some((value, used)) => {
+                        if value > 0 {
+                            bad = Some("qpack encoder capacity above advertised 0");
+                            break;
+                        }
+                        pos += used;
+                    }
+                    None => break, // partial instruction, wait for more
+                }
+            } else if !encoder && b & 0x80 != 0 {
+                // Section Acknowledgment: 1 + 7-bit prefix integer. Sections
+                // we send have Required Insert Count 0; acking one is
+                // tolerated (some stacks ack unconditionally).
+                match decode_prefixed_int(&pending[pos..], 7) {
+                    Some((_, used)) => pos += used,
+                    None => break,
+                }
+            } else if !encoder && b & 0xc0 == 0x40 {
+                // Stream Cancellation: 01 + 6-bit prefix integer.
+                match decode_prefixed_int(&pending[pos..], 6) {
+                    Some((_, used)) => pos += used,
+                    None => break,
+                }
+            } else {
+                bad = Some("qpack instruction implies dynamic table use with capacity 0");
+                break;
+            }
+        }
+        if let Some(why) = bad {
+            h3_close_conn(&conn, code, why);
+            return;
+        }
+        pending.drain(..pos);
+        if pending.len() > 4096 {
+            h3_close_conn(&conn, code, "qpack instruction stream overflow");
+            return;
+        }
+    }
+}
+
+/// Decode an HPACK/QPACK prefix integer; `None` if more bytes are needed.
+fn decode_prefixed_int(buf: &[u8], prefix_bits: u32) -> Option<(u64, usize)> {
+    if buf.is_empty() {
+        return None;
+    }
+    let mask = (1u64 << prefix_bits) - 1;
+    let mut value = buf[0] as u64 & mask;
+    if value < mask {
+        return Some((value, 1));
+    }
+    let mut shift = 0u32;
+    let mut i = 1usize;
+    loop {
+        let b = *buf.get(i)?;
+        i += 1;
+        value = value.checked_add(((b & 0x7f) as u64).checked_shl(shift)?)?;
+        if value > (1 << 62) {
+            return Some((value, i));
+        }
+        shift += 7;
+        if b & 0x80 == 0 {
+            return Some((value, i));
+        }
+        if shift > 63 {
+            return Some((value, i));
+        }
+    }
+}
+
+/// Accept and validate peer unidirectional streams. Exactly one control,
+/// one QPACK encoder, and one QPACK decoder stream are allowed; duplicates
+/// are H3_STREAM_CREATION_ERROR. Unknown stream types are drained and
+/// ignored (RFC 9114 §6.2), push streams (0x01) likewise since we never
+/// grant push credit beyond draining. Excess streams are stopped.
+fn spawn_h3_uni_drainer(
+    conn: quinn::Connection,
+) -> (crate::transport::AbortOnDrop, Arc<H3PeerState>) {
+    let state = Arc::new(H3PeerState::default());
+    let task_state = state.clone();
+    let handle = tokio::spawn(async move {
+        let state = task_state;
         let mut tasks = tokio::task::JoinSet::new();
+        let mut seen_control = false;
+        let mut seen_qpack_enc = false;
+        let mut seen_qpack_dec = false;
         loop {
             while tasks.try_join_next().is_some() {}
             let mut uni = tokio::select! {
@@ -803,27 +1205,67 @@ fn spawn_h3_uni_drainer(conn: quinn::Connection) -> crate::transport::AbortOnDro
                 Some(_) = tasks.join_next(), if !tasks.is_empty() => continue,
             };
             if tasks.len() >= H3_MAX_UNI_DRAIN_TASKS {
-                let _ = uni.stop(0u32.into());
+                let _ = uni.stop(H3_EXCESSIVE_LOAD_CODE.into());
                 continue;
             }
-            tasks.spawn(async move {
-                let mut buf = [0u8; 4096];
-                loop {
-                    match tokio::time::timeout(Duration::from_secs(900), uni.read(&mut buf)).await {
-                        Ok(Ok(Some(_))) => continue,
-                        _ => break,
-                    }
+            // Stream type is a varint at the head of every uni stream.
+            let ty = match tokio::time::timeout(HEAD_READ_TIMEOUT, read_varint(&mut uni)).await {
+                Ok(Ok(ty)) => ty,
+                _ => {
+                    let _ = uni.stop(H3_FRAME_ERROR.into());
+                    continue;
                 }
-            });
+            };
+            match ty {
+                0x00 if !seen_control => {
+                    seen_control = true;
+                    tasks.spawn(h3_validate_control_stream(conn.clone(), uni, state.clone()));
+                }
+                0x02 if !seen_qpack_enc => {
+                    seen_qpack_enc = true;
+                    tasks.spawn(h3_validate_qpack_stream(conn.clone(), uni, true));
+                }
+                0x03 if !seen_qpack_dec => {
+                    seen_qpack_dec = true;
+                    tasks.spawn(h3_validate_qpack_stream(conn.clone(), uni, false));
+                }
+                0x00 | 0x02 | 0x03 => {
+                    h3_close_conn(
+                        &conn,
+                        H3_STREAM_CREATION_ERROR,
+                        "duplicate HTTP/3 critical uni stream",
+                    );
+                    break;
+                }
+                _ => {
+                    // Push (0x01) / GREASE / unknown: drain and ignore, but
+                    // bound idle drainers with a read timeout.
+                    tasks.spawn(async move {
+                        let mut buf = [0u8; 4096];
+                        loop {
+                            match tokio::time::timeout(Duration::from_secs(900), uni.read(&mut buf))
+                                .await
+                            {
+                                Ok(Ok(Some(_))) => continue,
+                                _ => break,
+                            }
+                        }
+                    });
+                }
+            }
         }
         tasks.abort_all();
-    }))
+    });
+    (crate::transport::AbortOnDrop(handle), state)
 }
+
+const H3_EXCESSIVE_LOAD_CODE: u32 = 0x107;
 
 enum H3ReadState {
     ReadType { buf: [u8; 8], len: usize },
     ReadLen { ty: u64, buf: [u8; 8], len: usize },
     ReadData { remaining: u64 },
+    ReadTrailers { buf: Vec<u8>, remaining: u64 },
     Skip { remaining: u64 },
 }
 
@@ -835,8 +1277,11 @@ struct H3DataStream {
     read_state: H3ReadState,
     write_buf: Vec<u8>,
     write_pos: usize,
-    pending_payload_len: usize,
     consecutive_empty_frames: usize,
+    trailers_seen: bool,
+    send_finished: bool,
+    recv_eof: bool,
+    conn: Option<quinn::Connection>,
     _keepalive: Option<Arc<H3ClientConn>>,
 }
 
@@ -845,6 +1290,7 @@ impl H3DataStream {
         send: quinn::SendStream,
         recv: quinn::RecvStream,
         keepalive: Option<Arc<H3ClientConn>>,
+        conn: Option<quinn::Connection>,
     ) -> Self {
         Self {
             send,
@@ -855,8 +1301,11 @@ impl H3DataStream {
             },
             write_buf: Vec::new(),
             write_pos: 0,
-            pending_payload_len: 0,
             consecutive_empty_frames: 0,
+            trailers_seen: false,
+            send_finished: false,
+            recv_eof: false,
+            conn,
             _keepalive: keepalive,
         }
     }
@@ -913,6 +1362,7 @@ impl AsyncRead for H3DataStream {
                             let n = sub.filled().len();
                             if n == 0 {
                                 if *vlen == 0 {
+                                    this.recv_eof = true;
                                     return Poll::Ready(Ok(()));
                                 }
                                 return Poll::Ready(Err(io::Error::new(
@@ -967,7 +1417,28 @@ impl AsyncRead for H3DataStream {
                                 } else {
                                     this.consecutive_empty_frames = 0;
                                 }
+                                if h3_frame_unexpected_on_request(frame_ty) {
+                                    if let Some(conn) = &this.conn {
+                                        h3_close_conn(
+                                            conn,
+                                            H3_FRAME_UNEXPECTED,
+                                            "unexpected frame type on request stream",
+                                        );
+                                    }
+                                    return Poll::Ready(Err(io::Error::new(
+                                        io::ErrorKind::InvalidData,
+                                        format!(
+                                            "h3 frame unexpected on request stream: type {frame_ty:#x}"
+                                        ),
+                                    )));
+                                }
                                 if frame_ty == 0x00 {
+                                    if this.trailers_seen {
+                                        return Poll::Ready(Err(io::Error::new(
+                                            io::ErrorKind::InvalidData,
+                                            "h3 DATA frame after trailers HEADERS",
+                                        )));
+                                    }
                                     if payload_len == 0 {
                                         this.read_state = H3ReadState::ReadType {
                                             buf: [0u8; 8],
@@ -978,6 +1449,37 @@ impl AsyncRead for H3DataStream {
                                             remaining: payload_len,
                                         };
                                     }
+                                } else if frame_ty == 0x01 {
+                                    // Trailers: bounded, QPACK-validated, and
+                                    // final — a second HEADERS or later DATA
+                                    // is malformed. Payload is buffered via
+                                    // the Skip state after validation marker
+                                    // is recorded here; contents are not
+                                    // surfaced to the tunnel.
+                                    if this.trailers_seen {
+                                        return Poll::Ready(Err(io::Error::new(
+                                            io::ErrorKind::InvalidData,
+                                            "h3 second trailers HEADERS frame",
+                                        )));
+                                    }
+                                    if payload_len > H3_MAX_HEADER_FRAME as u64 {
+                                        return Poll::Ready(Err(io::Error::new(
+                                            io::ErrorKind::InvalidData,
+                                            format!("h3 trailers HEADERS too large: {payload_len}"),
+                                        )));
+                                    }
+                                    this.trailers_seen = true;
+                                    this.read_state = if payload_len == 0 {
+                                        H3ReadState::ReadType {
+                                            buf: [0u8; 8],
+                                            len: 0,
+                                        }
+                                    } else {
+                                        H3ReadState::ReadTrailers {
+                                            buf: Vec::new(),
+                                            remaining: payload_len,
+                                        }
+                                    };
                                 } else {
                                     if payload_len > H3_MAX_NON_DATA_FRAME {
                                         return Poll::Ready(Err(io::Error::new(
@@ -1027,6 +1529,52 @@ impl AsyncRead for H3DataStream {
                         }
                     }
                 }
+                H3ReadState::ReadTrailers {
+                    buf: tbuf,
+                    remaining,
+                } => {
+                    let want = (*remaining).min(4096) as usize;
+                    let start = tbuf.len();
+                    tbuf.resize(start + want, 0);
+                    let mut sub = ReadBuf::new(&mut tbuf[start..]);
+                    match tokio::io::AsyncRead::poll_read(Pin::new(&mut this.recv), cx, &mut sub) {
+                        Poll::Pending => {
+                            tbuf.truncate(start);
+                            return Poll::Pending;
+                        }
+                        Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                        Poll::Ready(Ok(())) => {
+                            let n = sub.filled().len();
+                            if n == 0 {
+                                return Poll::Ready(Err(io::Error::new(
+                                    io::ErrorKind::UnexpectedEof,
+                                    "eof inside h3 trailers HEADERS",
+                                )));
+                            }
+                            tbuf.truncate(start + n);
+                            *remaining -= n as u64;
+                            if *remaining == 0 {
+                                let payload = std::mem::take(tbuf);
+                                if let Err(e) = qpack_decode(&payload) {
+                                    let code = h3_stream_error_code(&e);
+                                    if code == QPACK_DECOMPRESSION_FAILED {
+                                        if let Some(conn) = &this.conn {
+                                            h3_close_conn(conn, code, &e.to_string());
+                                        }
+                                    }
+                                    return Poll::Ready(Err(io::Error::new(
+                                        io::ErrorKind::InvalidData,
+                                        e.to_string(),
+                                    )));
+                                }
+                                this.read_state = H3ReadState::ReadType {
+                                    buf: [0u8; 8],
+                                    len: 0,
+                                };
+                            }
+                        }
+                    }
+                }
                 H3ReadState::Skip { remaining } => {
                     let mut discard = [0u8; 256];
                     let want = (*remaining).min(discard.len() as u64) as usize;
@@ -1058,32 +1606,29 @@ impl AsyncRead for H3DataStream {
 }
 
 impl AsyncWrite for H3DataStream {
+    /// Same accept-into-buffer semantics as PaddingStream::poll_write:
+    /// queue one DATA frame, attempt immediate drain, report the payload
+    /// accepted. flush/shutdown drain the queue before completing.
     fn poll_write(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         data: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
-        if this.pending_payload_len > 0 {
+        if this.write_pos < this.write_buf.len() {
             match this.poll_drain_write_buf(cx) {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Err(e)) => {
-                    this.pending_payload_len = 0;
                     this.write_buf.clear();
                     this.write_pos = 0;
                     return Poll::Ready(Err(e));
                 }
-                Poll::Ready(Ok(())) => {
-                    let n = this.pending_payload_len;
-                    this.pending_payload_len = 0;
-                    return Poll::Ready(Ok(n));
-                }
+                Poll::Ready(Ok(())) => {}
             }
         }
         if data.is_empty() {
             return Poll::Ready(Ok(0));
         }
-
         let chunk_len = data.len().min(65_536);
         this.write_buf.clear();
         this.write_buf.reserve(10 + chunk_len);
@@ -1091,20 +1636,14 @@ impl AsyncWrite for H3DataStream {
         put_varint(&mut this.write_buf, chunk_len as u64);
         this.write_buf.extend_from_slice(&data[..chunk_len]);
         this.write_pos = 0;
-        this.pending_payload_len = chunk_len;
-
         match this.poll_drain_write_buf(cx) {
-            Poll::Pending => Poll::Pending,
+            Poll::Pending => Poll::Ready(Ok(chunk_len)),
             Poll::Ready(Err(e)) => {
-                this.pending_payload_len = 0;
                 this.write_buf.clear();
                 this.write_pos = 0;
                 Poll::Ready(Err(e))
             }
-            Poll::Ready(Ok(())) => {
-                this.pending_payload_len = 0;
-                Poll::Ready(Ok(chunk_len))
-            }
+            Poll::Ready(Ok(())) => Poll::Ready(Ok(chunk_len)),
         }
     }
 
@@ -1114,9 +1653,7 @@ impl AsyncWrite for H3DataStream {
             match this.poll_drain_write_buf(cx) {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                Poll::Ready(Ok(())) => {
-                    this.pending_payload_len = 0;
-                }
+                Poll::Ready(Ok(())) => {}
             }
         }
         tokio::io::AsyncWrite::poll_flush(Pin::new(&mut this.send), cx)
@@ -1128,12 +1665,38 @@ impl AsyncWrite for H3DataStream {
             match this.poll_drain_write_buf(cx) {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                Poll::Ready(Ok(())) => {
-                    this.pending_payload_len = 0;
-                }
+                Poll::Ready(Ok(())) => {}
             }
         }
-        tokio::io::AsyncWrite::poll_shutdown(Pin::new(&mut this.send), cx)
+        match tokio::io::AsyncWrite::poll_shutdown(Pin::new(&mut this.send), cx) {
+            Poll::Ready(Ok(())) => {
+                this.send_finished = true;
+                Poll::Ready(Ok(()))
+            }
+            other => other,
+        }
+    }
+}
+
+impl Drop for H3DataStream {
+    /// Propagate cancellation without truncating delivered data: if a
+    /// framed payload is still queued locally, reset the send side with
+    /// H3_REQUEST_CANCELLED; if everything was already handed to QUIC,
+    /// finish cleanly so in-flight DATA is not discarded by a reset.
+    /// The peer's send side is stopped with H3_REQUEST_CANCELLED unless
+    /// it already reached EOF, instead of leaving it writing into a dead
+    /// stream until the connection idle timeout.
+    fn drop(&mut self) {
+        if !self.send_finished {
+            if self.write_pos < self.write_buf.len() {
+                let _ = self.send.reset(H3_REQUEST_CANCELLED.into());
+            } else {
+                let _ = self.send.finish();
+            }
+        }
+        if !self.recv_eof {
+            let _ = self.recv.stop(H3_REQUEST_CANCELLED.into());
+        }
     }
 }
 
@@ -1150,7 +1713,10 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 
 fn parse_basic_auth(header: &str) -> Option<(String, String)> {
     let trimmed = header.trim();
-    if !trimmed.get(..6).is_some_and(|p| p.eq_ignore_ascii_case("basic ")) {
+    if !trimmed
+        .get(..6)
+        .is_some_and(|p| p.eq_ignore_ascii_case("basic "))
+    {
         return None;
     }
     let decoded = B64.decode(trimmed[6..].trim().as_bytes()).ok()?;
@@ -1750,7 +2316,9 @@ impl CongestionControl {
                 t.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
             }
             CongestionControl::Cubic => {
-                t.congestion_controller_factory(Arc::new(quinn::congestion::CubicConfig::default()));
+                t.congestion_controller_factory(
+                    Arc::new(quinn::congestion::CubicConfig::default()),
+                );
             }
             CongestionControl::Reno => {
                 t.congestion_controller_factory(Arc::new(
@@ -2065,28 +2633,27 @@ async fn handle_uot_inbound(
                         continue;
                     }
                 };
-                let sess_box = match tokio::time::timeout(DIAL_TIMEOUT, outbound.dial_udp(&dest))
-                    .await
-                {
-                    Ok(Ok(s)) => s,
-                    Ok(Err(e)) => {
-                        tracing::debug!(
-                            dest = %dest,
-                            outbound = %outbound.tag(),
-                            error = %e,
-                            "naive uot inbound: dial_udp failed, skipping packet"
-                        );
-                        continue;
-                    }
-                    Err(_) => {
-                        tracing::debug!(
-                            dest = %dest,
-                            outbound = %outbound.tag(),
-                            "naive uot inbound: dial_udp timeout, skipping packet"
-                        );
-                        continue;
-                    }
-                };
+                let sess_box =
+                    match tokio::time::timeout(DIAL_TIMEOUT, outbound.dial_udp(&dest)).await {
+                        Ok(Ok(s)) => s,
+                        Ok(Err(e)) => {
+                            tracing::debug!(
+                                dest = %dest,
+                                outbound = %outbound.tag(),
+                                error = %e,
+                                "naive uot inbound: dial_udp failed, skipping packet"
+                            );
+                            continue;
+                        }
+                        Err(_) => {
+                            tracing::debug!(
+                                dest = %dest,
+                                outbound = %outbound.tag(),
+                                "naive uot inbound: dial_udp timeout, skipping packet"
+                            );
+                            continue;
+                        }
+                    };
                 let upstream: Arc<dyn UdpSession> = Arc::from(sess_box);
                 let activity = crate::relay::UdpActivity::new();
                 let act_down = activity.clone();
@@ -2103,7 +2670,9 @@ async fn handle_uot_inbound(
                             continue;
                         }
                         let mut frame = Vec::with_capacity(32 + data.len());
-                        let Ok(encoded_addr) = encode_uot_addr(&from) else { continue; };
+                        let Ok(encoded_addr) = encode_uot_addr(&from) else {
+                            continue;
+                        };
                         frame.extend_from_slice(&encoded_addr);
                         frame.extend_from_slice(&(data.len() as u16).to_be_bytes());
                         frame.extend_from_slice(&data);
@@ -2341,9 +2910,9 @@ fn parse_inbound_config(v: &Value) -> Result<NaiveInboundConfig> {
                         }
                     }
                 }
-                other => bail!(
-                    "naive inbound: tls.alpn must be string or array of strings, got {other}"
-                ),
+                other => {
+                    bail!("naive inbound: tls.alpn must be string or array of strings, got {other}")
+                }
             }
         }
         // Validate inline/path PEM readability eagerly when supplied.
@@ -2649,9 +3218,7 @@ async fn handle_h1_conn(
     }
 
     // Non-CONNECT or missing Padding header -> close silently (RST with linger 0 on plain TCP).
-    let has_padding = headers
-        .get("padding")
-        .is_some_and(|v| !v.trim().is_empty());
+    let has_padding = headers.get("padding").is_some_and(|v| !v.trim().is_empty());
     if !method.eq_ignore_ascii_case("CONNECT") || !has_padding {
         stream.reject_abrupt();
         return Ok(());
@@ -2673,7 +3240,12 @@ async fn handle_h1_conn(
         .filter(|x| !x.is_empty())
         .map(|s| s.as_str())
         .or_else(|| (!target.is_empty()).then_some(target))
-        .or_else(|| headers.get("host").filter(|x| !x.is_empty()).map(|s| s.as_str()))
+        .or_else(|| {
+            headers
+                .get("host")
+                .filter(|x| !x.is_empty())
+                .map(|s| s.as_str())
+        })
         .unwrap_or("");
     if authority.is_empty() {
         stream.reject_abrupt();
@@ -2692,11 +3264,7 @@ async fn handle_h1_conn(
     route_naive_stream(router, &cfg.tag, &authority, app_stream).await
 }
 
-async fn handle_h2_conn<S>(
-    io: S,
-    cfg: Arc<NaiveInboundConfig>,
-    router: Arc<Router>,
-) -> Result<()>
+async fn handle_h2_conn<S>(io: S, cfg: Arc<NaiveInboundConfig>, router: Arc<Router>) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -2705,6 +3273,7 @@ where
         .initial_window_size(1 << 20)
         .initial_connection_window_size(2 << 20)
         .max_concurrent_streams(1024)
+        .max_send_buffer_size(MAX_SEND_BUFFER)
         .max_header_list_size(64 * 1024);
 
     let mut conn = tokio::time::timeout(HEAD_READ_TIMEOUT, builder.handshake(io))
@@ -2856,9 +3425,37 @@ async fn handle_h3_conn(
     cfg: Arc<NaiveInboundConfig>,
     router: Arc<Router>,
 ) {
-    // Keep server HTTP/3 control + QPACK uni streams open for the connection lifetime.
-    let _critical = open_h3_critical_streams(&conn).await;
-    let _uni_drainer = spawn_h3_uni_drainer(conn.clone());
+    // Keep server HTTP/3 control + QPACK uni streams open for the connection
+    // lifetime. Partial establishment is fatal, not a degraded connection.
+    let _critical = match open_h3_critical_streams(&conn).await {
+        Ok(streams) => streams,
+        Err(e) => {
+            h3_close_conn(&conn, H3_INTERNAL_ERROR, &e.to_string());
+            return;
+        }
+    };
+    let (_uni_drainer, peer_state) = spawn_h3_uni_drainer(conn.clone());
+    // The peer must open its control stream and send SETTINGS promptly;
+    // request streams may race ahead of it, but a peer that never sends
+    // SETTINGS is not speaking HTTP/3 and gets closed, not served forever.
+    {
+        let conn = conn.clone();
+        let peer_state = peer_state.clone();
+        tokio::spawn(async move {
+            if peer_state
+                .wait_settings(H3_PEER_SETTINGS_TIMEOUT)
+                .await
+                .is_err()
+                && conn.close_reason().is_none()
+            {
+                h3_close_conn(
+                    &conn,
+                    H3_MISSING_SETTINGS,
+                    "peer control stream SETTINGS not received",
+                );
+            }
+        });
+    }
     let pre_auth_sem = Arc::new(tokio::sync::Semaphore::new(H3_MAX_PRE_AUTH_STREAMS));
 
     loop {
@@ -2875,22 +3472,52 @@ async fn handle_h3_conn(
         };
         let cfg = cfg.clone();
         let router = router.clone();
+        let conn_for_stream = conn.clone();
         tokio::spawn(async move {
             let pre_auth_permit = pre_auth_permit;
             let headers =
                 match tokio::time::timeout(HEAD_READ_TIMEOUT, h3_read_headers(&mut recv)).await {
                     Ok(Ok(h)) => h,
-                    other => {
-                        tracing::debug!("naive h3 read headers failed: {other:?}");
+                    Ok(Err(e)) => {
+                        tracing::debug!("naive h3 read headers failed: {e}");
+                        let code = h3_stream_error_code(&e);
+                        let _ = send.reset(code.into());
+                        let _ = recv.stop(code.into());
+                        // Frame-placement and QPACK decompression failures
+                        // are connection errors (RFC 9114 §7.2, RFC 9204
+                        // §6), not per-stream rejections.
+                        if matches!(code, H3_FRAME_UNEXPECTED | QPACK_DECOMPRESSION_FAILED) {
+                            h3_close_conn(&conn_for_stream, code, &e.to_string());
+                        }
+                        return;
+                    }
+                    Err(_) => {
+                        tracing::debug!("naive h3 read headers timeout");
+                        let _ = send.reset(H3_REQUEST_CANCELLED.into());
+                        let _ = recv.stop(H3_REQUEST_CANCELLED.into());
                         return;
                     }
                 };
             tracing::debug!("naive h3 headers: {headers:?}");
             let method = header_get(&headers, ":method").unwrap_or("");
+            // Naive CONNECT is authority-form (:method + :authority).
+            // :scheme/:path/:protocol belong to origin/extended CONNECT
+            // forms this inbound does not implement; reject as malformed
+            // instead of silently ignoring them.
+            if method.eq_ignore_ascii_case("CONNECT")
+                && headers
+                    .iter()
+                    .any(|(n, _)| matches!(n.as_str(), ":scheme" | ":path" | ":protocol"))
+            {
+                let _ = send.reset(H3_MESSAGE_ERROR.into());
+                let _ = recv.stop(H3_MESSAGE_ERROR.into());
+                return;
+            }
             if method.eq_ignore_ascii_case("GET") || method.eq_ignore_ascii_case("HEAD") {
                 let frame = h3_frame(0x01, &qpack_encode(&[(":status".into(), "404".into())]));
                 let _ = tokio::time::timeout(HEAD_READ_TIMEOUT, send.write_all(&frame)).await;
                 let _ = send.finish();
+                let _ = recv.stop(H3_NO_ERROR.into());
                 return;
             }
             let has_padding = header_get(&headers, "padding").is_some_and(|v| !v.trim().is_empty());
@@ -2898,6 +3525,7 @@ async fn handle_h3_conn(
                 let frame = h3_frame(0x01, &qpack_encode(&[(":status".into(), "400".into())]));
                 let _ = tokio::time::timeout(HEAD_READ_TIMEOUT, send.write_all(&frame)).await;
                 let _ = send.finish();
+                let _ = recv.stop(H3_NO_ERROR.into());
                 return;
             }
             let auth_ok = header_get(&headers, "proxy-authorization")
@@ -2907,6 +3535,7 @@ async fn handle_h3_conn(
                 let frame = h3_frame(0x01, &qpack_encode(&[(":status".into(), "407".into())]));
                 let _ = tokio::time::timeout(HEAD_READ_TIMEOUT, send.write_all(&frame)).await;
                 let _ = send.finish();
+                let _ = recv.stop(H3_NO_ERROR.into());
                 return;
             }
             let authority = header_get(&headers, "-connect-authority")
@@ -2918,6 +3547,7 @@ async fn handle_h3_conn(
                 let frame = h3_frame(0x01, &qpack_encode(&[(":status".into(), "400".into())]));
                 let _ = tokio::time::timeout(HEAD_READ_TIMEOUT, send.write_all(&frame)).await;
                 let _ = send.finish();
+                let _ = recv.stop(H3_NO_ERROR.into());
                 return;
             }
             let authority = authority.to_string();
@@ -2932,11 +3562,17 @@ async fn handle_h3_conn(
                 tokio::time::timeout(HEAD_READ_TIMEOUT, send.write_all(&frame)).await,
                 Ok(Ok(()))
             ) {
+                let _ = send.reset(H3_REQUEST_CANCELLED.into());
+                let _ = recv.stop(H3_REQUEST_CANCELLED.into());
                 return;
             }
 
-            let app_stream: BoxStream =
-                Box::pin(PaddingStream::new(H3DataStream::new(send, recv, None)));
+            let app_stream: BoxStream = Box::pin(PaddingStream::new(H3DataStream::new(
+                send,
+                recv,
+                None,
+                Some(conn_for_stream),
+            )));
             if let Err(e) = route_naive_stream(router, &cfg.tag, &authority, app_stream).await {
                 tracing::debug!("naive h3 stream error: {e}");
             }
@@ -2967,12 +3603,13 @@ struct H3ClientConn {
     _endpoint: quinn::Endpoint,
     _h3_streams: Vec<quinn::SendStream>,
     _uni_drainer: crate::transport::AbortOnDrop,
+    peer_state: Arc<H3PeerState>,
     created_at: Instant,
 }
 
 impl Drop for H3ClientConn {
     fn drop(&mut self) {
-        self.conn.close(0u32.into(), b"");
+        self.conn.close(H3_NO_ERROR.into(), b"");
     }
 }
 
@@ -3088,7 +3725,9 @@ fn validate_outbound_tls(v: &Value) -> Result<(String, Option<String>)> {
             match e.get("enabled") {
                 Some(Value::Bool(false)) => {}
                 Some(Value::Bool(true)) => bail!("ECH unsupported in this kernel build"),
-                Some(other) => bail!("naive outbound: tls.ech.enabled must be a boolean, got {other}"),
+                Some(other) => {
+                    bail!("naive outbound: tls.ech.enabled must be a boolean, got {other}")
+                }
                 None => bail!("naive outbound: tls.ech.enabled is required"),
             }
         }
@@ -3350,7 +3989,10 @@ pub fn build_outbound(v: &Value, reg: &Registry) -> Result<Option<OutboundRef>> 
     let mut tls_h2_obj = serde_json::Map::new();
     tls_h2_obj.insert("enabled".into(), Value::Bool(true));
     tls_h2_obj.insert("server_name".into(), Value::String(sni.clone()));
-    tls_h2_obj.insert("alpn".into(), Value::Array(vec![Value::String("h2".into())]));
+    tls_h2_obj.insert(
+        "alpn".into(),
+        Value::Array(vec![Value::String("h2".into())]),
+    );
     if let Some(ca) = &trusted_ca_pem {
         tls_h2_obj.insert("certificate".into(), Value::String(ca.clone()));
     }
@@ -3402,15 +4044,14 @@ impl NaiveOutbound {
             Box::pin(connect_tcp(addr).await?)
         };
 
-        let tls_stream = tokio::time::timeout(
-            DIAL_TIMEOUT,
-            tls_client(raw, &self.tls_h2_cfg, &self.sni),
-        )
-        .await
-        .map_err(|_| anyhow!("naive h2 tls handshake timeout"))??;
+        let tls_stream =
+            tokio::time::timeout(DIAL_TIMEOUT, tls_client(raw, &self.tls_h2_cfg, &self.sni))
+                .await
+                .map_err(|_| anyhow!("naive h2 tls handshake timeout"))??;
 
         let mut builder = h2::client::Builder::new();
         builder.enable_push(false);
+        builder.max_send_buffer_size(MAX_SEND_BUFFER);
         // Clamp user-specified H2 windows to valid RFC 7540 range [65535, 2^31-1].
         // When omitted, keep h2's conservative defaults instead of Cronet's 128MB/6MB/15MB.
         let mut applied_stream_win: Option<u32> = None;
@@ -3643,16 +4284,32 @@ impl NaiveOutbound {
             .map_err(|_| anyhow!("naive h3 handshake timeout"))?
             .map_err(|e| anyhow!("naive h3 handshake: {e}"))?;
 
-        let h3_streams = tokio::time::timeout(DIAL_TIMEOUT, open_h3_critical_streams(&conn))
-            .await
-            .map_err(|_| anyhow!("naive h3 critical streams timeout"))?;
-        let uni_drainer = spawn_h3_uni_drainer(conn.clone());
+        let h3_streams =
+            match tokio::time::timeout(DIAL_TIMEOUT, open_h3_critical_streams(&conn)).await {
+                Ok(Ok(streams)) => streams,
+                Ok(Err(e)) => {
+                    conn.close(H3_INTERNAL_ERROR.into(), b"critical streams failed");
+                    return Err(e);
+                }
+                Err(_) => {
+                    conn.close(H3_INTERNAL_ERROR.into(), b"critical streams timeout");
+                    bail!("naive h3 critical streams timeout");
+                }
+            };
+        let (uni_drainer, peer_state) = spawn_h3_uni_drainer(conn.clone());
+        // Do not pool or use a connection whose peer has not completed the
+        // HTTP/3 control-stream handshake (SETTINGS first frame).
+        if let Err(e) = peer_state.wait_settings(DIAL_TIMEOUT).await {
+            conn.close(H3_MISSING_SETTINGS.into(), b"peer SETTINGS not received");
+            return Err(e);
+        }
 
         Ok(Arc::new(H3ClientConn {
             conn,
             _endpoint: endpoint,
             _h3_streams: h3_streams,
             _uni_drainer: uni_drainer,
+            peer_state,
             created_at: Instant::now(),
         }))
     }
@@ -3665,6 +4322,7 @@ impl NaiveOutbound {
         let mut guard = slots[slot_idx].lock().await;
         if let Some(existing) = guard.as_ref() {
             if existing.conn.close_reason().is_none()
+                && !existing.peer_state.goaway_seen.load(Ordering::Acquire)
                 && existing.created_at.elapsed() < self.rotation_interval
             {
                 return Ok((existing.clone(), true));
@@ -3693,7 +4351,7 @@ impl NaiveOutbound {
         let slot_idx = self.rr.fetch_add(1, Ordering::Relaxed) % slots.len();
 
         let mut retried = false;
-        loop {
+        'dial: loop {
             let (h3_conn, reused) = self.get_h3_conn(slots, slot_idx).await?;
             let (mut send, mut recv) =
                 match tokio::time::timeout(DIAL_TIMEOUT, h3_conn.conn.open_bi()).await {
@@ -3747,38 +4405,72 @@ impl NaiveOutbound {
                 }
             }
 
-            let resp_headers =
-                match tokio::time::timeout(DIAL_TIMEOUT, h3_read_headers(&mut recv)).await {
-                    Ok(Ok(hdrs)) => hdrs,
-                    Ok(Err(e)) => {
-                        if h3_conn.conn.close_reason().is_some() {
-                            Self::evict_h3_conn(slots, slot_idx, &h3_conn).await;
-                            if reused && !retried {
-                                retried = true;
-                                continue;
+            // Read the final response HEADERS, skipping a bounded number
+            // of 1xx informational responses (e.g. 103 Early Hints).
+            let mut informational = 0usize;
+            let resp_headers = loop {
+                let hdrs =
+                    match tokio::time::timeout(DIAL_TIMEOUT, h3_read_headers(&mut recv)).await {
+                        Ok(Ok(hdrs)) => hdrs,
+                        Ok(Err(e)) => {
+                            let code = h3_stream_error_code(&e);
+                            let _ = send.reset(code.into());
+                            let _ = recv.stop(code.into());
+                            if matches!(code, H3_FRAME_UNEXPECTED | QPACK_DECOMPRESSION_FAILED) {
+                                h3_close_conn(&h3_conn.conn, code, &e.to_string());
                             }
+                            if h3_conn.conn.close_reason().is_some()
+                                || matches!(code, H3_FRAME_UNEXPECTED | QPACK_DECOMPRESSION_FAILED)
+                            {
+                                Self::evict_h3_conn(slots, slot_idx, &h3_conn).await;
+                                if reused && !retried {
+                                    retried = true;
+                                    continue 'dial;
+                                }
+                            }
+                            bail!("naive h3 CONNECT response error: {e}");
                         }
-                        bail!("naive h3 CONNECT response error: {e}");
-                    }
-                    Err(_) => {
-                        if h3_conn.conn.close_reason().is_some() {
-                            Self::evict_h3_conn(slots, slot_idx, &h3_conn).await;
+                        Err(_) => {
+                            let _ = send.reset(H3_REQUEST_CANCELLED.into());
+                            let _ = recv.stop(H3_REQUEST_CANCELLED.into());
+                            if h3_conn.conn.close_reason().is_some() {
+                                Self::evict_h3_conn(slots, slot_idx, &h3_conn).await;
+                            }
+                            bail!("naive h3 CONNECT response timeout");
                         }
-                        bail!("naive h3 CONNECT response timeout");
+                    };
+                let status_code = header_get(&hdrs, ":status")
+                    .unwrap_or("")
+                    .parse::<u16>()
+                    .unwrap_or(0);
+                if (100..200).contains(&status_code) && status_code != 101 {
+                    informational += 1;
+                    if informational > 8 {
+                        let _ = send.reset(H3_MESSAGE_ERROR.into());
+                        let _ = recv.stop(H3_MESSAGE_ERROR.into());
+                        bail!("naive h3 too many informational responses");
                     }
-                };
+                    continue;
+                }
+                break hdrs;
+            };
 
             let status = header_get(&resp_headers, ":status").unwrap_or("");
             let status_code = status.parse::<u16>().unwrap_or(0);
             if !(200..300).contains(&status_code) {
-                // Per-stream HTTP rejection (e.g. 407/403/502): keep healthy pooled conn.
+                // Per-stream HTTP rejection (e.g. 407/403/502): keep healthy
+                // pooled conn, close this stream cleanly with real codes.
+                let _ = send.finish();
+                let _ = recv.stop(H3_NO_ERROR.into());
                 bail!("naive h3 CONNECT rejected with status {status}");
             }
 
+            let stream_conn = h3_conn.conn.clone();
             return Ok(Box::pin(PaddingStream::new(H3DataStream::new(
                 send,
                 recv,
                 Some(h3_conn),
+                Some(stream_conn),
             ))));
         }
     }
@@ -4206,18 +4898,42 @@ mod tests {
             (json!({"enabled": true, "disable_sni": true}), "disable_sni"),
             (json!({"enabled": true, "insecure": true}), "insecure"),
             (json!({"enabled": true, "alpn": ["h2"]}), "alpn"),
-            (json!({"enabled": true, "min_version": "1.2"}), "min_version"),
-            (json!({"enabled": true, "max_version": "1.3"}), "max_version"),
-            (json!({"enabled": true, "cipher_suites": ["TLS_AES_128_GCM_SHA256"]}), "cipher_suites"),
-            (json!({"enabled": true, "curve_preferences": ["X25519"]}), "curve_preferences"),
-            (json!({"enabled": true, "client_certificate": "pem"}), "client_certificate"),
+            (
+                json!({"enabled": true, "min_version": "1.2"}),
+                "min_version",
+            ),
+            (
+                json!({"enabled": true, "max_version": "1.3"}),
+                "max_version",
+            ),
+            (
+                json!({"enabled": true, "cipher_suites": ["TLS_AES_128_GCM_SHA256"]}),
+                "cipher_suites",
+            ),
+            (
+                json!({"enabled": true, "curve_preferences": ["X25519"]}),
+                "curve_preferences",
+            ),
+            (
+                json!({"enabled": true, "client_certificate": "pem"}),
+                "client_certificate",
+            ),
             (json!({"enabled": true, "client_key": "pem"}), "client_key"),
             (json!({"enabled": true, "fragment": "10-20"}), "fragment"),
             (json!({"enabled": true, "spoof": "rst"}), "spoof"),
             (json!({"enabled": true, "kernel_tx": true}), "kernel TLS"),
-            (json!({"enabled": true, "utls": {"enabled": true, "fingerprint": "chrome"}}), "uTLS"),
-            (json!({"enabled": true, "reality": {"enabled": true}}), "reality"),
-            (json!({"enabled": true, "ech": {"enabled": true}}), "ECH unsupported"),
+            (
+                json!({"enabled": true, "utls": {"enabled": true, "fingerprint": "chrome"}}),
+                "uTLS",
+            ),
+            (
+                json!({"enabled": true, "reality": {"enabled": true}}),
+                "reality",
+            ),
+            (
+                json!({"enabled": true, "ech": {"enabled": true}}),
+                "ECH unsupported",
+            ),
         ];
         for (tls_cfg, expect_sub) in disallowed_tls_cases {
             let err = build_outbound(
@@ -4362,9 +5078,12 @@ mod tests {
 
         // Outbound: quic + detour rejected
         let mut reg_with_direct = Registry::default();
-        let d = outbound_basic::build(&json!({"type": "direct", "tag": "direct"}), &reg_with_direct)
-            .unwrap()
-            .unwrap();
+        let d = outbound_basic::build(
+            &json!({"type": "direct", "tag": "direct"}),
+            &reg_with_direct,
+        )
+        .unwrap()
+        .unwrap();
         reg_with_direct.order.push("direct".into());
         reg_with_direct.outbounds.insert("direct".into(), d);
         assert!(build_outbound(
@@ -4659,7 +5378,11 @@ mod tests {
         tcp_bad.write_all(bad_req.as_bytes()).await.unwrap();
         let mut bad_resp = Vec::new();
         let _ = tcp_bad.read_to_end(&mut bad_resp).await;
-        assert!(bad_resp.is_empty(), "expected silent close, got {:?}", bad_resp);
+        assert!(
+            bad_resp.is_empty(),
+            "expected silent close, got {:?}",
+            bad_resp
+        );
 
         // 4. Missing Padding header -> closed without HTTP response
         let mut tcp_nopad = connect_tcp(srv_addr).await.unwrap();
@@ -4826,7 +5549,10 @@ mod tests {
 
         let dest = Addr::Socket(udp_echo);
         let sess_v2 = ob_v2.dial_udp(&dest).await.unwrap();
-        for msg in [b"uot-v2-pkt-1".as_slice(), b"uot-v2-pkt-2-longer".as_slice()] {
+        for msg in [
+            b"uot-v2-pkt-1".as_slice(),
+            b"uot-v2-pkt-2-longer".as_slice(),
+        ] {
             sess_v2.send(&dest, msg).await.unwrap();
             let (_from, reply) = tokio::time::timeout(Duration::from_secs(5), sess_v2.recv())
                 .await
@@ -4943,7 +5669,7 @@ mod tests {
         let mut ep = make_quic_endpoint("127.0.0.1:0".parse().unwrap(), None).unwrap();
         ep.set_default_client_config(quinn::ClientConfig::new(Arc::new(qcfg)));
         let conn = ep.connect(srv_addr, "localhost").unwrap().await.unwrap();
-        let _crit = open_h3_critical_streams(&conn).await;
+        let _crit = open_h3_critical_streams(&conn).await.unwrap();
 
         // GET -> 404
         let (mut send, mut recv) = conn.open_bi().await.unwrap();
@@ -5153,8 +5879,8 @@ mod tests {
         let srv = tokio::spawn(async move {
             if let Some(incoming) = ep.accept().await {
                 let conn = incoming.await.unwrap();
-                let _crit = open_h3_critical_streams(&conn).await;
-                let _drainer = spawn_h3_uni_drainer(conn.clone());
+                let _crit = open_h3_critical_streams(&conn).await.unwrap();
+                let (_drainer, _peer) = spawn_h3_uni_drainer(conn.clone());
                 let (mut send, mut recv) = conn.accept_bi().await.unwrap();
                 let _req = h3_read_headers(&mut recv).await.unwrap();
                 let resp = h3_frame(
@@ -5165,7 +5891,7 @@ mod tests {
                     ]),
                 );
                 send.write_all(&resp).await.unwrap();
-                let mut stream = PaddingStream::new(H3DataStream::new(send, recv, None));
+                let mut stream = PaddingStream::new(H3DataStream::new(send, recv, None, None));
                 let mut buf = [0u8; 64];
                 if let Ok(n) = stream.read(&mut buf).await {
                     if n > 0 {
@@ -5239,7 +5965,10 @@ mod tests {
         let mut tls_h2_obj = serde_json::Map::new();
         tls_h2_obj.insert("enabled".into(), Value::Bool(true));
         tls_h2_obj.insert("server_name".into(), Value::String(sni.clone()));
-        tls_h2_obj.insert("alpn".into(), Value::Array(vec![Value::String("h2".into())]));
+        tls_h2_obj.insert(
+            "alpn".into(),
+            Value::Array(vec![Value::String("h2".into())]),
+        );
         if let Some(ca) = &trusted_ca_pem {
             tls_h2_obj.insert("certificate".into(), Value::String(ca.clone()));
         }
@@ -5271,7 +6000,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_naive_h2_pool_preserves_healthy_conn_on_rejection_and_retries_once_on_dead_conn() {
+    async fn test_naive_h2_pool_preserves_healthy_conn_on_rejection_and_retries_once_on_dead_conn()
+    {
         let (cert_pem, key_pem) = gen_test_cert();
         let tls_srv_cfg = json!({
             "enabled": true,
@@ -5296,7 +6026,8 @@ mod tests {
                 let conn_id = conn_count_srv.fetch_add(1, Ordering::SeqCst) + 1;
                 let tls_cfg = tls_srv_cfg.clone();
                 tokio::spawn(async move {
-                    let TlsAccept::Stream(tls_s) = tls_accept(Box::pin(tcp), &tls_cfg).await.unwrap()
+                    let TlsAccept::Stream(tls_s) =
+                        tls_accept(Box::pin(tcp), &tls_cfg).await.unwrap()
                     else {
                         return;
                     };
@@ -5559,7 +6290,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_naive_h3_pool_preserves_healthy_conn_on_rejection_and_retries_once_on_dead_conn() {
+    async fn test_naive_h3_pool_preserves_healthy_conn_on_rejection_and_retries_once_on_dead_conn()
+    {
         let (cert_pem, key_pem) = gen_test_cert();
         let in_cfg = parse_inbound_config(&json!({
             "type": "naive",
@@ -5589,8 +6321,8 @@ mod tests {
                         return;
                     };
                     let conn_id = conn_count_srv.fetch_add(1, Ordering::SeqCst) + 1;
-                    let _crit = open_h3_critical_streams(&conn).await;
-                    spawn_h3_uni_drainer(conn.clone());
+                    let _crit = open_h3_critical_streams(&conn).await.unwrap();
+                    let _drainer = spawn_h3_uni_drainer(conn.clone());
                     while let Ok((mut send, mut recv)) = conn.accept_bi().await {
                         let conn_c = conn.clone();
                         tokio::spawn(async move {
@@ -5599,8 +6331,10 @@ mod tests {
                             };
                             let auth = header_get(&hdrs, ":authority").unwrap_or("");
                             if auth == "reject-407.test:443" {
-                                let frame =
-                                    h3_frame(0x01, &qpack_encode(&[(":status".into(), "407".into())]));
+                                let frame = h3_frame(
+                                    0x01,
+                                    &qpack_encode(&[(":status".into(), "407".into())]),
+                                );
                                 let _ = send.write_all(&frame).await;
                                 let _ = send.finish();
                             } else if auth == "kill-conn.test:443" && conn_id == 1 {
@@ -5616,7 +6350,8 @@ mod tests {
                                 if send.write_all(&frame).await.is_err() {
                                     return;
                                 }
-                                let mut s = PaddingStream::new(H3DataStream::new(send, recv, None));
+                                let mut s =
+                                    PaddingStream::new(H3DataStream::new(send, recv, None, None));
                                 let mut buf = [0u8; 64];
                                 while let Ok(n) = s.read(&mut buf).await {
                                     if n == 0 {
@@ -5832,7 +6567,13 @@ mod tests {
         }
 
         // Non-object tls must error (not silently plaintext).
-        for bad_tls in [json!(true), json!(false), json!("yes"), json!(123), json!([])] {
+        for bad_tls in [
+            json!(true),
+            json!(false),
+            json!("yes"),
+            json!(123),
+            json!([]),
+        ] {
             let mut cfg = base();
             cfg["tls"] = bad_tls.clone();
             assert!(
@@ -6030,7 +6771,10 @@ mod tests {
         for bad_port in [json!(0), json!(70000), json!("443")] {
             let mut cfg = base();
             cfg["server_port"] = bad_port.clone();
-            assert!(build_outbound(&cfg, &reg).is_err(), "server_port={bad_port}");
+            assert!(
+                build_outbound(&cfg, &reg).is_err(),
+                "server_port={bad_port}"
+            );
         }
     }
 
@@ -6184,11 +6928,15 @@ mod tests {
         let qcfg = quinn::crypto::rustls::QuicClientConfig::try_from(tls).unwrap();
         let mut cli_ep = make_quic_endpoint("127.0.0.1:0".parse().unwrap(), None).unwrap();
         cli_ep.set_default_client_config(quinn::ClientConfig::new(Arc::new(qcfg)));
-        let cli_conn = cli_ep.connect(srv_addr, "localhost").unwrap().await.unwrap();
+        let cli_conn = cli_ep
+            .connect(srv_addr, "localhost")
+            .unwrap()
+            .await
+            .unwrap();
         let (mut send, recv) = cli_conn.open_bi().await.unwrap();
         // QUIC open_bi() is lazy until a frame is sent; finish client send half so server accept_bi() fires.
         let _ = send.finish();
-        let mut h3s = H3DataStream::new(send, recv, None);
+        let mut h3s = H3DataStream::new(send, recv, None, None);
 
         // Zero-cap read before reading DATA
         poll_fn(|cx| {
@@ -6261,5 +7009,339 @@ mod tests {
     fn test_parse_basic_auth_multibyte_no_panic() {
         assert!(parse_basic_auth("abcde\u{e9}x").is_none());
         assert!(parse_basic_auth("basic dTpw").is_some());
+    }
+
+    #[test]
+    fn test_qpack_huffman_static_and_illegal_indexes() {
+        // Huffman-coded literal name "www.example.com" (RFC 7541 App. C
+        // Huffman bytes), plain value "v": prefix RIC=0/base=0, literal
+        // field line with literal name (001 N=0 H=1, 3-bit name length).
+        let mut payload = vec![0x00, 0x00, 0x2f, 0x05];
+        payload.extend_from_slice(&[
+            0xf1, 0xe3, 0xc2, 0xe5, 0xf2, 0x3a, 0x6b, 0xa0, 0xab, 0x90, 0xf4, 0xff,
+        ]);
+        payload.extend_from_slice(&[0x01, b'v']);
+        let got = qpack_decode(&payload).unwrap();
+        assert_eq!(got, vec![("www.example.com".to_string(), "v".to_string())]);
+
+        // Static-table indexed field line: 0xd1 = :method GET (index 17).
+        let got = qpack_decode(&[0x00, 0x00, 0xd1]).unwrap();
+        assert_eq!(got, vec![(":method".to_string(), "GET".to_string())]);
+
+        // Illegal static index far beyond the 99-entry table.
+        assert!(qpack_decode(&[0x00, 0x00, 0xff, 0xff, 0x7f]).is_err());
+        // Dynamic-table index with advertised capacity 0.
+        assert!(qpack_decode(&[0x00, 0x00, 0x80]).is_err());
+        // Required Insert Count > 0 with capacity 0: blocked => error,
+        // never silently treated as an empty/absent header section.
+        assert!(qpack_decode(&[0x02, 0x00, 0xd1]).is_err());
+        // Huffman string containing the EOS symbol (0xff...) is invalid.
+        assert!(qpack_decode(&[0x00, 0x00, 0x29, 0xff, 0x01, b'v']).is_err());
+        // Truncated literal value.
+        assert!(qpack_decode(&[0x00, 0x00, 0x21, b'x', 0x05, b'v']).is_err());
+    }
+
+    #[test]
+    fn test_qpack_field_section_validity() {
+        // Uppercase field name (literal, plain): malformed in HTTP/3.
+        let mut p = vec![0x00, 0x00, 0x26];
+        p.extend_from_slice(b"X-Test");
+        p.extend_from_slice(&[0x01, b'v']);
+        assert!(qpack_decode(&p)
+            .unwrap_err()
+            .to_string()
+            .contains("field name"));
+        // Non-UTF-8 value must not be lossy-converted.
+        assert!(qpack_decode(&[0x00, 0x00, 0x21, b'x', 0x01, 0xff]).is_err());
+        // Duplicate pseudo-header.
+        let dup = qpack_encode(&[
+            (":status".into(), "200".into()),
+            (":status".into(), "404".into()),
+        ]);
+        assert!(qpack_decode(&dup)
+            .unwrap_err()
+            .to_string()
+            .contains("duplicate"));
+        // Pseudo-header after a regular field.
+        let late = qpack_encode(&[
+            ("padding".into(), "x".into()),
+            (":status".into(), "200".into()),
+        ]);
+        assert!(qpack_decode(&late).is_err());
+        // Connection-specific fields and bad `te`.
+        for (n, v) in [
+            ("connection", "close"),
+            ("transfer-encoding", "chunked"),
+            ("upgrade", "websocket"),
+            ("te", "gzip"),
+        ] {
+            let enc = qpack_encode(&[(n.into(), v.into())]);
+            assert!(qpack_decode(&enc).is_err(), "{n} must be rejected");
+        }
+        let ok = qpack_encode(&[("te".into(), "trailers".into())]);
+        assert!(qpack_decode(&ok).is_ok());
+    }
+
+    #[test]
+    fn test_h3_settings_validation() {
+        assert!(validate_h3_settings(&h3_settings_payload()).is_ok());
+        // GREASE/unknown identifiers are ignored.
+        let mut grease = Vec::new();
+        put_varint(&mut grease, 0x21);
+        put_varint(&mut grease, 12345);
+        assert!(validate_h3_settings(&grease).is_ok());
+        // Duplicate identifier.
+        let mut dup = Vec::new();
+        put_varint(&mut dup, 0x01);
+        put_varint(&mut dup, 0);
+        put_varint(&mut dup, 0x01);
+        put_varint(&mut dup, 0);
+        assert!(validate_h3_settings(&dup).is_err());
+        // HTTP/2-reserved identifier.
+        let mut reserved = Vec::new();
+        put_varint(&mut reserved, 0x03);
+        put_varint(&mut reserved, 100);
+        assert!(validate_h3_settings(&reserved).is_err());
+        // Boolean setting out of range.
+        let mut boolean = Vec::new();
+        put_varint(&mut boolean, 0x08);
+        put_varint(&mut boolean, 2);
+        assert!(validate_h3_settings(&boolean).is_err());
+        // Truncated pair.
+        assert!(validate_h3_settings(&[0x01]).is_err());
+    }
+
+    #[tokio::test]
+    async fn test_h3_read_headers_rejects_control_and_reserved_frames() {
+        for ty in [0x02u64, 0x03, 0x04, 0x06, 0x07, 0x08, 0x09, 0x0d] {
+            let mut wire = h3_frame(ty, b"x");
+            wire.extend_from_slice(&h3_frame(
+                0x01,
+                &qpack_encode(&[(":status".into(), "200".into())]),
+            ));
+            let mut cur = std::io::Cursor::new(wire);
+            let err = h3_read_headers(&mut cur).await.unwrap_err();
+            assert!(
+                err.to_string().contains("frame unexpected"),
+                "type {ty:#x}: {err}"
+            );
+            assert_eq!(h3_stream_error_code(&err), H3_FRAME_UNEXPECTED);
+        }
+    }
+
+    #[test]
+    fn test_decode_prefixed_int() {
+        assert_eq!(decode_prefixed_int(&[0x20], 5), Some((0, 1)));
+        assert_eq!(decode_prefixed_int(&[0x3f, 0x00], 5), Some((31, 2)));
+        assert_eq!(decode_prefixed_int(&[0x3f], 5), None);
+        assert_eq!(decode_prefixed_int(&[], 5), None);
+    }
+
+    #[tokio::test]
+    async fn test_padding_stream_short_write_flush_no_duplicate() {
+        struct BudgetWriter {
+            buf: Vec<u8>,
+            budget: usize,
+        }
+        impl AsyncWrite for BudgetWriter {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                data: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                if self.budget == 0 {
+                    cx.waker().wake_by_ref();
+                    return Poll::Pending;
+                }
+                let n = self.budget.min(data.len());
+                self.buf.extend_from_slice(&data[..n]);
+                self.budget -= n;
+                Poll::Ready(Ok(n))
+            }
+            fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+        let waker = futures_noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        let mut ps = PaddingStream::new(BudgetWriter {
+            buf: Vec::new(),
+            budget: 2,
+        });
+        // Short write: payload is accepted into the frame queue even though
+        // only 2 wire bytes went out; it must not be reported again later.
+        assert!(matches!(
+            Pin::new(&mut ps).poll_write(&mut cx, b"hello"),
+            Poll::Ready(Ok(5))
+        ));
+        // A second write while the queue cannot drain is Pending and does
+        // not consume/report the new payload.
+        assert!(matches!(
+            Pin::new(&mut ps).poll_write(&mut cx, b"world"),
+            Poll::Pending
+        ));
+        // Flush drains exactly the first frame, once.
+        ps.inner.budget = 1024;
+        assert!(matches!(
+            Pin::new(&mut ps).poll_flush(&mut cx),
+            Poll::Ready(Ok(()))
+        ));
+        let wire = ps.inner.buf.clone();
+        assert_eq!(u16::from_be_bytes([wire[0], wire[1]]), 5);
+        assert_eq!(&wire[3..8], b"hello");
+        assert_eq!(wire.len(), 3 + 5 + wire[2] as usize, "exactly one frame");
+        // Retry of the second payload now frames it exactly once.
+        assert!(matches!(
+            Pin::new(&mut ps).poll_write(&mut cx, b"world"),
+            Poll::Ready(Ok(5))
+        ));
+        let wire = &ps.inner.buf;
+        let second = 3 + 5 + wire[2] as usize;
+        assert_eq!(&wire[second + 3..second + 8], b"world");
+    }
+
+    fn futures_noop_waker() -> std::task::Waker {
+        struct Noop;
+        impl std::task::Wake for Noop {
+            fn wake(self: Arc<Self>) {}
+        }
+        std::task::Waker::from(Arc::new(Noop))
+    }
+
+    #[tokio::test]
+    async fn test_h3_critical_streams_partial_failure_is_error() {
+        // Peer grants only ONE uni stream: control opens, QPACK encoder
+        // cannot. open_h3_critical_streams must return Err (partial
+        // establishment is fatal), never a 1-of-3 stream set that callers
+        // then treat as a healthy HTTP/3 connection.
+        let (cert_pem, key_pem) = gen_test_cert();
+        let cfg = parse_inbound_config(&json!({
+            "type": "naive",
+            "tag": "naive-h3-partial",
+            "listen": "127.0.0.1",
+            "listen_port": 0,
+            "network": "udp",
+            "users": [{"username": "u", "password": "p"}],
+            "tls": {"enabled": true, "certificate": cert_pem, "key": key_pem}
+        }))
+        .unwrap();
+        let mut sc = build_h3_server_config(&cfg, &cert_pem, &key_pem).unwrap();
+        let mut transport = quinn::TransportConfig::default();
+        transport.max_concurrent_uni_streams(1u32.into());
+        sc.transport_config(Arc::new(transport));
+        let ep = make_quic_endpoint("127.0.0.1:0".parse().unwrap(), Some(sc)).unwrap();
+        let srv_addr = ep.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            if let Some(incoming) = ep.accept().await {
+                if let Ok(conn) = incoming.await {
+                    let _ = conn.closed().await;
+                }
+            }
+        });
+
+        let mut roots = rustls::RootCertStore::empty();
+        for cert in decode_pem_certs(&cert_pem).unwrap() {
+            roots.add(cert).unwrap();
+        }
+        let mut tls = rustls::ClientConfig::builder_with_provider(quic_crypto_provider())
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        tls.alpn_protocols = vec![b"h3".to_vec()];
+        let qcfg = quinn::crypto::rustls::QuicClientConfig::try_from(tls).unwrap();
+        let mut ep = make_quic_endpoint("127.0.0.1:0".parse().unwrap(), None).unwrap();
+        ep.set_default_client_config(quinn::ClientConfig::new(Arc::new(qcfg)));
+        let conn = ep.connect(srv_addr, "localhost").unwrap().await.unwrap();
+
+        let err = open_h3_critical_streams(&conn)
+            .await
+            .expect_err("partial critical-stream establishment must error");
+        assert!(
+            err.to_string().contains("critical uni stream"),
+            "unexpected error: {err}"
+        );
+        conn.close(H3_INTERNAL_ERROR.into(), b"test done");
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn test_h3_peer_control_stream_violations_close_conn() {
+        // Raw QUIC client against our H3 inbound: (a) duplicate control
+        // stream, (b) first control frame not SETTINGS. Both must close
+        // the connection with the RFC 9114 error code, not be drained.
+        let (cert_pem, key_pem) = gen_test_cert();
+        let (_, udp_addr, srv) = start_inbound_for_test(
+            json!({
+                "type": "naive",
+                "tag": "naive-h3-ctl",
+                "listen": "127.0.0.1",
+                "listen_port": 0,
+                "network": "udp",
+                "users": [{"username": "u", "password": "p"}],
+                "tls": {"enabled": true, "certificate": cert_pem, "key": key_pem}
+            }),
+            udp_echo_router(),
+        )
+        .await;
+        let srv_addr = udp_addr.unwrap();
+
+        async fn raw_conn(cert_pem: &str, srv_addr: SocketAddr) -> quinn::Connection {
+            let mut roots = rustls::RootCertStore::empty();
+            for cert in decode_pem_certs(cert_pem).unwrap() {
+                roots.add(cert).unwrap();
+            }
+            let mut tls = rustls::ClientConfig::builder_with_provider(quic_crypto_provider())
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+            tls.alpn_protocols = vec![b"h3".to_vec()];
+            let qcfg = quinn::crypto::rustls::QuicClientConfig::try_from(tls).unwrap();
+            let mut ep = make_quic_endpoint("127.0.0.1:0".parse().unwrap(), None).unwrap();
+            ep.set_default_client_config(quinn::ClientConfig::new(Arc::new(qcfg)));
+            // Leak the endpoint so the connection outlives this helper.
+            let conn = ep.connect(srv_addr, "localhost").unwrap().await.unwrap();
+            std::mem::forget(ep);
+            conn
+        }
+
+        // (a) duplicate control stream
+        let conn = raw_conn(&cert_pem, srv_addr).await;
+        let _crit = open_h3_critical_streams(&conn).await.unwrap();
+        let mut dup = conn.open_uni().await.unwrap();
+        dup.write_all(&[0x00]).await.unwrap();
+        let reason = tokio::time::timeout(Duration::from_secs(5), conn.closed())
+            .await
+            .expect("duplicate control stream must close the connection");
+        match reason {
+            quinn::ConnectionError::ApplicationClosed(close) => {
+                assert_eq!(
+                    close.error_code.into_inner(),
+                    H3_STREAM_CREATION_ERROR as u64
+                );
+            }
+            other => panic!("expected ApplicationClosed, got {other:?}"),
+        }
+
+        // (b) first control frame is GOAWAY, not SETTINGS
+        let conn = raw_conn(&cert_pem, srv_addr).await;
+        let mut ctl = conn.open_uni().await.unwrap();
+        let mut buf = vec![0x00];
+        buf.extend_from_slice(&h3_frame(0x07, &[0x00]));
+        ctl.write_all(&buf).await.unwrap();
+        let reason = tokio::time::timeout(Duration::from_secs(5), conn.closed())
+            .await
+            .expect("missing SETTINGS must close the connection");
+        match reason {
+            quinn::ConnectionError::ApplicationClosed(close) => {
+                assert_eq!(close.error_code.into_inner(), H3_MISSING_SETTINGS as u64);
+            }
+            other => panic!("expected ApplicationClosed, got {other:?}"),
+        }
+        srv.abort();
     }
 }

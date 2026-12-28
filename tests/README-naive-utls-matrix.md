@@ -59,13 +59,13 @@ server-speaks-first 靶机才测得出。注：上游 check 实测接受 `insecu
   `chrome_psk/chrome_psk_shuffle/chrome_padding_psk_shuffle/chrome_pq/chrome_pq_psk`
   回退 chrome：check 须 accept（check_matrix.py 全覆盖）。
 - 未知 fingerprint：check **与** run 均非 0 退出，禁止静默忽略。
-- `random`：多次握手应在 chrome/firefox/edge/safari 中随机选一；
+- `random`：进程生命周期内在 chrome/firefox/safari 中随机选一（与代码 `process_random_fingerprint` 一致，不含 edge）；
   `randomized`：加权随机化（见审查 §3）。用 utls_probe.py 多次采样比对。
 - 抓 ClientHello 核：cipher 顺序、supported_groups、signature_algorithms、
   ALPN、supported_versions、key_share 组、扩展列表/顺序、GREASE 有无。
 - 诚实边界：rustls 塑造不了完整浏览器 ClientHello，**不宣称 JA3/JA4 等价**；
   `utls.enabled` 时一次性 WARN 明示 best-effort（级别 WARN、含 fingerprint
-  与 tag、不刷屏）——复审时查日志证据。
+  、明示不宣称 JA3/JA4 等价、不刷屏；warn 不含 tag）——复审时查日志证据。
 - REALITY 是否按上游强制 utls：待拍板（强制会打断现有无 utls 配置），
   check_matrix.py 中标 EXPECT_DIFF，不擅自定案。
 

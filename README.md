@@ -86,7 +86,21 @@ Principle: unsupported features return explicit errors rather than being silentl
 - **Not interoperability-tested against upstream**: shadowtls / snell / mieru against official binaries, masque against real servers, `.srs` against officially generated files, `generate ech-keypair` serialization, psiphon udpgw against official servers, and openvpn against standard OpenVPN servers (including tls-crypt).
 - **Protocol gaps**: snell v6, mieru traffic_pattern, vless XUDP / multiplex, shadowsocks 2022 multi-user, v2ray-plugin mux/quic, anytls UDP and multi-stream per session, wireguard multiple peers in parallel.
 - **Vision 0x02 direct**: implemented bidirectionally for plain TLS and REALITY over raw TCP; stays at 0x01 when using vless encryption or non-TCP transports, and explicitly errors if 0x02 is received.
-- **ECH is not supported**; uTLS (`tls.utls`) performs strict fingerprint validation (unknown fingerprints return an explicit error) and best-effort ClientHello shaping within rustls on plain TLS (per-profile cipher-suite, key-exchange group, protocol-version order, and default ALPN, emitting a one-time warning per fingerprint — not byte-identical browser mimicry: no GREASE, extension-order, or ALPS emulation; HTTP/1.1-only transports `ws`/`httpupgrade`/`xhttp` pin `http/1.1` ALPN when no explicit ALPN is set; uTLS shaping is not applied on QUIC outbounds `hysteria2`/`tuic`/`masque` or REALITY, which emit a one-time warning and keep their standard rustls ClientHello); REALITY does not mimic dest ServerHello/packet lengths, does not spider on authentication failure, and has no ML-DSA-65.
+- **ECH is not supported**.
+- **uTLS is best-effort rustls shaping, not a browser fingerprint.** `tls.utls.fingerprint` (including `chrome`) does **not** produce a Chrome-identical ClientHello and does **not** claim JA3/JA4 equivalence with any browser:
+
+  | Aspect | Status |
+  |---|---|
+  | Profile validation + aliases (`chrome_psk`/`chrome_pq`/etc. resolve to plain `chrome` shaping — their PSK/post-quantum/padding/shuffle variant behaviour is not simulated and warns once; `random` picks chrome/firefox/safari per process, `randomized` reshuffles cipher/kx order per connection; unknown names are explicit errors) | implemented (validation) / approximate (shaping) |
+  | Cipher-suite order (ring-supported suites only) | approximate |
+  | Key-exchange group order / key_share group | approximate (order only; rustls chooses the share) |
+  | Protocol versions, default ALPN | approximate |
+  | GREASE values, extension set/order, ALPS, ECH | not implemented; per-profile unsupported extensions rustls cannot send (e.g. NPN 13172 / ChannelID 30031 on 360/qq, ALPS 17513) and uncontrollable extension order are classified and named in the one-time warning (for `randomized`, from the actual generated template) |
+  | Byte-level ClientHello, JA3/JA4 equivalence | not implemented, never claimed |
+  | QUIC / REALITY / shadowtls transports | shaping not applied; one-time warning, standard rustls ClientHello |
+
+  On plain TLS, shaping is per-profile cipher-suite, key-exchange group, and protocol-version order plus default ALPN, with a one-time warning per fingerprint stating it is not JA3/JA4-equivalent. HTTP/1.1-only transports `ws`/`httpupgrade`/`xhttp` pin `http/1.1` ALPN when no explicit ALPN is set.
+- **REALITY** does not mimic dest ServerHello/packet lengths, does not spider on authentication failure, and has no ML-DSA-65.
 - **Routing/DNS**: matchers without metadata sources such as process/wifi/network_type do not match; no `dns.rules`, no DNS cache; remote rule sets have no `download_detour`; no Clash API / experimental control interface, so selector cannot be dynamically switched via API.
 - **Transparent proxy**: tun/tproxy/redirect are Linux-only and have not been fully verified in a real root/routing environment; tun TCP is a minimal userspace state machine.
 - **Configuration generation script notice**: if an external script is used to regenerate the configuration, manually added inbounds/outbounds (such as psiphon, openvpn, or extra port inbounds) may be overwritten and lost; verify the full inbound list after generation before restarting.

@@ -2,7 +2,7 @@ name: naive-interop
 on:
   workflow_dispatch:
   push:
-    branches: [merge/naive-utls-20261228]
+    branches: [merge/naive-utls-20261228, fix/naive-utls-20261229]
 jobs:
   interop:
     runs-on: ubuntu-latest

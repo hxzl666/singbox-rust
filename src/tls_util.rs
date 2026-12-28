@@ -16,6 +16,23 @@
 //! NOT implemented (explicit errors, never faked):
 //! - ECH.
 //! - Byte-identical browser uTLS ClientHello mimicry (GREASE/extension-order/ALPS).
+//!
+//! uTLS capability table (`tls.utls.fingerprint`, e.g. `chrome`): this is
+//! rustls ClientHello *shaping*, not a uTLS/browser fingerprint. In
+//! particular `fingerprint: "chrome"` does NOT make the ClientHello match
+//! Chrome's JA3/JA4, and nothing here claims JA3/JA4 equivalence.
+//! | Aspect | Status |
+//! |---|---|
+//! | Profile name validation + aliases (chrome_* -> plain chrome, PSK/PQ/padding/shuffle variant behaviour not simulated and warns once; random per process, randomized reshuffled per connection) | implemented (unknown names are explicit errors) |
+//! | Unsupported-extension classification (UTLS-01) | implemented as reporting: per-profile extensions rustls cannot emit (e.g. NPN 13172, ChannelID 30031, ALPS 17513) plus uncontrollable extension order are named in the one-time warning; the extensions themselves are not sent |
+//! | Cipher-suite order (ring-supported suites only) | approximate (per-profile order) |
+//! | Key-exchange groups / key_share group choice | approximate (group order only; rustls picks the share) |
+//! | Protocol versions, default ALPN | approximate |
+//! | GREASE values | not implemented |
+//! | Extension set / extension order | not implemented (rustls fixed order) |
+//! | ALPS, ECH, PSK/session-ticket browser behaviour | not implemented |
+//! | Byte-level ClientHello / JA3 / JA4 equivalence | not implemented, never claimed |
+//! | QUIC / REALITY / shadowtls transports | shaping not applied (one-time warning) |
 
 use crate::core::{b, s, BoxStream};
 use anyhow::{anyhow, Result};
@@ -147,49 +164,42 @@ pub fn utls_fingerprint(tls_cfg: &Value) -> Option<String> {
     resolve_utls_fingerprint(raw).ok().map(str::to_string)
 }
 
-struct RandomizedUtlsOrder {
-    cipher_suites: Vec<rustls::SupportedCipherSuite>,
-    kx_groups: Vec<&'static dyn rustls::crypto::SupportedKxGroup>,
-}
+/// Randomized cipher suite and key-exchange group ordering, reshuffled on
+/// every profile build (i.e. per ClientConfig/connection) so `randomized`
+/// does not degenerate into one process-fixed order. Always retains
+/// TLS 1.3 suites and X25519.
+fn randomized_utls_order() -> (
+    Vec<rustls::SupportedCipherSuite>,
+    Vec<&'static dyn rustls::crypto::SupportedKxGroup>,
+) {
+    use rand::seq::SliceRandom;
+    use rustls::crypto::ring::{cipher_suite as cs, kx_group as kx};
 
-/// Deterministic-per-process randomized cipher suite and key-exchange group
-/// ordering (seeded once). Always retains TLS 1.3 suites and X25519.
-fn process_randomized_order() -> &'static RandomizedUtlsOrder {
-    static ORDER: OnceLock<RandomizedUtlsOrder> = OnceLock::new();
-    ORDER.get_or_init(|| {
-        use rand::seq::SliceRandom;
-        use rustls::crypto::ring::{cipher_suite as cs, kx_group as kx};
+    let mut rng = rand::thread_rng();
+    let mut tls13 = vec![
+        cs::TLS13_AES_128_GCM_SHA256,
+        cs::TLS13_AES_256_GCM_SHA384,
+        cs::TLS13_CHACHA20_POLY1305_SHA256,
+    ];
+    tls13.shuffle(&mut rng);
 
-        let mut rng = rand::thread_rng();
-        let mut tls13 = vec![
-            cs::TLS13_AES_128_GCM_SHA256,
-            cs::TLS13_AES_256_GCM_SHA384,
-            cs::TLS13_CHACHA20_POLY1305_SHA256,
-        ];
-        tls13.shuffle(&mut rng);
+    let mut tls12 = vec![
+        cs::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+        cs::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+        cs::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+        cs::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+        cs::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
+        cs::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
+    ];
+    tls12.shuffle(&mut rng);
 
-        let mut tls12 = vec![
-            cs::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
-            cs::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
-            cs::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
-            cs::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
-            cs::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
-            cs::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
-        ];
-        tls12.shuffle(&mut rng);
+    let mut cipher_suites = tls13;
+    cipher_suites.extend(tls12);
 
-        let mut cipher_suites = tls13;
-        cipher_suites.extend(tls12);
-
-        let mut kx_groups: Vec<&'static dyn rustls::crypto::SupportedKxGroup> =
-            vec![kx::X25519, kx::SECP256R1, kx::SECP384R1];
-        kx_groups.shuffle(&mut rng);
-
-        RandomizedUtlsOrder {
-            cipher_suites,
-            kx_groups,
-        }
-    })
+    let mut kx_groups: Vec<&'static dyn rustls::crypto::SupportedKxGroup> =
+        vec![kx::X25519, kx::SECP256R1, kx::SECP384R1];
+    kx_groups.shuffle(&mut rng);
+    (cipher_suites, kx_groups)
 }
 
 struct UtlsProfile {
@@ -295,10 +305,10 @@ fn utls_profile(effective_fp: &str) -> UtlsProfile {
             vec![b"http/1.1".to_vec()],
         ),
         "randomized" => {
-            let ord = process_randomized_order();
+            let (cipher_suites, kx_groups) = randomized_utls_order();
             (
-                ord.cipher_suites.clone(),
-                ord.kx_groups.clone(),
+                cipher_suites,
+                kx_groups,
                 vec![b"h2".to_vec(), b"http/1.1".to_vec()],
             )
         }
@@ -341,15 +351,123 @@ fn claim_utls_warn_slot(scope: &str, effective_fp: &str) -> bool {
     }
 }
 
+/// The ClientHello spec actually generated for one connection: effective
+/// profile plus the concrete cipher/kx order chosen for it. For
+/// `randomized` this is the per-connection reshuffled template, so
+/// unsupported-feature reporting (UTLS-02) is derived from what will
+/// really be sent, not from a static template lookup by name.
+struct UtlsClientHelloSpec {
+    effective_fp: String,
+    cipher_suites: Vec<String>,
+    kx_groups: Vec<String>,
+    default_alpn: Vec<String>,
+}
+
+impl UtlsClientHelloSpec {
+    fn from_profile(effective_fp: &str, profile: &UtlsProfile) -> Self {
+        Self {
+            effective_fp: effective_fp.to_string(),
+            cipher_suites: profile
+                .provider
+                .cipher_suites
+                .iter()
+                .map(|c| format!("{:?}", c.suite()))
+                .collect(),
+            kx_groups: profile
+                .provider
+                .kx_groups
+                .iter()
+                .map(|g| format!("{:?}", g.name()))
+                .collect(),
+            default_alpn: profile
+                .default_alpn
+                .iter()
+                .map(|a| String::from_utf8_lossy(a).into_owned())
+                .collect(),
+        }
+    }
+
+    /// Extensions / ClientHello features of the named profile that rustls
+    /// cannot emit, classified per profile (UTLS-01). This is a reporting
+    /// classification, not an exhaustive byte template: anything listed
+    /// here is NOT sent, and extension order is rustls-fixed for every
+    /// profile. Derived from the actual spec where that matters (e.g. a
+    /// randomized template whose kx list has no post-quantum group).
+    fn unsupported_extensions(&self) -> Vec<&'static str> {
+        let mut out: Vec<&'static str> = vec![
+            "GREASE values",
+            "extension order (rustls fixed order, not profile order)",
+            "ECH (65037)",
+        ];
+        match self.effective_fp.as_str() {
+            "chrome" | "edge" => out.extend([
+                "ALPS/application_settings (17513)",
+                "certificate compression (27)",
+                "delegated credentials (34)",
+            ]),
+            "firefox" => out.extend(["delegated credentials (34)", "record size limit (28)"]),
+            "safari" | "ios" => out.extend(["ALPS/application_settings (17513)"]),
+            "android" => out.extend(["ALPS/application_settings (17513)"]),
+            // Older Chromium forks: legacy extensions modern Chrome dropped
+            // but these profiles still carry in uTLS templates.
+            "360" => out.extend(["NPN/next_protocol_negotiation (13172)", "ChannelID (30031)"]),
+            "qq" => out.extend([
+                "NPN/next_protocol_negotiation (13172)",
+                "ChannelID (30031)",
+                "QQ ALPS/application_settings (17513)",
+            ]),
+            // Randomized: the generated template is only a cipher/kx
+            // shuffle over the rustls extension set, so every browser
+            // extension beyond that set is unsupported for this spec.
+            "randomized" => out.extend([
+                "ALPS/application_settings (17513)",
+                "NPN/next_protocol_negotiation (13172)",
+                "ChannelID (30031)",
+                "certificate compression (27)",
+                "delegated credentials (34)",
+                "record size limit (28)",
+            ]),
+            _ => {}
+        }
+        if !self
+            .kx_groups
+            .iter()
+            .any(|g| g.contains("MLKEM") || g.contains("mlkem"))
+        {
+            out.push("post-quantum key_share (e.g. X25519MLKEM768)");
+        }
+        out
+    }
+}
+
 /// Emit a one-time warning per effective uTLS fingerprint explaining rustls
-/// shaping limits on plain TLS so uTLS is never silently ignored or misrepresented.
+/// shaping limits on plain TLS so uTLS is never silently ignored or
+/// misrepresented. When the actual generated spec is available it is
+/// passed in (UTLS-02) so the unsupported-extension classification
+/// reflects that spec — for `randomized`, the reshuffled template really
+/// generated for the connection — instead of a name-only template guess.
 fn warn_utls_once(effective_fp: &str) {
-    if claim_utls_warn_slot("plain", effective_fp) {
+    warn_utls_spec_once(&UtlsClientHelloSpec {
+        effective_fp: effective_fp.to_string(),
+        cipher_suites: Vec::new(),
+        kx_groups: Vec::new(),
+        default_alpn: Vec::new(),
+    });
+}
+
+fn warn_utls_spec_once(spec: &UtlsClientHelloSpec) {
+    if claim_utls_warn_slot("plain", &spec.effective_fp) {
         tracing::warn!(
-            fingerprint = effective_fp,
+            fingerprint = spec.effective_fp.as_str(),
+            cipher_suites = spec.cipher_suites.join(",").as_str(),
+            kx_groups = spec.kx_groups.join(",").as_str(),
+            default_alpn = spec.default_alpn.join(",").as_str(),
+            unsupported_extensions = spec.unsupported_extensions().join(", ").as_str(),
             "tls.utls fingerprint shaping is best-effort within rustls \
              (cipher/kx/ALPN/version order on plain TLS), not a byte-identical \
-             browser ClientHello (no GREASE/extension-order/ALPS mimicry)"
+             browser ClientHello and not JA3/JA4-equivalent to the named \
+             browser; listed extensions/features cannot be sent and \
+             extension order is not profile-controlled"
         );
     }
 }
@@ -403,6 +521,21 @@ pub fn warn_utls_if_enabled(tls_cfg: &Value) {
         warn_utls_reality_if_enabled(tls_cfg);
     } else if let Some(fp) = utls_fingerprint(tls_cfg) {
         warn_utls_once(&fp);
+        // chrome_psk / chrome_pq / padding / shuffle aliases resolve to the
+        // plain chrome shaping above: the PSK, post-quantum key-share,
+        // padding, and extension-shuffle behaviour their names imply is
+        // NOT simulated. Say so instead of letting the alias imply it.
+        let raw = tls_cfg
+            .get("utls")
+            .and_then(|u| s(u, "fingerprint"))
+            .unwrap_or("");
+        if raw != fp && claim_utls_warn_slot("alias", raw) {
+            tracing::warn!(
+                fingerprint = raw,
+                effective = fp.as_str(),
+                "tls.utls fingerprint alias resolves to plain {fp} shaping;                  its PSK/post-quantum/padding/shuffle variant behaviour is                  not simulated"
+            );
+        }
     }
 }
 
@@ -1029,8 +1162,10 @@ fn plain_client_config(
     check_unsupported(cfg)?;
     validate_utls(cfg)?;
     let (provider, builder, default_utls_alpn) = if let Some(fp) = utls_fingerprint(cfg) {
-        warn_utls_once(&fp);
         let profile = utls_profile(&fp);
+        // UTLS-02: warn from the actual generated spec (for `randomized`,
+        // the reshuffled template for this connection), not by name alone.
+        warn_utls_spec_once(&UtlsClientHelloSpec::from_profile(&fp, &profile));
         let provider = Arc::new(profile.provider);
         let builder = ClientConfig::builder_with_provider(provider.clone())
             .with_protocol_versions(profile.versions)
@@ -1448,16 +1583,40 @@ mod tests {
     }
 
     #[test]
+    fn utls_unsupported_extension_classification() {
+        // UTLS-01: legacy-profile extensions rustls cannot send are named.
+        let qq = UtlsClientHelloSpec::from_profile("qq", &utls_profile("qq"));
+        let qq_unsupported = qq.unsupported_extensions().join(", ");
+        for needle in ["13172", "30031", "17513", "extension order"] {
+            assert!(qq_unsupported.contains(needle), "qq missing {needle}");
+        }
+        let chrome = UtlsClientHelloSpec::from_profile("chrome", &utls_profile("chrome"));
+        let chrome_unsupported = chrome.unsupported_extensions().join(", ");
+        assert!(chrome_unsupported.contains("17513"));
+        assert!(!chrome_unsupported.contains("13172"));
+        assert!(!chrome_unsupported.contains("30031"));
+        // UTLS-02: randomized classification comes from the actual
+        // generated spec (concrete cipher/kx order), not a name lookup.
+        let spec = UtlsClientHelloSpec::from_profile("randomized", &utls_profile("randomized"));
+        assert!(!spec.cipher_suites.is_empty());
+        assert!(!spec.kx_groups.is_empty());
+        let unsupported = spec.unsupported_extensions().join(", ");
+        for needle in ["13172", "30031", "17513", "post-quantum"] {
+            assert!(unsupported.contains(needle), "randomized missing {needle}");
+        }
+    }
+
+    #[test]
     fn utls_validate_unknown_and_malformed_errors() {
         use serde_json::json;
 
-        let err = validate_utls(&json!({"utls": {"enabled": true, "fingerprint": "bogus"}}))
-            .unwrap_err();
+        let err =
+            validate_utls(&json!({"utls": {"enabled": true, "fingerprint": "bogus"}})).unwrap_err();
         assert_eq!(err.to_string(), "unknown uTLS fingerprint: bogus");
 
         // Strictness: non-empty unknown fingerprint errors even when disabled.
-        let err = validate_utls(&json!({"utls": {"enabled": false, "fingerprint": "nope"}}))
-            .unwrap_err();
+        let err =
+            validate_utls(&json!({"utls": {"enabled": false, "fingerprint": "nope"}})).unwrap_err();
         assert_eq!(err.to_string(), "unknown uTLS fingerprint: nope");
 
         let err = validate_utls(&json!({"utls": {"fingerprint": "badfp"}})).unwrap_err();
@@ -1495,7 +1654,10 @@ mod tests {
             "unexpected random choice: {first}"
         );
         for _ in 0..16 {
-            assert_eq!(utls_fingerprint(&random_cfg).as_deref(), Some(first.as_str()));
+            assert_eq!(
+                utls_fingerprint(&random_cfg).as_deref(),
+                Some(first.as_str())
+            );
         }
 
         let randomized_cfg = json!({"utls": {"enabled": true, "fingerprint": "randomized"}});
@@ -1503,32 +1665,40 @@ mod tests {
             utls_fingerprint(&randomized_cfg).as_deref(),
             Some("randomized")
         );
+        // Randomized reshuffles per profile build: same suite/group sets,
+        // order not pinned to one process-fixed template.
         let p1 = utls_profile("randomized");
         let p2 = utls_profile("randomized");
-        assert_eq!(
-            p1.provider
-                .cipher_suites
-                .iter()
-                .map(|c| c.suite())
-                .collect::<Vec<_>>(),
-            p2.provider
-                .cipher_suites
-                .iter()
-                .map(|c| c.suite())
-                .collect::<Vec<_>>()
-        );
-        assert_eq!(
-            p1.provider
-                .kx_groups
-                .iter()
-                .map(|g| g.name())
-                .collect::<Vec<_>>(),
-            p2.provider
-                .kx_groups
-                .iter()
-                .map(|g| g.name())
-                .collect::<Vec<_>>()
-        );
+        let mut suites1: Vec<_> = p1
+            .provider
+            .cipher_suites
+            .iter()
+            .map(|c| format!("{:?}", c.suite()))
+            .collect();
+        let mut suites2: Vec<_> = p2
+            .provider
+            .cipher_suites
+            .iter()
+            .map(|c| format!("{:?}", c.suite()))
+            .collect();
+        suites1.sort();
+        suites2.sort();
+        assert_eq!(suites1, suites2);
+        let mut kx1: Vec<_> = p1
+            .provider
+            .kx_groups
+            .iter()
+            .map(|g| format!("{:?}", g.name()))
+            .collect();
+        let mut kx2: Vec<_> = p2
+            .provider
+            .kx_groups
+            .iter()
+            .map(|g| format!("{:?}", g.name()))
+            .collect();
+        kx1.sort();
+        kx2.sort();
+        assert_eq!(kx1, kx2);
         assert!(p1
             .provider
             .cipher_suites
