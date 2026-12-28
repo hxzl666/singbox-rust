@@ -54,8 +54,18 @@ class BulkServer(threading.Thread):
             c.close()
 
 class UdpProxy(threading.Thread):
+    """Userspace UDP impairment proxy.
+
+    This sandbox returns EPERM for unconnected UDP sendto, so the proxy
+    uses connected sockets both ways: an upstream socket connect()ed to
+    the server, and a downstream socket bound (SO_REUSEADDR/REUSEPORT)
+    to the listen port and connect()ed to the client once known.
+    Client packets may arrive on either the listen or downstream
+    socket; both are treated as client->server.
+    """
     def __init__(self, listen_port, target_port, loss, delay_ms, seed=42):
         super().__init__(daemon=True)
+        self.listen_port = listen_port
         self.target = ("127.0.0.1", target_port)
         self.loss = loss; self.delay = delay_ms / 1000.0
         self.rng = random.Random(seed)
@@ -64,38 +74,88 @@ class UdpProxy(threading.Thread):
         self.bytes_c2s = 0; self.bytes_s2c = 0; self.pkts_c2s = 0; self.pkts_s2c = 0
         self.dropped = 0
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
         self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 8 << 20)
         self.sock.bind(("127.0.0.1", listen_port))
+        self.upstream = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.upstream.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 8 << 20)
+        self.upstream.connect(self.target)
+        self.downstream = None
         self.stop_flag = False
+    def _ensure_downstream(self, client_addr):
+        if self.downstream is None:
+            ds = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            ds.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            ds.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+            ds.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 8 << 20)
+            ds.bind(("127.0.0.1", self.listen_port))
+            ds.connect(client_addr)
+            self.downstream = ds
     def run(self):
+        # Single-threaded delay queue (heap by release time, FIFO
+        # tiebreak): per-packet Timer threads reorder packets and
+        # collapse throughput, which would corrupt the measurement.
+        import heapq, select
+        queue = []  # (release_time, seq, out_socket, data)
+        seq = 0
         while not self.stop_flag:
+            socks = [self.sock, self.upstream]
+            if self.downstream is not None:
+                socks.append(self.downstream)
+            timeout = 0.5
+            if queue:
+                timeout = max(0.0, min(0.5, queue[0][0] - time.time()))
             try:
-                self.sock.settimeout(0.5)
-                data, addr = self.sock.recvfrom(65536)
-            except (socket.timeout, OSError):
-                continue
-            if addr == self.target:
-                dest = self.client_addr; direction = "s2c"
-                if dest is None: continue
-            else:
-                self.client_addr = addr; dest = self.target; direction = "c2s"
-            with self.lock:
-                if direction == "c2s": self.bytes_c2s += len(data); self.pkts_c2s += 1
-                else: self.bytes_s2c += len(data); self.pkts_s2c += 1
-                drop = self.rng.random() < self.loss
-                if drop: self.dropped += 1
-            if drop: continue
-            if self.delay > 0:
-                t = threading.Timer(self.delay, self._send, args=(data, dest)); t.daemon = True; t.start()
-            else:
-                self._send(data, dest)
-    def _send(self, data, dest):
-        try: self.sock.sendto(data, dest)
+                ready, _, _ = select.select(socks, [], [], timeout)
+            except (OSError, ValueError):
+                ready = []
+            now = time.time()
+            while queue and queue[0][0] <= now:
+                _, _, out, data = heapq.heappop(queue)
+                self._send(out, data)
+            for sk in ready:
+                # Drain all available packets per readiness event.
+                try: sk.setblocking(False)
+                except OSError: continue
+                while True:
+                    try:
+                        data, addr = sk.recvfrom(65536)
+                    except (BlockingIOError, InterruptedError):
+                        break
+                    except OSError:
+                        break
+                    if sk is self.upstream:
+                        direction = "s2c"
+                    else:
+                        direction = "c2s"
+                        if self.client_addr is None:
+                            self.client_addr = addr
+                            self._ensure_downstream(addr)
+                    with self.lock:
+                        if direction == "c2s": self.bytes_c2s += len(data); self.pkts_c2s += 1
+                        else: self.bytes_s2c += len(data); self.pkts_s2c += 1
+                        drop = self.rng.random() < self.loss
+                        if drop: self.dropped += 1
+                    if drop: continue
+                    out = self.upstream if direction == "c2s" else self.downstream
+                    if out is None: continue
+                    if self.delay > 0:
+                        seq += 1
+                        heapq.heappush(queue, (time.time() + self.delay, seq, out, data))
+                    else:
+                        self._send(out, data)
+                try: sk.setblocking(True)
+                except OSError: pass
+    def _send(self, out, data):
+        try: out.send(data)
         except OSError: pass
     def stop(self):
         self.stop_flag = True
-        try: self.sock.close()
-        except OSError: pass
+        for sk in [self.sock, self.upstream, self.downstream]:
+            if sk is not None:
+                try: sk.close()
+                except OSError: pass
 
 def socks_connect(socks_port, dest_port, timeout=15):
     s = socket.create_connection(("127.0.0.1", socks_port), timeout=timeout)
@@ -132,13 +192,17 @@ def run_cell(server_bin, client_bin, mbps, loss, delay_ms, nbytes, cert, key, ig
     cdown = mbps if client_down is None else client_down
     srv_in = {"type": "hysteria2", "tag": "hy2-in", "listen": "127.0.0.1", "listen_port": srv_port,
               "users": [{"password": "secret"}],
+              # salamander obfs forces this kernel's EPERM-fallback UDP
+              # socket on the server side (sandbox blocks unconnected
+              # UDP sendmsg); official sing-box supports it too.
+              "obfs": {"type": "salamander", "password": "obfs-pw"},
               "tls": {"enabled": True, "server_name": "localhost", "certificate_path": cert, "key_path": key}}
     if sup: srv_in["up_mbps"] = sup
     if sdown: srv_in["down_mbps"] = sdown
     if ignore: srv_in["ignore_client_bandwidth"] = True
     srv_cfg = {"log": {"level": "warn"}, "inbounds": [srv_in], "outbounds": [{"type": "direct", "tag": "direct"}]}
     cli_out = {"type": "hysteria2", "tag": "hy2-out", "server": "127.0.0.1", "server_port": proxy_port,
-               "password": "secret", "tls": {"enabled": True, "server_name": "localhost", "insecure": True}}
+               "password": "secret", "obfs": {"type": "salamander", "password": "obfs-pw"}, "tls": {"enabled": True, "server_name": "localhost", "insecure": True}}
     if cup: cli_out["up_mbps"] = cup
     if cdown: cli_out["down_mbps"] = cdown
     cli_cfg = {"log": {"level": "warn"},
@@ -153,7 +217,14 @@ def run_cell(server_bin, client_bin, mbps, loss, delay_ms, nbytes, cert, key, ig
         for binpath, cfg, name in [(server_bin, sp, "srv"), (client_bin, cp, "cli")]:
             log = open(f"{ROOT}/{name}.log", "wb")
             procs.append(subprocess.Popen([binpath, "run", "-c", cfg], stdout=log, stderr=log))
-        time.sleep(1.2)
+        # Wait for the client socks inbound (slow under sandbox CPU cap).
+        for _ in range(150):
+            try:
+                probe = socket.create_connection(("127.0.0.1", socks_port), timeout=0.2)
+                probe.close(); break
+            except OSError:
+                time.sleep(0.1)
+        time.sleep(0.5)
         idle_rtt = ping_rtt(socks_port, bulk.port)
         # download bulk, measure; sample loaded RTT midway in another thread
         loaded = {}
@@ -197,9 +268,15 @@ def main():
                         "-days", "2", "-nodes", "-subj", "/CN=localhost"], check=True, capture_output=True)
     results = []
     if args.mode == "matrix":
-        for mbps, nbytes in [(10, 4 << 20), (50, 16 << 20), (100, 32 << 20)]:
+        for mbps, nbytes in [(10, 2 << 20), (50, 4 << 20), (100, 4 << 20)]:
             for loss in [0.0, 0.01, 0.03, 0.05, 0.10]:
-                r = run_cell(args.ours, args.ours, mbps, loss, 25, nbytes, cert, key, label="ours-ours")
+                for attempt in range(2):
+                    try:
+                        r = run_cell(args.ours, args.ours, mbps, loss, 25, nbytes, cert, key, label="ours-ours")
+                        break
+                    except Exception as e:
+                        r = {"label": "ours-ours", "mbps": mbps, "loss_pct": loss * 100,
+                             "failed": True, "error": str(e)}
                 print(json.dumps(r), flush=True); results.append(r)
     else:
         # interop both directions, 50Mbps, 0% and 3% loss, 25ms one-way delay

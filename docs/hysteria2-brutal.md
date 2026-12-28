@@ -87,3 +87,43 @@ forever.
 - Impairment results (see `scripts/hy2-impairment-matrix.py`) are
   loopback with userspace simulated UDP loss/delay injection, not
   netem and not a real WAN path, unless a result row says otherwise.
+
+## Impairment / interop results (2026-12-29, this branch, debug build)
+
+Loopback, userspace simulated UDP impairment proxy
+(`scripts/hy2-impairment-matrix.py`, seeded loss, 25ms one-way delay,
+salamander obfs on — required in this sandbox, whose UDP policy returns
+EPERM for unconnected sendmsg; not netem, not WAN). Download direction,
+2MiB (10Mbps) / 4MiB (50/100Mbps) per cell. Absolute goodput is capped
+well below the negotiated rate by the sandbox CPU share (1.5 vCPU shared
+with parallel workers), the debug build, and this kernel's client-side
+relay path (BBR mode measured the same ~3Mbps; an official sing-box
+1.14.11 client against our server reached ~11Mbps under identical
+conditions). So this matrix validates loss behavior and wire overhead,
+**not** pacing at the negotiated rate; pacing correctness rests on the
+derivation and unit tests above. Loaded RTT at 50/100Mbps shows large
+queueing under these conditions and needs re-measurement on an
+uncontended host / release build before any rate claim.
+
+| target | loss 0% | 1% | 3% | 5% | 10% | wire overhead @10% |
+|---|---|---|---|---|---|---|
+| 10Mbps goodput | 4.08 | 3.97 | 3.97 | 4.00 | 3.41 | 1.138 |
+| 50Mbps goodput | 6.35 | 2.60 | 3.42 | 3.19 | 2.93 | 1.141 |
+| 100Mbps goodput | 6.71 | 3.60 | 3.73 | 3.38 | 2.96 | 1.141 |
+
+Wire overhead ratio grows with loss as expected (1.03 @0% → 1.14 @10%:
+retransmissions + QUIC/obfs framing). Idle RTT 95–231ms (25ms×2 proxy
+delay + sandbox scheduling), loaded RTT 164–1634ms.
+
+Interop vs official sing-box 1.14.11 (same harness):
+- Our server + official client, 50Mbps: 10.93Mbps @0% loss,
+  10.17Mbps @3% loss — works, including CC-RX negotiation and
+  salamander obfs.
+- Official server + our client: handshake timeout in this sandbox;
+  official server + official client fails the same way here (Go UDP
+  sendmsg hits the sandbox EPERM policy), so this direction is
+  **unverified in this environment**, not shown broken.
+- `ignore_client_bandwidth` runtime checks (our server+client):
+  ignore=true with no server bandwidth → connection works on BBR
+  (8.83Mbps, 5ms delay cell); ignore=true with `down_mbps` set and
+  client CC-RX=0 → auth rejected as specified.
