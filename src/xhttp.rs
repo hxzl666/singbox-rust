@@ -381,8 +381,21 @@ fn parse_xmux(v: Option<&Value>) -> Result<Xmux> {
             return Err(anyhow!("xhttp xmux.{name}: invalid range {}-{}", r.from, r.to));
         }
     }
-    if xmux.h_keep_alive_period < 0 {
-        return Err(anyhow!("xhttp xmux.hKeepAlivePeriod: must be >= 0"));
+    if xmux.h_keep_alive_period < 0 || xmux.h_keep_alive_period > 86_400 {
+        return Err(anyhow!(
+            "xhttp xmux.hKeepAlivePeriod: out of range 0..=86400"
+        ));
+    }
+    for (name, r, cap) in [
+        ("maxConcurrency", xmux.max_concurrency, 1_000_000i64),
+        ("maxConnections", xmux.max_connections, 1_000_000),
+        ("cMaxReuseTimes", xmux.c_max_reuse_times, 1_000_000),
+        ("hMaxRequestTimes", xmux.h_max_request_times, 1_000_000),
+        ("hMaxReusableSecs", xmux.h_max_reusable_secs, 315_360_000),
+    ] {
+        if r.to > cap {
+            return Err(anyhow!("xhttp xmux.{name}: too large (max {cap})"));
+        }
     }
     if xmux.max_connections.to > 0 && xmux.max_concurrency.to > 0 {
         return Err(anyhow!(
@@ -676,8 +689,10 @@ pub fn parse_config(cfg: &Value) -> Result<XhttpConfig> {
         }
     }
     let server_max_header_bytes = opt_i64(obj, "serverMaxHeaderBytes")?;
-    if server_max_header_bytes < 0 {
-        return Err(anyhow!("xhttp serverMaxHeaderBytes: invalid negative value"));
+    if server_max_header_bytes < 0 || server_max_header_bytes > 1024 * 1024 {
+        return Err(anyhow!(
+            "xhttp serverMaxHeaderBytes: out of range 0..=1048576"
+        ));
     }
     let sc_max_each_post_bytes = opt_range(obj, "scMaxEachPostBytes")?;
     if sc_max_each_post_bytes.from < 0
@@ -1438,7 +1453,7 @@ fn extract_meta(cfg: &XhttpConfig, req: &HttpRequest) -> (String, String) {
         Vec::new()
     };
     let mut idx = 0;
-    let mut take_path = |idx: &mut usize| -> String {
+    let take_path = |idx: &mut usize| -> String {
         let v = subpath.get(*idx).map(|s| s.to_string()).unwrap_or_default();
         *idx += 1;
         v
@@ -1539,6 +1554,18 @@ fn build_request(
     }
     apply_meta(cfg, &mut req, session, seq);
     apply_padding_request(cfg, &mut req, scheme);
+    // Merge all Cookie headers into one (cookie placement emits
+    // several; header_set-style collapsing would lose chunks).
+    let cookies: Vec<String> = req
+        .headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("cookie"))
+        .map(|(_, v)| v.clone())
+        .collect();
+    if cookies.len() > 1 {
+        req.headers.retain(|(k, _)| !k.eq_ignore_ascii_case("cookie"));
+        req.headers.push(("cookie".into(), cookies.join("; ")));
+    }
     req
 }
 
@@ -2048,7 +2075,7 @@ async fn pump_h1_body<R: tokio::io::AsyncRead + Unpin>(
                 let mut tail = Vec::new();
                 loop {
                     match tokio::time::timeout(std::time::Duration::from_secs(60), r.read(&mut byte)).await {
-                        Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break 'outer,
+                        Ok(Ok(0)) | Ok(Err(_)) | Err(_) => { out.fail("h1 chunked trailer truncated"); return false; }
                         Ok(_) => {
                             tail.push(byte[0]);
                             if tail.ends_with(b"\r\n\r\n") || tail == b"\r\n" {
@@ -2065,9 +2092,9 @@ async fn pump_h1_body<R: tokio::io::AsyncRead + Unpin>(
             let mut buf = vec![0u8; 16384];
             while remain > 0 {
                 let want = remain.min(buf.len());
-                match r.read(&mut buf[..want]).await {
-                    Ok(0) | Err(_) => { out.fail("h1 response body truncated/framing error"); return false; }
-                    Ok(n) => {
+                match tokio::time::timeout(std::time::Duration::from_secs(3600), r.read(&mut buf[..want])).await {
+                    Ok(Ok(0)) | Ok(Err(_)) | Err(_) => { out.fail("h1 response body truncated/framing error"); return false; }
+                    Ok(Ok(n)) => {
                         if out.write_all(&buf[..n]).await.is_err() {
                             { out.fail("h1 response body truncated/framing error"); return false; }
                         }
@@ -2094,9 +2121,9 @@ async fn pump_h1_body<R: tokio::io::AsyncRead + Unpin>(
         let mut buf = vec![0u8; 16384];
         while remain > 0 {
             let want = (remain as usize).min(buf.len());
-            match r.read(&mut buf[..want]).await {
-                Ok(0) | Err(_) => { out.fail("h1 response body truncated/framing error"); return false; }
-                Ok(n) => {
+            match tokio::time::timeout(std::time::Duration::from_secs(3600), r.read(&mut buf[..want])).await {
+                Ok(Ok(0)) | Ok(Err(_)) | Err(_) => { out.fail("h1 response body truncated/framing error"); return false; }
+                Ok(Ok(n)) => {
                     if out.write_all(&buf[..n]).await.is_err() {
                         { out.fail("h1 response body truncated/framing error"); return false; }
                     }
@@ -2110,9 +2137,9 @@ async fn pump_h1_body<R: tokio::io::AsyncRead + Unpin>(
     // Till EOF: connection cannot be reused.
     let mut buf = vec![0u8; 16384];
     loop {
-        match r.read(&mut buf).await {
-            Ok(0) | Err(_) => break,
-            Ok(n) => {
+        match tokio::time::timeout(std::time::Duration::from_secs(3600), r.read(&mut buf)).await {
+            Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
+            Ok(Ok(n)) => {
                 if out.write_all(&buf[..n]).await.is_err() {
                     break;
                 }
@@ -2392,7 +2419,7 @@ impl XmuxClient {
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
     fn done_running(&self) {
-        let _ = self.running.fetch_update(
+        let _ = self.running.try_update(
             std::sync::atomic::Ordering::SeqCst,
             std::sync::atomic::Ordering::SeqCst,
             |cur| Some((cur - 1).max(0)),
@@ -2417,15 +2444,29 @@ impl XmuxClient {
     }
 }
 
+/// Decrements xmux running count on drop, including task abort
+/// and error paths between get_client and bridge_exchange.
+struct RunningGuard(Arc<XmuxClient>);
+impl Drop for RunningGuard {
+    fn drop(&mut self) {
+        self.0.done_running();
+    }
+}
+impl std::ops::Deref for RunningGuard {
+    type Target = XmuxClient;
+    fn deref(&self) -> &XmuxClient {
+        &self.0
+    }
+}
+
 struct XmuxManager {
     cfg: XhttpConfig,
-    transport_cfg: Value,
     tls_cfg: Value,
     server: Addr,
     version: HttpVersion,
     concurrency: i64,
     connections: i64,
-    clients: tokio::sync::Mutex<(Vec<Arc<XmuxClient>>, usize)>,
+    clients: Mutex<(Vec<Arc<XmuxClient>>, usize)>,
 }
 
 impl XmuxManager {
@@ -2511,10 +2552,15 @@ impl XmuxManager {
     /// Xray `getXmuxClient(create=true)` semantics. The manager
     /// lock is NOT held across dialling; a pending counter keeps
     /// maxConnections honoured while dials run concurrently.
-    async fn get_client(&self) -> Result<Arc<XmuxClient>> {
+    async fn get_client(&self) -> Result<RunningGuard> {
+        enum Decision {
+            Pick(Arc<XmuxClient>),
+            Dial,
+            Wait,
+        }
         loop {
-            let need_new = {
-                let mut guard = self.clients.lock().await;
+            let decision = {
+                let mut guard = self.clients.lock().unwrap_or_else(|e| e.into_inner());
                 let (clients, pending) = &mut *guard;
                 clients.retain(|c| {
                     if c.exhausted() {
@@ -2526,16 +2572,14 @@ impl XmuxManager {
                         true
                     }
                 });
-                if clients.is_empty() && *pending == 0 {
-                    *pending += 1;
-                    true
-                } else if self.connections > 0
-                    && ((clients.len() + *pending) as i64) < self.connections
+                if (clients.is_empty() && *pending == 0)
+                    || (self.connections > 0
+                        && ((clients.len() + *pending) as i64) < self.connections)
                 {
                     *pending += 1;
-                    true
+                    Decision::Dial
                 } else {
-                    let eligible: Vec<&Arc<XmuxClient>> = if self.concurrency > 0 {
+                    let eligible: Vec<Arc<XmuxClient>> = if self.concurrency > 0 {
                         clients
                             .iter()
                             .filter(|c| {
@@ -2543,45 +2587,65 @@ impl XmuxManager {
                                     as i64)
                                     < self.concurrency
                             })
+                            .cloned()
                             .collect()
                     } else {
-                        clients.iter().collect()
+                        clients.clone()
                     };
                     if eligible.is_empty() {
                         if *pending > 0 {
-                            // A dial is in flight that may satisfy
-                            // us; wait briefly instead of overshooting
-                            // maxConnections.
-                            drop(guard);
-                            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                            continue;
+                            Decision::Wait
+                        } else {
+                            *pending += 1;
+                            Decision::Dial
                         }
-                        *pending += 1;
-                        true
                     } else {
-                        let pick =
-                            eligible[rand::random::<usize>() % eligible.len()].clone();
-                        let mut lu = pick.left_usage.lock().unwrap_or_else(|e| e.into_inner());
-                        if *lu > 0 {
-                            *lu -= 1;
-                        }
-                        drop(lu);
-                        pick.add_running();
-                        return Ok(pick);
+                        Decision::Pick(
+                            eligible[rand::random::<usize>() % eligible.len()].clone(),
+                        )
                     }
                 }
             };
-            if need_new {
-                // pending was incremented under the decision lock.
-                let dialed = self.new_client().await;
-                let mut guard = self.clients.lock().await;
-                guard.1 = guard.1.saturating_sub(1);
-                let client = dialed?;
-                guard.0.push(client.clone());
-                client.add_running();
-                // First use does not decrement left_usage: creation
-                // already stored cMaxReuseTimes.rand()-1 (Xray).
-                return Ok(client);
+            match decision {
+                Decision::Wait => {
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    continue;
+                }
+                Decision::Pick(pick) => {
+                    {
+                        let mut lu =
+                            pick.left_usage.lock().unwrap_or_else(|e| e.into_inner());
+                        if *lu > 0 {
+                            *lu -= 1;
+                        }
+                    }
+                    pick.add_running();
+                    return Ok(RunningGuard(pick));
+                }
+                Decision::Dial => {
+                    // pending was incremented under the decision
+                    // lock; RAII guard decrements even on cancel.
+                    struct PendingGuard<'a>(&'a Mutex<(Vec<Arc<XmuxClient>>, usize)>);
+                    impl Drop for PendingGuard<'_> {
+                        fn drop(&mut self) {
+                            let mut g =
+                                self.0.lock().unwrap_or_else(|e| e.into_inner());
+                            g.1 = g.1.saturating_sub(1);
+                        }
+                    }
+                    let _pending_guard = PendingGuard(&self.clients);
+                    let dialed = self.new_client().await;
+                    let client = dialed?;
+                    {
+                        let mut guard =
+                            self.clients.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.0.push(client.clone());
+                    }
+                    client.add_running();
+                    // First use does not decrement left_usage:
+                    // creation stored cMaxReuseTimes.rand()-1.
+                    return Ok(RunningGuard(client));
+                }
             }
         }
     }
@@ -2613,11 +2677,10 @@ fn get_manager(
         concurrency: cfg.xmux.max_concurrency.rand(),
         connections: cfg.xmux.max_connections.rand(),
         cfg,
-        transport_cfg: transport_cfg.clone(),
         tls_cfg: tls_cfg.clone(),
         server: server.clone(),
         version,
-        clients: tokio::sync::Mutex::new((Vec::new(), 0)),
+        clients: Mutex::new((Vec::new(), 0)),
     });
     reg.insert(key, manager.clone());
     Ok(manager)
@@ -2685,9 +2748,11 @@ fn quic_transport_config(cfg: &XhttpConfig) -> quinn::TransportConfig {
             cfg.xmux.h_keep_alive_period as u64,
         )));
     }
-    // No QUIC idle timeout: proxied connections may idle long;
-    // xmux hKeepAlivePeriod provides keepalive when configured.
-    t.max_idle_timeout(None);
+    // Long QUIC idle timeout: proxied connections may idle, but
+    // streamless connections must eventually be reaped.
+    if let Ok(idle) = quinn::IdleTimeout::try_from(std::time::Duration::from_secs(3600)) {
+        t.max_idle_timeout(Some(idle));
+    }
     t
 }
 
@@ -2845,7 +2910,7 @@ fn bridge_exchange(
     response: std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<(HttpResponseHead, BoxStream)>> + Send>,
     >,
-    guards: Vec<Arc<XmuxClient>>,
+    guards: Vec<RunningGuard>,
 ) -> BoxStream {
     let (near, far) = tokio::io::duplex(65536);
     let pump = tokio::spawn(async move {
@@ -2882,9 +2947,7 @@ fn bridge_exchange(
         inner: Box::pin(near),
         on_drop: Some(Box::new(move || {
             drop(abort);
-            for g in guards {
-                g.done_running();
-            }
+            drop(guards); // RunningGuard drop decrements
         })),
     })
 }
@@ -3042,20 +3105,6 @@ pub async fn dial(transport_cfg: &Value, tls_cfg: &Value, server: &Addr) -> Resu
     }
 }
 
-/// Decrements xmux running count on drop, including task abort.
-struct RunningGuard(Arc<XmuxClient>);
-impl Drop for RunningGuard {
-    fn drop(&mut self) {
-        self.0.done_running();
-    }
-}
-impl std::ops::Deref for RunningGuard {
-    type Target = XmuxClient;
-    fn deref(&self) -> &XmuxClient {
-        &self.0
-    }
-}
-
 async fn packet_up_loop(
     cfg: XhttpConfig,
     manager: Arc<XmuxManager>,
@@ -3127,7 +3176,7 @@ async fn packet_up_loop(
         if rotate {
             match manager.get_client().await {
                 Ok(c) => {
-                    client = Some(RunningGuard(c));
+                    client = Some(c);
                 }
                 Err(e) => {
                     tracing::debug!("xhttp packet-up: no client: {e}");
@@ -3146,7 +3195,7 @@ async fn packet_up_loop(
             client = None;
             match manager.get_client().await {
                 Ok(c2) => {
-                    let guard = RunningGuard(c2);
+                    let guard = c2;
                     if !post_packet(&cfg, &guard.0, &authority, scheme, &session, seq, &chunk).await {
                         break 'outer;
                     }
@@ -3258,10 +3307,19 @@ async fn post_packet_inner(
         None
     };
     let end_of_stream = body.is_empty() && !is_h1;
-    let ex = match client.conn.request(req, end_of_stream, packet_len).await {
-        Ok(ex) => ex,
-        Err(e) => {
+    let ex = match tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        client.conn.request(req, end_of_stream, packet_len),
+    )
+    .await
+    {
+        Ok(Ok(ex)) => ex,
+        Ok(Err(e)) => {
             tracing::debug!("xhttp packet-up request failed: {e}");
+            return false;
+        }
+        Err(_) => {
+            tracing::debug!("xhttp packet-up request deadline");
             return false;
         }
     };
@@ -3352,7 +3410,7 @@ pub async fn wrap_client(stream: BoxStream, cfg_value: &Value, server: &Addr) ->
         Mode::StreamOne => {
             let req = build_request(&cfg, &cfg.uplink_http_method, &authority, scheme, "", None, true, &[]);
             let ex = client.conn.request(req, false, None).await?;
-            Ok(bridge_exchange(ex.send_body, ex.response, vec![client]))
+            Ok(bridge_exchange(ex.send_body, ex.response, vec![RunningGuard(client)]))
         }
         Mode::StreamUp => {
             let down_req = build_request(&cfg, "GET", &authority, scheme, &session, None, false, &[]);
@@ -3384,7 +3442,7 @@ pub async fn wrap_client(stream: BoxStream, cfg_value: &Value, server: &Addr) ->
                     .await;
                 }
             });
-            Ok(bridge_exchange(up_ex.send_body, down_ex.response, vec![client]))
+            Ok(bridge_exchange(up_ex.send_body, down_ex.response, vec![RunningGuard(client)]))
         }
         Mode::PacketUp => {
             let down_req = build_request(&cfg, "GET", &authority, scheme, &session, None, false, &[]);
@@ -3393,13 +3451,12 @@ pub async fn wrap_client(stream: BoxStream, cfg_value: &Value, server: &Addr) ->
             let (up_near, mut up_far) = chan_pair();
             let manager = Arc::new(XmuxManager {
                 cfg: cfg.clone(),
-                transport_cfg: cfg_value.clone(),
                 tls_cfg: tls_cfg.clone(),
                 server: server.clone(),
                 version,
                 concurrency: 0,
                 connections: 0,
-                clients: tokio::sync::Mutex::new((vec![client.clone()], 0)),
+                clients: Mutex::new((vec![client.clone()], 0)),
             });
             let packet_task = tokio::spawn(async move {
                 packet_up_loop(cfg, manager, authority, scheme, session, &mut up_far).await;
@@ -3409,7 +3466,7 @@ pub async fn wrap_client(stream: BoxStream, cfg_value: &Value, server: &Addr) ->
                 inner: Box::pin(up_near),
                 on_drop: Some(Box::new(move || packet_abort.abort())),
             });
-            Ok(bridge_exchange(up_near, down_ex.response, vec![client]))
+            Ok(bridge_exchange(up_near, down_ex.response, vec![RunningGuard(client)]))
         }
         Mode::Auto => unreachable!(),
     }
@@ -3466,7 +3523,6 @@ struct SessionHandle {
     activity: Arc<std::sync::atomic::AtomicU64>,
     stream_up_taken: Arc<std::sync::atomic::AtomicBool>,
     get_taken: Arc<std::sync::atomic::AtomicBool>,
-    pending_posts: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 /// Reserve per-session queued bytes (in addition to the global
@@ -3477,7 +3533,7 @@ fn session_reserve(
 ) -> Option<SessionReservation> {
     use std::sync::atomic::Ordering::SeqCst;
     queued
-        .fetch_update(SeqCst, SeqCst, |cur| {
+        .try_update(SeqCst, SeqCst, |cur| {
             // One oversized packet (scMaxEachPostBytes above the
             // queue cap) is allowed when the queue is empty;
             // otherwise the byte cap applies.
@@ -3500,7 +3556,7 @@ impl Drop for SessionReservation {
         use std::sync::atomic::Ordering::SeqCst;
         let _ = self
             .queued
-            .fetch_update(SeqCst, SeqCst, |cur| Some(cur.saturating_sub(self.n)));
+            .try_update(SeqCst, SeqCst, |cur| Some(cur.saturating_sub(self.n)));
     }
 }
 
@@ -3576,7 +3632,6 @@ fn get_or_create_session(
             activity: entry.activity.clone(),
             stream_up_taken: entry.stream_up_taken.clone(),
             get_taken: entry.get_taken.clone(),
-            pending_posts: entry.pending_posts.clone(),
         });
     }
     if reg.len() >= MAX_SESSIONS {
@@ -3830,7 +3885,6 @@ fn get_or_create_session(
         activity: entry.activity.clone(),
         stream_up_taken: entry.stream_up_taken.clone(),
         get_taken: entry.get_taken.clone(),
-        pending_posts: entry.pending_posts.clone(),
     })
 }
 
@@ -4268,11 +4322,45 @@ async fn handle_request_inner(
             let mut recv_body = recv_body;
             let mut resp_body = resp_body;
             let up = async move {
-                let _ = tokio::io::copy(&mut recv_body, &mut far_w).await;
+                let mut buf = vec![0u8; SLICE_BYTES];
+                loop {
+                    match tokio::time::timeout(
+                        std::time::Duration::from_secs(3600),
+                        recv_body.read(&mut buf),
+                    )
+                    .await
+                    {
+                        Ok(Ok(0)) => break,
+                        Ok(Ok(n)) => {
+                            if far_w.write_all(&buf[..n]).await.is_err() {
+                                break;
+                            }
+                        }
+                        _ => break,
+                    }
+                }
                 let _ = far_w.shutdown().await;
             };
             let down = async move {
-                let _ = tokio::io::copy(&mut far_r, &mut resp_body).await;
+                let mut buf = vec![0u8; SLICE_BYTES];
+                loop {
+                    match tokio::time::timeout(
+                        std::time::Duration::from_secs(3600),
+                        far_r.read(&mut buf),
+                    )
+                    .await
+                    {
+                        Ok(Ok(0)) => break,
+                        Ok(Ok(n)) => {
+                            if resp_body.write_all(&buf[..n]).await.is_err()
+                                || resp_body.flush().await.is_err()
+                            {
+                                break;
+                            }
+                        }
+                        _ => break,
+                    }
+                }
                 let _ = resp_body.shutdown().await;
             };
             tokio::join!(up, down);
@@ -4450,7 +4538,7 @@ impl BufferedReader {
                     let mut tail = Vec::new();
                     loop {
                         match tokio::time::timeout(STALL_TIMEOUT, self.read_some(&mut byte)).await {
-                            Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break 'outer,
+                            Ok(Ok(0)) | Ok(Err(_)) | Err(_) => { out.fail("h1 chunked trailer truncated"); return false; }
                             Ok(_) => {
                                 tail.push(byte[0]);
                                 if tail.ends_with(b"\r\n\r\n") || tail == b"\r\n" {
@@ -4772,7 +4860,9 @@ pub async fn serve_inbound(
     let cfg = Arc::new(validate(&transport_cfg, &tls_cfg)?);
     let listen = s(inbound, "listen").unwrap_or("0.0.0.0");
     let port = crate::core::u(inbound, "listen_port")
-        .ok_or_else(|| anyhow!("xhttp inbound: missing listen_port"))? as u16;
+        .filter(|p| (1..=65535).contains(p))
+        .ok_or_else(|| anyhow!("xhttp inbound: missing/invalid listen_port"))?
+        as u16;
     let addr: std::net::SocketAddr = format!("{listen}:{port}")
         .parse()
         .map_err(|_| anyhow!("xhttp inbound: bad listen {listen}:{port}"))?;
@@ -4860,6 +4950,7 @@ pub async fn serve_inbound(
 /// Probe whether UDP loopback actually delivers packets. Some
 /// sandboxes block UDP syscalls (seccomp), which makes QUIC/H3
 /// tests hang on handshake; tests use this to skip honestly.
+#[cfg(test)]
 pub(crate) fn udp_loopback_available() -> bool {
     use std::net::UdpSocket;
     let Ok(a) = UdpSocket::bind("127.0.0.1:0") else { return false };
