@@ -203,6 +203,15 @@ impl Outbound for Selector {
         let ob = self.current();
         ob.dial_udp(dest).await
     }
+    fn group_all(&self) -> Option<Vec<String>> {
+        Some(self.members.iter().map(|(t, _)| t.clone()).collect())
+    }
+    fn group_now(&self) -> Option<String> {
+        Some(self.selected_tag())
+    }
+    fn group_select(&self, tag: &str) -> Option<Result<()>> {
+        Some(self.select(tag))
+    }
 }
 
 // ============================================================================
@@ -329,6 +338,13 @@ impl Outbound for UrlTest {
     async fn dial_udp(&self, dest: &Addr) -> Result<Box<dyn UdpSession>> {
         let ob = self.pick().await;
         ob.dial_udp(dest).await
+    }
+    fn group_all(&self) -> Option<Vec<String>> {
+        Some(self.members.iter().map(|(t, _)| t.clone()).collect())
+    }
+    fn group_now(&self) -> Option<String> {
+        let g = self.state.lock().unwrap();
+        self.members.get(g.1).map(|(t, _)| t.clone())
     }
 }
 

@@ -614,10 +614,7 @@ fn validate_experimental(v: &Value) -> Result<()> {
         }
         match k.as_str() {
             "clash_api" => {
-                if !val.is_object() {
-                    return Err(anyhow!("experimental.clash_api must be a JSON object"));
-                }
-                // Accepted as-is; wired in chunk 3.
+                crate::clash_api::parse_and_validate(val)?;
             }
             "v2ray_api" => {
                 let va = val

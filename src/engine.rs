@@ -9,6 +9,7 @@ pub struct Engine {
     pub router: Arc<Router>,
     pub registry: Registry,
     inbounds: Vec<Value>,
+    clash_api: Option<Arc<crate::clash_api::ClashApi>>,
 }
 
 const GROUP_KINDS: &[&str] = &["selector", "urltest"];
@@ -82,11 +83,21 @@ impl Engine {
         }
         let router = Arc::new(Router::new(cfg, reg.clone())?);
         let inbounds = arr(cfg, "inbounds").into_iter().cloned().collect();
-        Ok(Self { router, registry: reg, inbounds })
+        let clash_api = crate::clash_api::ClashApi::from_config(cfg, reg.clone())?;
+        Ok(Self { router, registry: reg, inbounds, clash_api })
+    }
+
+    pub fn clash_api(&self) -> Option<Arc<crate::clash_api::ClashApi>> {
+        self.clash_api.clone()
     }
 
     pub async fn run(self) -> Result<()> {
-        if self.inbounds.is_empty() {
+        let has_clash = self
+            .clash_api
+            .as_ref()
+            .and_then(|a| a.listen_addr())
+            .is_some();
+        if self.inbounds.is_empty() && !has_clash {
             return Err(anyhow!("no inbounds configured"));
         }
         // Inbounds that are only a shadowtls detour target and carry no
@@ -105,6 +116,11 @@ impl Engine {
                 .collect(),
         );
         let mut handles = Vec::new();
+        if let Some(api) = self.clash_api {
+            if api.listen_addr().is_some() {
+                handles.push(tokio::spawn(async move { api.serve().await }));
+            }
+        }
         for v in self.inbounds.clone() {
             if detour_targets.contains(&tag_of(&v)) && u(&v, "listen_port").is_none() {
                 continue;
@@ -262,6 +278,11 @@ pub fn check(cfg: &Value) -> Result<Vec<String>> {
             _ => {}
         }
         lines.push(format!("inbound {} ({})", tag_of(v), kind_of(v)));
+    }
+    if let Some(api) = &eng.clash_api {
+        if let Some(addr) = api.listen_addr() {
+            lines.push(format!("clash_api ({addr})"));
+        }
     }
     Ok(lines)
 }

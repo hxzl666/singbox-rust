@@ -115,6 +115,19 @@ pub trait Outbound: Send + Sync {
     async fn dial_udp(&self, _dest: &Addr) -> Result<Box<dyn UdpSession>> {
         Err(anyhow!("udp not supported by outbound {}", self.tag()))
     }
+    /// Member tags for group outbounds (`selector`, `urltest`).
+    fn group_all(&self) -> Option<Vec<String>> {
+        None
+    }
+    /// Currently active member tag for group outbounds, if accessible.
+    fn group_now(&self) -> Option<String> {
+        None
+    }
+    /// Switch active member tag for mutable group outbounds (`selector`).
+    /// Returns `None` when the outbound does not support manual selection.
+    fn group_select(&self, _tag: &str) -> Option<Result<()>> {
+        None
+    }
 }
 
 #[async_trait]
@@ -225,6 +238,15 @@ impl Outbound for TimedOutbound {
     }
     async fn dial_udp(&self, dest: &Addr) -> Result<Box<dyn UdpSession>> {
         dial_udp_timed(&self.0, dest).await
+    }
+    fn group_all(&self) -> Option<Vec<String>> {
+        self.0.group_all()
+    }
+    fn group_now(&self) -> Option<String> {
+        self.0.group_now()
+    }
+    fn group_select(&self, tag: &str) -> Option<Result<()>> {
+        self.0.group_select(tag)
     }
 }
 

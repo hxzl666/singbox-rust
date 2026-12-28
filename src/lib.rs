@@ -1,3 +1,5 @@
+pub mod clash_api;
+pub mod config_util;
 pub mod core;
 pub mod dns;
 pub mod engine;

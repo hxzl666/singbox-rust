@@ -37,4 +37,4 @@ reason; TODO = not yet.
 
 - Chunk 1 (D1–D6): DONE/ERR in `src/dns.rs` (`717a31c`).
 - Chunk 2 (A2, A3, A4, E1, E2, C1, C2, S1–S6, S9): DONE/ERR in `src/validate.rs`, `src/engine.rs`, `src/route.rs`, `src/main.rs`, `tests/strict_validation.rs` (37/37 tests).
-- Chunk 3 (A1, S7, S8): TODO.
+- Chunk 3 (A1, S7, S8): DONE/ERR in `src/clash_api.rs`, `src/config_util.rs`, `src/core.rs`, `src/outbound_basic.rs`, `src/engine.rs`, `src/validate.rs`, `src/main.rs`, `tests/clash_api_cli.rs` (4/4 tests; `strict_validation` 37/37).
