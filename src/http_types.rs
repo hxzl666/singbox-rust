@@ -68,3 +68,15 @@ pub struct ServerExchange {
 /// Server request handler: invoked once per request stream.
 /// Must not block; spawn for long-lived exchanges.
 pub type ServerHandler = Arc<dyn Fn(ServerExchange) + Send + Sync>;
+
+/// HTTP/2 connection parameters (from Xray `h2Params`, Go
+/// `http.HTTP2Config`). `None` fields keep kernel defaults.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct H2ConnParams {
+    pub max_concurrent_streams: Option<u32>,
+    pub max_decoder_header_table_size: Option<u32>,
+    pub max_encoder_header_table_size: Option<u32>,
+    pub max_read_frame_size: Option<u32>,
+    pub max_receive_buffer_per_connection: Option<u32>,
+    pub max_receive_buffer_per_stream: Option<u32>,
+}

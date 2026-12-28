@@ -29,7 +29,7 @@
 
 use crate::core::BoxStream;
 use crate::http_types::{
-    ClientExchange, HttpRequest, HttpResponseHead, ServerExchange, ServerHandler,
+    ClientExchange, H2ConnParams, HttpRequest, HttpResponseHead, ServerExchange, ServerHandler,
 };
 use anyhow::{anyhow, Context as _, Result};
 use bytes::{Buf, Bytes};
@@ -89,18 +89,47 @@ impl H2ClientConn {
     /// Take over an already-connected (TCP/TLS/REALITY) stream, run the
     /// HTTP/2 client handshake, and spawn the connection driver task.
     pub async fn connect(stream: BoxStream) -> Result<Self> {
+        Self::connect_with_params(stream, H2ConnParams::default()).await
+    }
+
+    /// Like `connect`, applying Xray `h2Params` (Go HTTP2Config):
+    /// receive buffers map to initial flow-control windows,
+    /// MaxReadFrameSize to SETTINGS_MAX_FRAME_SIZE, header table
+    /// sizes to HPACK table limits. MaxConcurrentStreams is a
+    /// server-side setting and is applied in `serve_with_params`.
+    pub async fn connect_with_params(
+        stream: BoxStream,
+        params: H2ConnParams,
+    ) -> Result<Self> {
         let mut builder = h2::client::Builder::new();
         builder
             .enable_push(false)
-            .initial_window_size(INITIAL_STREAM_WINDOW)
-            .initial_connection_window_size(INITIAL_CONN_WINDOW)
+            .initial_window_size(
+                params
+                    .max_receive_buffer_per_stream
+                    .unwrap_or(INITIAL_STREAM_WINDOW),
+            )
+            .initial_connection_window_size(
+                params
+                    .max_receive_buffer_per_connection
+                    .unwrap_or(INITIAL_CONN_WINDOW),
+            )
             .max_header_list_size(CLIENT_MAX_HEADER_LIST_SIZE)
             .max_send_buffer_size(MAX_SEND_BUFFER);
+        if let Some(n) = params.max_read_frame_size {
+            builder.max_frame_size(n);
+        }
+        if let Some(n) = params.max_decoder_header_table_size {
+            builder.header_table_size(n);
+        }
 
-        let (send_req, mut conn) = builder
-            .handshake::<BoxStream, Bytes>(stream)
-            .await
-            .context("h2 client handshake failed")?;
+        let (send_req, mut conn) = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            builder.handshake::<BoxStream, Bytes>(stream),
+        )
+        .await
+        .map_err(|_| anyhow!("h2 client handshake deadline"))?
+        .context("h2 client handshake failed")?;
 
         let ping_pong = conn
             .ping_pong()
@@ -255,12 +284,42 @@ pub async fn serve(
     handler: ServerHandler,
     max_header_bytes: usize,
 ) -> Result<()> {
+    serve_with_params(stream, handler, max_header_bytes, H2ConnParams::default()).await
+}
+
+/// Like `serve`, applying Xray `h2Params`: MaxConcurrentStreams,
+/// receive buffers (initial windows), MaxReadFrameSize and HPACK
+/// header table size.
+pub async fn serve_with_params(
+    stream: BoxStream,
+    handler: ServerHandler,
+    max_header_bytes: usize,
+    params: H2ConnParams,
+) -> Result<()> {
     let mut builder = h2::server::Builder::new();
     builder
-        .initial_window_size(INITIAL_STREAM_WINDOW)
-        .initial_connection_window_size(INITIAL_CONN_WINDOW)
-        .max_concurrent_streams(SERVER_MAX_CONCURRENT_STREAMS)
+        .initial_window_size(
+            params
+                .max_receive_buffer_per_stream
+                .unwrap_or(INITIAL_STREAM_WINDOW),
+        )
+        .initial_connection_window_size(
+            params
+                .max_receive_buffer_per_connection
+                .unwrap_or(INITIAL_CONN_WINDOW),
+        )
+        .max_concurrent_streams(
+            params
+                .max_concurrent_streams
+                .unwrap_or(SERVER_MAX_CONCURRENT_STREAMS),
+        )
         .max_send_buffer_size(MAX_SEND_BUFFER);
+    if let Some(n) = params.max_read_frame_size {
+        builder.max_frame_size(n);
+    }
+    if let Some(n) = params.max_decoder_header_table_size {
+        builder.header_table_size(n);
+    }
 
     if max_header_bytes > 0 {
         // RFC 9113 counts +32 bytes per field plus pseudo-headers toward
@@ -274,10 +333,13 @@ pub async fn serve(
         builder.max_header_list_size(codec_cap);
     }
 
-    let mut conn = builder
-        .handshake::<BoxStream, Bytes>(stream)
-        .await
-        .context("h2 server handshake failed")?;
+    let mut conn = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        builder.handshake::<BoxStream, Bytes>(stream),
+    )
+    .await
+    .map_err(|_| anyhow!("h2 server handshake deadline"))?
+    .context("h2 server handshake failed")?;
 
     while let Some(res) = conn.accept().await {
         let (req, mut send_resp) = res.context("h2 server accept failed")?;

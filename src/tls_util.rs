@@ -636,7 +636,7 @@ impl ServerCertVerifier for NoVerify {
     }
 }
 
-fn check_unsupported(cfg: &Value) -> Result<()> {
+pub(crate) fn check_unsupported(cfg: &Value) -> Result<()> {
     if let Some(e) = cfg.get("ech") {
         if b(e, "enabled") {
             return Err(anyhow!("ECH unsupported in this kernel build"));

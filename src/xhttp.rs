@@ -165,6 +165,22 @@ pub struct H2Params {
     pub ping_timeout_secs: Option<f64>,
 }
 
+impl XhttpConfig {
+    pub fn h2_conn_params(&self) -> crate::http_types::H2ConnParams {
+        match &self.h2_params {
+            Some(p) => crate::http_types::H2ConnParams {
+                max_concurrent_streams: p.max_concurrent_streams,
+                max_decoder_header_table_size: p.max_decoder_header_table_size,
+                max_encoder_header_table_size: p.max_encoder_header_table_size,
+                max_read_frame_size: p.max_read_frame_size,
+                max_receive_buffer_per_connection: p.max_receive_buffer_per_connection,
+                max_receive_buffer_per_stream: p.max_receive_buffer_per_stream,
+            },
+            None => Default::default(),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct XhttpConfig {
     pub host: String,
@@ -402,7 +418,15 @@ fn parse_h2_params(v: Option<&Value>) -> Result<Option<H2Params>> {
         match k.as_str() {
             "MaxConcurrentStreams" => p.max_concurrent_streams = u32v(val)?,
             "MaxDecoderHeaderTableSize" => p.max_decoder_header_table_size = u32v(val)?,
-            "MaxEncoderHeaderTableSize" => p.max_encoder_header_table_size = u32v(val)?,
+            "MaxEncoderHeaderTableSize" => {
+                // h2 crate exposes no encoder table knob; reject
+                // nonzero explicitly instead of swallowing it.
+                if u32v(val)?.is_some() {
+                    return Err(anyhow!(
+                        "xhttp h2Params.MaxEncoderHeaderTableSize: unsupported in this kernel (explicit, not ignored)"
+                    ));
+                }
+            }
             "MaxReadFrameSize" => {
                 p.max_read_frame_size = u32v(val)?;
                 if let Some(n) = p.max_read_frame_size {
@@ -431,6 +455,9 @@ fn parse_h2_params(v: Option<&Value>) -> Result<Option<H2Params>> {
                 }
             }
             "StrictMaxConcurrentRequests" | "PermitProhibitedCipherSuites" => {
+                if val.as_bool().is_none() {
+                    return Err(anyhow!("xhttp h2Params.{k}: must be a boolean"));
+                }
                 if val.as_bool() == Some(true) {
                     return Err(anyhow!(
                         "xhttp h2Params.{k}: unsupported in this kernel (explicit, not ignored)"
@@ -467,6 +494,24 @@ pub fn parse_config(cfg: &Value) -> Result<XhttpConfig> {
                 .as_object()
                 .ok_or_else(|| anyhow!("xhttp extra: must be an object"))?;
             check_unknown(extra_obj, "extra")?;
+            for k in extra_obj.keys() {
+                if matches!(k.as_str(), "host" | "path" | "mode") {
+                    return Err(anyhow!(
+                        "xhttp extra: {k} belongs in the outer object, not extra"
+                    ));
+                }
+            }
+            // Xray semantics: with extra present, outer fields
+            // other than host/path/mode are ignored. Warn instead
+            // of silently swallowing them.
+            for k in outer.keys() {
+                if !matches!(k.as_str(), "type" | "host" | "path" | "mode" | "extra") {
+                    tracing::warn!(
+                        field = %k,
+                        "xhttp: outer field ignored because extra is present (Xray semantics); move it into extra"
+                    );
+                }
+            }
             inner_owned = extra_obj.clone();
             &inner_owned
         }
@@ -584,10 +629,14 @@ pub fn parse_config(cfg: &Value) -> Result<XhttpConfig> {
                 "xhttp sessionIDTable must contain only ASCII characters"
             ));
         }
-        // room >= 2^31 possibilities (Xray: 2<<30)
-        let room: f64 = (session_id_length.from..=session_id_length.to)
-            .map(|n| (session_id_table.len() as f64).powi(n as i32))
-            .sum();
+        if session_id_length.to > 1024 {
+            return Err(anyhow!("xhttp sessionIDLength: too large (max 1024)"));
+        }
+        // room >= 2^31 possibilities (Xray: 2<<30); the largest
+        // length dominates the sum, so checking it alone is enough
+        // up to a factor of the range width.
+        let room: f64 = (session_id_table.len() as f64)
+            .powi(session_id_length.to.min(i32::MAX as i64) as i32);
         if room < (2u64 << 30) as f64 {
             return Err(anyhow!(
                 "xhttp sessionIDTable or sessionIDLength is too small"
@@ -871,6 +920,11 @@ fn parse_download_settings(v: &Value) -> Result<DownloadSettings> {
         .filter(|p| (1..=65535).contains(p))
         .ok_or_else(|| anyhow!("xhttp downloadSettings.port: missing/invalid"))?
         as u16;
+    if s(v, "method").is_some() && s(v, "network").is_some() {
+        return Err(anyhow!(
+            "xhttp downloadSettings: both method and network set; pick one"
+        ));
+    }
     let method = s(v, "method").or_else(|| s(v, "network")).unwrap_or("xhttp");
     if method != "xhttp" && method != "splithttp" {
         return Err(anyhow!(
@@ -878,6 +932,13 @@ fn parse_download_settings(v: &Value) -> Result<DownloadSettings> {
         ));
     }
     let security = s(v, "security").unwrap_or("none");
+    if matches!(security, "none" | "")
+        && (obj.contains_key("tlsSettings") || obj.contains_key("realitySettings"))
+    {
+        return Err(anyhow!(
+            "xhttp downloadSettings: tlsSettings/realitySettings present but security is none"
+        ));
+    }
     let tls = match security {
         "none" | "" => Value::Null,
         "tls" => {
@@ -896,6 +957,11 @@ fn parse_download_settings(v: &Value) -> Result<DownloadSettings> {
             ))
         }
     };
+    if obj.contains_key("xhttpSettings") && obj.contains_key("splithttpSettings") {
+        return Err(anyhow!(
+            "xhttp downloadSettings: both xhttpSettings and splithttpSettings set; pick one"
+        ));
+    }
     let xh = obj
         .get("xhttpSettings")
         .or_else(|| obj.get("splithttpSettings"))
@@ -1447,6 +1513,18 @@ pub fn decide_version(tls_cfg: &Value) -> Result<HttpVersion> {
         return Ok(HttpVersion::H1);
     }
     let alpn = tls_alpn(tls_cfg);
+    for a in &alpn {
+        if !matches!(a.as_str(), "h3" | "h2" | "http/1.1") {
+            return Err(anyhow!(
+                "xhttp: unsupported tls.alpn value {a:?} (expected h3, h2 or http/1.1)"
+            ));
+        }
+    }
+    if alpn.iter().any(|a| a == "h3") && alpn.len() > 1 {
+        return Err(anyhow!(
+            "xhttp: tls.alpn containing \"h3\" must be exactly [\"h3\"] (got {alpn:?}); mixed h3+TCP ALPN cannot be honoured"
+        ));
+    }
     if alpn.len() == 1 {
         match alpn[0].as_str() {
             "h3" => return Ok(HttpVersion::H3),
@@ -1613,6 +1691,20 @@ impl tokio::io::AsyncRead for ChanStream {
             std::task::Poll::Ready(None) => std::task::Poll::Ready(Ok(())),
             std::task::Poll::Pending => std::task::Poll::Pending,
         }
+    }
+}
+
+impl ChanStream {
+    /// Signal a framing/truncation error to the read side instead
+    /// of a clean EOF.
+    pub fn fail(&mut self, msg: &str) {
+        if let Some(tx) = self.tx.as_mut() {
+            let _ = tx.try_send(Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                msg.to_string(),
+            )));
+        }
+        self.tx = None;
     }
 }
 
@@ -1827,7 +1919,7 @@ async fn pump_h1_body<R: tokio::io::AsyncRead + Unpin>(
                             break;
                         }
                         if line.len() > 128 {
-                            return false;
+                            { out.fail("h1 response body truncated/framing error"); return false; }
                         }
                     }
                 }
@@ -1842,21 +1934,21 @@ async fn pump_h1_body<R: tokio::io::AsyncRead + Unpin>(
             )
             .unwrap_or(usize::MAX);
             if size == usize::MAX {
-                return false;
+                { out.fail("h1 response body truncated/framing error"); return false; }
             }
             if size == 0 {
                 // trailers until empty line
                 let mut tail = Vec::new();
                 loop {
-                    match r.read(&mut byte).await {
-                        Ok(0) | Err(_) => break 'outer,
+                    match tokio::time::timeout(std::time::Duration::from_secs(60), r.read(&mut byte)).await {
+                        Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break 'outer,
                         Ok(_) => {
                             tail.push(byte[0]);
                             if tail.ends_with(b"\r\n\r\n") || tail == b"\r\n" {
                                 break 'outer;
                             }
                             if tail.len() > 8192 {
-                                return false;
+                                { out.fail("h1 response body truncated/framing error"); return false; }
                             }
                         }
                     }
@@ -1870,15 +1962,19 @@ async fn pump_h1_body<R: tokio::io::AsyncRead + Unpin>(
                     Ok(0) | Err(_) => return false,
                     Ok(n) => {
                         if out.write_all(&buf[..n]).await.is_err() {
-                            return false;
+                            { out.fail("h1 response body truncated/framing error"); return false; }
                         }
                         remain -= n;
                     }
                 }
             }
             let mut crlf = [0u8; 2];
-            if r.read_exact(&mut crlf).await.is_err() {
-                return false;
+            if tokio::time::timeout(std::time::Duration::from_secs(60), r.read_exact(&mut crlf))
+                .await
+                .map(|x| x.is_err())
+                .unwrap_or(true)
+            {
+                { out.fail("h1 response body truncated/framing error"); return false; }
             }
         }
         let _ = out.shutdown().await;
@@ -1895,7 +1991,7 @@ async fn pump_h1_body<R: tokio::io::AsyncRead + Unpin>(
                 Ok(0) | Err(_) => return false,
                 Ok(n) => {
                     if out.write_all(&buf[..n]).await.is_err() {
-                        return false;
+                        { out.fail("h1 response body truncated/framing error"); return false; }
                     }
                     remain -= n as u64;
                 }
@@ -2185,8 +2281,11 @@ impl XmuxClient {
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
     fn done_running(&self) {
-        self.running
-            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        let _ = self.running.try_update(
+            std::sync::atomic::Ordering::SeqCst,
+            std::sync::atomic::Ordering::SeqCst,
+            |cur| Some((cur - 1).max(0)),
+        );
         self.maybe_close();
     }
     fn maybe_close(&self) {
@@ -2215,7 +2314,7 @@ struct XmuxManager {
     version: HttpVersion,
     concurrency: i64,
     connections: i64,
-    clients: tokio::sync::Mutex<Vec<Arc<XmuxClient>>>,
+    clients: tokio::sync::Mutex<(Vec<Arc<XmuxClient>>, usize)>,
 }
 
 impl XmuxManager {
@@ -2298,61 +2397,82 @@ impl XmuxManager {
         }))
     }
 
-    /// Xray `getXmuxClient(create=true)` semantics.
+    /// Xray `getXmuxClient(create=true)` semantics. The manager
+    /// lock is NOT held across dialling; a pending counter keeps
+    /// maxConnections honoured while dials run concurrently.
     async fn get_client(&self) -> Result<Arc<XmuxClient>> {
-        let mut clients = self.clients.lock().await;
-        clients.retain(|c| {
-            if c.exhausted() {
-                c.not_used
-                    .store(true, std::sync::atomic::Ordering::SeqCst);
-                c.maybe_close();
-                false
-            } else {
-                true
-            }
-        });
-        let need_new = if clients.is_empty() {
-            true
-        } else if self.connections > 0 && (clients.len() as i64) < self.connections {
-            true
-        } else {
-            let eligible: Vec<&Arc<XmuxClient>> = if self.concurrency > 0 {
-                clients
-                    .iter()
-                    .filter(|c| {
-                        (c.running.load(std::sync::atomic::Ordering::SeqCst) as i64)
-                            < self.concurrency
-                    })
-                    .collect()
-            } else {
-                clients.iter().collect()
-            };
-            if eligible.is_empty() {
-                true
-            } else {
-                let pick = eligible[rand::random::<usize>() % eligible.len()].clone();
-                let mut lu = pick.left_usage.lock().unwrap();
-                if *lu > 0 {
-                    *lu -= 1;
+        loop {
+            let need_new = {
+                let mut guard = self.clients.lock().await;
+                let (clients, pending) = &mut *guard;
+                clients.retain(|c| {
+                    if c.exhausted() {
+                        c.not_used
+                            .store(true, std::sync::atomic::Ordering::SeqCst);
+                        c.maybe_close();
+                        false
+                    } else {
+                        true
+                    }
+                });
+                if clients.is_empty() && *pending == 0 {
+                    true
+                } else if self.connections > 0
+                    && ((clients.len() + *pending) as i64) < self.connections
+                {
+                    true
+                } else {
+                    let eligible: Vec<&Arc<XmuxClient>> = if self.concurrency > 0 {
+                        clients
+                            .iter()
+                            .filter(|c| {
+                                (c.running.load(std::sync::atomic::Ordering::SeqCst)
+                                    as i64)
+                                    < self.concurrency
+                            })
+                            .collect()
+                    } else {
+                        clients.iter().collect()
+                    };
+                    if eligible.is_empty() {
+                        if *pending > 0 {
+                            // A dial is in flight that may satisfy
+                            // us; wait briefly instead of overshooting
+                            // maxConnections.
+                            drop(guard);
+                            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                            continue;
+                        }
+                        true
+                    } else {
+                        let pick =
+                            eligible[rand::random::<usize>() % eligible.len()].clone();
+                        let mut lu = pick.left_usage.lock().unwrap();
+                        if *lu > 0 {
+                            *lu -= 1;
+                        }
+                        drop(lu);
+                        pick.add_running();
+                        return Ok(pick);
+                    }
                 }
-                drop(lu);
-                return Ok(pick);
+            };
+            if need_new {
+                {
+                    let mut guard = self.clients.lock().await;
+                    guard.1 += 1;
+                }
+                let dialed = self.new_client().await;
+                let mut guard = self.clients.lock().await;
+                guard.1 = guard.1.saturating_sub(1);
+                let client = dialed?;
+                guard.0.push(client.clone());
+                client.add_running();
+                // First use does not decrement left_usage: creation
+                // already stored cMaxReuseTimes.rand()-1 (Xray).
+                return Ok(client);
             }
-        };
-        if need_new {
-            // Dial while holding the manager lock: serializes
-            // connection creation (bounded by dial timeouts) so
-            // maxConnections/maxConcurrency are honoured exactly.
-            let client = self.new_client().await?;
-            clients.push(client.clone());
-            let mut lu = client.left_usage.lock().unwrap();
-            if *lu > 0 {
-                *lu -= 1;
-            }
-            drop(lu);
-            return Ok(client);
         }
-        unreachable!()
     }
 }
 
@@ -2386,7 +2506,7 @@ fn get_manager(
         tls_cfg: tls_cfg.clone(),
         server: server.clone(),
         version,
-        clients: tokio::sync::Mutex::new(Vec::new()),
+        clients: tokio::sync::Mutex::new((Vec::new(), 0)),
     });
     reg.insert(key, manager.clone());
     Ok(manager)
@@ -2422,7 +2542,7 @@ async fn dial_client_conn(
             };
             if negotiated_h2 {
                 Ok(ClientConn::H2(
-                    crate::h2conn::H2ClientConn::connect(stream).await?,
+                    crate::h2conn::H2ClientConn::connect_with_params(stream, cfg.h2_conn_params()).await?,
                 ))
             } else {
                 // ALPN picked http/1.1 (or none): this connection is
@@ -2445,7 +2565,7 @@ async fn dial_client_conn(
 
 fn quic_transport_config(cfg: &XhttpConfig) -> quinn::TransportConfig {
     let mut t = quinn::TransportConfig::default();
-    t.max_concurrent_bidi_streams(512u32.into());
+    t.max_concurrent_bidi_streams(128u32.into());
     t.max_concurrent_uni_streams(256u32.into());
     t.receive_window((4u32 << 20).into());
     t.stream_receive_window((1u32 << 20).into());
@@ -2461,6 +2581,7 @@ fn quic_transport_config(cfg: &XhttpConfig) -> quinn::TransportConfig {
 }
 
 async fn quic_dial(cfg: &XhttpConfig, tls_cfg: &Value, server: &Addr) -> Result<quinn::Connection> {
+    crate::tls_util::check_unsupported(tls_cfg)?;
     let provider = Arc::new(crate::tls_util::ring_provider());
     let insecure = crate::core::b(tls_cfg, "insecure");
     let mut config = if insecure {
@@ -2557,6 +2678,11 @@ fn quic_server_config(cfg: &XhttpConfig, tls_cfg: &Value) -> Result<quinn::Serve
                 .ok_or_else(|| anyhow!("tls: no private key block in key PEM"))?;
             (certs, key)
         }
+        (Some(_), None) | (None, Some(_)) => {
+            return Err(anyhow!(
+                "tls: certificate and key must be configured together for xhttp h3"
+            ));
+        }
         _ => {
             let name = s(tls_cfg, "server_name")
                 .filter(|x| !x.is_empty())
@@ -2579,7 +2705,8 @@ fn quic_server_config(cfg: &XhttpConfig, tls_cfg: &Value) -> Result<quinn::Serve
         .with_single_cert(certs, key)
         .map_err(|e| anyhow!("tls server cert: {e}"))?;
     config.alpn_protocols = vec![b"h3".to_vec()];
-    config.max_early_data_size = u32::MAX;
+    // No 0-RTT: replayed early data would duplicate stream-up bytes.
+    config.max_early_data_size = 0;
     let quic_cfg = quinn::crypto::rustls::QuicServerConfig::try_from(config)
         .map_err(|e| anyhow!("quic server config: {e}"))?;
     let mut sc = quinn::ServerConfig::with_crypto(Arc::new(quic_cfg));
@@ -2649,9 +2776,9 @@ fn bridge_exchange(
         tokio::join!(up, down);
     });
     let abort = crate::transport::AbortOnDrop(pump);
-    for g in &guards {
-        g.add_running();
-    }
+    // Guards were counted at get_client pick time (or manually for
+    // wrap_client's one-off client); drop decrements.
+    let _ = &guards;
     Box::pin(GuardStream {
         inner: Box::pin(near),
         on_drop: Some(Box::new(move || {
@@ -2749,7 +2876,13 @@ pub async fn dial(transport_cfg: &Value, tls_cfg: &Value, server: &Addr) -> Resu
                 if let Ok((_head, mut body)) = up_ex.response.await {
                     let mut sink = tokio::io::sink();
                     let mut limited = tokio::io::AsyncReadExt::take(&mut body, 64 * 1024 * 1024);
-                    let _ = tokio::io::copy(&mut limited, &mut sink).await;
+                    // Bounded in bytes and time: slow-drip padding
+                    // must not pin this task forever.
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_secs(3600),
+                        tokio::io::copy(&mut limited, &mut sink),
+                    )
+                    .await;
                 }
             });
             let mut guards = vec![down_client];
@@ -2782,7 +2915,7 @@ pub async fn dial(transport_cfg: &Value, tls_cfg: &Value, server: &Addr) -> Resu
             let manager2 = manager.clone();
             let authority2 = authority.clone();
             let session2 = session.clone();
-            tokio::spawn(async move {
+            let packet_task = tokio::spawn(async move {
                 packet_up_loop(
                     cfg2,
                     manager2,
@@ -2793,17 +2926,18 @@ pub async fn dial(transport_cfg: &Value, tls_cfg: &Value, server: &Addr) -> Resu
                 )
                 .await;
             });
+            let packet_abort = packet_task.abort_handle();
+            let up_near: BoxStream = Box::pin(GuardStream {
+                inner: Box::pin(up_near),
+                on_drop: Some(Box::new(move || packet_abort.abort())),
+            });
             let mut guards = vec![down_client];
             // Upload clients rotate; running count is held by the
             // loop task via get_client picks. Count download only
             // here plus one slot on the upload manager's first pick
             // is approximated by the loop holding Arc references.
             let _ = &mut guards;
-            Ok(bridge_exchange(
-                Box::pin(up_near),
-                down_ex.response,
-                guards,
-            ))
+            Ok(bridge_exchange(up_near, down_ex.response, guards))
         }
         Mode::Auto => unreachable!("client_mode resolves auto"),
     }
@@ -2817,7 +2951,14 @@ async fn packet_up_loop(
     session: String,
     up: &mut ChanStream,
 ) {
-    let max_post = cfg.sc_max_each_post().rand().max(1) as usize;
+    let mut max_post = cfg.sc_max_each_post().rand().max(1) as usize;
+    if matches!(cfg.uplink_data_placement.as_str(), "header" | "cookie") {
+        // Data rides in headers/cookies: one post must fit the
+        // header budget, so bound it by uplinkChunkSize (base64
+        // expands 4/3; chunk size is the encoded budget).
+        let chunk = cfg.uplink_chunk().rand().max(64) as usize;
+        max_post = max_post.min((chunk * 3 / 4).max(64));
+    }
     let interval = cfg.sc_min_posts_interval();
     let mut seq: u64 = 0;
     let mut last_write: Option<std::time::Instant> = None;
@@ -2873,7 +3014,9 @@ async fn packet_up_loop(
         if rotate {
             match manager.get_client().await {
                 Ok(c) => {
-                    client = Some(c);
+                    if let Some(old) = client.replace(c) {
+                        old.done_running();
+                    }
                 }
                 Err(e) => {
                     tracing::debug!("xhttp packet-up: no client: {e}");
@@ -2889,10 +3032,13 @@ async fn packet_up_loop(
             // One retry on a fresh client, same seq (server dedups
             // by seq; a duplicate already-queued packet is dropped
             // server-side).
-            client = None;
+            if let Some(old) = client.take() {
+                old.done_running();
+            }
             match manager.get_client().await {
                 Ok(c2) => {
                     if !post_packet(&cfg, &c2, &authority, scheme, &session, seq, &chunk).await {
+                        c2.done_running();
                         break 'outer;
                     }
                     client = Some(c2);
@@ -2909,6 +3055,7 @@ async fn packet_up_loop(
     // server while Xray servers just queue an empty packet.
     if let Some(c) = client {
         let _ = post_packet_eof(&cfg, &c, &authority, scheme, &session, seq).await;
+        c.done_running();
     }
 }
 
@@ -3075,7 +3222,7 @@ pub async fn wrap_client(stream: BoxStream, cfg_value: &Value, server: &Addr) ->
                     pool: Mutex::new(vec![stream]),
                 }))
             } else {
-                ClientConn::H2(crate::h2conn::H2ClientConn::connect(stream).await?)
+                ClientConn::H2(crate::h2conn::H2ClientConn::connect_with_params(stream, cfg.h2_conn_params()).await?)
             }
         }
         _ => ClientConn::H1(Arc::new(H1Dialer {
@@ -3092,6 +3239,7 @@ pub async fn wrap_client(stream: BoxStream, cfg_value: &Value, server: &Addr) ->
         unreusable_at: None,
         not_used: std::sync::atomic::AtomicBool::new(false),
     });
+    client.add_running();
     match mode {
         Mode::StreamOne => {
             let req = build_request(&cfg, &cfg.uplink_http_method, &authority, scheme, "", None, true, &[]);
@@ -3119,7 +3267,13 @@ pub async fn wrap_client(stream: BoxStream, cfg_value: &Value, server: &Addr) ->
                 if let Ok((_h, mut body)) = up_ex.response.await {
                     let mut sink = tokio::io::sink();
                     let mut limited = tokio::io::AsyncReadExt::take(&mut body, 64 * 1024 * 1024);
-                    let _ = tokio::io::copy(&mut limited, &mut sink).await;
+                    // Bounded in bytes and time: slow-drip padding
+                    // must not pin this task forever.
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_secs(3600),
+                        tokio::io::copy(&mut limited, &mut sink),
+                    )
+                    .await;
                 }
             });
             Ok(bridge_exchange(up_ex.send_body, down_ex.response, vec![client]))
@@ -3137,12 +3291,17 @@ pub async fn wrap_client(stream: BoxStream, cfg_value: &Value, server: &Addr) ->
                 version,
                 concurrency: 0,
                 connections: 0,
-                clients: tokio::sync::Mutex::new(vec![client.clone()]),
+                clients: tokio::sync::Mutex::new((vec![client.clone()], 0)),
             });
-            tokio::spawn(async move {
+            let packet_task = tokio::spawn(async move {
                 packet_up_loop(cfg, manager, authority, scheme, session, &mut up_far).await;
             });
-            Ok(bridge_exchange(Box::pin(up_near), down_ex.response, vec![client]))
+            let packet_abort = packet_task.abort_handle();
+            let up_near: BoxStream = Box::pin(GuardStream {
+                inner: Box::pin(up_near),
+                on_drop: Some(Box::new(move || packet_abort.abort())),
+            });
+            Ok(bridge_exchange(up_near, down_ex.response, vec![client]))
         }
         Mode::Auto => unreachable!(),
     }
@@ -3152,9 +3311,6 @@ pub async fn wrap_client(stream: BoxStream, cfg_value: &Value, server: &Addr) ->
 // Server: session registry + request handler
 // ---------------------------------------------------------------------------
 
-#[cfg(not(test))]
-const SESSION_QUEUE_BYTES: usize = 4 * 1024 * 1024;
-#[cfg(test)]
 const SESSION_QUEUE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_SESSIONS: usize = 512;
 #[cfg(not(test))]
@@ -3166,6 +3322,8 @@ const SLICE_BYTES: usize = 16 * 1024;
 
 enum SessionEvent {
     Upload(u64, Vec<u8>, ChunkReservation),
+    /// stream-up leg bytes, delivered in arrival order (no seq).
+    InlineUpload(Vec<u8>, ChunkReservation),
     Eof,
     EofAt(u64),
     UploadLegDropped,
@@ -3254,8 +3412,12 @@ fn reserve_chunk(
     queued: &Arc<std::sync::atomic::AtomicUsize>,
     payload: usize,
 ) -> Option<ChunkReservation> {
+    // Charge at least 4 KiB against the global budget: the relay
+    // budget exempts sub-4KiB reservations, and stacking many
+    // small xhttp chunks must not bypass it.
+    let charge = payload.saturating_add(512).max(4096);
     let session = session_reserve(queued, payload.saturating_add(512))?;
-    let global = crate::relay::try_reserve_buffer(payload.saturating_add(512))?;
+    let global = crate::relay::try_reserve_buffer(charge)?;
     Some(ChunkReservation {
         _global: global,
         _session: session,
@@ -3282,7 +3444,11 @@ async fn reserve_chunk_wait(
         if let Some(r) = reserve_chunk(queued, payload) {
             return Some(r);
         }
-        let _ = tokio::time::timeout_at(deadline, notified).await;
+        // Also wake periodically: failure may be the global relay
+        // budget, whose releases do not notify this session.
+        let wake = (tokio::time::Instant::now() + std::time::Duration::from_millis(50))
+            .min(deadline);
+        let _ = tokio::time::timeout_at(wake, notified).await;
     }
 }
 
@@ -3440,19 +3606,22 @@ fn get_or_create_session(
                             break 'session;
                         }
                     }
+                    SessionEvent::InlineUpload(data, reservation) => {
+                        if !write_stall(&mut far_w, &data).await {
+                            break 'session;
+                        }
+                        last_drain = tokio::time::Instant::now();
+                        activity.store(
+                            crate::relay::monotonic_ms(),
+                            std::sync::atomic::Ordering::Relaxed,
+                        );
+                        drop(reservation);
+                        queued_notify.notify_waiters();
+                    }
                     SessionEvent::Upload(seq, data, reservation) => {
-                        if seq == u64::MAX {
-                            if !write_stall(&mut far_w, &data).await {
-                                break 'session;
-                            }
-                            last_drain = tokio::time::Instant::now();
-                            activity.store(
-                                crate::relay::monotonic_ms(),
-                                std::sync::atomic::Ordering::Relaxed,
-                            );
-                            drop(reservation);
-                            queued_notify.notify_waiters();
-                        } else if seq < next_seq {
+                        if seq < next_seq || pending.contains_key(&seq) {
+                            // Duplicate (retry): drop, never replace
+                            // the already-queued packet.
                             drop((data, reservation));
                             queued_notify.notify_waiters();
                         } else {
@@ -3504,9 +3673,14 @@ fn get_or_create_session(
             if !pending.is_empty() && now.duration_since(last_drain) >= STALL_TIMEOUT {
                 break 'session;
             }
+            // Idle reaping only for sessions whose legs were never
+            // claimed; an established proxied connection may idle
+            // arbitrarily long (SSH/IMAP style).
+            let claimed = get_taken.load(std::sync::atomic::Ordering::SeqCst)
+                || stream_up_taken.load(std::sync::atomic::Ordering::SeqCst);
             let idle_ms = crate::relay::monotonic_ms()
                 .saturating_sub(activity.load(std::sync::atomic::Ordering::Relaxed));
-            if idle_ms >= SESSION_IDLE.as_millis() as u64 {
+            if !claimed && idle_ms >= SESSION_IDLE.as_millis() as u64 {
                 break 'session;
             }
         }
@@ -3612,7 +3786,10 @@ async fn handle_request_inner(
     }
     let base = cfg.normalized_path();
     let path_only = req.path.split('?').next().unwrap_or("/");
-    if !path_only.starts_with(base.trim_end_matches('/')) {
+    let base_trimmed = base.trim_end_matches('/');
+    if path_only != base_trimmed
+        && !path_only.starts_with(&format!("{base_trimmed}/"))
+    {
         respond_status(ex, &cfg, 404);
         return;
     }
@@ -3660,15 +3837,15 @@ async fn handle_request_inner(
                 respond_status(ex, &cfg, 503);
                 return;
             };
-            if let Some(near) = handle.near {
-                on_session(near);
-            }
             if handle
                 .stream_up_taken
                 .swap(true, std::sync::atomic::Ordering::SeqCst)
             {
                 respond_status(ex, &cfg, 409);
                 return;
+            }
+            if let Some(near) = handle.near {
+                on_session(near);
             }
             let mut headers = padding_response_headers(&cfg);
             headers.push(("x-accel-buffering".into(), "no".into()));
@@ -3735,11 +3912,9 @@ async fn handle_request_inner(
                         let data = buf[..n].to_vec();
                         let sent = tokio::time::timeout(
                             STALL_TIMEOUT,
-                            handle.up_tx.send(SessionEvent::Upload(
-                                u64::MAX,
-                                data,
-                                reservation,
-                            )),
+                            handle
+                                .up_tx
+                                .send(SessionEvent::InlineUpload(data, reservation)),
                         )
                         .await;
                         if !matches!(sent, Ok(Ok(()))) {
@@ -4117,7 +4292,7 @@ impl BufferedReader {
                                 break;
                             }
                             if line.len() > 128 {
-                                return false;
+                                { out.fail("h1 request body truncated/framing error"); return false; }
                             }
                         }
                     }
@@ -4132,20 +4307,20 @@ impl BufferedReader {
                 )
                 .unwrap_or(usize::MAX);
                 if size == usize::MAX {
-                    return false;
+                    { out.fail("h1 request body truncated/framing error"); return false; }
                 }
                 if size == 0 {
                     let mut tail = Vec::new();
                     loop {
-                        match self.read_some(&mut byte).await {
-                            Ok(0) | Err(_) => break 'outer,
+                        match tokio::time::timeout(STALL_TIMEOUT, self.read_some(&mut byte)).await {
+                            Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break 'outer,
                             Ok(_) => {
                                 tail.push(byte[0]);
                                 if tail.ends_with(b"\r\n\r\n") || tail == b"\r\n" {
                                     break 'outer;
                                 }
                                 if tail.len() > 8192 {
-                                    return false;
+                                    { out.fail("h1 request body truncated/framing error"); return false; }
                                 }
                             }
                         }
@@ -4161,15 +4336,19 @@ impl BufferedReader {
                         Ok(Ok(0)) | Ok(Err(_)) | Err(_) => return false,
                         Ok(Ok(n)) => {
                             if out.write_all(&buf[..n]).await.is_err() {
-                                return false;
+                                { out.fail("h1 request body truncated/framing error"); return false; }
                             }
                             remain -= n;
                         }
                     }
                 }
                 let mut crlf = [0u8; 2];
-                if self.read_exact_buf(&mut crlf).await.is_err() {
-                    return false;
+                if tokio::time::timeout(STALL_TIMEOUT, self.read_exact_buf(&mut crlf))
+                    .await
+                    .map(|r| r.is_err())
+                    .unwrap_or(true)
+                {
+                    { out.fail("h1 request body truncated/framing error"); return false; }
                 }
             }
             let _ = out.shutdown().await;
@@ -4187,7 +4366,7 @@ impl BufferedReader {
                     Ok(Ok(0)) | Ok(Err(_)) | Err(_) => return false,
                     Ok(Ok(n)) => {
                         if out.write_all(&buf[..n]).await.is_err() {
-                            return false;
+                            { out.fail("h1 request body truncated/framing error"); return false; }
                         }
                         remain -= n as u64;
                     }
@@ -4216,7 +4395,7 @@ async fn serve_h1_conn(
     let mut writer: std::pin::Pin<Box<dyn tokio::io::AsyncWrite + Send>> =
         Box::pin(write_half);
     loop {
-        let head = match reader.read_head(cfg.server_max_header().max(8192)).await? {
+        let head = match reader.read_head(cfg.server_max_header()).await? {
             Some(h) => h,
             None => return Ok(()),
         };
@@ -4357,7 +4536,7 @@ pub async fn serve_conn(
     };
     match negotiated_alpn.as_deref() {
         Some(b"h2") => {
-            return crate::h2conn::serve(stream, handler, cfg.server_max_header()).await;
+            return crate::h2conn::serve_with_params(stream, handler, cfg.server_max_header(), cfg.h2_conn_params()).await;
         }
         Some(b"http/1.1") => {
             return serve_h1_conn(stream, Vec::new(), cfg, scope, on_session).await;
@@ -4378,7 +4557,7 @@ pub async fn serve_conn(
         if prefix.len() <= H2_PREFACE.len() && H2_PREFACE.starts_with(&prefix) {
             if prefix.len() == H2_PREFACE.len() {
                 let replay = crate::transport::PrefixStream::new(prefix, stream);
-                return crate::h2conn::serve(replay, handler, cfg.server_max_header()).await;
+                return crate::h2conn::serve_with_params(replay, handler, cfg.server_max_header(), cfg.h2_conn_params()).await;
             }
             continue;
         }
@@ -4387,32 +4566,61 @@ pub async fn serve_conn(
     serve_h1_conn(stream, prefix, cfg, scope, on_session).await
 }
 
-/// Legacy wrap_server: serve one connection, return first session.
-/// Subsequent sessions on the same connection are closed (the
-/// listener path is the multiplexing-correct entry point).
-pub async fn wrap_server(stream: BoxStream, cfg_value: &Value) -> Result<BoxStream> {
-    let cfg = Arc::new(parse_config(cfg_value)?);
-    let scope = format!("wrap:{}", cfg.normalized_path());
+/// Serve one connection and return its first logical session.
+/// Used by detour/legacy single-stream paths where the caller can
+/// only consume one stream; the listener path (`serve_inbound`)
+/// is the multiplexing-correct entry point. Later sessions on the
+/// same connection are closed with a warning (they cannot be
+/// delivered through this API), but ending the first session does
+/// not abort the connection task while it is still serving, and a
+/// timeout aborts the task instead of leaking it.
+pub async fn first_session(
+    stream: BoxStream,
+    negotiated_alpn: Option<Vec<u8>>,
+    cfg: Arc<XhttpConfig>,
+    scope: String,
+) -> Result<BoxStream> {
     let (tx, rx) = tokio::sync::oneshot::channel::<BoxStream>();
     let tx = Arc::new(Mutex::new(Some(tx)));
     let on_session: SessionCallback = Arc::new(move |near| {
         if let Some(tx) = tx.lock().unwrap().take() {
             let _ = tx.send(near);
+        } else {
+            tracing::warn!(
+                "xhttp: dropping additional session on single-session (detour) connection; use the listener inbound for xmux multiplexing"
+            );
+            drop(near);
         }
-        // else drop: closes that session stream
     });
-    let cfg2 = cfg.clone();
     let serve_task = tokio::spawn(async move {
-        let _ = serve_conn(stream, None, cfg2, scope, on_session).await;
+        let _ = serve_conn(stream, negotiated_alpn, cfg, scope, on_session).await;
     });
-    let near = tokio::time::timeout(std::time::Duration::from_secs(60), rx)
-        .await
-        .map_err(|_| anyhow!("xhttp wrap_server: no session within 60s"))?
-        .map_err(|_| anyhow!("xhttp wrap_server: connection ended before session"))?;
-    Ok(Box::pin(GuardStream {
-        inner: near,
-        on_drop: Some(Box::new(move || serve_task.abort())),
-    }))
+    let abort = serve_task.abort_handle();
+    match tokio::time::timeout(std::time::Duration::from_secs(60), rx).await {
+        Ok(Ok(near)) => Ok(Box::pin(GuardStream {
+            inner: near,
+            // Connection task ends on its own when the peer closes;
+            // aborting here would kill sibling streams mid-flight.
+            on_drop: Some(Box::new(move || {
+                let _ = abort;
+            })),
+        })),
+        Ok(Err(_)) => {
+            serve_task.abort();
+            Err(anyhow!("xhttp: connection ended before session"))
+        }
+        Err(_) => {
+            serve_task.abort();
+            Err(anyhow!("xhttp: no session within 60s"))
+        }
+    }
+}
+
+/// Legacy wrap_server: serve one connection, return first session.
+pub async fn wrap_server(stream: BoxStream, cfg_value: &Value) -> Result<BoxStream> {
+    let cfg = Arc::new(parse_config(cfg_value)?);
+    let scope = format!("wrap:{}", cfg.normalized_path());
+    first_session(stream, None, cfg, scope).await
 }
 
 /// Inbound listener for xhttp transport (TCP H1/H2 or UDP H3).
@@ -4485,7 +4693,13 @@ pub async fn serve_inbound(
                     crate::tls_util::tls_accept_alpn(Box::pin(tcp) as BoxStream, &tls_cfg)
                         .await?;
                 match stream {
-                    Some(stream) => serve_conn(stream, alpn, cfg, scope, on_session).await,
+                    Some(stream) => {
+                        // Established: disarm the pending-handshake
+                        // deadline, otherwise it would drop the
+                        // whole multiplexed connection after 180s.
+                        crate::relay::release_pending();
+                        serve_conn(stream, alpn, cfg, scope, on_session).await
+                    }
                     None => Ok(()), // REALITY proxied to dest
                 }
             }
@@ -4578,6 +4792,9 @@ mod tests {
             ("h2params unknown", json!({"type":"xhttp","h2Params":{"Bogus":1}})),
             ("h2params unsupported", json!({"type":"xhttp","h2Params":{"WriteByteTimeout":1000}})),
             ("session table small", json!({"type":"xhttp","sessionIDTable":"hex","sessionIDLength":4})),
+            ("extra host", json!({"type":"xhttp","path":"/xh","extra":{"host":"h"}})),
+            ("h2params encoder table", json!({"type":"xhttp","h2Params":{"MaxEncoderHeaderTableSize":4096}})),
+            ("h2params bool type", json!({"type":"xhttp","h2Params":{"StrictMaxConcurrentRequests":"yes"}})),
         ] {
             assert!(parse_config(&v).is_err(), "{name} must be rejected");
         }
@@ -4618,6 +4835,8 @@ mod tests {
         let mut bad = reality.clone();
         bad["alpn"] = json!(["http/1.1"]);
         assert!(decide_version(&bad).is_err());
+        assert!(decide_version(&json!({"enabled":true,"alpn":["bogus"]})).is_err());
+        assert!(decide_version(&json!({"enabled":true,"alpn":["h3","h2"]})).is_err());
         // alpn without tls enabled: explicit error, not swallowed
         assert!(decide_version(&json!({"enabled":false,"alpn":["h3"]})).is_err());
         // auto mode resolution
@@ -4771,6 +4990,20 @@ mod tests {
             tc,
             ts,
             18105,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn h2_packet_up_header_placement_echo() {
+        let (tc, ts) = test_tls();
+        echo_roundtrip(
+            json!({"type":"xhttp","path":"/xh","mode":"packet-up",
+                   "extra":{"scMinPostsIntervalMs":1,
+                            "uplinkDataPlacement":"header"}}),
+            tc,
+            ts,
+            18107,
         )
         .await;
     }

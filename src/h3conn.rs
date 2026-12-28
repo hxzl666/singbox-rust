@@ -331,6 +331,19 @@ fn qpack_decode_fields(
     Ok(out)
 }
 
+
+fn is_hop_by_hop(lower: &str) -> bool {
+    matches!(
+        lower,
+        "connection"
+            | "keep-alive"
+            | "proxy-connection"
+            | "transfer-encoding"
+            | "upgrade"
+            | "host"
+    )
+}
+
 fn encode_request_headers(req: &HttpRequest) -> Result<Vec<u8>> {
     if req.method.is_empty() {
         bail!("h3 request missing :method");
@@ -353,7 +366,12 @@ fn encode_request_headers(req: &HttpRequest) -> Result<Vec<u8>> {
         if k.is_empty() || k.starts_with(':') {
             bail!("invalid request header name: {k:?}");
         }
-        owned.push((k.to_ascii_lowercase(), v.clone()));
+        let lower = k.to_ascii_lowercase();
+        // RFC 9114 forbids connection-specific headers on H3.
+        if is_hop_by_hop(&lower) || (lower == "te" && !v.eq_ignore_ascii_case("trailers")) {
+            continue;
+        }
+        owned.push((lower, v.clone()));
     }
 
     let refs: Vec<(&[u8], &[u8])> = owned
@@ -460,7 +478,11 @@ fn encode_response_headers(status: u16, headers: &[(String, String)]) -> Result<
         if k.is_empty() || k.starts_with(':') {
             bail!("invalid response header name: {k:?}");
         }
-        owned.push((k.to_ascii_lowercase(), v.clone()));
+        let lower = k.to_ascii_lowercase();
+        if is_hop_by_hop(&lower) || (lower == "te" && !v.eq_ignore_ascii_case("trailers")) {
+            continue;
+        }
+        owned.push((lower, v.clone()));
     }
     let refs: Vec<(&[u8], &[u8])> = owned
         .iter()
@@ -1177,6 +1199,10 @@ fn read_err_to_io(e: quinn::ReadError) -> io::Error {
 
 async fn run_read_pump(mut recv: quinn::RecvStream, tx: mpsc::Sender<io::Result<Bytes>>) {
     let mut chunk_buf = vec![0u8; BODY_CHUNK_SIZE];
+    // Budget for non-DATA frames (trailers/unknown): bounded count
+    // and bytes so GREASE flooding cannot pin the pump.
+    let mut skipped_frames: u32 = 0;
+    let mut skipped_bytes: u64 = 0;
     loop {
         let frame_ty = tokio::select! {
             biased;
@@ -1216,6 +1242,20 @@ async fn run_read_pump(mut recv: quinn::RecvStream, tx: mpsc::Sender<io::Result<
             }
         };
 
+        if frame_ty != FRAME_DATA {
+            skipped_frames += 1;
+            skipped_bytes = skipped_bytes.saturating_add(frame_len);
+            if skipped_frames > 1024 || skipped_bytes > 64 * 1024 * 1024 {
+                let _ = recv.stop(H3_FRAME_ERROR.into());
+                let _ = tx
+                    .send(Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "h3 too many non-DATA frames on request stream",
+                    )))
+                    .await;
+                return;
+            }
+        }
         match frame_ty {
             FRAME_DATA => {
                 let mut remaining = frame_len;
@@ -1321,8 +1361,16 @@ async fn read_first_headers_block(
     recv: &mut quinn::RecvStream,
     max_decoded_bytes: usize,
 ) -> std::result::Result<Vec<u8>, (u32, anyhow::Error)> {
+    // Deadline + unknown-frame budget: a peer drip-feeding GREASE
+    // frames before HEADERS must not pin the stream task forever.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+    let mut unknown_frames: u32 = 0;
+    let mut unknown_bytes: u64 = 0;
     let encoded_cap = max_encoded_header_bytes(max_decoded_bytes);
     loop {
+        if tokio::time::Instant::now() > deadline {
+            return Err((H3_MESSAGE_ERROR, anyhow!("h3 HEADERS deadline exceeded")));
+        }
         let frame_ty = match read_varint_opt(recv).await {
             Ok(Some(ty)) => ty,
             Ok(None) => {
@@ -1366,6 +1414,14 @@ async fn read_first_headers_block(
                 ));
             }
             _ => {
+                unknown_frames += 1;
+                unknown_bytes = unknown_bytes.saturating_add(frame_len);
+                if unknown_frames > 64 || unknown_bytes > MAX_FRAME_SKIP_BYTES {
+                    return Err((
+                        H3_FRAME_ERROR,
+                        anyhow!("h3 too many unknown frames before HEADERS"),
+                    ));
+                }
                 skip_bytes(recv, frame_len, MAX_FRAME_SKIP_BYTES)
                     .await
                     .map_err(|e| (H3_FRAME_ERROR, e))?;
@@ -1404,13 +1460,27 @@ impl H3ClientConn {
             seen_qpack_dec: Arc::new(AtomicBool::new(false)),
         });
 
-        let driver_inner = inner.clone();
+        let driver_inner = Arc::downgrade(&inner);
         tokio::spawn(async move {
             // Keep our control + QPACK uni send streams alive until the QUIC
             // connection closes so strict peers never see H3_CLOSED_CRITICAL_STREAM.
             let _keep_alive = uni_send;
             loop {
-                match driver_inner.conn.accept_uni().await {
+                let Some(driver_inner) = driver_inner.upgrade() else {
+                    break;
+                };
+                // Wake periodically so dropping all public handles
+                // (Weak) terminates the driver even with keepalive.
+                let accepted = tokio::time::timeout(
+                    std::time::Duration::from_secs(30),
+                    driver_inner.conn.accept_uni(),
+                )
+                .await;
+                let accepted = match accepted {
+                    Ok(r) => r,
+                    Err(_) => continue,
+                };
+                match accepted {
                     Ok(recv) => {
                         let inner = driver_inner.clone();
                         tokio::spawn(async move {

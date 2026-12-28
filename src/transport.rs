@@ -734,7 +734,7 @@ fn transport_type(cfg: &Value) -> Option<String> {
 
 pub async fn wrap_client(stream: BoxStream, cfg: &Value, server: &Addr) -> Result<BoxStream> {
     match transport_type(cfg).as_deref() {
-        None => Ok(stream),
+        None | Some("tcp") | Some("raw") => Ok(stream),
         Some("ws") | Some("websocket") => ws_client(stream, cfg, server).await,
         Some("httpupgrade") => httpupgrade_client(stream, cfg, server).await,
         Some("xhttp") | Some("splithttp") => crate::xhttp::wrap_client(stream, cfg, server).await,
@@ -756,7 +756,7 @@ pub async fn wrap_client(stream: BoxStream, cfg: &Value, server: &Addr) -> Resul
 
 pub async fn wrap_server(stream: BoxStream, cfg: &Value) -> Result<BoxStream> {
     match transport_type(cfg).as_deref() {
-        None => Ok(stream),
+        None | Some("tcp") | Some("raw") => Ok(stream),
         Some("ws") | Some("websocket") => ws_server(stream, cfg).await,
         Some("httpupgrade") => httpupgrade_server(stream, cfg).await,
         Some("xhttp") | Some("splithttp") => crate::xhttp::wrap_server(stream, cfg).await,

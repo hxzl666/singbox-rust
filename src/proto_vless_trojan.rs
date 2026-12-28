@@ -181,25 +181,8 @@ async fn accept_wire(stream: BoxStream, v: &Value) -> Result<Option<BoxStream>> 
             Some(stream) => {
                 let cfg = std::sync::Arc::new(crate::xhttp::parse_config(&transport_cfg(v))?);
                 let scope = format!("accept:{}", tag_of(v));
-                let (tx, rx) = tokio::sync::oneshot::channel::<BoxStream>();
-                let tx = std::sync::Arc::new(std::sync::Mutex::new(Some(tx)));
-                let on_session: crate::xhttp::SessionCallback =
-                    std::sync::Arc::new(move |near| {
-                        if let Some(tx) = tx.lock().unwrap().take() {
-                            let _ = tx.send(near);
-                        }
-                    });
-                let task = tokio::spawn(async move {
-                    let _ = crate::xhttp::serve_conn(stream, alpn, cfg, scope, on_session).await;
-                });
-                let near = tokio::time::timeout(std::time::Duration::from_secs(60), rx)
-                    .await
-                    .map_err(|_| anyhow!("xhttp accept: no session within 60s"))?
-                    .map_err(|_| anyhow!("xhttp accept: connection ended before session"))?;
-                Ok(Some(Box::pin(crate::xhttp::GuardStream {
-                    inner: near,
-                    on_drop: Some(Box::new(move || task.abort())),
-                })))
+                let near = crate::xhttp::first_session(stream, alpn, cfg, scope).await?;
+                Ok(Some(near))
             }
         };
     }
