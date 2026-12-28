@@ -29,14 +29,14 @@ def ensure_certs():
     if all(os.path.exists(os.path.join(BASE, f)) for f in ("ca.pem", "cert.pem", "key.pem")):
         return
     def sh(*a): subprocess.run(a, check=True, capture_output=True, text=True)
-    sh("openssl","req","-x509","-newkey","rsa:2048","-nodes","-days","3650",
+    sh("openssl","req","-x509","-newkey","rsa:2048","-nodes","-days","30",
        "-subj","/CN=singbox-test-ca","-keyout",os.path.join(BASE,"ca-key.pem"),
        "-out",os.path.join(BASE,"ca.pem"))
     sh("openssl","req","-newkey","rsa:2048","-nodes","-subj","/CN=localhost",
        "-keyout",os.path.join(BASE,"key.pem"),"-out",os.path.join(BASE,"leaf.csr"))
     with open(os.path.join(BASE,"leaf.ext"),"w") as f:
         f.write("subjectAltName=DNS:localhost,IP:127.0.0.1" + chr(10))
-    sh("openssl","x509","-req","-days","3650","-in",os.path.join(BASE,"leaf.csr"),
+    sh("openssl","x509","-req","-days","30","-in",os.path.join(BASE,"leaf.csr"),
        "-CA",os.path.join(BASE,"ca.pem"),"-CAkey",os.path.join(BASE,"ca-key.pem"),
        "-CAcreateserial","-extfile",os.path.join(BASE,"leaf.ext"),
        "-out",os.path.join(BASE,"cert.pem"))

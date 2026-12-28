@@ -56,7 +56,7 @@ CASES = [
     ("naive-out valid", naive_out(), None),
     ("naive-out quic valid", naive_out(quic=True), None),
     ("naive-out bogus congestion", naive_out(quic=True, quic_congestion_control="bogus"), None),
-    ("naive-out bbr2", naive_out(quic=True, quic_congestion_control="bbr2"), None),
+    ("naive-out bbr2", naive_out(quic=True, quic_congestion_control="bbr2"), "quinn has no BBRv2; explicit error instead of silent fallback"),
     ("naive-out insecure_concurrency", naive_out(insecure_concurrency=4), None),
     ("naive-out udp_over_tcp true", naive_out(udp_over_tcp=True), None),
     ("naive-out udp_over_tcp v1", naive_out(udp_over_tcp={"enabled": True, "version": 1}), None),
@@ -110,9 +110,10 @@ for _f, _v in [("disable_sni",True),("insecure",False),("alpn",["h2"]),
                ("reality",{"enabled":True,"public_key":"x","short_id":"y"})]:
     # note: upstream check ACCEPTS insecure:false and spoof (verified 1.14.11); labels say so
     CASES.append((f"naive-out tls {_f}",
-                  naive_out(tls={"enabled":True,"server_name":"localhost",_f:_v}), None))
+                  naive_out(tls={"enabled":True,"server_name":"localhost",_f:_v}),
+                  "spoof unsupported on naive outbound; explicit error" if _f == "spoof" else None))
 CASES += [
-    ("naive-out udp_over_tcp version 3 (upstream check accepts)", naive_out(udp_over_tcp={"enabled":True,"version":3}), None),
+    ("naive-out udp_over_tcp version 3 (upstream check accepts)", naive_out(udp_over_tcp={"enabled":True,"version":3}), "upstream check accepts but no v3 exists; we reject at check"),
     ("naive-out udp_over_tcp disabled", naive_out(udp_over_tcp=False), None),
     ("naive-out extra_headers numeric value", naive_out(extra_headers={"x-a":1}), None),
     ("naive-out congestion bbr", naive_out(quic=True, quic_congestion_control="bbr"), None),
@@ -126,7 +127,7 @@ CASES += [
      {"outbounds":[naive_out(detour="d")["outbounds"][0], {"type":"direct","tag":"d"}]}, None),
     ("other outbound detour to naive",
      {"outbounds":[{"type":"socks","tag":"s","server":"127.0.0.1","server_port":1080,"detour":"n"},
-                   naive_out()["outbounds"][0]]}, None),
+                   naive_out()["outbounds"][0]]}, "detour only wired for shadowsocks/shadowtls/snell/mieru/naive; explicit error"),
     ("reality without utls",
      {"outbounds":[{"type":"vless","tag":"v","server":"127.0.0.1","server_port":443,
        "uuid":"00000000-0000-4000-8000-000000000000",
