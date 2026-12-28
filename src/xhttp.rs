@@ -2433,6 +2433,39 @@ impl XmuxClient {
             self.conn.close();
         }
     }
+    /// Atomically consume one unit of the hMaxRequestTimes budget.
+    /// Returns false (without decrementing) when the budget is
+    /// already exhausted, so concurrent senders sharing one client
+    /// can never overshoot the limit or drive it negative.
+    fn try_consume_request(&self) -> bool {
+        self.left_requests
+            .try_update(
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+                |cur| if cur > 0 { Some(cur - 1) } else { None },
+            )
+            .is_ok()
+    }
+    /// Unified counted send entry: every client request on this
+    /// connection (stream legs, packet-up posts, retries, EOF)
+    /// goes through here so hMaxRequestTimes accounting cannot be
+    /// skipped by a call site. `Ok(None)` means the budget was
+    /// exhausted and nothing was sent; the caller should rotate
+    /// to a fresh client. A send error still consumes the budget
+    /// (requests attempted on the connection count, conservative).
+    async fn request_counted(
+        &self,
+        req: HttpRequest,
+        end_of_stream: bool,
+        packet_len: Option<usize>,
+    ) -> Result<Option<ClientExchange>> {
+        if !self.try_consume_request() {
+            return Ok(None);
+        }
+        Ok(Some(
+            self.conn.request(req, end_of_stream, packet_len).await?,
+        ))
+    }
     fn exhausted(&self) -> bool {
         self.conn.is_closed()
             || *self.left_usage.lock().unwrap_or_else(|e| e.into_inner()) == 0
@@ -2648,6 +2681,37 @@ impl XmuxManager {
                 }
             }
         }
+    }
+}
+
+impl XmuxManager {
+    /// Send one counted request, rotating to a fresh client when
+    /// the picked client's hMaxRequestTimes budget was consumed
+    /// by a concurrent sender between pick and send. Bounded so
+    /// a pathological budget (e.g. hMaxRequestTimes=1 under heavy
+    /// concurrency) errors instead of spinning forever; each
+    /// retry picks a client whose budget was not yet exhausted
+    /// at pick time, so progress is expected well before the cap.
+    async fn request_with_fresh_client(
+        &self,
+        req: HttpRequest,
+        end_of_stream: bool,
+        packet_len: Option<usize>,
+    ) -> Result<(RunningGuard, ClientExchange)> {
+        for _ in 0..16 {
+            let guard = self.get_client().await?;
+            if let Some(ex) = guard
+                .request_counted(req.clone(), end_of_stream, packet_len)
+                .await?
+            {
+                return Ok((guard, ex));
+            }
+            // Budget exhausted before sending: drop guard (running
+            // count decrements) and rotate.
+        }
+        Err(anyhow!(
+            "xhttp: xmux request budget exhausted on every picked client"
+        ))
     }
 }
 
@@ -2983,10 +3047,6 @@ pub async fn dial(transport_cfg: &Value, tls_cfg: &Value, server: &Addr) -> Resu
 
     match mode {
         Mode::StreamOne => {
-            let client = manager.get_client().await?;
-            client
-                .left_requests
-                .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
             let req = build_request(
                 &cfg,
                 &cfg.uplink_http_method,
@@ -2997,14 +3057,10 @@ pub async fn dial(transport_cfg: &Value, tls_cfg: &Value, server: &Addr) -> Resu
                 true,
                 &[],
             );
-            let ex = client.conn.request(req, false, None).await?;
+            let (client, ex) = manager.request_with_fresh_client(req, false, None).await?;
             Ok(bridge_exchange(ex.send_body, ex.response, vec![client]))
         }
         Mode::StreamUp => {
-            let down_client = down_manager.get_client().await?;
-            down_client
-                .left_requests
-                .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
             let down_authority = authority_of(&down_cfg, &down_tls, &down_server);
             let down_req = build_request(
                 &down_cfg,
@@ -3016,13 +3072,11 @@ pub async fn dial(transport_cfg: &Value, tls_cfg: &Value, server: &Addr) -> Resu
                 false,
                 &[],
             );
-            let down_ex = down_client.conn.request(down_req, true, None).await?;
+            let (down_client, down_ex) = down_manager
+                .request_with_fresh_client(down_req, true, None)
+                .await?;
             // Upload leg: separate exchange; its response is drained
             // and discarded (stream-up server padding lands there).
-            let up_client = manager.get_client().await?;
-            up_client
-                .left_requests
-                .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
             let up_req = build_request(
                 &cfg,
                 &cfg.uplink_http_method,
@@ -3033,7 +3087,9 @@ pub async fn dial(transport_cfg: &Value, tls_cfg: &Value, server: &Addr) -> Resu
                 true,
                 &[],
             );
-            let up_ex = up_client.conn.request(up_req, false, None).await?;
+            let (up_client, up_ex) = manager
+                .request_with_fresh_client(up_req, false, None)
+                .await?;
             tokio::spawn(async move {
                 if let Ok((_head, mut body)) = up_ex.response.await {
                     let mut sink = tokio::io::sink();
@@ -3054,10 +3110,6 @@ pub async fn dial(transport_cfg: &Value, tls_cfg: &Value, server: &Addr) -> Resu
             Ok(bridge_exchange(up_ex.send_body, down_ex.response, guards))
         }
         Mode::PacketUp => {
-            let down_client = down_manager.get_client().await?;
-            down_client
-                .left_requests
-                .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
             let down_authority = authority_of(&down_cfg, &down_tls, &down_server);
             let down_req = build_request(
                 &down_cfg,
@@ -3069,7 +3121,9 @@ pub async fn dial(transport_cfg: &Value, tls_cfg: &Value, server: &Addr) -> Resu
                 false,
                 &[],
             );
-            let down_ex = down_client.conn.request(down_req, true, None).await?;
+            let (down_client, down_ex) = down_manager
+                .request_with_fresh_client(down_req, true, None)
+                .await?;
             drop(down_ex.send_body);
             // Upload: packet loop over (possibly rotating) xmux clients.
             let (up_near, mut up_far) = chan_pair();
@@ -3186,17 +3240,24 @@ async fn packet_up_loop(
         }
         last_write = Some(std::time::Instant::now());
         let c = client.as_ref().unwrap().0.clone();
-        c.left_requests
-            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-        if !post_packet(&cfg, &c, &authority, scheme, &session, seq, &chunk).await {
+        // Budget accounting lives in post_packet_inner via
+        // request_counted: first post, retry post and EOF post
+        // each consume one hMaxRequestTimes unit on the client
+        // actually used (XHTTP-01).
+        if post_packet(&cfg, &c, &authority, scheme, &session, seq, &chunk).await
+            != PostOutcome::Sent(true)
+        {
             // One retry on a fresh client, same seq (server dedups
             // by seq; a duplicate already-queued packet is dropped
-            // server-side).
+            // server-side). Also covers BudgetExhausted: the
+            // exhausted client is dropped and get_client's retain
+            // removes it, so the retry lands on another connection.
             client = None;
             match manager.get_client().await {
-                Ok(c2) => {
-                    let guard = c2;
-                    if !post_packet(&cfg, &guard.0, &authority, scheme, &session, seq, &chunk).await {
+                Ok(guard) => {
+                    if post_packet(&cfg, &guard.0, &authority, scheme, &session, seq, &chunk).await
+                        != PostOutcome::Sent(true)
+                    {
                         break 'outer;
                     }
                     client = Some(guard);
@@ -3212,8 +3273,31 @@ async fn packet_up_loop(
     // packet with it so half-close propagates promptly to our own
     // server while Xray servers just queue an empty packet.
     if let Some(c) = client {
-        let _ = post_packet_eof(&cfg, &c.0, &authority, scheme, &session, seq).await;
+        // EOF is a real request on the connection and consumes
+        // budget like any post. With hMaxRequestTimes=1 the last
+        // data post already spent it, so rotate to a fresh client
+        // instead of overshooting the limit on this connection.
+        // Giving up is safe: the EOF marker is our own legacy
+        // half-close hint, Xray servers ignore the empty packet.
+        if post_packet_eof(&cfg, &c.0, &authority, scheme, &session, seq).await
+            == PostOutcome::BudgetExhausted
+        {
+            drop(c);
+            if let Ok(fresh) = manager.get_client().await {
+                let _ = post_packet_eof(&cfg, &fresh.0, &authority, scheme, &session, seq).await;
+            }
+        }
     }
+}
+
+/// Outcome of one packet-up post attempt. `BudgetExhausted`
+/// means nothing was sent because the client's hMaxRequestTimes
+/// budget was already spent; `Sent(false)` means the request was
+/// attempted (and counted) but failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PostOutcome {
+    Sent(bool),
+    BudgetExhausted,
 }
 
 async fn post_packet(
@@ -3224,7 +3308,7 @@ async fn post_packet(
     session: &str,
     seq: u64,
     data: &[u8],
-) -> bool {
+) -> PostOutcome {
     post_packet_inner(cfg, client, authority, scheme, session, seq, data, false).await
 }
 
@@ -3235,7 +3319,7 @@ async fn post_packet_eof(
     scheme: &str,
     session: &str,
     seq: u64,
-) -> bool {
+) -> PostOutcome {
     post_packet_inner(cfg, client, authority, scheme, session, seq, &[], true).await
 }
 
@@ -3248,7 +3332,7 @@ async fn post_packet_inner(
     seq: u64,
     data: &[u8],
     eof: bool,
-) -> bool {
+) -> PostOutcome {
     use base64::Engine;
     let mut extra: Vec<(String, String)> = Vec::new();
     let mut body: Vec<u8> = Vec::new();
@@ -3307,25 +3391,28 @@ async fn post_packet_inner(
         None
     };
     let end_of_stream = body.is_empty() && !is_h1;
+    // Unified counted entry: consumes one hMaxRequestTimes unit
+    // before sending; budget exhaustion sends nothing.
     let ex = match tokio::time::timeout(
         std::time::Duration::from_secs(30),
-        client.conn.request(req, end_of_stream, packet_len),
+        client.request_counted(req, end_of_stream, packet_len),
     )
     .await
     {
-        Ok(Ok(ex)) => ex,
+        Ok(Ok(Some(ex))) => ex,
+        Ok(Ok(None)) => return PostOutcome::BudgetExhausted,
         Ok(Err(e)) => {
             tracing::debug!("xhttp packet-up request failed: {e}");
-            return false;
+            return PostOutcome::Sent(false);
         }
         Err(_) => {
             tracing::debug!("xhttp packet-up request deadline");
-            return false;
+            return PostOutcome::Sent(false);
         }
     };
     let mut send = ex.send_body;
     if !body.is_empty() && send.write_all(&body).await.is_err() {
-        return false;
+        return PostOutcome::Sent(false);
     }
     let _ = send.shutdown().await;
     drop(send);
@@ -3340,9 +3427,9 @@ async fn post_packet_inner(
                 tokio::io::copy(&mut limited, &mut sink),
             )
             .await;
-            head.status == 200
+            PostOutcome::Sent(head.status == 200)
         }
-        _ => false,
+        _ => PostOutcome::Sent(false),
     }
 }
 
@@ -3409,12 +3496,18 @@ pub async fn wrap_client(stream: BoxStream, cfg_value: &Value, server: &Addr) ->
     match mode {
         Mode::StreamOne => {
             let req = build_request(&cfg, &cfg.uplink_http_method, &authority, scheme, "", None, true, &[]);
-            let ex = client.conn.request(req, false, None).await?;
+            let ex = client
+                .request_counted(req, false, None)
+                .await?
+                .ok_or_else(|| anyhow!("xhttp: wrap_client request budget exhausted"))?;
             Ok(bridge_exchange(ex.send_body, ex.response, vec![RunningGuard(client)]))
         }
         Mode::StreamUp => {
             let down_req = build_request(&cfg, "GET", &authority, scheme, &session, None, false, &[]);
-            let down_ex = client.conn.request(down_req, true, None).await?;
+            let down_ex = client
+                .request_counted(down_req, true, None)
+                .await?
+                .ok_or_else(|| anyhow!("xhttp: wrap_client request budget exhausted"))?;
             drop(down_ex.send_body);
             let up_req = build_request(
                 &cfg,
@@ -3428,7 +3521,10 @@ pub async fn wrap_client(stream: BoxStream, cfg_value: &Value, server: &Addr) ->
             );
             // H1 stream-up upload needs a second connection: the
             // H1Dialer dials fresh for stream exchanges.
-            let up_ex = client.conn.request(up_req, false, None).await?;
+            let up_ex = client
+                .request_counted(up_req, false, None)
+                .await?
+                .ok_or_else(|| anyhow!("xhttp: wrap_client request budget exhausted"))?;
             tokio::spawn(async move {
                 if let Ok((_h, mut body)) = up_ex.response.await {
                     let mut sink = tokio::io::sink();
@@ -3446,7 +3542,10 @@ pub async fn wrap_client(stream: BoxStream, cfg_value: &Value, server: &Addr) ->
         }
         Mode::PacketUp => {
             let down_req = build_request(&cfg, "GET", &authority, scheme, &session, None, false, &[]);
-            let down_ex = client.conn.request(down_req, true, None).await?;
+            let down_ex = client
+                .request_counted(down_req, true, None)
+                .await?
+                .ok_or_else(|| anyhow!("xhttp: wrap_client request budget exhausted"))?;
             drop(down_ex.send_body);
             let (up_near, mut up_far) = chan_pair();
             let manager = Arc::new(XmuxManager {
@@ -5240,6 +5339,97 @@ mod tests {
             tc,
             ts,
             18107,
+        )
+        .await;
+    }
+
+    fn budget_client(left_requests: i64) -> XmuxClient {
+        XmuxClient {
+            conn: ClientConn::H1(Arc::new(H1Dialer {
+                server: Addr::Domain("127.0.0.1".into(), 1),
+                tls_cfg: Value::Null,
+                pool: Mutex::new(Vec::new()),
+            })),
+            running: std::sync::atomic::AtomicI32::new(0),
+            left_usage: Mutex::new(-1),
+            left_requests: std::sync::atomic::AtomicI64::new(left_requests),
+            unreusable_at: None,
+            not_used: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    /// XHTTP-01 boundary: hMaxRequestTimes=1 means exactly one
+    /// counted request per connection, even under concurrency;
+    /// the budget never goes negative.
+    #[tokio::test]
+    async fn h_max_request_times_one_boundary() {
+        let client = Arc::new(budget_client(1));
+        let mut tasks = Vec::new();
+        for _ in 0..32 {
+            let c = client.clone();
+            tasks.push(tokio::spawn(async move { c.try_consume_request() }));
+        }
+        let mut granted = 0;
+        for t in tasks {
+            if t.await.unwrap() {
+                granted += 1;
+            }
+        }
+        assert_eq!(granted, 1, "exactly one of 32 concurrent senders may send");
+        assert_eq!(
+            client
+                .left_requests
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "budget must stop at zero, never negative"
+        );
+        assert!(!client.try_consume_request());
+        // request_counted with spent budget sends nothing (the
+        // dialer points at a dead port; a send attempt would Err,
+        // not return Ok(None)).
+        let req = build_request(
+            &parse_config(&json!({"type":"xhttp","path":"/xh"})).unwrap(),
+            "POST",
+            "127.0.0.1",
+            "http",
+            "sess",
+            Some(0),
+            false,
+            &[],
+        );
+        assert!(client
+            .request_counted(req, true, Some(0))
+            .await
+            .unwrap()
+            .is_none());
+        // packet-up post and EOF post on a spent client report
+        // BudgetExhausted without sending (retry/EOF accounting).
+        let cfg = parse_config(&json!({"type":"xhttp","path":"/xh","mode":"packet-up"})).unwrap();
+        assert_eq!(
+            post_packet(&cfg, &client, "127.0.0.1", "http", "sess", 0, b"x").await,
+            PostOutcome::BudgetExhausted
+        );
+        assert_eq!(
+            post_packet_eof(&cfg, &client, "127.0.0.1", "http", "sess", 1).await,
+            PostOutcome::BudgetExhausted
+        );
+    }
+
+    /// XHTTP-01 integration: packet-up with hMaxRequestTimes=1
+    /// must rotate connections per post (download GET, each data
+    /// post and the EOF post each spend a whole connection
+    /// budget) and still echo correctly.
+    #[tokio::test]
+    async fn h2_packet_up_h_max_request_times_one_echo() {
+        let (tc, ts) = test_tls();
+        echo_roundtrip(
+            json!({"type":"xhttp","path":"/xh","mode":"packet-up",
+                   "extra":{"scMinPostsIntervalMs":1,
+                            "scMaxEachPostBytes":4096,
+                            "xmux":{"hMaxRequestTimes":1}}}),
+            tc,
+            ts,
+            18111,
         )
         .await;
     }

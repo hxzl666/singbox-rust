@@ -232,14 +232,30 @@ fn encode_control_settings_prefix() -> Result<Vec<u8>> {
 }
 
 fn parse_settings_payload(payload: &[u8]) -> Result<()> {
+    // RFC 9114 section 7.2.4: duplicate setting identifiers and
+    // the reserved HTTP/2 setting identifiers (0x2..=0x5) are
+    // H3_SETTINGS_ERROR. Unknown identifiers are ignored.
+    // SETTINGS_ENABLE_CONNECT_PROTOCOL (0x8, RFC 9220) only
+    // allows values 0 and 1.
+    let mut seen: Vec<u64> = Vec::new();
     let mut off = 0usize;
     while off < payload.len() {
-        let (_id, n1) = decode_varint_slice(&payload[off..])
+        let (id, n1) = decode_varint_slice(&payload[off..])
             .map_err(|e| anyhow!("malformed SETTINGS id: {e}"))?;
         off += n1;
-        let (_val, n2) = decode_varint_slice(&payload[off..])
+        let (val, n2) = decode_varint_slice(&payload[off..])
             .map_err(|e| anyhow!("malformed SETTINGS value: {e}"))?;
         off += n2;
+        if (0x2..=0x5).contains(&id) {
+            bail!("reserved HTTP/2 SETTINGS identifier {id:#x}");
+        }
+        if seen.contains(&id) {
+            bail!("duplicate SETTINGS identifier {id:#x}");
+        }
+        seen.push(id);
+        if id == 0x8 && val > 1 {
+            bail!("SETTINGS_ENABLE_CONNECT_PROTOCOL value {val} not 0/1");
+        }
     }
     Ok(())
 }
@@ -893,6 +909,40 @@ impl H3BodyWriter {
         }
     }
 
+    /// Poll the queued Flush/Shutdown ack. Consuming a Shutdown
+    /// ack (via either poll_flush or poll_shutdown) marks the
+    /// writer finished exactly once; neither entry point may
+    /// assume it is the one that observes the ack.
+    fn poll_pending_ack(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let Some(rx) = self.wait_ack.as_mut() else {
+            // Ack already consumed by the interleaved call.
+            if self.shutting_down {
+                self.finished = true;
+                self.tx = None;
+            }
+            return Poll::Ready(Ok(()));
+        };
+        match Pin::new(rx).poll(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Ok(res)) => {
+                self.wait_ack = None;
+                if self.shutting_down {
+                    self.finished = true;
+                    self.tx = None;
+                }
+                Poll::Ready(res)
+            }
+            Poll::Ready(Err(_)) => {
+                self.wait_ack = None;
+                if self.shutting_down {
+                    self.finished = true;
+                    self.tx = None;
+                }
+                Poll::Ready(Err(self.pump_error()))
+            }
+        }
+    }
+
     fn poll_permit(
         &mut self,
         cx: &mut Context<'_>,
@@ -982,6 +1032,12 @@ impl AsyncWrite for H3BodyWriter {
         if self.finished {
             return Poll::Ready(Ok(()));
         }
+        // Flush interleaved with an in-progress shutdown waits on
+        // the shutdown ack instead of queueing a Flush behind it;
+        // consuming that ack here must not break poll_shutdown.
+        if self.shutting_down {
+            return self.poll_pending_ack(cx);
+        }
         if self.wait_ack.is_none() {
             match self.poll_permit(cx) {
                 Poll::Pending => return Poll::Pending,
@@ -993,18 +1049,7 @@ impl AsyncWrite for H3BodyWriter {
                 }
             }
         }
-        let rx = self.wait_ack.as_mut().expect("wait_ack set");
-        match Pin::new(rx).poll(cx) {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(Ok(res)) => {
-                self.wait_ack = None;
-                Poll::Ready(res)
-            }
-            Poll::Ready(Err(_)) => {
-                self.wait_ack = None;
-                Poll::Ready(Err(self.pump_error()))
-            }
-        }
+        self.poll_pending_ack(cx)
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -1028,22 +1073,10 @@ impl AsyncWrite for H3BodyWriter {
                 }
             }
         }
-        let rx = self.wait_ack.as_mut().expect("shutdown wait_ack set");
-        match Pin::new(rx).poll(cx) {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(Ok(res)) => {
-                self.wait_ack = None;
-                self.finished = true;
-                self.tx = None;
-                Poll::Ready(res)
-            }
-            Poll::Ready(Err(_)) => {
-                self.wait_ack = None;
-                self.finished = true;
-                self.tx = None;
-                Poll::Ready(Err(self.pump_error()))
-            }
-        }
+        // wait_ack may already have been consumed by an
+        // interleaved poll_flush; poll_pending_ack handles that
+        // without panicking.
+        self.poll_pending_ack(cx)
     }
 }
 
@@ -2554,6 +2587,441 @@ mod tests {
 
             client.close();
             srv_task.await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    // ---------- Lifecycle / cancellation tests ----------
+
+    fn settings_payload(pairs: &[(u64, u64)]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for (id, val) in pairs {
+            encode_varint(&mut out, *id).unwrap();
+            encode_varint(&mut out, *val).unwrap();
+        }
+        out
+    }
+
+    #[test]
+    fn test_settings_payload_validation() {
+        assert!(parse_settings_payload(&settings_payload(&[(0x1, 0), (0x7, 0)])).is_ok());
+        assert!(parse_settings_payload(&settings_payload(&[(0x21, 4096)])).is_ok());
+        // Duplicate identifier -> H3_SETTINGS_ERROR (RFC 9114 7.2.4).
+        assert!(parse_settings_payload(&settings_payload(&[(0x1, 0), (0x1, 5)])).is_err());
+        // Reserved HTTP/2 identifiers 0x2..=0x5.
+        for id in 0x2..=0x5 {
+            assert!(
+                parse_settings_payload(&settings_payload(&[(id, 0)])).is_err(),
+                "reserved id {id:#x} must be rejected"
+            );
+        }
+        // SETTINGS_ENABLE_CONNECT_PROTOCOL only allows 0/1.
+        assert!(parse_settings_payload(&settings_payload(&[(0x8, 1)])).is_ok());
+        assert!(parse_settings_payload(&settings_payload(&[(0x8, 2)])).is_err());
+    }
+
+    fn manual_writer(cap: usize) -> (H3BodyWriter, mpsc::Receiver<WriteCmd>, Arc<AtomicBool>) {
+        let (tx, rx) = mpsc::channel(cap);
+        let (_err_tx, err_rx) = watch::channel(None);
+        let aborted = Arc::new(AtomicBool::new(false));
+        let writer = H3BodyWriter::new(tx, err_rx, aborted.clone(), Arc::new(Notify::new()));
+        (writer, rx, aborted)
+    }
+
+    /// poll_flush interleaved with a queued shutdown must not
+    /// consume the shutdown ack in a way that panics or wedges
+    /// the following poll_shutdown (flush/shutdown cancellation
+    /// interleave).
+    #[test]
+    fn test_writer_flush_interleaved_with_shutdown_no_panic() {
+        let (mut writer, mut rx, aborted) = manual_writer(4);
+        let waker = futures::task::noop_waker();
+        let mut cx = Context::from_waker(&waker);
+
+        // Queue shutdown; ack not yet delivered.
+        assert!(matches!(
+            Pin::new(&mut writer).poll_shutdown(&mut cx),
+            Poll::Pending
+        ));
+        let ack = match rx.try_recv().unwrap() {
+            WriteCmd::Shutdown(ack) => ack,
+            _ => panic!("expected Shutdown cmd"),
+        };
+        // Flush while shutdown in progress: waits, queues nothing.
+        assert!(matches!(
+            Pin::new(&mut writer).poll_flush(&mut cx),
+            Poll::Pending
+        ));
+        assert!(
+            rx.try_recv().is_err(),
+            "flush must not queue behind shutdown"
+        );
+        // Ack arrives; flush observes it first.
+        ack.send(Ok(())).unwrap();
+        assert!(matches!(
+            Pin::new(&mut writer).poll_flush(&mut cx),
+            Poll::Ready(Ok(()))
+        ));
+        // Shutdown afterwards completes instead of panicking on a
+        // consumed wait_ack.
+        assert!(matches!(
+            Pin::new(&mut writer).poll_shutdown(&mut cx),
+            Poll::Ready(Ok(()))
+        ));
+        assert!(matches!(
+            Pin::new(&mut writer).poll_flush(&mut cx),
+            Poll::Ready(Ok(()))
+        ));
+        drop(writer);
+        assert!(
+            !aborted.load(Ordering::Acquire),
+            "finished writer drop must not abort"
+        );
+    }
+
+    /// Cancelling a queued flush (dropping its future = stop
+    /// polling) then shutting down still completes; the abandoned
+    /// flush ack is ignored.
+    #[test]
+    fn test_writer_flush_cancel_then_shutdown() {
+        let (mut writer, mut rx, _aborted) = manual_writer(4);
+        let waker = futures::task::noop_waker();
+        let mut cx = Context::from_waker(&waker);
+
+        assert!(matches!(
+            Pin::new(&mut writer).poll_flush(&mut cx),
+            Poll::Pending
+        ));
+        // Abandon the flush; shutdown supersedes it.
+        assert!(matches!(
+            Pin::new(&mut writer).poll_shutdown(&mut cx),
+            Poll::Pending
+        ));
+        let flush_ack = match rx.try_recv().unwrap() {
+            WriteCmd::Flush(ack) => ack,
+            _ => panic!("expected Flush cmd"),
+        };
+        let shutdown_ack = match rx.try_recv().unwrap() {
+            WriteCmd::Shutdown(ack) => ack,
+            _ => panic!("expected Shutdown cmd"),
+        };
+        let _ = flush_ack.send(Ok(()));
+        shutdown_ack.send(Ok(())).unwrap();
+        assert!(matches!(
+            Pin::new(&mut writer).poll_shutdown(&mut cx),
+            Poll::Ready(Ok(()))
+        ));
+    }
+
+    /// Channel-full cancellation: a writer blocked on a full
+    /// channel (write or shutdown permit pending) that is dropped
+    /// must abort the pump and close the channel so no task or
+    /// permit waiter leaks.
+    #[test]
+    fn test_writer_drop_while_channel_full_aborts() {
+        let waker = futures::task::noop_waker();
+        let mut cx = Context::from_waker(&waker);
+
+        // Blocked write.
+        let (mut writer, mut rx, aborted) = manual_writer(1);
+        assert!(matches!(
+            Pin::new(&mut writer).poll_write(&mut cx, b"12345678"),
+            Poll::Ready(Ok(8))
+        ));
+        assert!(matches!(
+            Pin::new(&mut writer).poll_write(&mut cx, b"more"),
+            Poll::Pending
+        ));
+        drop(writer);
+        assert!(aborted.load(Ordering::Acquire));
+        assert!(matches!(rx.try_recv(), Ok(WriteCmd::Data(_))));
+        assert!(rx.try_recv().is_err(), "channel closed after writer drop");
+
+        // Blocked shutdown permit.
+        let (mut writer, mut rx, aborted) = manual_writer(1);
+        assert!(matches!(
+            Pin::new(&mut writer).poll_write(&mut cx, b"12345678"),
+            Poll::Ready(Ok(8))
+        ));
+        assert!(matches!(
+            Pin::new(&mut writer).poll_shutdown(&mut cx),
+            Poll::Pending
+        ));
+        drop(writer);
+        assert!(
+            aborted.load(Ordering::Acquire),
+            "cancelled shutdown + drop must abort, not finish gracefully"
+        );
+        assert!(matches!(rx.try_recv(), Ok(WriteCmd::Data(_))));
+        assert!(rx.try_recv().is_err());
+    }
+
+    fn get_req(path: &str) -> HttpRequest {
+        HttpRequest {
+            method: "GET".into(),
+            path: path.into(),
+            authority: "life.test".into(),
+            headers: vec![],
+        }
+    }
+
+    async fn assert_ok_request(client: &H3ClientConn) {
+        let ex = client.request(get_req("/ok"), true).await.unwrap();
+        let (head, mut body) = ex.response.await.unwrap();
+        assert_eq!(head.status, 200);
+        let mut got = Vec::new();
+        body.read_to_end(&mut got).await.unwrap();
+        assert_eq!(got, b"ok");
+    }
+
+    fn ok_or<F>(f: F) -> ServerHandler
+    where
+        F: Fn(ServerExchange) + Send + Sync + 'static,
+    {
+        Arc::new(move |ex: ServerExchange| {
+            if ex.request.path == "/ok" {
+                tokio::spawn(async move {
+                    let mut w = (ex.respond)(200, vec![]).unwrap();
+                    w.write_all(b"ok").await.unwrap();
+                    w.shutdown().await.unwrap();
+                });
+            } else {
+                f(ex);
+            }
+        })
+    }
+
+    /// Reader Drop: client drops the response body reader while
+    /// the server is flooding it (reader channel full). The read
+    /// pump must exit, STOP_SENDING must reach the server writer
+    /// (write errors, not hang), and the connection stays usable.
+    #[tokio::test]
+    async fn test_reader_drop_full_channel_stops_server_writer() {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let Some((_se, _ce, srv_conn, cli_conn)) = make_quic_pair().await else {
+                return;
+            };
+            let (report_tx, report_rx) = oneshot::channel::<bool>();
+            let report_tx = Arc::new(tokio::sync::Mutex::new(Some(report_tx)));
+            let handler = ok_or(move |ex: ServerExchange| {
+                let report_tx = report_tx.clone();
+                tokio::spawn(async move {
+                    let mut w = (ex.respond)(200, vec![]).unwrap();
+                    let chunk = vec![b'f'; 64 * 1024];
+                    let mut write_failed = false;
+                    for _ in 0..512 {
+                        if w.write_all(&chunk).await.is_err() {
+                            write_failed = true;
+                            break;
+                        }
+                    }
+                    if let Some(tx) = report_tx.lock().await.take() {
+                        let _ = tx.send(write_failed);
+                    }
+                });
+            });
+            let srv_task = tokio::spawn(serve(srv_conn, handler, 0));
+            let client = H3ClientConn::connect(cli_conn).await.unwrap();
+
+            let ex = client.request(get_req("/flood"), true).await.unwrap();
+            let (head, body) = ex.response.await.unwrap();
+            assert_eq!(head.status, 200);
+            // Let the reader channel + flow window fill, then drop
+            // the reader without consuming.
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            drop(body);
+
+            let write_failed = report_rx.await.unwrap();
+            assert!(write_failed, "server writer must error after reader drop");
+            assert_ok_request(&client).await;
+
+            client.close();
+            srv_task.await.unwrap().unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    /// Stream Reset wakes a blocked sender: server drops the
+    /// request body reader (STOP_SENDING) while the client is
+    /// writing far more than channel + flow window; write_all
+    /// must error within the timeout instead of hanging.
+    #[tokio::test]
+    async fn test_stream_reset_wakes_blocked_sender() {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let Some((_se, _ce, srv_conn, cli_conn)) = make_quic_pair().await else {
+                return;
+            };
+            let handler = ok_or(|ex: ServerExchange| {
+                // Drop recv_body (STOP_SENDING) and respond 200.
+                drop(ex.recv_body);
+                tokio::spawn(async move {
+                    if let Ok(mut w) = (ex.respond)(200, vec![]) {
+                        let _ = w.write_all(b"ok").await;
+                        let _ = w.shutdown().await;
+                    }
+                });
+            });
+            let srv_task = tokio::spawn(serve(srv_conn, handler, 0));
+            let client = H3ClientConn::connect(cli_conn).await.unwrap();
+
+            let mut ex = client
+                .request(
+                    HttpRequest {
+                        method: "POST".into(),
+                        path: "/reset".into(),
+                        authority: "life.test".into(),
+                        headers: vec![],
+                    },
+                    false,
+                )
+                .await
+                .unwrap();
+            let payload = vec![b'r'; 8 * 1024 * 1024];
+            let write_res = ex.send_body.write_all(&payload).await;
+            assert!(
+                write_res.is_err(),
+                "blocked sender must be woken with an error on stream reset"
+            );
+            drop(ex);
+            assert_ok_request(&client).await;
+
+            client.close();
+            srv_task.await.unwrap().unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    /// Request cancellation: dropping the whole client exchange
+    /// (send body + response future) mid-request leaves no
+    /// residual stream/task: the server handler observes a body
+    /// error and the connection serves a new request.
+    #[tokio::test]
+    async fn test_request_cancel_drop_exchange_conn_reusable() {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let Some((_se, _ce, srv_conn, cli_conn)) = make_quic_pair().await else {
+                return;
+            };
+            let (report_tx, report_rx) = oneshot::channel::<bool>();
+            let report_tx = Arc::new(tokio::sync::Mutex::new(Some(report_tx)));
+            let handler = ok_or(move |mut ex: ServerExchange| {
+                let report_tx = report_tx.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let res = ex.recv_body.read_to_end(&mut buf).await;
+                    if let Some(tx) = report_tx.lock().await.take() {
+                        let _ = tx.send(res.is_err());
+                    }
+                    let _ = ex.respond;
+                });
+            });
+            let srv_task = tokio::spawn(serve(srv_conn, handler, 0));
+            let client = H3ClientConn::connect(cli_conn).await.unwrap();
+
+            let mut ex = client
+                .request(
+                    HttpRequest {
+                        method: "POST".into(),
+                        path: "/hang".into(),
+                        authority: "life.test".into(),
+                        headers: vec![],
+                    },
+                    false,
+                )
+                .await
+                .unwrap();
+            ex.send_body.write_all(b"partial").await.unwrap();
+            ex.send_body.flush().await.unwrap();
+            // Cancel the request entirely.
+            drop(ex);
+
+            let saw_err = report_rx.await.unwrap();
+            assert!(saw_err, "server must observe reset after request cancel");
+            assert_ok_request(&client).await;
+
+            client.close();
+            srv_task.await.unwrap().unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    /// Writer Drop with a full channel: client writer blocked on
+    /// backpressure (server not reading) is dropped via task
+    /// abort; the write pump must exit and reset the stream so
+    /// the server reader errors instead of seeing clean EOF, and
+    /// the connection stays usable.
+    #[tokio::test]
+    async fn test_writer_drop_full_channel_resets_and_conn_reusable() {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let Some((_se, _ce, srv_conn, cli_conn)) = make_quic_pair().await else {
+                return;
+            };
+            let gate = Arc::new(Notify::new());
+            let (report_tx, report_rx) = oneshot::channel::<bool>();
+            let report_tx = Arc::new(tokio::sync::Mutex::new(Some(report_tx)));
+            let handler = {
+                let gate = gate.clone();
+                ok_or(move |mut ex: ServerExchange| {
+                    let gate = gate.clone();
+                    let report_tx = report_tx.clone();
+                    tokio::spawn(async move {
+                        // Do not read until the test drops the
+                        // client writer: backpressure fills the
+                        // client writer channel + flow window.
+                        gate.notified().await;
+                        let mut buf = Vec::new();
+                        let res = ex.recv_body.read_to_end(&mut buf).await;
+                        if let Some(tx) = report_tx.lock().await.take() {
+                            let _ = tx.send(res.is_err());
+                        }
+                        let _ = ex.respond;
+                    });
+                })
+            };
+            let srv_task = tokio::spawn(serve(srv_conn, handler, 0));
+            let client = H3ClientConn::connect(cli_conn).await.unwrap();
+
+            let ex = client
+                .request(
+                    HttpRequest {
+                        method: "POST".into(),
+                        path: "/sink".into(),
+                        authority: "life.test".into(),
+                        headers: vec![],
+                    },
+                    false,
+                )
+                .await
+                .unwrap();
+            let ClientExchange {
+                mut send_body,
+                response,
+            } = ex;
+            let write_task = tokio::spawn(async move {
+                let payload = vec![b'w'; 8 * 1024 * 1024];
+                let _ = send_body.write_all(&payload).await;
+            });
+            // Let the writer channel fill and block.
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            assert!(!write_task.is_finished(), "writer should be backpressured");
+            // Drop the writer mid-write (task abort drops it).
+            write_task.abort();
+            let _ = write_task.await;
+            drop(response);
+            gate.notify_one();
+
+            let saw_err = report_rx.await.unwrap();
+            assert!(
+                saw_err,
+                "server reader must see reset, not clean EOF, after writer drop"
+            );
+            assert_ok_request(&client).await;
+
+            client.close();
+            srv_task.await.unwrap().unwrap();
         })
         .await
         .unwrap();
