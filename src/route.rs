@@ -885,13 +885,21 @@ impl Router {
                 RuleAction::Resolve {
                     server,
                     strategy,
-                    disable_cache: _,
+                    disable_cache,
                 } => {
                     if let Addr::Domain(host, port) = eval.dest.clone() {
-                        let strat = strategy
-                            .as_deref()
-                            .unwrap_or_else(|| self.dns.default_strategy());
-                        match self.dns.lookup_with(&host, server.as_deref(), strat).await {
+                        let strat = strategy.as_deref().unwrap_or("");
+                        match self
+                            .dns
+                            .lookup_ctx_opts(
+                                &host,
+                                server.as_deref(),
+                                strat,
+                                Some(eval.inbound),
+                                *disable_cache,
+                            )
+                            .await
+                        {
                             Ok(ips) if !ips.is_empty() => {
                                 eval.dest = Addr::Socket(SocketAddr::new(ips[0], port));
                             }
