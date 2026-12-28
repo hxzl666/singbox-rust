@@ -9,6 +9,7 @@ pub struct Engine {
     pub router: Arc<Router>,
     pub registry: Registry,
     inbounds: Vec<Value>,
+    clash: Option<Arc<crate::clash_api::ClashState>>,
 }
 
 const GROUP_KINDS: &[&str] = &["selector", "urltest"];
@@ -40,6 +41,9 @@ const KNOWN_INBOUND_KINDS: &[&str] = &[
 
 impl Engine {
     pub fn new(cfg: &Value) -> Result<Self> {
+        // Explicit rejection of assessed-but-unsupported features
+        // (tailscale/gVisor/Chrome parrot/v2ray_api/...) so check==run.
+        crate::compat::validate_unsupported(cfg)?;
         let mut reg = Registry::default();
         let outbounds = arr(cfg, "outbounds");
         let endpoints = arr(cfg, "endpoints");
@@ -138,7 +142,36 @@ impl Engine {
         }
         let router = Arc::new(Router::new(cfg, reg.clone())?);
         let inbounds = arr(cfg, "inbounds").into_iter().cloned().collect();
-        Ok(Self { router, registry: reg, inbounds })
+        // Clash API + cache_file (typed AST, legacy migration in compat).
+        let clash = match crate::compat::parse_experimental(cfg)? {
+            Some(api) => {
+                let store = if api.cache.enabled {
+                    Some(crate::clash_api::CacheStore::open(
+                        &api.cache.path,
+                        &api.cache.cache_id,
+                    )?)
+                } else {
+                    None
+                };
+                let state = Arc::new(crate::clash_api::ClashState::from_config(
+                    cfg,
+                    api,
+                    store,
+                    router.clone(),
+                ));
+                for w in crate::clash_api::restore(&state) {
+                    tracing::warn!("{w}");
+                }
+                Some(state)
+            }
+            None => None,
+        };
+        Ok(Self {
+            router,
+            registry: reg,
+            inbounds,
+            clash,
+        })
     }
 
     pub async fn run(self) -> Result<()> {
@@ -161,6 +194,9 @@ impl Engine {
                 .collect(),
         );
         let mut handles = tokio::task::JoinSet::new();
+        if let Some(clash) = self.clash.clone() {
+            handles.spawn(async move { crate::clash_api::serve(clash).await });
+        }
         for v in self.inbounds.clone() {
             if detour_targets.contains(&tag_of(&v)) && u(&v, "listen_port").is_none() {
                 continue;
@@ -329,6 +365,17 @@ pub fn check(cfg: &Value) -> Result<Vec<String>> {
             other => return Err(anyhow!("unsupported inbound type: {other}")),
         }
         lines.push(format!("inbound {} ({})", tag_of(v), kind_of(v)));
+    }
+    if let Some(api) = crate::compat::parse_experimental(cfg)? {
+        if !api.external_controller.is_empty() {
+            lines.push(format!(
+                "clash_api {} (cache_file {})",
+                api.external_controller,
+                if api.cache.enabled { "enabled" } else { "disabled" }
+            ));
+        } else if api.cache.enabled {
+            lines.push(format!("cache_file {} enabled", api.cache.path));
+        }
     }
     Ok(lines)
 }

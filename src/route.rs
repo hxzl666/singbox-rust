@@ -265,6 +265,7 @@ struct DefaultRuleMatcher {
     source_port_range: Vec<(u16, u16)>,
     network: Vec<String>,
     query_type: Vec<u16>,
+    clash_mode: Vec<String>,
     rule_set: Vec<String>,
     /// True when any unsupported OS/device metadata filter is specified
     /// (`process_name`, `process_path`, `package_name`, `wifi_ssid`, `wifi_bssid`,
@@ -433,6 +434,10 @@ impl DefaultRuleMatcher {
             .collect();
 
         let query_type = parse_query_type_list(v, "query_type")?;
+        let clash_mode = str_list(v, "clash_mode")
+            .into_iter()
+            .map(|m| m.to_ascii_lowercase())
+            .collect();
         let rule_set = str_list(v, "rule_set");
 
         let has_unmatchable_filter = has_nonempty_field(v, "process_name")
@@ -448,7 +453,6 @@ impl DefaultRuleMatcher {
             || has_nonempty_field(v, "network_interface_address")
             || has_nonempty_field(v, "user")
             || has_nonempty_field(v, "user_id")
-            || has_nonempty_field(v, "clash_mode")
             || has_nonempty_field(v, "client")
             || has_nonempty_field(v, "auth_user");
 
@@ -472,6 +476,7 @@ impl DefaultRuleMatcher {
             source_port_range,
             network,
             query_type,
+            clash_mode,
             rule_set,
             has_unmatchable_filter,
             invert,
@@ -503,6 +508,13 @@ impl DefaultRuleMatcher {
                 Some(p) if self.protocol.iter().any(|x| x == p) => {}
                 _ => matched = false,
             }
+        }
+
+        if matched
+            && !self.clash_mode.is_empty()
+            && !self.clash_mode.iter().any(|m| m == &crate::compat::clash_mode())
+        {
+            matched = false;
         }
 
         if matched && !self.query_type.is_empty() {
@@ -804,6 +816,10 @@ impl Router {
 
     pub fn dns_client(&self) -> Arc<DnsClient> {
         self.dns.clone()
+    }
+
+    pub fn registry_get(&self, tag: &str) -> Result<OutboundRef> {
+        self.reg.get(tag)
     }
 
     pub async fn route_decision(

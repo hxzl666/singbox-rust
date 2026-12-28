@@ -101,6 +101,19 @@ enum ServerKind {
         host: String,
         port: u16,
         path: String,
+        headers: Vec<(String, String)>,
+    },
+    Quic {
+        host: String,
+        port: u16,
+        tls: crate::dns_quic::DnsTlsOpts,
+    },
+    H3 {
+        host: String,
+        port: u16,
+        path: String,
+        headers: Vec<(String, String)>,
+        tls: crate::dns_quic::DnsTlsOpts,
     },
     Local,
     FakeIp(FakeIpPool),
@@ -239,6 +252,36 @@ impl FakeIpPool {
         }
     }
 
+    fn snapshot(&self) -> HashMap<String, String> {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.forward
+            .iter()
+            .map(|(h, ip)| (h.clone(), ip.to_string()))
+            .collect()
+    }
+
+    /// Restore persisted mappings that fall inside this pool and do not
+    /// collide. Returns how many were restored.
+    fn restore(&self, map: &HashMap<String, String>) -> usize {
+        let mut restored = 0;
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        for (host, ip_s) in map {
+            let Ok(ip) = ip_s.parse::<Ipv4Addr>() else { continue };
+            if !self.contains(ip) || st.reverse.contains_key(&ip) {
+                continue;
+            }
+            let key = host.trim_end_matches('.').to_ascii_lowercase();
+            if st.forward.contains_key(&key) {
+                continue;
+            }
+            st.forward.insert(key.clone(), ip);
+            st.reverse.insert(ip, key.clone());
+            Self::touch(&mut st, &key);
+            restored += 1;
+        }
+        restored
+    }
+
     fn reverse(&self, ip: Ipv4Addr) -> Option<String> {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let host = st.reverse.get(&ip).cloned()?;
@@ -329,6 +372,26 @@ impl DnsClient {
 
     pub fn default_strategy(&self) -> &str {
         &self.default_strategy
+    }
+
+    pub fn fakeip_snapshot(&self) -> HashMap<String, String> {
+        let mut out = HashMap::new();
+        for sv in &self.servers {
+            if let ServerKind::FakeIp(pool) = &sv.kind {
+                out.extend(pool.snapshot());
+            }
+        }
+        out
+    }
+
+    pub fn restore_fakeip(&self, map: &HashMap<String, String>) -> usize {
+        let mut n = 0;
+        for sv in &self.servers {
+            if let ServerKind::FakeIp(pool) = &sv.kind {
+                n += pool.restore(map);
+            }
+        }
+        n
     }
 
     pub async fn lookup(&self, host: &str) -> Result<Vec<IpAddr>> {
@@ -439,8 +502,39 @@ impl DnsClient {
                 }
                 Ok(resp)
             }
-            ServerKind::Https { host, port, path } => {
-                let mut resp = query_https(host, *port, path, query).await?;
+            ServerKind::Https {
+                host,
+                port,
+                path,
+                headers,
+            } => {
+                let mut resp = query_https(host, *port, path, headers, query).await?;
+                if resp.len() >= 2 {
+                    resp[0] = query[0];
+                    resp[1] = query[1];
+                }
+                Ok(resp)
+            }
+            ServerKind::Quic { host, port, tls } => {
+                let target = resolve_server(host, *port).await?;
+                let mut resp = crate::dns_quic::query_doq(target, host, tls, query).await?;
+                if resp.len() >= 2 {
+                    resp[0] = query[0];
+                    resp[1] = query[1];
+                }
+                Ok(resp)
+            }
+            ServerKind::H3 {
+                host,
+                port,
+                path,
+                headers,
+                tls,
+            } => {
+                let target = resolve_server(host, *port).await?;
+                let mut resp =
+                    crate::dns_quic::query_doh3(target, host, *port, path, headers, tls, query)
+                        .await?;
                 if resp.len() >= 2 {
                     resp[0] = query[0];
                     resp[1] = query[1];
@@ -583,7 +677,26 @@ impl DnsServer {
                 host: s,
                 port,
                 path,
-            } => query_https(s, *port, path, &req).await?,
+                headers,
+            } => query_https(s, *port, path, headers, &req).await?,
+            ServerKind::Quic {
+                host: s,
+                port,
+                tls,
+            } => {
+                let target = resolve_server(s, *port).await?;
+                crate::dns_quic::query_doq(target, s, tls, &req).await?
+            }
+            ServerKind::H3 {
+                host: s,
+                port,
+                path,
+                headers,
+                tls,
+            } => {
+                let target = resolve_server(s, *port).await?;
+                crate::dns_quic::query_doh3(target, s, *port, path, headers, tls, &req).await?
+            }
             ServerKind::Local | ServerKind::FakeIp(_) => unreachable!(),
         };
         parse_response(&resp)
@@ -630,7 +743,37 @@ fn parse_server(v: &Value, default_fakeip_range: &str) -> Result<DnsServer> {
                     .to_string();
                 let port = u(v, "server_port").unwrap_or(443) as u16;
                 let path = s(v, "path").unwrap_or("/dns-query").to_string();
-                ServerKind::Https { host, port, path }
+                let headers = parse_headers(v, &tag)?;
+                ServerKind::Https {
+                    host,
+                    port,
+                    path,
+                    headers,
+                }
+            }
+            "quic" => {
+                let host = s(v, "server")
+                    .ok_or_else(|| anyhow!("dns quic server '{tag}' missing server"))?
+                    .to_string();
+                let port = u(v, "server_port").unwrap_or(853) as u16;
+                let tls = parse_dns_tls(v, &tag)?;
+                ServerKind::Quic { host, port, tls }
+            }
+            "h3" => {
+                let host = s(v, "server")
+                    .ok_or_else(|| anyhow!("dns h3 server '{tag}' missing server"))?
+                    .to_string();
+                let port = u(v, "server_port").unwrap_or(443) as u16;
+                let path = s(v, "path").unwrap_or("/dns-query").to_string();
+                let headers = parse_headers(v, &tag)?;
+                let tls = parse_dns_tls(v, &tag)?;
+                ServerKind::H3 {
+                    host,
+                    port,
+                    path,
+                    headers,
+                    tls,
+                }
             }
             other => return Err(anyhow!("unsupported dns server type '{other}'")),
         };
@@ -653,7 +796,37 @@ fn parse_server(v: &Value, default_fakeip_range: &str) -> Result<DnsServer> {
         } else {
             "/dns-query".to_string()
         };
-        ServerKind::Https { host, port, path }
+        ServerKind::Https {
+            host,
+            port,
+            path,
+            headers: parse_headers(v, &tag)?,
+        }
+    } else if let Some(rest) = addr.strip_prefix("quic://") {
+        let (host, port) = split_host_port(rest, 853)?;
+        ServerKind::Quic {
+            host,
+            port,
+            tls: parse_dns_tls(v, &tag)?,
+        }
+    } else if let Some(rest) = addr
+        .strip_prefix("h3://")
+        .or_else(|| addr.strip_prefix("http3://"))
+    {
+        let split = rest.find('/').unwrap_or(rest.len());
+        let (host, port) = split_host_port(&rest[..split], 443)?;
+        let path = if split < rest.len() {
+            rest[split..].to_string()
+        } else {
+            "/dns-query".to_string()
+        };
+        ServerKind::H3 {
+            host,
+            port,
+            path,
+            headers: parse_headers(v, &tag)?,
+            tls: parse_dns_tls(v, &tag)?,
+        }
     } else if let Some(rest) = addr.strip_prefix("tls://") {
         let (host, port) = split_host_port(rest, 853)?;
         ServerKind::Tls { host, port }
@@ -668,6 +841,164 @@ fn parse_server(v: &Value, default_fakeip_range: &str) -> Result<DnsServer> {
         ServerKind::Udp { host, port }
     };
     Ok(DnsServer { tag, kind })
+}
+
+fn parse_headers(v: &Value, tag: &str) -> Result<Vec<(String, String)>> {
+    let mut out = Vec::new();
+    match v.get("headers") {
+        None | Some(Value::Null) => Ok(out),
+        Some(Value::Object(map)) => {
+            for (k, val) in map {
+                match val {
+                    Value::String(x) => out.push((k.clone(), x.clone())),
+                    Value::Array(items) => {
+                        for it in items {
+                            let x = it.as_str().ok_or_else(|| {
+                                anyhow!("dns server '{tag}': header '{k}' must be string list")
+                            })?;
+                            out.push((k.clone(), x.to_string()));
+                        }
+                    }
+                    _ => {
+                        return Err(anyhow!(
+                            "dns server '{tag}': header '{k}' must be string or string list"
+                        ))
+                    }
+                }
+            }
+            Ok(out)
+        }
+        Some(_) => Err(anyhow!("dns server '{tag}': headers must be an object")),
+    }
+}
+
+/// TLS options for DoQ/DoH3 servers. Only `enabled`, `server_name` and
+/// `insecure` are wired; anything else is an explicit error, not a swallow.
+fn parse_dns_tls(v: &Value, tag: &str) -> Result<crate::dns_quic::DnsTlsOpts> {
+    let mut opts = crate::dns_quic::DnsTlsOpts::default();
+    let Some(tls) = v.get("tls").filter(|t| !t.is_null()) else {
+        return Ok(opts);
+    };
+    let Some(map) = tls.as_object() else {
+        return Err(anyhow!("dns server '{tag}': tls must be an object"));
+    };
+    for k in map.keys() {
+        match k.as_str() {
+            "enabled" | "server_name" | "insecure" => {}
+            other => {
+                return Err(anyhow!(
+                    "dns server '{tag}': tls.{other} unsupported for quic/h3 dns in this kernel (only server_name/insecure wired)"
+                ))
+            }
+        }
+    }
+    if tls.get("enabled").and_then(|x| x.as_bool()) == Some(false) {
+        return Err(anyhow!(
+            "dns server '{tag}': tls.enabled=false invalid for quic/h3 dns (TLS is mandatory)"
+        ));
+    }
+    opts.server_name = s(tls, "server_name").map(|x| x.to_string());
+    opts.insecure = crate::core::b(tls, "insecure");
+    Ok(opts)
+}
+
+pub fn build_query_pub(id: u16, host: &str, qtype: u16) -> Result<Vec<u8>> {
+    build_query(id, host, qtype)
+}
+
+/// Answers as Clash/mihomo `/dns/query` JSON entries.
+pub fn parse_answers_pub(buf: &[u8]) -> Vec<Value> {
+    let mut out = Vec::new();
+    if buf.len() < 12 {
+        return out;
+    }
+    let qd = u16::from_be_bytes([buf[4], buf[5]]) as usize;
+    let an = u16::from_be_bytes([buf[6], buf[7]]) as usize;
+    let mut pos = 12usize;
+    let mut qname = String::new();
+    for i in 0..qd {
+        match read_dns_name_full(buf, pos) {
+            Ok((name, next)) => {
+                if i == 0 {
+                    qname = name;
+                }
+                pos = next + 4;
+            }
+            Err(_) => return out,
+        }
+    }
+    for _ in 0..an {
+        let Ok((name, next)) = read_dns_name_full(buf, pos) else { break };
+        pos = next;
+        if pos + 10 > buf.len() {
+            break;
+        }
+        let rtype = u16::from_be_bytes([buf[pos], buf[pos + 1]]);
+        let ttl = u32::from_be_bytes([buf[pos + 4], buf[pos + 5], buf[pos + 6], buf[pos + 7]]);
+        let rdlen = u16::from_be_bytes([buf[pos + 8], buf[pos + 9]]) as usize;
+        pos += 10;
+        if pos + rdlen > buf.len() {
+            break;
+        }
+        let rdata = &buf[pos..pos + rdlen];
+        let data = match (rtype, rdlen) {
+            (1, 4) => Ipv4Addr::new(rdata[0], rdata[1], rdata[2], rdata[3]).to_string(),
+            (28, 16) => {
+                let octets: [u8; 16] = rdata.try_into().unwrap();
+                Ipv6Addr::from(octets).to_string()
+            }
+            (5, _) | (2, _) | (12, _) => read_dns_name_full(buf, pos)
+                .map(|(n, _)| n)
+                .unwrap_or_default(),
+            (16, _) if rdlen > 1 => String::from_utf8_lossy(&rdata[1..]).to_string(),
+            _ => hex::encode(rdata),
+        };
+        out.push(serde_json::json!({
+            "name": if name.is_empty() { qname.clone() } else { name },
+            "type": rtype,
+            "TTL": ttl,
+            "data": data,
+        }));
+        pos += rdlen;
+    }
+    out
+}
+
+fn read_dns_name_full(buf: &[u8], mut pos: usize) -> Result<(String, usize)> {
+    let mut labels = Vec::new();
+    let mut jumped = false;
+    let mut end = 0usize;
+    for _ in 0..128 {
+        if pos >= buf.len() {
+            return Err(anyhow!("dns name out of bounds"));
+        }
+        let len = buf[pos];
+        if len == 0 {
+            if !jumped {
+                end = pos + 1;
+            }
+            return Ok((labels.join("."), end));
+        }
+        if (len & 0xC0) == 0xC0 {
+            if pos + 1 >= buf.len() {
+                return Err(anyhow!("dns compression pointer truncated"));
+            }
+            if !jumped {
+                end = pos + 2;
+                jumped = true;
+            }
+            pos = (((len & 0x3F) as usize) << 8) | buf[pos + 1] as usize;
+            continue;
+        }
+        let start = pos + 1;
+        let stop = start + len as usize;
+        if stop > buf.len() {
+            return Err(anyhow!("dns label out of bounds"));
+        }
+        labels.push(String::from_utf8_lossy(&buf[start..stop]).to_string());
+        pos = stop;
+    }
+    Err(anyhow!("dns name too many labels"))
 }
 
 fn split_host_port(input: &str, default_port: u16) -> Result<(String, u16)> {
@@ -782,7 +1113,13 @@ async fn query_tls(server: &str, port: u16, req: &[u8]) -> Result<Vec<u8>> {
     .await?
 }
 
-async fn query_https(server: &str, port: u16, path: &str, req: &[u8]) -> Result<Vec<u8>> {
+async fn query_https(
+    server: &str,
+    port: u16,
+    path: &str,
+    headers: &[(String, String)],
+    req: &[u8],
+) -> Result<Vec<u8>> {
     let target = resolve_server(server, port).await?;
     let sni = ServerName::try_from(server.to_string())
         .map_err(|_| anyhow!("dns https: invalid server name '{server}'"))?;
@@ -800,15 +1137,25 @@ async fn query_https(server: &str, port: u16, path: &str, req: &[u8]) -> Result<
         format!("{server}:{port}")
     };
 
-    let http_hdr = format!(
+    let mut http_hdr = format!(
         "POST {path} HTTP/1.1\r\n\
          Host: {host_hdr}\r\n\
          Content-Type: application/dns-message\r\n\
          Accept: application/dns-message\r\n\
          Content-Length: {}\r\n\
-         Connection: close\r\n\r\n",
+         Connection: close\r\n",
         req.len()
     );
+    for (k, v) in headers {
+        if k.eq_ignore_ascii_case("host")
+            || k.eq_ignore_ascii_case("content-length")
+            || k.eq_ignore_ascii_case("content-type")
+        {
+            continue;
+        }
+        http_hdr.push_str(&format!("{k}: {v}\r\n"));
+    }
+    http_hdr.push_str("\r\n");
 
     tokio::time::timeout(DNS_TIMEOUT, async {
         let tcp = TcpStream::connect(target).await?;

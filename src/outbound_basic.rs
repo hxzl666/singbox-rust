@@ -8,6 +8,7 @@ use async_trait::async_trait;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use futures::future::join_all;
 use serde_json::Value;
+use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -23,7 +24,11 @@ pub fn build(v: &Value, reg: &Registry) -> Result<Option<OutboundRef>> {
         "direct" => Ok(Some(Arc::new(Direct { tag }))),
         "block" => Ok(Some(Arc::new(Block { tag }))),
         "dns" => Ok(Some(Arc::new(DnsOutbound { tag }))),
-        "selector" => Ok(Some(Arc::new(Selector::from_config(v, reg)?))),
+        "selector" => {
+            let sel = Arc::new(Selector::from_config(v, reg)?);
+            register_selector(&sel);
+            Ok(Some(sel))
+        }
         "urltest" => Ok(Some(Arc::new(UrlTest::from_config(v, reg)?))),
         "socks" => Ok(Some(Arc::new(SocksOutbound::from_config(v)?))),
         "http" => Ok(Some(Arc::new(HttpOutbound::from_config(v)?))),
@@ -176,6 +181,10 @@ impl Selector {
         Ok(())
     }
 
+    pub fn member_tags(&self) -> Vec<String> {
+        self.members.iter().map(|(t, _)| t.clone()).collect()
+    }
+
     pub fn selected_tag(&self) -> String {
         let idx = *self.selected.lock().unwrap();
         self.members[idx].0.clone()
@@ -202,6 +211,34 @@ impl Outbound for Selector {
     async fn dial_udp(&self, dest: &Addr) -> Result<Box<dyn UdpSession>> {
         let ob = self.current();
         ob.dial_udp(dest).await
+    }
+}
+
+// Selector registry for Clash API / cache restore: Registry holds trait
+// objects without downcast, so selectors register a weak handle here.
+static SELECTORS: Mutex<Option<HashMap<String, std::sync::Weak<Selector>>>> = Mutex::new(None);
+
+fn register_selector(sel: &Arc<Selector>) {
+    let mut g = SELECTORS.lock().unwrap();
+    g.get_or_insert_with(HashMap::new)
+        .insert(sel.tag.clone(), Arc::downgrade(sel));
+}
+
+pub fn selector_selected(tag: &str) -> Option<String> {
+    let g = SELECTORS.lock().unwrap();
+    g.as_ref()?.get(tag)?.upgrade().map(|s| s.selected_tag())
+}
+
+pub fn select_selector(tag: &str, member: &str) -> Result<()> {
+    let sel = {
+        let g = SELECTORS.lock().unwrap();
+        g.as_ref()
+            .and_then(|m| m.get(tag))
+            .and_then(|w| w.upgrade())
+    };
+    match sel {
+        Some(sel) => sel.select(member),
+        None => Err(anyhow!("selector '{tag}' not found")),
     }
 }
 

@@ -2422,6 +2422,7 @@ pub async fn wrap_client(stream: BoxStream, cfg: &Value, server: &Addr) -> Resul
     match transport_type(cfg).as_deref() {
         None => Ok(stream),
         Some("ws") | Some("websocket") => ws_client(stream, cfg, server).await,
+        Some("http") => crate::transport_http::client(stream, cfg, server).await,
         Some("httpupgrade") => httpupgrade_client(stream, cfg, server).await,
         Some("xhttp") | Some("splithttp") => match s(cfg, "mode").unwrap_or("auto") {
             "stream-up" => xhttp_client_stream_up(stream, cfg, server).await,
@@ -2467,6 +2468,7 @@ pub async fn wrap_server(stream: BoxStream, cfg: &Value) -> Result<BoxStream> {
     match transport_type(cfg).as_deref() {
         None => Ok(stream),
         Some("ws") | Some("websocket") => ws_server(stream, cfg).await,
+        Some("http") => crate::transport_http::server(stream, cfg).await,
         Some("httpupgrade") => httpupgrade_server(stream, cfg).await,
         Some("xhttp") | Some("splithttp") => xhttp_server(stream, cfg).await,
         Some("grpc") => {

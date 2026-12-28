@@ -12,8 +12,10 @@
 //!   datagram with NO extra inner length prefix per V2Ray/sing-vmess spec,
 //!   >65519-byte packets rejected).
 //!
+//! `alter_id > 0` legacy protocol lives in proto_vmess_legacy.rs
+//! (HMAC-MD5 auth, AES-128-CFB header/body, security aes-128-cfb/none).
 //! NOT implemented (explicit errors where configured, never faked):
-//! - `alter_id > 0` (legacy MD5 auth), `security` none/zero/legacy.
+//! - `security` zero/legacy names, AEAD body securities with alter_id>0.
 //! - `cmd = 3` (Mux), `multiplex`, chunk masking (`Opt(M)`) / global padding
 //!   (`Opt(P)` / `global_padding`) / authenticated-length (`Opt(A)` /
 //!   `authenticated_length`) options (opt byte = chunk-stream `0x01` only).
@@ -470,9 +472,29 @@ struct VmessOutbound {
     server: Addr,
     uuid: [u8; 16],
     security: u8,
+    alter_id: u32,
 }
 
 impl VmessOutbound {
+    async fn dial_wire(&self, _dest: &Addr) -> Result<BoxStream> {
+        let addr = self.server.resolve().await?;
+        let mut wire = Box::pin(connect_tcp(addr).await?) as BoxStream;
+        let mut tr = self.cfg.get("transport").cloned().unwrap_or(Value::Null);
+        let tls = crate::transport::client_tls_for_transport(
+            &self.cfg.get("tls").cloned().unwrap_or(Value::Null),
+            &tr,
+        );
+        wire = tls_client(wire, &tls, &self.server.host()).await?;
+        // HTTP transport must know TLS is on (H2 vs HTTP/1.1 raw);
+        // xhttp legs need it to re-dial. Same injection as VLESS.
+        if let Some(obj) = tr.as_object_mut() {
+            obj.insert("_tls_cfg".into(), tls);
+            obj.insert("_sni".into(), Value::String(self.server.host()));
+        }
+        wire = wrap_client(wire, &tr, &self.server).await?;
+        Ok(wire)
+    }
+
     async fn dial_wire_handshake(
         &self,
         dest: &Addr,
@@ -483,15 +505,7 @@ impl VmessOutbound {
                 return Err(anyhow!("vmess domain too long: {} > 255", h.len()));
             }
         }
-        let addr = self.server.resolve().await?;
-        let mut wire = Box::pin(connect_tcp(addr).await?) as BoxStream;
-        let tr = self.cfg.get("transport").cloned().unwrap_or(Value::Null);
-        let tls = crate::transport::client_tls_for_transport(
-            &self.cfg.get("tls").cloned().unwrap_or(Value::Null),
-            &tr,
-        );
-        wire = tls_client(wire, &tls, &self.server.host()).await?;
-        wire = wrap_client(wire, &tr, &self.server).await?;
+        let mut wire = self.dial_wire(dest).await?;
 
         let ck = cmd_key(&self.uuid);
         let auth_id = make_auth_id(&ck);
@@ -665,11 +679,39 @@ impl Outbound for VmessOutbound {
         "vmess"
     }
     async fn dial_tcp(&self, dest: &Addr) -> Result<BoxStream> {
+        if self.alter_id > 0 {
+            let wire = self.dial_wire(dest).await?;
+            let (stream, _udp) = crate::proto_vmess_legacy::client_handshake(
+                wire,
+                &self.uuid,
+                self.alter_id,
+                self.security,
+                dest,
+                1,
+            )
+            .await?;
+            return Ok(stream);
+        }
         let (wire, enc, dec) = self.dial_wire_handshake(dest, 1).await?;
         // strip 4-byte response header from decrypted downlink
         Ok(vmess_bridge(wire, enc, dec, Vec::new(), 4))
     }
     async fn dial_udp(&self, dest: &Addr) -> Result<Box<dyn UdpSession>> {
+        if self.alter_id > 0 {
+            let wire = self.dial_wire(dest).await?;
+            let (_stream, udp) = crate::proto_vmess_legacy::client_handshake(
+                wire,
+                &self.uuid,
+                self.alter_id,
+                self.security,
+                dest,
+                2,
+            )
+            .await?;
+            return Ok(Box::new(
+                crate::proto_vmess_legacy::LegacyUdpSession::from_parts(udp, dest.clone())?,
+            ));
+        }
         let (wire, enc, dec) = self.dial_wire_handshake(dest, 2).await?;
         let (r, w) = tokio::io::split(wire);
         Ok(Box::new(VmessUdpSession {
@@ -686,17 +728,24 @@ pub fn build_outbound(v: &Value) -> Result<Option<OutboundRef>> {
     if kind_of(v) != "vmess" {
         return Ok(None);
     }
-    if u(v, "alter_id").unwrap_or(0) != 0 {
-        return Err(anyhow!("vmess alter_id>0 unsupported (AEAD only)"));
-    }
     validate_vmess_common_cfg(v)?;
     crate::reality::validate_outbound(v)?;
+    let alter_id = u(v, "alter_id").unwrap_or(0);
+    if alter_id > 1024 {
+        return Err(anyhow!("vmess alter_id {alter_id} too large (max 1024)"));
+    }
+    let security = if alter_id > 0 {
+        crate::proto_vmess_legacy::security_of_legacy(s(v, "security").unwrap_or("auto"))?
+    } else {
+        security_of(v)?
+    };
     Ok(Some(Arc::new(VmessOutbound {
         tag: tag_of(v),
         cfg: v.clone(),
         server: server_addr(v)?,
         uuid: parse_uuid(s(v, "uuid").ok_or_else(|| anyhow!("vmess: missing uuid"))?)?,
-        security: security_of(v)?,
+        security,
+        alter_id: alter_id as u32,
     })))
 }
 
@@ -790,10 +839,30 @@ async fn handle_vmess(
     mut stream: BoxStream,
     inbound_tag: &str,
     uuids: Vec<[u8; 16]>,
+    legacy_users: Vec<([u8; 16], u32)>,
     router: Arc<crate::route::Router>,
 ) -> Result<()> {
     let mut auth_id = [0u8; 16];
     stream.read_exact(&mut auth_id).await?;
+    // Legacy (alter_id>0) vs AEAD discrimination on the 16-byte auth:
+    // a legacy HMAC-MD5 match takes the legacy path; anything else is
+    // treated as an AEAD AuthID (and rejected there if invalid).
+    if !legacy_users.is_empty() {
+        if let Some((id, ts)) = crate::proto_vmess_legacy::identify_auth(&legacy_users, &auth_id)
+        {
+            let req = crate::proto_vmess_legacy::server_handshake(stream, id, ts).await?;
+            if req.cmd == 1 {
+                return crate::proto_ss::route_and_copy(
+                    &router,
+                    inbound_tag,
+                    &req.dest.clone(),
+                    req.stream,
+                )
+                .await;
+            }
+            return crate::proto_vmess_legacy::serve_udp(req, inbound_tag, router).await;
+        }
+    }
     let mut len_enc = [0u8; 18];
     stream.read_exact(&mut len_enc).await?;
     let mut nonce = [0u8; 8];
@@ -971,15 +1040,29 @@ pub async fn serve_inbound(v: Value, router: Arc<crate::route::Router>) -> Resul
     validate_vmess_common_cfg(&v)?;
     crate::reality::validate_inbound(&v)?;
     let mut uuids = Vec::new();
+    let mut legacy_users: Vec<([u8; 16], u32)> = Vec::new();
     if let Some(x) = s(&v, "uuid") {
-        uuids.push(parse_uuid(x)?);
+        let uuid = parse_uuid(x)?;
+        uuids.push(uuid);
+        let alter = u(&v, "alter_id").or_else(|| u(&v, "alterId")).unwrap_or(0);
+        if alter > 1024 {
+            return Err(anyhow!("vmess inbound alter_id {alter} too large (max 1024)"));
+        }
+        if alter > 0 {
+            legacy_users.push((uuid, alter as u32));
+        }
     }
     for user in arr(&v, "users") {
-        if u(user, "alter_id").unwrap_or(0) != 0 {
-            return Err(anyhow!("vmess inbound alter_id>0 unsupported"));
-        }
         if let Some(x) = s(user, "uuid") {
-            uuids.push(parse_uuid(x)?);
+            let uuid = parse_uuid(x)?;
+            uuids.push(uuid);
+            let alter = u(user, "alter_id").or_else(|| u(user, "alterId")).unwrap_or(0);
+            if alter > 1024 {
+                return Err(anyhow!("vmess inbound alter_id {alter} too large (max 1024)"));
+            }
+            if alter > 0 {
+                legacy_users.push((uuid, alter as u32));
+            }
         }
     }
     if uuids.is_empty() {
@@ -997,6 +1080,7 @@ pub async fn serve_inbound(v: Value, router: Arc<crate::route::Router>) -> Resul
         };
         let v = v.clone();
         let uuids = uuids.clone();
+        let legacy_users = legacy_users.clone();
         let router = router.clone();
         tokio::spawn(crate::relay::with_pending(pending, async move {
             let result: Result<()> = async {
@@ -1012,7 +1096,7 @@ pub async fn serve_inbound(v: Value, router: Arc<crate::route::Router>) -> Resul
                 };
                 stream = wrap_server(stream, &v.get("transport").cloned().unwrap_or(Value::Null))
                     .await?;
-                handle_vmess(stream, &tag_of(&v), uuids, router).await
+                handle_vmess(stream, &tag_of(&v), uuids, legacy_users, router).await
             }
             .await;
             if let Err(e) = result {
@@ -1031,12 +1115,29 @@ pub async fn handle_stream(
     router: Arc<crate::route::Router>,
 ) -> Result<()> {
     let mut uuids = Vec::new();
+    let mut legacy_users: Vec<([u8; 16], u32)> = Vec::new();
     if let Some(x) = s(v, "uuid") {
-        uuids.push(parse_uuid(x)?);
+        let uuid = parse_uuid(x)?;
+        uuids.push(uuid);
+        let alter = u(v, "alter_id").or_else(|| u(v, "alterId")).unwrap_or(0);
+        if alter > 1024 {
+            return Err(anyhow!("vmess inbound alter_id {alter} too large (max 1024)"));
+        }
+        if alter > 0 {
+            legacy_users.push((uuid, alter as u32));
+        }
     }
     for user in arr(v, "users") {
         if let Some(x) = s(user, "uuid") {
-            uuids.push(parse_uuid(x)?);
+            let uuid = parse_uuid(x)?;
+            uuids.push(uuid);
+            let alter = u(user, "alter_id").or_else(|| u(user, "alterId")).unwrap_or(0);
+            if alter > 1024 {
+                return Err(anyhow!("vmess inbound alter_id {alter} too large (max 1024)"));
+            }
+            if alter > 0 {
+                legacy_users.push((uuid, alter as u32));
+            }
         }
     }
     if uuids.is_empty() {
@@ -1048,7 +1149,7 @@ pub async fn handle_stream(
         TlsAccept::Proxied => return Ok(()),
     };
     stream = wrap_server(stream, &v.get("transport").cloned().unwrap_or(Value::Null)).await?;
-    handle_vmess(stream, &tag_of(v), uuids, router).await
+    handle_vmess(stream, &tag_of(v), uuids, legacy_users, router).await
 }
 
 #[cfg(test)]
