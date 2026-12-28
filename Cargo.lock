@@ -2250,6 +2250,7 @@ dependencies = [
  "p256",
  "psiphon-rust",
  "quinn",
+ "quinn-proto",
  "rand 0.8.8",
  "rcgen",
  "regex",

@@ -4,7 +4,8 @@
 //! 完成度说明：
 //! - Hysteria2：HTTP/3 auth（QPACK 含 Huffman/静态表）、TCP stream、UDP datagram、
 //!   salamander obfs（自定义 UDP socket 包装）。salamander 细节（salt8 + BLAKE2b-256(password||salt)
-//!   循环 XOR）未经与上游 hysteria 互通验证；带宽字段仅映射为本地收发窗口提示，未实现 Brutal 拥塞。
+//!   循环 XOR）未经与上游 hysteria 互通验证。窗口默认 1/2.5MiB（env 可调至官方 8/20MiB）；
+//!   带宽字段接 Brutal 固定速率 CC（自研），无带宽回退 quinn BBR（experimental，未 netem 验证前不宣称等价上游）。
 //! - TUIC v5：auth/Connect/Packet/Dissociate/Heartbeat。token 派生为
 //!   HMAC-SHA256(password, uuid || TLS exporter)，与上游 TUIC 的 exporter 用法可能不一致，未互通验证。
 //! - MASQUE：支持 CONNECT-UDP（RFC 9298）、connect-tcp（draft-ietf-httpbis-connect-tcp，
@@ -779,7 +780,10 @@ fn quic_provider() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(provider)
 }
 
-fn client_config(v: &Value, default_alpn: &str) -> Result<quinn::ClientConfig> {
+fn client_config(
+    v: &Value,
+    default_alpn: &str,
+) -> Result<(quinn::ClientConfig, Option<Arc<std::sync::atomic::AtomicU64>>)> {
     let insecure = tls_obj(v).map(|t| core::b(t, "insecure")).unwrap_or(false);
     let provider = quic_provider();
     let mut cfg = if insecure {
@@ -802,25 +806,187 @@ fn client_config(v: &Value, default_alpn: &str) -> Result<quinn::ClientConfig> {
     let quic_cfg = quinn::crypto::rustls::QuicClientConfig::try_from(cfg)
         .map_err(|e| anyhow!("quic client config: {e}"))?;
     let mut cc = quinn::ClientConfig::new(Arc::new(quic_cfg));
-    cc.transport_config(Arc::new(transport_config()));
-    Ok(cc)
+    let (tc, brutal_rate) = transport_config_for(v, false);
+    cc.transport_config(Arc::new(tc));
+    Ok((cc, brutal_rate))
 }
 
-fn transport_config() -> quinn::TransportConfig {
+
+// ---------- Hysteria2 窗口 / 拥塞控制 ----------
+//
+// 窗口：默认 stream 1MiB / conn 2.5MiB（2:5，512MB 设备低内存档），
+// env SINGBOX_HY2_STREAM_WINDOW / SINGBOX_HY2_CONN_WINDOW（字节）可调，
+// 上限对齐官方 8/20MiB。sing-box hy2 配置本身无窗口字段，故不发明
+// 配置字段、只走 env 内部调优。窗口是流控上限不是预分配：quinn
+// buffer 按数据到达才物化。
+const HY2_STREAM_WINDOW_DEFAULT: u64 = 1 << 20;
+const HY2_CONN_WINDOW_DEFAULT: u64 = 5 << 19; // 2.5MiB
+const HY2_STREAM_WINDOW_MAX: u64 = 8 << 20;
+const HY2_CONN_WINDOW_MAX: u64 = 20 << 20;
+
+fn hy2_window(env_key: &str, default: u64, max: u64) -> u64 {
+    std::env::var(env_key)
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|v| v.clamp(64 << 10, max))
+        .unwrap_or(default)
+}
+
+/// Brutal 固定速率拥塞控制（自研，quinn Controller 接口）。
+/// 模型：cwnd = rate/8 * RTT * 丢包补偿，补偿 = 1/(1-loss) 封顶 2x；
+/// quinn pacer 按 cwnd/RTT 派生发送速率（约 1.25x cwnd/RTT），故实际
+/// 发送速率约 1.25*rate*补偿，未与官方 brutal 曲线对照验证（L2 待验）。
+/// rate 经共享 AtomicU64 可在 auth 后按对端 Hysteria-CC-RX 下调
+/// （仅客户端单连接缓存场景；服务端 endpoint 共享不做 per-conn 调整）。
+#[derive(Clone)]
+struct BrutalConfig {
+    rate_bps: Arc<std::sync::atomic::AtomicU64>,
+}
+struct Brutal {
+    rate_bps: Arc<std::sync::atomic::AtomicU64>,
+    mtu: u64,
+    rtt: Duration,
+    acked_bytes: u64,
+    lost_bytes: u64,
+}
+impl Brutal {
+    fn loss_comp(&self) -> f64 {
+        let total = self.acked_bytes + self.lost_bytes;
+        if total < 64 * 1024 {
+            return 1.0;
+        }
+        let loss = self.lost_bytes as f64 / total as f64;
+        (1.0 / (1.0 - loss.min(0.5))).min(2.0)
+    }
+    fn cwnd(&self) -> u64 {
+        let rate = self.rate_bps.load(Ordering::Relaxed) as f64; // bits/s
+        let bdp = rate / 8.0 * self.rtt.as_secs_f64() * self.loss_comp();
+        (bdp as u64).max(10 * self.mtu)
+    }
+}
+impl quinn::congestion::Controller for Brutal {
+    fn on_ack(
+        &mut self,
+        _now: std::time::Instant,
+        _sent: std::time::Instant,
+        bytes: u64,
+        _app_limited: bool,
+        rtt: &quinn_proto::RttEstimator,
+    ) {
+        self.acked_bytes = self.acked_bytes.saturating_add(bytes);
+        let r = rtt.get();
+        if !r.is_zero() {
+            // 平滑 RTT，防单样本抖动把窗口打穿/打爆
+            self.rtt = self.rtt.mul_f64(0.875) + r.mul_f64(0.125);
+        }
+    }
+    fn on_congestion_event(
+        &mut self,
+        _now: std::time::Instant,
+        _sent: std::time::Instant,
+        is_persistent_congestion: bool,
+        lost_bytes: u64,
+    ) {
+        self.lost_bytes = self.lost_bytes.saturating_add(lost_bytes);
+        if is_persistent_congestion {
+            // 持续拥塞：丢包补偿清零重估，避免死扛固定速率打爆链路
+            self.acked_bytes = 0;
+            self.lost_bytes = 0;
+        }
+    }
+    fn on_mtu_update(&mut self, new_mtu: u16) {
+        self.mtu = new_mtu as u64;
+    }
+    fn window(&self) -> u64 {
+        self.cwnd()
+    }
+    fn metrics(&self) -> quinn::congestion::ControllerMetrics {
+        let mut m = quinn::congestion::ControllerMetrics::default();
+        m.congestion_window = self.cwnd();
+        m.pacing_rate = Some(
+            (self.rate_bps.load(Ordering::Relaxed) as f64 * self.loss_comp()) as u64,
+        );
+        m
+    }
+    fn clone_box(&self) -> Box<dyn quinn::congestion::Controller> {
+        Box::new(Brutal {
+            rate_bps: self.rate_bps.clone(),
+            mtu: self.mtu,
+            rtt: self.rtt,
+            acked_bytes: self.acked_bytes,
+            lost_bytes: self.lost_bytes,
+        })
+    }
+    fn initial_window(&self) -> u64 {
+        self.cwnd().min(64 * 1024).max(10 * self.mtu)
+    }
+    fn into_any(self: Box<Self>) -> Box<dyn std::any::Any> {
+        self
+    }
+}
+impl quinn::congestion::ControllerFactory for BrutalConfig {
+    fn build(
+        self: Arc<Self>,
+        _now: std::time::Instant,
+        current_mtu: u16,
+    ) -> Box<dyn quinn::congestion::Controller> {
+        Box::new(Brutal {
+            rate_bps: self.rate_bps.clone(),
+            mtu: current_mtu as u64,
+            rtt: Duration::from_millis(100),
+            acked_bytes: 0,
+            lost_bytes: 0,
+        })
+    }
+}
+
+/// hy2 发送方向带宽（Mbps）：出站 up_mbps / 入站 down_mbps。
+/// >0 走 Brutal，=0（未提供）回退 BBR。双向独立：对端方向由对端
+/// 自己的 CC + 本端 Hysteria-CC-RX 通告决定，不进全局限速器。
+fn hy2_send_mbps(v: &Value, server: bool) -> u64 {
+    core::u(v, if server { "down_mbps" } else { "up_mbps" }).unwrap_or(0)
+}
+
+fn transport_config_for(v: &Value, server: bool) -> (quinn::TransportConfig, Option<Arc<std::sync::atomic::AtomicU64>>) {
     let mut t = quinn::TransportConfig::default();
     t.max_concurrent_bidi_streams(512u32.into());
     t.max_concurrent_uni_streams(256u32.into());
-    // Aggregate product bound (512MB box, up to 512 QUIC conns):
-    // datagram 128KiB x 512 = 64MiB, receive window 1MiB/conn is
-    // the flow-control ceiling a peer can actually fill (stream
-    // window 128KiB keeps one stream from monopolising it). 64KiB
-    // dropped burst datagrams too readily (~50 full-size packets);
-    // 128KiB doubles burst headroom within the aggregate bound.
-    // Quinn buffers only materialise as data arrives; these caps
-    // are the worst case a flooding peer can force per connection.
+    // Aggregate bound: datagram 128KiB/conn. hy2 窗口默认
+    // 1/2.5MiB（可调至官方 8/20MiB）是流控上限非预分配，quinn
+    // buffer 按数据到达物化；洪泛对端能逼出的最坏占用 = 连接数 x
+    // conn 窗口，靠入站连接配额 + RSS 压测封顶，不靠压小窗口。
     t.datagram_receive_buffer_size(Some(QUIC_DATAGRAM_RECV_BUFFER));
-    t.receive_window((1u32 << 20).into());
-    t.stream_receive_window((128u32 << 10).into());
+    let mut brutal_rate = None;
+    if core::kind_of(v) == "hysteria2" {
+        let sw = hy2_window(
+            "SINGBOX_HY2_STREAM_WINDOW",
+            HY2_STREAM_WINDOW_DEFAULT,
+            HY2_STREAM_WINDOW_MAX,
+        );
+        let cw = hy2_window(
+            "SINGBOX_HY2_CONN_WINDOW",
+            HY2_CONN_WINDOW_DEFAULT,
+            HY2_CONN_WINDOW_MAX,
+        )
+        .max(sw);
+        t.stream_receive_window((sw as u32).into());
+        t.receive_window((cw as u32).into());
+        let mbps = hy2_send_mbps(v, server);
+        if mbps > 0 {
+            let rate = Arc::new(std::sync::atomic::AtomicU64::new(mbps * 1_000_000));
+            t.congestion_controller_factory(Arc::new(BrutalConfig {
+                rate_bps: rate.clone(),
+            }));
+            brutal_rate = Some(rate);
+        } else {
+            // quinn BBR 为 experimental 实现：netem 矩阵验证前
+            // 只作无带宽回退，不宣称与上游 BBR 等价。
+            t.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
+        }
+    } else {
+        t.receive_window((1u32 << 20).into());
+        t.stream_receive_window((128u32 << 10).into());
+    }
     // Keep-alive on both sides for compatibility: official hy2/tuic
     // peers expect periodic PINGs (NAT mapping, idle detection), and
     // disabling it server-side dropped authenticated idle connections
@@ -835,7 +1001,7 @@ fn transport_config() -> quinn::TransportConfig {
     if let Ok(idle) = quinn::IdleTimeout::try_from(Duration::from_secs(60)) {
         t.max_idle_timeout(Some(idle));
     }
-    t
+    (t, brutal_rate)
 }
 
 fn parse_pem_certs(pem: &str) -> Result<Vec<rustls::pki_types::CertificateDer<'static>>> {
@@ -913,7 +1079,7 @@ fn server_config(v: &Value, default_alpn: &str) -> Result<quinn::ServerConfig> {
     let quic_cfg = quinn::crypto::rustls::QuicServerConfig::try_from(cfg)
         .map_err(|e| anyhow!("quic server config: {e}"))?;
     let mut sc = quinn::ServerConfig::with_crypto(Arc::new(quic_cfg));
-    sc.transport_config(Arc::new(transport_config()));
+    sc.transport_config(Arc::new(transport_config_for(v, true).0));
     Ok(sc)
 }
 
@@ -1050,6 +1216,30 @@ fn bind_reuse_udp(addr: SocketAddr, peer: Option<SocketAddr>) -> io::Result<std:
                 fd,
                 libc::SOL_SOCKET,
                 libc::SO_REUSEPORT,
+                &one as *const _ as *const libc::c_void,
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+            // UDP 队列：默认 rmem（常 208KiB）丢包环境下收包队列
+            // 溢出是间歇 timeout 主因之一。放大到 2MiB（受
+            // net.core.rmem_max 钳制，best-effort）；SO_RXQ_OVFL
+            // 让溢出可计数排查。无 obfs 服务端走 quinn 标准
+            // socket 不经此路径，其队列仍为系统默认（待 netem
+            // 对照确认是否需切换）。
+            let buf: libc::c_int = 2 << 20;
+            for opt in [libc::SO_RCVBUF, libc::SO_SNDBUF] {
+                libc::setsockopt(
+                    fd,
+                    libc::SOL_SOCKET,
+                    opt,
+                    &buf as *const _ as *const libc::c_void,
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                );
+            }
+            #[cfg(target_os = "linux")]
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                40, // SO_RXQ_OVFL
                 &one as *const _ as *const libc::c_void,
                 std::mem::size_of::<libc::c_int>() as libc::socklen_t,
             );
@@ -1621,6 +1811,9 @@ struct Hy2Outbound {
     client_cfg: quinn::ClientConfig,
     obfs: Option<Vec<u8>>,
     down_mbps: u64,
+    /// Brutal 速率句柄（up_mbps>0 时 Some）：auth 后按服务端
+    /// Hysteria-CC-RX 下调到 min(up, server_rx)。
+    brutal_rate: Option<Arc<std::sync::atomic::AtomicU64>>,
     conn: Mutex<Option<Arc<Hy2ConnState>>>,
     /// Serialises connection establishment only; the cache lock
     /// itself is never held across handshake/auth, so cache reads
@@ -1760,6 +1953,20 @@ impl Hy2Outbound {
         if status != "233" {
             conn.close(0u32.into(), b"hy2 auth rejected");
             bail!("hy2 auth rejected: status {status}");
+        }
+        // 服务端 Hysteria-CC-RX（字节/秒，0=不限）：Brutal 速率
+        // 下调到 min(本地 up, 服务端接收带宽)，双向独立协商。
+        if let (Some(rate), Some(rx)) = (
+            &self.brutal_rate,
+            header_get(&resp, "hysteria-cc-rx")
+                .and_then(|v| v.parse::<u64>().ok())
+                .filter(|rx| *rx > 0),
+        ) {
+            let cap_bps = rx.saturating_mul(8);
+            let cur = rate.load(Ordering::Relaxed);
+            if cap_bps < cur {
+                rate.store(cap_bps, Ordering::Relaxed);
+            }
         }
         // Keep the auth stream halves alive with the H3 streams,
         // inside this connection's own state.
@@ -1931,6 +2138,7 @@ async fn hy2_serve_conn(
     tcp_dial: TcpDialer,
     udp_dial: UdpDialer,
     pending: Option<tokio::sync::OwnedSemaphorePermit>,
+    server_cc_rx: u64,
 ) {
     let authed = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let activity = ConnActivity::new();
@@ -2079,7 +2287,17 @@ async fn hy2_serve_conn(
                     authed.store(true, Ordering::Relaxed);
                 }
                 let status = if ok { "233" } else { "404" };
-                let resp = h3_frame(0x01, &qpack_encode(&[(":status".into(), status.into())]));
+                // 官方 auth 响应头：Hysteria-CC-RX（服务端接收带宽
+                // 字节/秒，0=不限）、Hysteria-UDP、padding。
+                let resp = h3_frame(
+                    0x01,
+                    &qpack_encode(&[
+                        (":status".into(), status.into()),
+                        ("hysteria-cc-rx".into(), server_cc_rx.to_string()),
+                        ("hysteria-udp".into(), "true".into()),
+                        ("hysteria-padding".into(), "x".repeat(64)),
+                    ]),
+                );
                 let _ = write_all_timed(&mut send, &resp, "resp").await;
                 // 保持 auth stream 打开直到客户端关闭
                 let mut buf = [0u8; 1024];
@@ -3663,22 +3881,44 @@ impl UdpSession for MasqueUdpSession {
 
 // ---------- 构建 / 入站入口 ----------
 
+
+/// 未实现 hy2 字段 loud fail，不吞参（Clara 原则定版 2026-12-28）：
+/// masquerade / 端口跳跃（server_ports+hop_interval）/ brutal_debug
+/// 尚未实现，配置了就报错，不静默忽略。ignore_client_bandwidth
+/// 为近似实现：服务端 endpoint 共享 CC，发送速率固定 down_mbps，
+/// 不按单连接客户端 CC-RX 下调（已标注，非等价上游）。
+fn validate_hy2_fields(v: &Value) -> Result<()> {
+    if v.get("masquerade").is_some() {
+        bail!("hysteria2 masquerade unsupported in this kernel (not implemented, refusing to ignore)");
+    }
+    if v.get("server_ports").is_some() || v.get("hop_interval").is_some() {
+        bail!("hysteria2 port hopping (server_ports/hop_interval) unsupported in this kernel");
+    }
+    if core::b(v, "brutal_debug") {
+        bail!("hysteria2 brutal_debug unsupported in this kernel");
+    }
+    Ok(())
+}
+
 pub fn build_outbound(v: &Value) -> Result<Option<OutboundRef>> {
     let tag = core::tag_of(v);
     match core::kind_of(v).as_str() {
         "hysteria2" => {
+            validate_hy2_fields(v)?;
             let server = core::server_addr(v)?;
             let sni = tls_str(v, "server_name")
                 .map(|s| s.to_string())
                 .unwrap_or_else(|| server.host());
+            let (client_cfg, brutal_rate) = client_config(v, "h3")?;
             Ok(Some(Arc::new(Hy2Outbound {
                 tag,
                 server,
                 password: core::s(v, "password").unwrap_or("").to_string(),
                 sni,
-                client_cfg: client_config(v, "h3")?,
+                client_cfg,
                 obfs: obfs_password(v),
                 down_mbps: core::u(v, "down_mbps").unwrap_or(0),
+                brutal_rate,
                 conn: Mutex::new(None),
                 connecting: Mutex::new(()),
                 next_session: AtomicU32::new(1),
@@ -3698,7 +3938,7 @@ pub fn build_outbound(v: &Value) -> Result<Option<OutboundRef>> {
                 uuid: *uuid.as_bytes(),
                 password: core::s(v, "password").unwrap_or("").to_string(),
                 sni,
-                client_cfg: client_config(v, "h3")?,
+                client_cfg: client_config(v, "h3")?.0,
                 udp_native: core::s(v, "udp_relay_mode") == Some("native"),
                 conn: Mutex::new(None),
                 connecting: Mutex::new(()),
@@ -3733,7 +3973,7 @@ pub fn build_outbound(v: &Value) -> Result<Option<OutboundRef>> {
                 tag,
                 server,
                 sni,
-                client_cfg: client_config(v, "h3")?,
+                client_cfg: client_config(v, "h3")?.0,
                 protocol,
                 path_template: core::s(v, "path").map(|s| s.to_string()),
                 static_addrs,
@@ -3750,6 +3990,7 @@ pub async fn serve_inbound(v: Value, router: Arc<crate::route::Router>) -> Resul
     let tag = core::tag_of(&v);
     match kind.as_str() {
         "hysteria2" => {
+            validate_hy2_fields(&v)?;
             let mut passwords: Vec<String> = core::arr(&v, "users")
                 .iter()
                 .filter_map(|u| core::s(u, "password").map(|s| s.to_string()))
@@ -3762,6 +4003,12 @@ pub async fn serve_inbound(v: Value, router: Arc<crate::route::Router>) -> Resul
                 Some(server_config(&v, "h3")?),
                 obfs_password(&v),
             )?;
+            // 入站 up_mbps = 服务端接收带宽，auth 响应以
+            // Hysteria-CC-RX（字节/秒）通告；ignore_client_bandwidth
+            // 时服务端发送不按客户端 CC-RX 协商（endpoint 共享 CC
+            // 本就不做 per-conn 调整，此字段只影响通告语义记录）。
+            let server_cc_rx = core::u(&v, "up_mbps").unwrap_or(0) * 125_000;
+            let _ignore_client_bw = core::b(&v, "ignore_client_bandwidth");
             let (tcp_dial, udp_dial) = router_dialers(router, tag);
             {
                 let passwords = Arc::new(passwords);
@@ -3782,7 +4029,7 @@ pub async fn serve_inbound(v: Value, router: Arc<crate::route::Router>) -> Resul
                     tokio::spawn(async move {
                         let _conn_permit = conn_permit;
                         if let Ok(conn) = incoming.await {
-                            hy2_serve_conn(conn, passwords, tcp_dial, udp_dial, Some(pending))
+                            hy2_serve_conn(conn, passwords, tcp_dial, udp_dial, Some(pending), server_cc_rx)
                                 .await;
                         }
                     });
@@ -3943,6 +4190,72 @@ mod tests {
         // 512 conns x buffer must stay within 64MiB aggregate.
         assert_eq!(QUIC_DATAGRAM_RECV_BUFFER, 128 << 10);
         assert!(512 * QUIC_DATAGRAM_RECV_BUFFER <= 64 * 1024 * 1024);
+    }
+
+    #[test]
+    fn hy2_window_defaults_and_clamp() {
+        assert_eq!(HY2_STREAM_WINDOW_DEFAULT, 1 << 20);
+        assert_eq!(HY2_CONN_WINDOW_DEFAULT, 5 << 19);
+        assert_eq!(HY2_STREAM_WINDOW_MAX, 8 << 20);
+        assert_eq!(HY2_CONN_WINDOW_MAX, 20 << 20);
+        // 2:5 比例
+        assert_eq!(HY2_CONN_WINDOW_DEFAULT * 2, HY2_STREAM_WINDOW_DEFAULT * 5);
+        std::env::set_var("SINGBOX_HY2_STREAM_WINDOW", "999999999");
+        assert_eq!(
+            hy2_window("SINGBOX_HY2_STREAM_WINDOW", HY2_STREAM_WINDOW_DEFAULT, HY2_STREAM_WINDOW_MAX),
+            HY2_STREAM_WINDOW_MAX
+        );
+        std::env::set_var("SINGBOX_HY2_STREAM_WINDOW", "1");
+        assert_eq!(
+            hy2_window("SINGBOX_HY2_STREAM_WINDOW", HY2_STREAM_WINDOW_DEFAULT, HY2_STREAM_WINDOW_MAX),
+            64 << 10
+        );
+        std::env::remove_var("SINGBOX_HY2_STREAM_WINDOW");
+    }
+
+    #[test]
+    fn hy2_cc_selection_by_bandwidth() {
+        let out = serde_json::json!({"type":"hysteria2","up_mbps":50,"down_mbps":100});
+        assert_eq!(hy2_send_mbps(&out, false), 50);
+        assert_eq!(hy2_send_mbps(&out, true), 100);
+        let none = serde_json::json!({"type":"hysteria2"});
+        assert_eq!(hy2_send_mbps(&none, false), 0); // -> BBR 回退
+        let (_, rate) = transport_config_for(&out, false);
+        assert_eq!(rate.unwrap().load(Ordering::Relaxed), 50_000_000);
+        let (_, rate) = transport_config_for(&none, false);
+        assert!(rate.is_none()); // BBR
+    }
+
+    #[test]
+    fn brutal_window_is_rate_times_rtt_with_loss_comp() {
+        use quinn::congestion::Controller as _;
+        let rate = Arc::new(std::sync::atomic::AtomicU64::new(100_000_000)); // 100Mbps
+        let mut b = Brutal {
+            rate_bps: rate,
+            mtu: 1200,
+            rtt: Duration::from_millis(100),
+            acked_bytes: 0,
+            lost_bytes: 0,
+        };
+        // 100Mbps * 100ms / 8 = 1.25MB
+        assert_eq!(b.window(), 1_250_000);
+        // 10% 丢包 -> 补偿 1/0.9
+        b.acked_bytes = 900_000;
+        b.lost_bytes = 100_000;
+        assert!((b.window() as f64 - 1_250_000.0 / 0.9).abs() < 2.0);
+        // 补偿封顶 2x
+        b.acked_bytes = 100_000;
+        b.lost_bytes = 900_000;
+        assert_eq!(b.window(), 2_500_000);
+        // persistent congestion 清零补偿
+        b.on_congestion_event(
+            std::time::Instant::now(),
+            std::time::Instant::now(),
+            true,
+            1200,
+        );
+        assert_eq!(b.window(), 1_250_000);
+        assert_eq!(b.metrics().pacing_rate, Some(100_000_000));
     }
 
     #[tokio::test]
