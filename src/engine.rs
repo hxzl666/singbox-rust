@@ -461,7 +461,8 @@ mod tests {
                 "type": "naive",
                 "tag": "naive-in",
                 "listen": "127.0.0.1",
-                "listen_port": 8443
+                "listen_port": 8443, "network": "tcp",
+                "users": [{"username": "u", "password": "p"}]
             }]
         });
         assert!(check(&naive_in).is_ok(), "naive inbound must be accepted");
@@ -471,7 +472,8 @@ mod tests {
                 "type": "nonexistent-proto",
                 "tag": "bad-in",
                 "listen": "127.0.0.1",
-                "listen_port": 8443
+                "listen_port": 8443, "network": "tcp",
+                "users": [{"username": "u", "password": "p"}]
             }]
         });
         let err = check(&unknown_in).unwrap_err().to_string();

@@ -24,11 +24,11 @@
 //! conservative h2/quinn defaults; user-supplied values are wired through directly.
 
 use crate::core::{
-    arr, b, connect_tcp, kind_of, read_socks_addr, s, server_addr, tag_of, u, Addr, BoxStream,
-    Outbound, OutboundRef, Registry, UdpSession,
+    connect_tcp, kind_of, read_socks_addr, s, server_addr, tag_of, Addr, BoxStream, Outbound,
+    OutboundRef, Registry, UdpSession,
 };
 use crate::route::Router;
-use crate::tls_util::{parse_pem, ring_provider, tls_accept, tls_client, tls_enabled, TlsAccept};
+use crate::tls_util::{parse_pem, ring_provider, tls_accept, tls_client, TlsAccept};
 use anyhow::{anyhow, bail, Result};
 use async_trait::async_trait;
 use base64::engine::general_purpose::STANDARD as B64;
@@ -373,6 +373,9 @@ impl<S: AsyncRead + Unpin> AsyncRead for PrefixedStream<S> {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
         if this.pos < this.prefix.len() {
             let avail = &this.prefix[this.pos..];
             let n = avail.len().min(buf.remaining());
@@ -471,11 +474,14 @@ impl AsyncWrite for InboundTcpStream {
 // H2Stream (adapts h2::RecvStream + h2::SendStream to AsyncRead + AsyncWrite)
 // ============================================================================
 
+const H2_MAX_CONSECUTIVE_EMPTY_DATA: usize = 64;
+
 struct H2Stream {
     recv: h2::RecvStream,
     send: h2::SendStream<Bytes>,
     read_buf: Bytes,
     shutdown_sent: bool,
+    consecutive_empty: usize,
 }
 
 impl H2Stream {
@@ -485,6 +491,7 @@ impl H2Stream {
             send,
             read_buf: Bytes::new(),
             shutdown_sent: false,
+            consecutive_empty: 0,
         }
     }
 }
@@ -516,8 +523,16 @@ impl AsyncRead for H2Stream {
                 }
                 Poll::Ready(Some(Ok(chunk))) => {
                     if chunk.is_empty() {
+                        this.consecutive_empty += 1;
+                        if this.consecutive_empty > H2_MAX_CONSECUTIVE_EMPTY_DATA {
+                            return Poll::Ready(Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "too many consecutive empty h2 DATA frames",
+                            )));
+                        }
                         continue;
                     }
+                    this.consecutive_empty = 0;
                     let n = chunk.len().min(buf.remaining());
                     buf.put_slice(&chunk[..n]);
                     if n < chunk.len() {
@@ -1139,56 +1154,83 @@ fn authority_host(authority: &str) -> &str {
     a
 }
 
+fn validate_domain_host(host: &str) -> Result<()> {
+    if host.is_empty() {
+        bail!("empty host in CONNECT authority");
+    }
+    if host.len() > 253 {
+        bail!(
+            "domain host too long ({} > 253) in CONNECT authority",
+            host.len()
+        );
+    }
+    if host
+        .bytes()
+        .any(|b| b <= 0x20 || b >= 0x7f || matches!(b, b':' | b'[' | b']' | b'/' | b'@' | b'\\'))
+    {
+        bail!("invalid host in CONNECT authority: {host}");
+    }
+    Ok(())
+}
+
 /// Parse CONNECT authority into `Addr`.
-/// Upstream `M.ParseSocksaddr` sets port=0 when omitted (which fails routing dial);
-/// standard CONNECT authority includes `:port`, and portless authority defaults to 443.
+/// Standard CONNECT authority includes `:port` (1..=65535); portless authority defaults to 443.
+/// Rejects malformed authorities (`":"`, `"a:b:80"`, unbracketed `"::1"`, empty host,
+/// port 0 or out of range, or domain > 253 bytes).
 fn parse_authority_dest(authority: &str) -> Result<Addr> {
     let a = authority.trim();
     if a.is_empty() {
         bail!("empty CONNECT authority");
     }
-    if let Ok(sa) = a.parse::<SocketAddr>() {
-        return Ok(Addr::Socket(sa));
-    }
     if let Some(rest) = a.strip_prefix('[') {
-        if let Some((ip_str, after)) = rest.split_once(']') {
-            let ip: IpAddr = ip_str
-                .parse()
-                .map_err(|_| anyhow!("invalid IPv6 authority: {a}"))?;
-            let port = if after.is_empty() {
-                443
-            } else if let Some(p) = after.strip_prefix(':') {
-                p.parse::<u16>()
-                    .map_err(|_| anyhow!("invalid port in authority: {a}"))?
-            } else {
-                bail!("invalid IPv6 authority: {a}");
-            };
-            return Ok(Addr::Socket(SocketAddr::new(ip, port)));
-        }
-        bail!("unclosed IPv6 bracket in authority: {a}");
-    }
-    if let Some((host, port_str)) = a.rsplit_once(':') {
-        if !host.is_empty() {
-            let port = port_str
+        let Some((ip_str, after)) = rest.split_once(']') else {
+            bail!("unclosed IPv6 bracket in authority: {a}");
+        };
+        let ip: std::net::Ipv6Addr = ip_str
+            .parse()
+            .map_err(|_| anyhow!("invalid IPv6 authority: {a}"))?;
+        let port = if after.is_empty() {
+            443
+        } else if let Some(p) = after.strip_prefix(':') {
+            let port = p
                 .parse::<u16>()
                 .map_err(|_| anyhow!("invalid port in authority: {a}"))?;
-            if let Ok(ip) = host.parse::<IpAddr>() {
-                return Ok(Addr::Socket(SocketAddr::new(ip, port)));
+            if port == 0 {
+                bail!("invalid port 0 in authority: {a}");
             }
-            return Ok(Addr::Domain(host.to_string(), port));
+            port
+        } else {
+            bail!("invalid IPv6 authority: {a}");
+        };
+        return Ok(Addr::Socket(SocketAddr::new(IpAddr::V6(ip), port)));
+    }
+    if a.contains('[') || a.contains(']') {
+        bail!("malformed bracket in authority: {a}");
+    }
+    let (host, port) = if let Some((h, port_str)) = a.split_once(':') {
+        if h.is_empty() || port_str.contains(':') {
+            bail!("malformed authority: {a}");
         }
-    }
-    // No explicit port: default to 443 (CONNECT normally carries host:port).
-    if let Ok(ip) = a.parse::<IpAddr>() {
-        Ok(Addr::Socket(SocketAddr::new(ip, 443)))
+        let port = port_str
+            .parse::<u16>()
+            .map_err(|_| anyhow!("invalid port in authority: {a}"))?;
+        if port == 0 {
+            bail!("invalid port 0 in authority: {a}");
+        }
+        (h, port)
     } else {
-        Ok(Addr::Domain(a.to_string(), 443))
+        (a, 443)
+    };
+    if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
+        return Ok(Addr::Socket(SocketAddr::new(IpAddr::V4(ip), port)));
     }
+    validate_domain_host(host)?;
+    Ok(Addr::Domain(host.to_string(), port))
 }
 
 /// Parse memory byte sizes matching sing-box `byteformats.MemoryBytes` (integer bytes
 /// or string with `B`/`KB`/`MB`/`GB`/`KiB`/`MiB`/`GiB` suffix; power-of-2 units like
-/// upstream `MemoryBytes`).
+/// upstream `MemoryBytes`). Value 0 means unset (`Ok(None)`).
 fn parse_memory_bytes(v: &Value, field: &str) -> Result<Option<u64>> {
     let Some(raw) = v.get(field) else {
         return Ok(None);
@@ -1197,7 +1239,7 @@ fn parse_memory_bytes(v: &Value, field: &str) -> Result<Option<u64>> {
         return Ok(None);
     }
     if let Some(n) = raw.as_u64() {
-        return Ok(Some(n));
+        return Ok((n > 0).then_some(n));
     }
     if let Some(s_val) = raw.as_str() {
         let trimmed = s_val.trim();
@@ -1224,7 +1266,7 @@ fn parse_memory_bytes(v: &Value, field: &str) -> Result<Option<u64>> {
         let bytes = num
             .checked_mul(mult)
             .ok_or_else(|| anyhow!("{field} overflow: '{s_val}'"))?;
-        return Ok(Some(bytes));
+        return Ok((bytes > 0).then_some(bytes));
     }
     bail!("invalid {field}: expected integer or byte-size string")
 }
@@ -1287,10 +1329,15 @@ fn parse_duration_str(input: &str) -> Result<Duration> {
 }
 
 fn pem_from_tls_cfg(cfg: &Value, inline_key: &str, path_key: &str) -> Result<Option<String>> {
-    if let Some(p) = s(cfg, path_key).filter(|x| !x.is_empty()) {
-        return Ok(Some(
-            std::fs::read_to_string(p).map_err(|e| anyhow!("read {path_key} '{p}': {e}"))?,
-        ));
+    match cfg.get(path_key) {
+        None | Some(Value::Null) => {}
+        Some(Value::String(p)) if p.is_empty() => {}
+        Some(Value::String(p)) => {
+            return Ok(Some(
+                std::fs::read_to_string(p).map_err(|e| anyhow!("read {path_key} '{p}': {e}"))?,
+            ));
+        }
+        Some(other) => bail!("tls.{path_key} must be a string, got {other}"),
     }
     if let Some(v) = cfg.get(inline_key) {
         match v {
@@ -1706,7 +1753,7 @@ fn tls_alpn_strings(tls: &Value) -> Vec<String> {
 
 /// Encode UoT per-packet address (`uot.AddrParser`):
 /// atyp 0x00 = IPv4, 0x01 = IPv6, 0x02 = Domain (u8 len + bytes), followed by u16BE port.
-fn encode_uot_addr(addr: &Addr) -> Vec<u8> {
+fn encode_uot_addr(addr: &Addr) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     match addr {
         Addr::Socket(SocketAddr::V4(v4)) => {
@@ -1721,14 +1768,16 @@ fn encode_uot_addr(addr: &Addr) -> Vec<u8> {
         }
         Addr::Domain(host, port) => {
             let hb = host.as_bytes();
-            let len = hb.len().min(255);
+            if hb.len() > 255 {
+                bail!("UoT domain too long: {} bytes (max 255)", hb.len());
+            }
             out.push(0x02);
-            out.push(len as u8);
-            out.extend_from_slice(&hb[..len]);
+            out.push(hb.len() as u8);
+            out.extend_from_slice(hb);
             out.extend_from_slice(&port.to_be_bytes());
         }
     }
-    out
+    Ok(out)
 }
 
 async fn read_uot_addr<R: AsyncRead + Unpin>(r: &mut R) -> Result<Addr> {
@@ -1784,7 +1833,7 @@ impl UdpSession for UotUdpSession {
         }
         let mut frame = Vec::with_capacity(32 + data.len());
         if !self.is_connect {
-            frame.extend_from_slice(&encode_uot_addr(dest));
+            frame.extend_from_slice(&encode_uot_addr(dest)?);
         }
         frame.extend_from_slice(&(data.len() as u16).to_be_bytes());
         frame.extend_from_slice(data);
@@ -2026,7 +2075,8 @@ async fn handle_uot_inbound(
                             continue;
                         }
                         let mut frame = Vec::with_capacity(32 + data.len());
-                        frame.extend_from_slice(&encode_uot_addr(&from));
+                        let Ok(encoded_addr) = encode_uot_addr(&from) else { continue; };
+                        frame.extend_from_slice(&encoded_addr);
                         frame.extend_from_slice(&(data.len() as u16).to_be_bytes());
                         frame.extend_from_slice(&data);
                         let mut w_guard = writer_c.lock().await;
@@ -2154,14 +2204,21 @@ fn parse_inbound_network(v: &Value) -> Result<(bool, bool)> {
 
 fn parse_inbound_config(v: &Value) -> Result<NaiveInboundConfig> {
     let tag = tag_of(v);
-    let listen_ip_str = s(v, "listen")
-        .filter(|x| !x.is_empty())
-        .unwrap_or("0.0.0.0");
+    let listen_ip_str = match v.get("listen") {
+        None | Some(Value::Null) => "0.0.0.0",
+        Some(Value::String(x)) if x.is_empty() => "0.0.0.0",
+        Some(Value::String(x)) => x.as_str(),
+        Some(other) => bail!("naive inbound: listen must be a string, got {other}"),
+    };
     let listen_ip: IpAddr = listen_ip_str
         .parse()
         .map_err(|_| anyhow!("naive inbound: invalid listen address '{listen_ip_str}'"))?;
-    let port_u64 =
-        u(v, "listen_port").ok_or_else(|| anyhow!("naive inbound: missing listen_port"))?;
+    let port_u64 = match v.get("listen_port") {
+        None | Some(Value::Null) => bail!("naive inbound: missing listen_port"),
+        Some(val) => val
+            .as_u64()
+            .ok_or_else(|| anyhow!("naive inbound: invalid listen_port: {val}"))?,
+    };
     let port =
         u16::try_from(port_u64).map_err(|_| anyhow!("naive inbound: invalid listen_port"))?;
     let listen = SocketAddr::new(listen_ip, port);
@@ -2189,6 +2246,9 @@ fn parse_inbound_config(v: &Value) -> Result<NaiveInboundConfig> {
             Some(Value::String(x)) => x.clone(),
             Some(_) => bail!("naive inbound: user.password must be a string"),
         };
+        if username.is_empty() || password.is_empty() {
+            bail!("naive inbound: user must have non-empty username and password");
+        }
         users.push((username, password));
     }
 
@@ -2200,25 +2260,74 @@ fn parse_inbound_config(v: &Value) -> Result<NaiveInboundConfig> {
             "" | "bbr" => CongestionControl::Bbr,
             "cubic" => CongestionControl::Cubic,
             "reno" => CongestionControl::Reno,
+            "bbr2" => bail!(
+                "quic_congestion_control bbr2 unsupported in this kernel (quinn has no BBRv2); use bbr/cubic/reno"
+            ),
             other => bail!("unknown quic congestion control: {other}"),
         },
         Some(other) => bail!("unknown quic congestion control: {other}"),
     };
 
-    let tls_raw = v.get("tls").cloned().unwrap_or(Value::Null);
-    let is_tls_enabled = !tls_raw.is_null() && tls_enabled(&tls_raw);
+    let (tls_raw, is_tls_enabled) = match v.get("tls") {
+        None | Some(Value::Null) => (Value::Null, false),
+        Some(Value::Object(obj)) => {
+            let enabled = match obj.get("enabled") {
+                None | Some(Value::Null) => false,
+                Some(Value::Bool(b)) => *b,
+                Some(other) => {
+                    bail!("naive inbound: tls.enabled must be a boolean, got {other}")
+                }
+            };
+            (Value::Object(obj.clone()), enabled)
+        }
+        Some(other) => bail!("naive inbound: tls must be an object, got {other}"),
+    };
     if is_tls_enabled {
         if let Some(ech) = tls_raw.get("ech") {
-            if b(ech, "enabled") {
-                bail!("ECH unsupported in this kernel build");
+            match ech {
+                Value::Null => {}
+                Value::Object(eobj) => match eobj.get("enabled") {
+                    None | Some(Value::Null) | Some(Value::Bool(false)) => {}
+                    Some(Value::Bool(true)) => bail!("ECH unsupported in this kernel build"),
+                    Some(other) => {
+                        bail!("naive inbound: tls.ech.enabled must be a boolean, got {other}")
+                    }
+                },
+                other => bail!("naive inbound: tls.ech must be an object, got {other}"),
+            }
+        }
+        if let Some(sn) = tls_raw.get("server_name") {
+            if !sn.is_null() && !sn.is_string() {
+                bail!("naive inbound: tls.server_name must be a string, got {sn}");
+            }
+        }
+        if let Some(alpn) = tls_raw.get("alpn") {
+            match alpn {
+                Value::Null | Value::String(_) => {}
+                Value::Array(a) => {
+                    for item in a {
+                        if !item.is_string() {
+                            bail!("naive inbound: tls.alpn elements must be strings");
+                        }
+                    }
+                }
+                other => bail!(
+                    "naive inbound: tls.alpn must be string or array of strings, got {other}"
+                ),
             }
         }
         // Validate inline/path PEM readability eagerly when supplied.
         let cert_pem = pem_from_tls_cfg(&tls_raw, "certificate", "certificate_path")?;
         let key_pem = pem_from_tls_cfg(&tls_raw, "key", "key_path")?;
-        if let (Some(cp), Some(kp)) = (cert_pem, key_pem) {
-            let _ = decode_pem_certs(&cp)?;
-            let _ = decode_pem_key(&kp)?;
+        match (cert_pem, key_pem) {
+            (Some(cp), Some(kp)) => {
+                let _ = decode_pem_certs(&cp)?;
+                let _ = decode_pem_key(&kp)?;
+            }
+            (Some(_), None) | (None, Some(_)) => {
+                bail!("naive inbound: tls certificate and key must both be provided");
+            }
+            (None, None) => {}
         }
     }
 
@@ -2844,80 +2953,100 @@ pub struct NaiveOutbound {
     rr: AtomicUsize,
 }
 
-fn non_empty_str_or_arr(v: &Value, key: &str) -> bool {
-    match v.get(key) {
-        Some(Value::String(x)) => !x.is_empty(),
-        Some(Value::Array(a)) => !a.is_empty(),
-        _ => false,
+fn check_unsupported_tls_bool(tls: &Value, field: &str, err_label: &str) -> Result<()> {
+    match tls.get(field) {
+        None | Some(Value::Null) | Some(Value::Bool(false)) => Ok(()),
+        Some(Value::Bool(true)) => bail!("{err_label} is not supported on naive outbound"),
+        Some(other) => bail!("naive outbound: tls.{field} must be a boolean, got {other}"),
     }
+}
+
+fn check_unsupported_tls_present(tls: &Value, field: &str, err_label: &str) -> Result<()> {
+    if let Some(val) = tls.get(field) {
+        if !val.is_null() {
+            bail!("{err_label} is not supported on naive outbound");
+        }
+    }
+    Ok(())
 }
 
 fn validate_outbound_tls(v: &Value) -> Result<(String, Option<String>)> {
     let tls = v.get("tls").ok_or_else(|| anyhow!("tls is required"))?;
-    if !tls.is_object() || !tls_enabled(tls) {
+    if tls.is_null() {
         bail!("tls is required");
     }
-    if b(tls, "disable_sni") {
-        bail!("disable_sni is not supported on naive outbound");
-    }
-    if b(tls, "insecure") {
-        bail!("insecure is not supported on naive outbound");
-    }
-    if non_empty_str_or_arr(tls, "alpn") {
-        bail!("alpn is not supported on naive outbound");
-    }
-    if s(tls, "min_version").is_some_and(|x| !x.is_empty()) {
-        bail!("min_version is not supported on naive outbound");
-    }
-    if s(tls, "max_version").is_some_and(|x| !x.is_empty()) {
-        bail!("max_version is not supported on naive outbound");
-    }
-    if !arr(tls, "cipher_suites").is_empty() {
-        bail!("cipher_suites is not supported on naive outbound");
-    }
-    if !arr(tls, "curve_preferences").is_empty() {
-        bail!("curve_preferences is not supported on naive outbound");
-    }
-    if non_empty_str_or_arr(tls, "client_certificate")
-        || s(tls, "client_certificate_path").is_some_and(|x| !x.is_empty())
-    {
-        bail!("client_certificate is not supported on naive outbound");
-    }
-    if non_empty_str_or_arr(tls, "client_key")
-        || s(tls, "client_key_path").is_some_and(|x| !x.is_empty())
-    {
-        bail!("client_key is not supported on naive outbound");
-    }
-    if match tls.get("fragment") {
-        Some(Value::Bool(true)) => true,
-        Some(Value::String(x)) => !x.is_empty(),
-        _ => false,
-    } {
-        bail!("fragment is not supported on naive outbound");
-    }
-    if s(tls, "spoof").is_some_and(|x| !x.is_empty())
-        || s(tls, "spoof_method").is_some_and(|x| !x.is_empty())
-        || tls
-            .get("spoof_ttl")
-            .and_then(|x| x.as_i64())
-            .is_some_and(|x| x != 0)
-    {
-        bail!("spoof is not supported on naive outbound");
-    }
-    if b(tls, "kernel_tx") || b(tls, "kernel_rx") {
-        bail!("kernel TLS is not supported on naive outbound");
-    }
-    if tls.get("utls").is_some_and(|u| b(u, "enabled")) {
-        bail!("uTLS is not supported on naive outbound");
-    }
-    if tls.get("reality").is_some_and(|r| b(r, "enabled")) {
-        bail!("reality is not supported on naive outbound");
-    }
-    if tls.get("ech").is_some_and(|e| b(e, "enabled")) {
-        bail!("ECH unsupported in this kernel build");
+    let Some(obj) = tls.as_object() else {
+        bail!("naive outbound: tls must be an object, got {tls}");
+    };
+    match obj.get("enabled") {
+        Some(Value::Bool(true)) => {}
+        None | Some(Value::Null) | Some(Value::Bool(false)) => bail!("tls is required"),
+        Some(other) => bail!("naive outbound: tls.enabled must be a boolean, got {other}"),
     }
 
-    let server_name = s(tls, "server_name").unwrap_or("").to_string();
+    // Boolean unsupported flags: explicit `false` is a no-op (matches upstream
+    // `insecure: false`), `true` is unsupported, non-bool is a config error.
+    check_unsupported_tls_bool(tls, "disable_sni", "disable_sni")?;
+    check_unsupported_tls_bool(tls, "insecure", "insecure")?;
+    check_unsupported_tls_bool(tls, "kernel_tx", "kernel TLS")?;
+    check_unsupported_tls_bool(tls, "kernel_rx", "kernel TLS")?;
+    check_unsupported_tls_bool(tls, "record_fragment", "record_fragment")?;
+    match tls.get("fragment") {
+        None | Some(Value::Null) | Some(Value::Bool(false)) => {}
+        Some(_) => bail!("fragment is not supported on naive outbound"),
+    }
+
+    // Any present non-null value (including empty containers `[]`, `{}`, `""`) is rejected.
+    check_unsupported_tls_present(tls, "alpn", "alpn")?;
+    check_unsupported_tls_present(tls, "min_version", "min_version")?;
+    check_unsupported_tls_present(tls, "max_version", "max_version")?;
+    check_unsupported_tls_present(tls, "cipher_suites", "cipher_suites")?;
+    check_unsupported_tls_present(tls, "curve_preferences", "curve_preferences")?;
+    check_unsupported_tls_present(
+        tls,
+        "certificate_public_key_sha256",
+        "certificate_public_key_sha256",
+    )?;
+    check_unsupported_tls_present(tls, "client_certificate", "client_certificate")?;
+    check_unsupported_tls_present(tls, "client_certificate_path", "client_certificate")?;
+    check_unsupported_tls_present(tls, "client_key", "client_key")?;
+    check_unsupported_tls_present(tls, "client_key_path", "client_key")?;
+    check_unsupported_tls_present(tls, "fragment_fallback_delay", "fragment_fallback_delay")?;
+    check_unsupported_tls_present(tls, "spoof", "spoof")?;
+    check_unsupported_tls_present(tls, "spoof_method", "spoof")?;
+    check_unsupported_tls_present(tls, "spoof_ttl", "spoof")?;
+
+    // Object sub-configs: non-object is a type error; any present object (even `{}`) is unsupported.
+    if let Some(u) = tls.get("utls") {
+        if !u.is_null() {
+            if !u.is_object() {
+                bail!("naive outbound: tls.utls must be an object, got {u}");
+            }
+            bail!("uTLS is not supported on naive outbound");
+        }
+    }
+    if let Some(r) = tls.get("reality") {
+        if !r.is_null() {
+            if !r.is_object() {
+                bail!("naive outbound: tls.reality must be an object, got {r}");
+            }
+            bail!("reality is not supported on naive outbound");
+        }
+    }
+    if let Some(e) = tls.get("ech") {
+        if !e.is_null() {
+            if !e.is_object() {
+                bail!("naive outbound: tls.ech must be an object, got {e}");
+            }
+            bail!("ECH unsupported in this kernel build");
+        }
+    }
+
+    let server_name = match tls.get("server_name") {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(x)) => x.clone(),
+        Some(other) => bail!("naive outbound: tls.server_name must be a string, got {other}"),
+    };
     let trusted_ca_pem = pem_from_tls_cfg(tls, "certificate", "certificate_path")?;
     if let Some(pem) = &trusted_ca_pem {
         let _ = decode_pem_certs(pem)?;
@@ -2938,27 +3067,27 @@ fn parse_extra_headers(v: &Value) -> Result<Vec<(String, String)>> {
     let mut out = Vec::with_capacity(obj.len());
     for (k, val) in obj {
         let lower_k = k.to_ascii_lowercase();
-        let v_str = match val {
-            Value::String(s_val) => s_val.clone(),
+        // Validate eagerly as valid HTTP/2 header name.
+        HeaderName::from_bytes(lower_k.as_bytes())
+            .map_err(|_| anyhow!("invalid extra_headers name: '{k}'"))?;
+        match val {
+            Value::String(s_val) => {
+                HeaderValue::from_str(s_val)
+                    .map_err(|_| anyhow!("invalid extra_headers value for '{k}'"))?;
+                out.push((lower_k, s_val.clone()));
+            }
             Value::Array(arr) => {
                 for item in arr {
-                    if !item.is_string() {
-                        bail!("extra_headers['{k}'] array elements must be strings");
-                    }
-                }
-                match arr.first().and_then(|x| x.as_str()) {
-                    Some(first) => first.to_string(),
-                    None => continue,
+                    let s_val = item.as_str().ok_or_else(|| {
+                        anyhow!("extra_headers['{k}'] array elements must be strings")
+                    })?;
+                    HeaderValue::from_str(s_val)
+                        .map_err(|_| anyhow!("invalid extra_headers value for '{k}'"))?;
+                    out.push((lower_k.clone(), s_val.to_string()));
                 }
             }
             _ => bail!("extra_headers['{k}'] must be string or string array"),
-        };
-        // Validate eagerly as valid HTTP/2 header name/value.
-        HeaderName::from_bytes(lower_k.as_bytes())
-            .map_err(|_| anyhow!("invalid extra_headers name: '{k}'"))?;
-        HeaderValue::from_str(&v_str)
-            .map_err(|_| anyhow!("invalid extra_headers value for '{k}'"))?;
-        out.push((lower_k, v_str));
+        }
     }
     Ok(out)
 }
@@ -2980,10 +3109,13 @@ fn parse_uot_config(v: &Value) -> Result<UotConfig> {
             version: 2,
         }),
         Value::Object(obj) => {
-            let enabled = obj
-                .get("enabled")
-                .and_then(|x| x.as_bool())
-                .unwrap_or(false);
+            let enabled = match obj.get("enabled") {
+                None | Some(Value::Null) => false,
+                Some(Value::Bool(b)) => *b,
+                Some(other) => {
+                    bail!("invalid udp_over_tcp.enabled: expected boolean, got {other}")
+                }
+            };
             let version = match obj.get("version") {
                 None | Some(Value::Null) => 2,
                 Some(v) => {
@@ -2991,6 +3123,8 @@ fn parse_uot_config(v: &Value) -> Result<UotConfig> {
                         .as_u64()
                         .ok_or_else(|| anyhow!("invalid udp_over_tcp.version: {v}"))?;
                     match n {
+                        // Upstream sing-box UDPOverTCPOptions.Version is uint8, where
+                        // Go zero-value 0 means unset and defaults to protocol v2.
                         0 | 2 => 2,
                         1 => 1,
                         other => bail!("unknown udp_over_tcp version: {other}"),
@@ -3008,7 +3142,21 @@ pub fn build_outbound(v: &Value, reg: &Registry) -> Result<Option<OutboundRef>> 
         return Ok(None);
     }
 
+    let server_port_u64 = match v.get("server_port") {
+        None | Some(Value::Null) => bail!("naive outbound: missing server_port"),
+        Some(val) => val
+            .as_u64()
+            .ok_or_else(|| anyhow!("naive outbound: invalid server_port: {val}"))?,
+    };
+    let server_port = u16::try_from(server_port_u64)
+        .map_err(|_| anyhow!("naive outbound: invalid server_port: {server_port_u64}"))?;
+    if server_port == 0 {
+        bail!("naive outbound: server_port must be > 0");
+    }
     let server = server_addr(v)?;
+    if server.host().is_empty() {
+        bail!("naive outbound: server must not be empty");
+    }
     let (tls_sni, trusted_ca_pem) = validate_outbound_tls(v)?;
     let sni = if !tls_sni.is_empty() {
         tls_sni
@@ -3029,6 +3177,7 @@ pub fn build_outbound(v: &Value, reg: &Registry) -> Result<Option<OutboundRef>> 
 
     let extra_headers = parse_extra_headers(v)?;
 
+    // Non-negative integer pool size (0 -> 1); no arbitrary upper cap.
     let concurrency = match v.get("insecure_concurrency") {
         None | Some(Value::Null) => 0i64,
         Some(val) => {
@@ -3069,6 +3218,29 @@ pub fn build_outbound(v: &Value, reg: &Registry) -> Result<Option<OutboundRef>> 
     if quic && connection_receive_window.is_none() {
         connection_receive_window = legacy_quic_window;
     }
+    let max_window: u64 = if quic {
+        quinn::VarInt::MAX.into_inner()
+    } else {
+        H2_MAX_WINDOW as u64
+    };
+    if let Some(w) = stream_receive_window {
+        if w > max_window {
+            bail!("stream_receive_window overflow: {w} exceeds max {max_window}");
+        }
+    }
+    if let Some(w) = connection_receive_window {
+        if w > max_window {
+            bail!("connection_receive_window overflow: {w} exceeds max {max_window}");
+        }
+    }
+    if let Some(w) = legacy_quic_window {
+        if w > quinn::VarInt::MAX.into_inner() {
+            bail!(
+                "quic_session_receive_window overflow: {w} exceeds max {}",
+                quinn::VarInt::MAX.into_inner()
+            );
+        }
+    }
 
     let rotation_interval = match v.get("connection_rotation_interval") {
         None | Some(Value::Null) => DEFAULT_ROTATION_INTERVAL,
@@ -3086,15 +3258,34 @@ pub fn build_outbound(v: &Value, reg: &Registry) -> Result<Option<OutboundRef>> 
 
     let uot = parse_uot_config(v)?;
 
-    let detour = if let Some(d_tag) = s(v, "detour").filter(|x| !x.is_empty()) {
-        if quic {
-            bail!(
-                "naive outbound with quic=true does not support detour (QUIC over detour UDP is not implemented)"
-            );
+    if let Some(mux) = v.get("multiplex") {
+        match mux {
+            Value::Null => {}
+            Value::Object(obj) => match obj.get("enabled") {
+                None | Some(Value::Null) | Some(Value::Bool(false)) => {}
+                Some(Value::Bool(true)) => {
+                    bail!("multiplex is not supported on naive outbound");
+                }
+                Some(other) => {
+                    bail!("naive outbound: multiplex.enabled must be a boolean, got {other}");
+                }
+            },
+            other => bail!("naive outbound: multiplex must be an object, got {other}"),
         }
-        Some(reg.get(d_tag)?)
-    } else {
-        None
+    }
+
+    let detour = match v.get("detour") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(d_tag)) if d_tag.is_empty() => None,
+        Some(Value::String(d_tag)) => {
+            if quic {
+                bail!(
+                    "naive outbound with quic=true does not support detour (QUIC over detour UDP is not implemented)"
+                );
+            }
+            Some(reg.get(d_tag)?)
+        }
+        Some(other) => bail!("naive outbound: detour must be a string, got {other}"),
     };
 
     // Build H2 TLS config JSON for `tls_util::tls_client` (forces ALPN `h2`).
@@ -3559,6 +3750,11 @@ impl Outbound for NaiveOutbound {
             let stream = self.dial_tcp(&magic).await?;
             Ok(Box::new(UotUdpSession::new(stream, false, dest.clone())))
         } else {
+            if let Addr::Domain(host, _) = dest {
+                if host.len() > 255 {
+                    bail!("UoT domain too long: {} bytes (max 255)", host.len());
+                }
+            }
             let magic = Addr::Domain(UOT_V2_MAGIC.to_string(), 0);
             let mut stream = self.dial_tcp(&magic).await?;
             let mut req = Vec::with_capacity(32);
@@ -3912,7 +4108,7 @@ mod tests {
         .to_string()
         .contains("unknown network: icmp"));
 
-        // Inbound: unknown congestion control
+        // Inbound: bbr2 explicit unsupported & unknown congestion control
         assert!(validate_inbound(&json!({
             "type": "naive", "tag": "n", "listen_port": 443,
             "users": [{"username": "u", "password": "p"}],
@@ -3921,7 +4117,17 @@ mod tests {
         }))
         .unwrap_err()
         .to_string()
-        .contains("unknown quic congestion control: bbr2"));
+        .contains("bbr2 unsupported"));
+
+        assert!(validate_inbound(&json!({
+            "type": "naive", "tag": "n", "listen_port": 443,
+            "users": [{"username": "u", "password": "p"}],
+            "network": "tcp",
+            "quic_congestion_control": "bogus"
+        }))
+        .unwrap_err()
+        .to_string()
+        .contains("unknown quic congestion control: bogus"));
 
         // Outbound: missing / disabled TLS
         assert!(build_outbound(
@@ -5292,145 +5498,554 @@ mod tests {
         let in_cfg = parse_inbound_config(&json!({
             "type": "naive",
             "tag": "pool-h3-in",
+    #[test]
+    fn test_parse_uot_config_strict() {
+        // Non-bool enabled must error, not silently default to false.
+        for bad in [
+            json!({"enabled": "true"}),
+            json!({"enabled": 1}),
+            json!({"enabled": []}),
+            json!({"enabled": {}}),
+        ] {
+            assert!(
+                parse_uot_config(&json!({"udp_over_tcp": bad})).is_err(),
+                "expected error for udp_over_tcp={bad}"
+            );
+        }
+        // String / float / negative / bool / unknown version must error.
+        for bad_ver in [
+            json!("2"),
+            json!(2.0),
+            json!(1.5),
+            json!(-1),
+            json!(true),
+            json!(3),
+        ] {
+            assert!(
+                parse_uot_config(&json!({"udp_over_tcp": {"enabled": true, "version": bad_ver}}))
+                    .is_err(),
+                "expected error for version={bad_ver}"
+            );
+        }
+        // Version 0 (Go zero-value unset) defaults to v2.
+        assert_eq!(
+            parse_uot_config(&json!({"udp_over_tcp": {"enabled": true, "version": 0}})).unwrap(),
+            UotConfig {
+                enabled: true,
+                version: 2
+            }
+        );
+        assert_eq!(
+            parse_uot_config(&json!({"udp_over_tcp": {"enabled": true, "version": 1}})).unwrap(),
+            UotConfig {
+                enabled: true,
+                version: 1
+            }
+        );
+        assert_eq!(
+            parse_uot_config(&json!({"udp_over_tcp": true})).unwrap(),
+            UotConfig {
+                enabled: true,
+                version: 2
+            }
+        );
+    }
+
+    #[test]
+    fn test_parse_extra_headers_keeps_all_array_entries() {
+        let headers = parse_extra_headers(&json!({
+            "extra_headers": {
+                "X-Multi": ["first", "second", "third"],
+                "X-Single": "only"
+            }
+        }))
+        .unwrap();
+        assert_eq!(headers.len(), 4);
+        assert!(headers.contains(&("x-multi".to_string(), "first".to_string())));
+        assert!(headers.contains(&("x-multi".to_string(), "second".to_string())));
+        assert!(headers.contains(&("x-multi".to_string(), "third".to_string())));
+        assert!(headers.contains(&("x-single".to_string(), "only".to_string())));
+
+        // Invalid second array value (CRLF / non-string) must error.
+        assert!(parse_extra_headers(&json!({
+            "extra_headers": {"X-Multi": ["ok", "bad\r\nheader"]}
+        }))
+        .is_err());
+        assert!(parse_extra_headers(&json!({
+            "extra_headers": {"X-Multi": ["ok", 42]}
+        }))
+        .is_err());
+        // Invalid header name even with empty array must error.
+        assert!(parse_extra_headers(&json!({
+            "extra_headers": {"Bad Name": []}
+        }))
+        .is_err());
+    }
+
+    #[test]
+    fn test_inbound_config_strict_no_silent_swallow() {
+        let base = || {
+            json!({
+                "type": "naive",
+                "tag": "n",
+                "listen": "127.0.0.1",
+                "listen_port": 443,
+                "network": "tcp",
+                "users": [{"username": "u", "password": "p"}]
+            })
+        };
+
+        // Empty or missing username/password must be rejected.
+        for bad_user in [
+            json!({}),
+            json!({"username": "", "password": ""}),
+            json!({"username": "u"}),
+            json!({"username": "u", "password": ""}),
+            json!({"password": "p"}),
+            json!({"username": "", "password": "p"}),
+        ] {
+            let mut cfg = base();
+            cfg["users"] = json!([bad_user]);
+            assert!(
+                validate_inbound(&cfg).is_err(),
+                "expected error for user={}",
+                cfg["users"]
+            );
+        }
+
+        // Non-string listen must error (not silently 0.0.0.0).
+        for bad_listen in [json!(123), json!(true), json!([]), json!({})] {
+            let mut cfg = base();
+            cfg["listen"] = bad_listen.clone();
+            assert!(
+                validate_inbound(&cfg).is_err(),
+                "expected error for listen={bad_listen}"
+            );
+        }
+
+        // Non-object tls must error (not silently plaintext).
+        for bad_tls in [json!(true), json!(false), json!("yes"), json!(123), json!([])] {
+            let mut cfg = base();
+            cfg["tls"] = bad_tls.clone();
+            assert!(
+                validate_inbound(&cfg).is_err(),
+                "expected error for tls={bad_tls}"
+            );
+        }
+
+        // Non-bool tls.enabled must error.
+        for bad_enabled in [json!("true"), json!(1), json!([]), json!({})] {
+            let mut cfg = base();
+            cfg["tls"] = json!({"enabled": bad_enabled});
+            assert!(
+                validate_inbound(&cfg).is_err(),
+                "expected error for tls.enabled={bad_enabled}"
+            );
+        }
+
+        // Non-object tls.ech or non-bool tls.ech.enabled must error.
+        let mut bad_ech = base();
+        bad_ech["tls"] = json!({"enabled": true, "ech": true});
+        assert!(validate_inbound(&bad_ech).is_err());
+
+        let mut bad_ech_en = base();
+        bad_ech_en["tls"] = json!({"enabled": true, "ech": {"enabled": "true"}});
+        assert!(validate_inbound(&bad_ech_en).is_err());
+    }
+
+    #[test]
+    fn test_outbound_tls_strict_no_silent_swallow() {
+        let reg = Registry::default();
+        let make = |tls: Value| {
+            json!({
+                "type": "naive",
+                "tag": "n",
+                "server": "example.com",
+                "server_port": 443,
+                "tls": tls
+            })
+        };
+
+        // Explicit false on boolean unsupported flags is allowed (matches upstream insecure:false).
+        build_outbound(
+            &make(json!({
+                "enabled": true,
+                "insecure": false,
+                "disable_sni": false,
+                "kernel_tx": false,
+                "kernel_rx": false,
+                "fragment": false,
+                "record_fragment": false
+            })),
+            &reg,
+        )
+        .unwrap();
+
+        // Empty containers & present non-null unsupported fields must error.
+        let must_reject = vec![
+            json!({"enabled": true, "alpn": []}),
+            json!({"enabled": true, "alpn": ""}),
+            json!({"enabled": true, "fragment": {}}),
+            json!({"enabled": true, "fragment": ""}),
+            json!({"enabled": true, "client_certificate": {}}),
+            json!({"enabled": true, "client_certificate": []}),
+            json!({"enabled": true, "client_key": {}}),
+            json!({"enabled": true, "reality": {}}),
+            json!({"enabled": true, "utls": {}}),
+            json!({"enabled": true, "ech": {}}),
+            json!({"enabled": true, "cipher_suites": []}),
+            json!({"enabled": true, "curve_preferences": []}),
+            json!({"enabled": true, "min_version": ""}),
+            json!({"enabled": true, "max_version": ""}),
+            json!({"enabled": true, "spoof": ""}),
+            json!({"enabled": true, "spoof_ttl": 0}),
+            // Non-bool flags must error, not ignore.
+            json!({"enabled": true, "disable_sni": ""}),
+            json!({"enabled": true, "disable_sni": 1}),
+            json!({"enabled": true, "insecure": "false"}),
+            json!({"enabled": true, "insecure": 0}),
+            json!({"enabled": true, "kernel_tx": "true"}),
+            json!({"enabled": true, "kernel_rx": 1}),
+            json!({"enabled": true, "record_fragment": "false"}),
+            json!({"enabled": "true"}),
+            // Non-object utls / reality / ech must error.
+            json!({"enabled": true, "utls": "chrome"}),
+            json!({"enabled": true, "utls": true}),
+            json!({"enabled": true, "reality": true}),
+            json!({"enabled": true, "reality": []}),
+            json!({"enabled": true, "ech": "yes"}),
+            json!({"enabled": true, "ech": false}),
+            // Non-string server_name / certificate_path must error.
+            json!({"enabled": true, "server_name": 123}),
+            json!({"enabled": true, "certificate_path": 123}),
+        ];
+        for tls_val in must_reject {
+            assert!(
+                build_outbound(&make(tls_val.clone()), &reg).is_err(),
+                "expected error for tls={tls_val}"
+            );
+        }
+        // Non-object tls itself must error.
+        assert!(build_outbound(&make(json!(true)), &reg).is_err());
+    }
+
+    #[test]
+    fn test_build_outbound_strict_fields_and_overflow() {
+        let reg = Registry::default();
+        let base = || {
+            json!({
+                "type": "naive",
+                "tag": "n",
+                "server": "example.com",
+                "server_port": 443,
+                "tls": {"enabled": true}
+            })
+        };
+
+        // quic non-bool
+        for bad in [json!("true"), json!(1), json!([])] {
+            let mut cfg = base();
+            cfg["quic"] = bad.clone();
+            assert!(build_outbound(&cfg, &reg).is_err(), "quic={bad}");
+        }
+
+        // insecure_concurrency: negative / float / string -> err; >1024 -> ok (no arbitrary cap)
+        for bad in [json!(-1), json!(1.5), json!(2.0), json!("4"), json!(true)] {
+            let mut cfg = base();
+            cfg["insecure_concurrency"] = bad.clone();
+            assert!(
+                build_outbound(&cfg, &reg).is_err(),
+                "insecure_concurrency={bad}"
+            );
+        }
+        let mut high_conc = base();
+        high_conc["insecure_concurrency"] = json!(2048);
+        assert!(build_outbound(&high_conc, &reg).is_ok());
+
+        // Receive windows: types, negative, overflow, and 0 (unset)
+        for field in [
+            "stream_receive_window",
+            "connection_receive_window",
+            "quic_session_receive_window",
+        ] {
+            for bad in [
+                json!(-1),
+                json!(1.5),
+                json!(true),
+                json!("-5MB"),
+                json!("99999999999999999999GB"),
+            ] {
+                let mut cfg = base();
+                cfg[field] = bad.clone();
+                assert!(build_outbound(&cfg, &reg).is_err(), "{field}={bad}");
+            }
+            let mut zero_cfg = base();
+            zero_cfg[field] = json!(0);
+            assert!(build_outbound(&zero_cfg, &reg).is_ok(), "{field}=0");
+        }
+        // H2 window > 2GiB-1 overflows RFC 7540 limit -> error
+        let mut h2_ovf = base();
+        h2_ovf["stream_receive_window"] = json!("4GB");
+        assert!(build_outbound(&h2_ovf, &reg).is_err());
+
+        // Huge duration must return Err without panicking.
+        assert!(parse_duration_str("999999999999999999999999999999999h").is_err());
+        let mut huge_rot = base();
+        huge_rot["connection_rotation_interval"] = json!("999999999999999999999999999999h");
+        assert!(build_outbound(&huge_rot, &reg).is_err());
+
+        // Non-string username / password / detour -> error
+        for field in ["username", "password", "detour"] {
+            for bad in [json!(123), json!(true), json!([]), json!({})] {
+                let mut cfg = base();
+                cfg[field] = bad.clone();
+                assert!(build_outbound(&cfg, &reg).is_err(), "{field}={bad}");
+            }
+        }
+
+        // multiplex enabled / non-bool / non-object -> error; disabled -> ok
+        for bad_mux in [
+            json!({"enabled": true}),
+            json!({"enabled": "true"}),
+            json!(true),
+            json!("smux"),
+        ] {
+            let mut cfg = base();
+            cfg["multiplex"] = bad_mux.clone();
+            assert!(build_outbound(&cfg, &reg).is_err(), "multiplex={bad_mux}");
+        }
+        let mut disabled_mux = base();
+        disabled_mux["multiplex"] = json!({"enabled": false});
+        assert!(build_outbound(&disabled_mux, &reg).is_ok());
+
+        // server_port 0 or > 65535 -> error
+        for bad_port in [json!(0), json!(70000), json!("443")] {
+            let mut cfg = base();
+            cfg["server_port"] = bad_port.clone();
+            assert!(build_outbound(&cfg, &reg).is_err(), "server_port={bad_port}");
+        }
+    }
+
+    #[test]
+    fn test_parse_authority_dest_and_encode_uot_addr() {
+        // Valid authorities
+        assert_eq!(
+            parse_authority_dest("example.com:443").unwrap(),
+            Addr::Domain("example.com".into(), 443)
+        );
+        assert_eq!(
+            parse_authority_dest("example.com").unwrap(),
+            Addr::Domain("example.com".into(), 443)
+        );
+        assert_eq!(
+            parse_authority_dest("127.0.0.1:8080").unwrap(),
+            Addr::Socket("127.0.0.1:8080".parse().unwrap())
+        );
+        assert_eq!(
+            parse_authority_dest("[::1]:443").unwrap(),
+            Addr::Socket("[::1]:443".parse().unwrap())
+        );
+        assert_eq!(
+            parse_authority_dest("[::1]").unwrap(),
+            Addr::Socket("[::1]:443".parse().unwrap())
+        );
+        let max_host = "a".repeat(253);
+        assert!(parse_authority_dest(&format!("{max_host}:443")).is_ok());
+
+        // Malformed authorities must error
+        let over_host = format!("{}:443", "a".repeat(254));
+        for bad in [
+            "",
+            "   ",
+            ":",
+            ":443",
+            "example.com:",
+            "a:b:80",
+            "::1",
+            "2001:db8::1",
+            "[::1",
+            "[127.0.0.1]:443",
+            "127.0.0.1:0",
+            "[::1]:0",
+            "example.com:0",
+            "example.com:65536",
+            "example.com:99999",
+            "bad host:443",
+            "bad/host:443",
+            over_host.as_str(),
+        ] {
+            assert!(
+                parse_authority_dest(bad).is_err(),
+                "expected error for authority '{bad}'"
+            );
+        }
+
+        // encode_uot_addr: 255-byte domain succeeds, 256-byte domain errors (no silent truncation)
+        let ok_dom = Addr::Domain("d".repeat(255), 53);
+        let enc = encode_uot_addr(&ok_dom).unwrap();
+        assert_eq!(enc[0], 0x02);
+        assert_eq!(enc[1], 255);
+        assert_eq!(enc.len(), 1 + 1 + 255 + 2);
+
+        let too_long = Addr::Domain("d".repeat(256), 53);
+        assert!(encode_uot_addr(&too_long).is_err());
+    }
+
+    #[tokio::test]
+    async fn test_zero_cap_read_buf_and_h2_empty_data_guard() {
+        use std::future::poll_fn;
+
+        // 1. PaddingStream poll_read with zero-capacity ReadBuf -> Ok(()), not UnexpectedEof
+        let (mut raw_w, raw_r) = tokio::io::duplex(256);
+        let mut ps = PaddingStream::new(raw_r);
+        // Write a framed payload of 5 bytes with 2 padding bytes, then close writer.
+        let mut frame = Vec::new();
+        frame.extend_from_slice(&5u16.to_be_bytes());
+        frame.push(2);
+        frame.extend_from_slice(b"hello");
+        frame.extend_from_slice(&[0, 0]);
+        raw_w.write_all(&frame).await.unwrap();
+        raw_w.shutdown().await.unwrap();
+
+        // Zero-cap read at frame boundary
+        let mut empty = [];
+        poll_fn(|cx| {
+            let mut rb = ReadBuf::new(&mut empty);
+            Pin::new(&mut ps).poll_read(cx, &mut rb)
+        })
+        .await
+        .unwrap();
+
+        // Read 2 bytes so stream is mid-payload (`read_remaining == 3`)
+        let mut part = [0u8; 2];
+        ps.read_exact(&mut part).await.unwrap();
+        assert_eq!(&part, b"he");
+
+        // Zero-cap read mid-payload must still return Ok(()), not UnexpectedEof
+        poll_fn(|cx| {
+            let mut rb = ReadBuf::new(&mut empty);
+            Pin::new(&mut ps).poll_read(cx, &mut rb)
+        })
+        .await
+        .unwrap();
+
+        let mut rest = Vec::new();
+        ps.read_to_end(&mut rest).await.unwrap();
+        assert_eq!(&rest, b"llo");
+
+        // 2. H3DataStream poll_read with zero-capacity ReadBuf -> Ok(()), not UnexpectedEof
+        let (cert_pem, key_pem) = gen_test_cert();
+        let cfg = parse_inbound_config(&json!({
+            "type": "naive",
+            "tag": "h3-zcap",
             "listen": "127.0.0.1",
             "listen_port": 0,
             "network": "udp",
             "users": [{"username": "u", "password": "p"}],
-            "tls": {
-                "enabled": true,
-                "certificate": cert_pem,
-                "key": key_pem
-            }
+            "tls": {"enabled": true, "certificate": cert_pem, "key": key_pem}
         }))
         .unwrap();
-        let sc = build_h3_server_config(&in_cfg, &cert_pem, &key_pem).unwrap();
-        let ep = make_quic_endpoint("127.0.0.1:0".parse().unwrap(), Some(sc)).unwrap();
-        let srv_addr = ep.local_addr().unwrap();
-        let conn_count = Arc::new(AtomicUsize::new(0));
-        let conn_count_srv = conn_count.clone();
+        let sc = build_h3_server_config(&cfg, &cert_pem, &key_pem).unwrap();
+        let srv_ep = make_quic_endpoint("127.0.0.1:0".parse().unwrap(), Some(sc)).unwrap();
+        let srv_addr = srv_ep.local_addr().unwrap();
 
-        let srv = tokio::spawn(async move {
-            while let Some(incoming) = ep.accept().await {
-                let conn_count_srv = conn_count_srv.clone();
-                tokio::spawn(async move {
-                    let Ok(conn) = incoming.await else {
-                        return;
-                    };
-                    let conn_id = conn_count_srv.fetch_add(1, Ordering::SeqCst) + 1;
-                    let _crit = open_h3_critical_streams(&conn).await;
-                    spawn_h3_uni_drainer(conn.clone());
-                    while let Ok((mut send, mut recv)) = conn.accept_bi().await {
-                        let conn_c = conn.clone();
-                        tokio::spawn(async move {
-                            let Ok(hdrs) = h3_read_headers(&mut recv).await else {
-                                return;
-                            };
-                            let auth = header_get(&hdrs, ":authority").unwrap_or("");
-                            if auth == "reject-407.test:443" {
-                                let frame =
-                                    h3_frame(0x01, &qpack_encode(&[(":status".into(), "407".into())]));
-                                let _ = send.write_all(&frame).await;
-                                let _ = send.finish();
-                            } else if auth == "kill-conn.test:443" && conn_id == 1 {
-                                conn_c.close(0u32.into(), b"server restart");
-                            } else {
-                                let frame = h3_frame(
-                                    0x01,
-                                    &qpack_encode(&[
-                                        (":status".into(), "200".into()),
-                                        ("padding".into(), generate_padding_header()),
-                                    ]),
-                                );
-                                if send.write_all(&frame).await.is_err() {
-                                    return;
-                                }
-                                let mut s = PaddingStream::new(H3DataStream::new(send, recv, None));
-                                let mut buf = [0u8; 64];
-                                while let Ok(n) = s.read(&mut buf).await {
-                                    if n == 0 {
-                                        break;
-                                    }
-                                    if s.write_all(&buf[..n]).await.is_err() {
-                                        break;
-                                    }
-                                }
-                                let _ = s.shutdown().await;
-                            }
-                        });
-                    }
-                });
-            }
+        let srv_task = tokio::spawn(async move {
+            let inc = srv_ep.accept().await.unwrap();
+            let conn = inc.await.unwrap();
+            let (mut s, _r) = conn.accept_bi().await.unwrap();
+            let mut data_frame = Vec::new();
+            put_varint(&mut data_frame, 0x00);
+            put_varint(&mut data_frame, 5);
+            data_frame.extend_from_slice(b"world");
+            s.write_all(&data_frame).await.unwrap();
+            let _ = s.finish();
+            // Keep conn alive until client finishes reading
+            tokio::time::sleep(Duration::from_secs(2)).await;
         });
 
-        let ob = build_naive_outbound_concrete(&json!({
-            "type": "naive",
-            "tag": "pool-h3",
-            "server": "127.0.0.1",
-            "server_port": srv_addr.port(),
-            "username": "u",
-            "password": "p",
-            "quic": true,
-            "tls": {
-                "enabled": true,
-                "server_name": "localhost",
-                "certificate": cert_pem
-            }
-        }));
-
-        // 1. Initial dial warms slot 0.
-        let mut s1 = ob
-            .dial_tcp(&Addr::Domain("ok.test".into(), 443))
-            .await
-            .unwrap();
-        s1.write_all(b"h3-one").await.unwrap();
-        s1.shutdown().await.unwrap();
-        let mut buf = Vec::new();
-        s1.read_to_end(&mut buf).await.unwrap();
-        assert_eq!(buf, b"h3-one");
-        let conn1 = match &ob.pool {
-            NaivePool::H3(slots) => slots[0].lock().await.as_ref().unwrap().clone(),
-            _ => unreachable!(),
-        };
-        assert_eq!(conn_count.load(Ordering::SeqCst), 1);
-
-        // 2. Per-stream 407 rejection must NOT evict the healthy pooled H3 conn.
-        let err = ob
-            .dial_tcp(&Addr::Domain("reject-407.test".into(), 443))
-            .await
-            .err()
+        let mut roots = rustls::RootCertStore::empty();
+        for cert in decode_pem_certs(&cert_pem).unwrap() {
+            roots.add(cert).unwrap();
+        }
+        let mut tls = rustls::ClientConfig::builder_with_provider(quic_crypto_provider())
+            .with_protocol_versions(&[&rustls::version::TLS13])
             .unwrap()
-            .to_string();
-        assert!(err.contains("407"), "expected 407, got {err}");
-        let conn_after_407 = match &ob.pool {
-            NaivePool::H3(slots) => slots[0].lock().await.as_ref().unwrap().clone(),
-            _ => unreachable!(),
-        };
-        assert!(
-            Arc::ptr_eq(&conn1, &conn_after_407),
-            "per-stream 407 must not evict healthy pooled H3 conn"
-        );
-        assert_eq!(conn_count.load(Ordering::SeqCst), 1);
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        tls.alpn_protocols = vec![b"h3".to_vec()];
+        let qcfg = quinn::crypto::rustls::QuicClientConfig::try_from(tls).unwrap();
+        let mut cli_ep = make_quic_endpoint("127.0.0.1:0".parse().unwrap(), None).unwrap();
+        cli_ep.set_default_client_config(quinn::ClientConfig::new(Arc::new(qcfg)));
+        let cli_conn = cli_ep.connect(srv_addr, "localhost").unwrap().await.unwrap();
+        let (mut send, recv) = cli_conn.open_bi().await.unwrap();
+        // QUIC open_bi() is lazy until a frame is sent; finish client send half so server accept_bi() fires.
+        let _ = send.finish();
+        let mut h3s = H3DataStream::new(send, recv, None);
 
-        // 3. Dead pooled H3 conn must evict and retry ONCE on conn #2.
-        let mut s2 = ob
-            .dial_tcp(&Addr::Domain("kill-conn.test".into(), 443))
+        // Zero-cap read before reading DATA
+        poll_fn(|cx| {
+            let mut rb = ReadBuf::new(&mut empty);
+            Pin::new(&mut h3s).poll_read(cx, &mut rb)
+        })
+        .await
+        .unwrap();
+
+        let mut h3_part = [0u8; 2];
+        h3s.read_exact(&mut h3_part).await.unwrap();
+        assert_eq!(&h3_part, b"wo");
+
+        // Zero-cap read mid-DATA frame must return Ok(()), not UnexpectedEof
+        poll_fn(|cx| {
+            let mut rb = ReadBuf::new(&mut empty);
+            Pin::new(&mut h3s).poll_read(cx, &mut rb)
+        })
+        .await
+        .unwrap();
+
+        let mut h3_rest = Vec::new();
+        h3s.read_to_end(&mut h3_rest).await.unwrap();
+        assert_eq!(&h3_rest, b"rld");
+        srv_task.abort();
+
+        // 3. H2Stream zero-cap ReadBuf + empty DATA frames terminate cleanly (no busy-loop)
+        let (c_io, s_io) = tokio::io::duplex(16 * 1024);
+        let h2_srv = tokio::spawn(async move {
+            let mut conn = h2::server::handshake(s_io).await.unwrap();
+            if let Some(Ok((_req, mut respond))) = conn.accept().await {
+                let resp = Response::builder().status(StatusCode::OK).body(()).unwrap();
+                let mut send = respond.send_response(resp, false).unwrap();
+                let _ = send.send_data(Bytes::new(), false);
+                let _ = send.send_data(Bytes::from_static(b"ok"), false);
+                let _ = send.send_data(Bytes::new(), true);
+            }
+            while conn.accept().await.is_some() {}
+        });
+        let (mut sr, h2_c) = h2::client::handshake(c_io).await.unwrap();
+        let h2_drv = tokio::spawn(async move {
+            let _ = h2_c.await;
+        });
+        sr = sr.ready().await.unwrap();
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("http://localhost/")
+            .body(())
+            .unwrap();
+        let (rf, send) = sr.send_request(req, false).unwrap();
+        let resp = rf.await.unwrap();
+        let mut h2s = H2Stream::new(resp.into_body(), send);
+        poll_fn(|cx| {
+            let mut rb = ReadBuf::new(&mut empty);
+            Pin::new(&mut h2s).poll_read(cx, &mut rb)
+        })
+        .await
+        .unwrap();
+        let mut got = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), h2s.read_to_end(&mut got))
             .await
-            .expect("dead pooled H3 conn should retry once and succeed");
-        s2.write_all(b"h3-retried").await.unwrap();
-        s2.shutdown().await.unwrap();
-        let mut buf2 = Vec::new();
-        s2.read_to_end(&mut buf2).await.unwrap();
-        assert_eq!(buf2, b"h3-retried");
-        let conn2 = match &ob.pool {
-            NaivePool::H3(slots) => slots[0].lock().await.as_ref().unwrap().clone(),
-            _ => unreachable!(),
-        };
-        assert!(
-            !Arc::ptr_eq(&conn1, &conn2),
-            "dead H3 conn must have been replaced in pool"
-        );
-        assert_eq!(conn_count.load(Ordering::SeqCst), 2);
-
-        srv.abort();
+            .unwrap()
+            .unwrap();
+        assert_eq!(&got, b"ok");
+        h2_drv.abort();
+        h2_srv.abort();
     }
 }

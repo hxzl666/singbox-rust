@@ -65,7 +65,6 @@ fn smoke_valid_direct_config_checks_ok() {
 
 /// Desired Phase 0-3 behaviour. Each case: (label, config, expect_ok).
 #[test]
-#[ignore = "pending Naive/utls Phase 0-3 (audit 2026-12-28); red on 66e7828 by design"]
 fn naive_utls_check_matrix() {
     let naive_out = |extra: &str| {
         format!(

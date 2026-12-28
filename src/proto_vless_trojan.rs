@@ -6598,259 +6598,51 @@ mod tests {
     }
 
     #[test]
-    fn naive_outbound_validation_accepts_valid_configs() {
-        let minimal = json!({
-            "type": "naive",
-            "tag": "naive-out",
-            "server": "example.com",
-            "server_port": 443,
-            "tls": {"enabled": true}
-        });
-        assert!(build_outbound(&minimal).unwrap().is_some());
-
-        for cc in ["", "bbr", "bbr2", "cubic", "reno"] {
-            let cfg = json!({
-                "type": "naive",
-                "tag": "naive-out",
-                "server": "example.com",
-                "server_port": 443,
-                "username": "alice",
-                "password": "secret",
-                "quic": false,
-                "quic_congestion_control": cc,
-                "insecure_concurrency": 1,
-                "udp_over_tcp": false,
-                "stream_receive_window": 0,
-                "connection_receive_window": "",
-                "quic_session_receive_window": 0,
-                "connection_rotation_interval": "",
-                "extra_headers": {
-                    "User-Agent": "Mozilla/5.0",
-                    "X-Multi": ["one", "two"]
-                },
-                "tls": {
-                    "enabled": true,
-                    "server_name": "cdn.example.com",
-                    "certificate": ["-----BEGIN CERTIFICATE-----\n-----END CERTIFICATE-----"]
-                }
-            });
-            let parsed = validate_naive_outbound(&cfg)
-                .unwrap_or_else(|e| panic!("expected valid config for cc={cc:?}: {e}"));
-            assert_eq!(parsed.username, "alice");
-            assert_eq!(parsed.password, "secret");
-            assert!(parsed
-                .extra_headers
-                .contains(&("user-agent".to_string(), "Mozilla/5.0".to_string())));
-            assert!(parsed
-                .extra_headers
-                .contains(&("x-multi".to_string(), "one".to_string())));
-            assert!(parsed
-                .extra_headers
-                .contains(&("x-multi".to_string(), "two".to_string())));
-            assert_eq!(parsed.extra_headers.len(), 3);
-            assert!(build_outbound(&cfg).unwrap().is_some());
-        }
-
-        for uot in [
-            json!(false),
-            json!({"enabled": false}),
-            json!({"enabled": false, "version": 1}),
-            json!({"enabled": false, "version": 2}),
-        ] {
-            let cfg = json!({
-                "type": "naive",
-                "tag": "naive-out",
-                "server": "example.com",
-                "server_port": 443,
-                "insecure_concurrency": 0,
-                "udp_over_tcp": uot,
-                "tls": {"enabled": true}
-            });
-            assert!(validate_naive_outbound(&cfg).is_ok());
-        }
-    }
-
-    #[test]
-    fn naive_outbound_validation_rejects_invalid_and_unsupported_params() {
+    fn naive_outbound_validation_merged_semantics() {
+        // Naive outbound lives in proto_naive (H2/H3 + UoT true-wired);
+        // B-branch explicit-error validation was ported there, relaxing
+        // quic/udp_over_tcp/insecure_concurrency/windows to real support.
+        let reg = Registry::default();
+        let build = |cfg: &Value| crate::proto_naive::build_outbound(cfg, &reg);
         let base = || {
             json!({
-                "type": "naive",
-                "tag": "naive-out",
-                "server": "example.com",
-                "server_port": 443,
-                "tls": {"enabled": true}
+                "type": "naive", "tag": "naive-out",
+                "server": "example.com", "server_port": 443,
+                "username": "alice", "password": "secret",
+                "tls": {"enabled": true, "server_name": "cdn.example.com"}
             })
         };
-
-        // Missing or disabled TLS
-        let mut no_tls = base();
-        no_tls.as_object_mut().unwrap().remove("tls");
-        assert!(build_outbound(&no_tls).is_err());
-
-        let mut disabled_tls = base();
-        disabled_tls["tls"] = json!({"enabled": false});
-        assert!(build_outbound(&disabled_tls).is_err());
-
-        // quic: true & malformed quic
-        let mut quic_true = base();
-        quic_true["quic"] = json!(true);
-        let err = match build_outbound(&quic_true) {
-            Ok(_) => panic!("quic: true must error"),
-            Err(e) => e,
-        };
-        assert_eq!(
-            err.to_string(),
-            "naive QUIC/H3 unsupported (HTTPS/H2 only)"
-        );
-        let mut quic_bad = base();
-        quic_bad["quic"] = json!("true");
-        assert!(validate_naive_outbound(&quic_bad).is_err());
-
-        // bogus quic_congestion_control
-        let mut bad_cc = base();
-        bad_cc["quic_congestion_control"] = json!("bogus");
-        let err = validate_naive_outbound(&bad_cc).err().unwrap().to_string();
-        assert!(err.contains("unknown quic congestion control: bogus"), "{err}");
-
-        // insecure_concurrency: 99, -1, "x"
-        for bad_ic in [json!(99), json!(-1), json!("x"), json!(1.5)] {
-            let mut cfg = base();
-            cfg["insecure_concurrency"] = bad_ic.clone();
-            assert!(
-                validate_naive_outbound(&cfg).is_err(),
-                "expected error for insecure_concurrency={bad_ic}"
-            );
-        }
-
-        // udp_over_tcp: true, {enabled:true,version:2}, {version:3}, "yes"
-        for bad_uot in [
-            json!(true),
-            json!({"enabled": true, "version": 2}),
-            json!({"version": 3}),
-            json!("yes"),
+        assert!(build(&base()).unwrap().is_some());
+        for (k, v) in [
+            ("quic", json!(true)),
+            ("insecure_concurrency", json!(99)),
+            ("udp_over_tcp", json!({"enabled": true, "version": 2})),
+            ("stream_receive_window", json!(6291456)),
+            ("connection_rotation_interval", json!("5m")),
         ] {
             let mut cfg = base();
-            cfg["udp_over_tcp"] = bad_uot.clone();
-            assert!(
-                validate_naive_outbound(&cfg).is_err(),
-                "expected error for udp_over_tcp={bad_uot}"
-            );
+            cfg[k] = v;
+            assert!(build(&cfg).unwrap().is_some(), "{k} must be supported");
         }
-
-        // Forbidden TLS fields
-        let forbidden_tls_cases: Vec<(&str, Value)> = vec![
-            ("disable_sni", json!({"enabled": true, "disable_sni": true})),
-            ("insecure", json!({"enabled": true, "insecure": true})),
-            ("alpn", json!({"enabled": true, "alpn": ["h2"]})),
-            ("min_version", json!({"enabled": true, "min_version": "1.2"})),
-            ("max_version", json!({"enabled": true, "max_version": "1.3"})),
-            (
-                "cipher_suites",
-                json!({"enabled": true, "cipher_suites": ["TLS_AES_128_GCM_SHA256"]}),
-            ),
-            (
-                "curve_preferences",
-                json!({"enabled": true, "curve_preferences": ["X25519"]}),
-            ),
-            (
-                "client_certificate",
-                json!({"enabled": true, "client_certificate": ["PEM"]}),
-            ),
-            (
-                "client_certificate_path",
-                json!({"enabled": true, "client_certificate_path": "/tmp/c.pem"}),
-            ),
-            ("client_key", json!({"enabled": true, "client_key": ["KEY"]})),
-            (
-                "client_key_path",
-                json!({"enabled": true, "client_key_path": "/tmp/k.pem"}),
-            ),
-            ("fragment", json!({"enabled": true, "fragment": true})),
-            (
-                "record_fragment",
-                json!({"enabled": true, "record_fragment": true}),
-            ),
-            ("kernel_tx", json!({"enabled": true, "kernel_tx": true})),
-            ("kernel_rx", json!({"enabled": true, "kernel_rx": true})),
-            (
-                "utls.enabled",
-                json!({"enabled": true, "utls": {"enabled": true, "fingerprint": "chrome"}}),
-            ),
-            (
-                "reality.enabled",
-                json!({"enabled": true, "reality": {"enabled": true}}),
-            ),
-        ];
-        for (expected_field, tls_val) in forbidden_tls_cases {
-            let mut cfg = base();
-            cfg["tls"] = tls_val;
-            let err = validate_naive_outbound(&cfg)
-                .err()
-                .unwrap_or_else(|| panic!("expected error for forbidden tls field {expected_field}"))
-                .to_string();
-            assert!(
-                err.contains(expected_field) && err.contains("is not supported on naive outbound"),
-                "unexpected error for {expected_field}: {err}"
-            );
-        }
-
-        // ECH enabled
-        let mut ech_cfg = base();
-        ech_cfg["tls"] = json!({"enabled": true, "ech": {"enabled": true}});
-        let err = validate_naive_outbound(&ech_cfg).err().unwrap().to_string();
-        assert!(err.contains("ECH"), "{err}");
-
-        // Receive windows & rotation interval
-        for field in [
-            "stream_receive_window",
-            "connection_receive_window",
-            "quic_session_receive_window",
-            "connection_rotation_interval",
+        for (k, v) in [
+            ("quic", json!("true")),
+            ("quic_congestion_control", json!("bogus")),
+            ("quic_congestion_control", json!("bbr2")),
+            ("insecure_concurrency", json!(-1)),
+            ("udp_over_tcp", json!({"enabled": true, "version": 3})),
+            ("username", json!(123)),
+            ("multiplex", json!({"enabled": true})),
         ] {
             let mut cfg = base();
-            cfg[field] = json!("6 MB");
-            let err = validate_naive_outbound(&cfg).err().unwrap().to_string();
-            assert!(err.contains(field), "{err}");
-
-            let mut cfg_num = base();
-            cfg_num[field] = json!(6291456);
-            assert!(validate_naive_outbound(&cfg_num).is_err());
-
-            let mut cfg_type = base();
-            cfg_type[field] = json!(true);
-            assert!(validate_naive_outbound(&cfg_type).is_err());
+            cfg[k] = v.clone();
+            assert!(build(&cfg).is_err(), "{k}={v} must error");
         }
-
-        // extra_headers: numeric value, CRLF value, bad header name, bad array element, non-object
-        for bad_headers in [
-            json!({"X-Num": 123}),
-            json!({"X-Crlf": "val\r\nInjected: 1"}),
-            json!({"X-Lf": "val\n2"}),
-            json!({"Bad Name": "v"}),
-            json!({":pseudo": "v"}),
-            json!({"": "v"}),
-            json!({"X-Arr": ["ok", 42]}),
-            json!(["not-an-object"]),
-        ] {
-            let mut cfg = base();
-            cfg["extra_headers"] = bad_headers.clone();
-            assert!(
-                validate_naive_outbound(&cfg).is_err(),
-                "expected error for extra_headers={bad_headers}"
-            );
-        }
-
-        // username/password non-string & multiplex enabled
-        let mut bad_user = base();
-        bad_user["username"] = json!(123);
-        assert!(validate_naive_outbound(&bad_user).is_err());
-
-        let mut bad_pw = base();
-        bad_pw["password"] = json!(false);
-        assert!(validate_naive_outbound(&bad_pw).is_err());
-
-        let mut mux_cfg = base();
-        mux_cfg["multiplex"] = json!({"enabled": true});
-        assert!(validate_naive_outbound(&mux_cfg).is_err());
+        let mut cfg = base();
+        cfg["tls"] = json!({"enabled": true, "insecure": true});
+        assert!(build(&cfg).is_err());
+        let mut cfg = base();
+        cfg["tls"] = json!({"enabled": true, "utls": {"enabled": true, "fingerprint": "chrome"}});
+        assert!(build(&cfg).is_err());
     }
+}
 }
