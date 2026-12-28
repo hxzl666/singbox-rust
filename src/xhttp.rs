@@ -437,9 +437,9 @@ fn parse_h2_params(v: Option<&Value>) -> Result<Option<H2Params>> {
             "MaxReadFrameSize" => {
                 p.max_read_frame_size = u32v(val)?;
                 if let Some(n) = p.max_read_frame_size {
-                    if !(16384..=16 * 1024 * 1024).contains(&n) {
+                    if !(16384..16 * 1024 * 1024).contains(&n) {
                         return Err(anyhow!(
-                            "xhttp h2Params.MaxReadFrameSize: must be 16KiB..16MiB"
+                            "xhttp h2Params.MaxReadFrameSize: must be 16KiB..<16MiB"
                         ));
                     }
                 }
@@ -927,6 +927,13 @@ fn parse_download_settings(v: &Value) -> Result<DownloadSettings> {
                 return Err(anyhow!("xhttp downloadSettings: unknown field {k:?}"));
             }
         }
+        if let Some(p) = obj.get("server_port") {
+            if !p.as_u64().is_some_and(|p| (1..=65535).contains(&p)) {
+                return Err(anyhow!(
+                    "xhttp downloadSettings.server_port: missing/invalid"
+                ));
+            }
+        }
         let server = crate::core::server_addr(v)?;
         let tls = obj.get("tls").cloned().unwrap_or(Value::Null);
         let transport = obj
@@ -981,7 +988,24 @@ fn parse_download_settings(v: &Value) -> Result<DownloadSettings> {
             "xhttp downloadSettings.method: only xhttp download is supported, got {method:?}"
         ));
     }
+    for f in ["method", "network", "security", "address"] {
+        if let Some(x) = obj.get(f) {
+            if !x.is_string() {
+                return Err(anyhow!("xhttp downloadSettings.{f}: must be a string"));
+            }
+        }
+    }
     let security = s(v, "security").unwrap_or("none");
+    if security == "tls" && obj.contains_key("realitySettings") {
+        return Err(anyhow!(
+            "xhttp downloadSettings: realitySettings present but security is tls"
+        ));
+    }
+    if security == "reality" && obj.contains_key("tlsSettings") {
+        return Err(anyhow!(
+            "xhttp downloadSettings: tlsSettings present but security is reality"
+        ));
+    }
     if matches!(security, "none" | "")
         && (obj.contains_key("tlsSettings") || obj.contains_key("realitySettings"))
     {
@@ -2368,7 +2392,7 @@ impl XmuxClient {
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
     fn done_running(&self) {
-        let _ = self.running.try_update(
+        let _ = self.running.fetch_update(
             std::sync::atomic::Ordering::SeqCst,
             std::sync::atomic::Ordering::SeqCst,
             |cur| Some((cur - 1).max(0)),
@@ -2661,9 +2685,9 @@ fn quic_transport_config(cfg: &XhttpConfig) -> quinn::TransportConfig {
             cfg.xmux.h_keep_alive_period as u64,
         )));
     }
-    if let Ok(idle) = quinn::IdleTimeout::try_from(std::time::Duration::from_secs(120)) {
-        t.max_idle_timeout(Some(idle));
-    }
+    // No QUIC idle timeout: proxied connections may idle long;
+    // xmux hKeepAlivePeriod provides keepalive when configured.
+    t.max_idle_timeout(None);
     t
 }
 
@@ -3453,7 +3477,7 @@ fn session_reserve(
 ) -> Option<SessionReservation> {
     use std::sync::atomic::Ordering::SeqCst;
     queued
-        .try_update(SeqCst, SeqCst, |cur| {
+        .fetch_update(SeqCst, SeqCst, |cur| {
             // One oversized packet (scMaxEachPostBytes above the
             // queue cap) is allowed when the queue is empty;
             // otherwise the byte cap applies.
@@ -3476,7 +3500,7 @@ impl Drop for SessionReservation {
         use std::sync::atomic::Ordering::SeqCst;
         let _ = self
             .queued
-            .try_update(SeqCst, SeqCst, |cur| Some(cur.saturating_sub(self.n)));
+            .fetch_update(SeqCst, SeqCst, |cur| Some(cur.saturating_sub(self.n)));
     }
 }
 
@@ -3650,6 +3674,7 @@ fn get_or_create_session(
         let mut last_drain = tokio::time::Instant::now();
         let mut upload_done = false;
         let mut download_done = false;
+        let mut upload_started = false;
         let mut pending_eof: Option<u64> = None;
         'session: loop {
             let tick = STALL_TIMEOUT.min(std::time::Duration::from_secs(30));
@@ -3686,11 +3711,20 @@ fn get_or_create_session(
                     }
                     SessionEvent::DownloadDone => {
                         download_done = true;
-                        if upload_done {
+                        if upload_done
+                            || (!upload_started
+                                && !stream_up_taken
+                                    .load(std::sync::atomic::Ordering::SeqCst))
+                        {
+                            // Download ended and no upload leg ever
+                            // arrived: nothing can revive this
+                            // session (unauthenticated GET shells
+                            // must not pin registry slots).
                             break 'session;
                         }
                     }
                     SessionEvent::InlineUpload(data, reservation) => {
+                        upload_started = true;
                         if !write_stall(&mut far_w, &data).await {
                             break 'session;
                         }
@@ -3703,6 +3737,7 @@ fn get_or_create_session(
                         queued_notify.notify_waiters();
                     }
                     SessionEvent::Upload(seq, data, reservation) => {
+                        upload_started = true;
                         if seq < next_seq || pending.contains_key(&seq) {
                             // Duplicate (retry): drop, never replace
                             // the already-queued packet.
@@ -3764,7 +3799,7 @@ fn get_or_create_session(
                 || stream_up_taken.load(std::sync::atomic::Ordering::SeqCst);
             let idle_ms = crate::relay::monotonic_ms()
                 .saturating_sub(activity.load(std::sync::atomic::Ordering::Relaxed));
-            let idle_cap = if claimed {
+            let idle_cap = if claimed && !download_done && !upload_done {
                 24 * 3600 * 1000u64
             } else {
                 SESSION_IDLE.as_millis() as u64
@@ -4024,10 +4059,13 @@ async fn handle_request_inner(
                 t.abort();
             }
             if clean_eof {
-                let _ = handle.up_tx.send(SessionEvent::Eof).await;
-            } else if fatal && delivered_any {
-                let _ = handle.up_tx.send(SessionEvent::Kill).await;
+                let _ = tokio::time::timeout(
+                    STALL_TIMEOUT,
+                    handle.up_tx.send(SessionEvent::Eof),
+                )
+                .await;
             } else if fatal {
+                let _ = delivered_any;
                 let _ = handle.up_tx.send(SessionEvent::Kill).await;
             } else {
                 taken.store(false, std::sync::atomic::Ordering::SeqCst);
@@ -4183,7 +4221,11 @@ async fn handle_request_inner(
         .await;
         let status = if matches!(queued, Ok(Ok(()))) {
             if eof_packet {
-                let _ = handle.up_tx.send(SessionEvent::EofAt(seq)).await;
+                let _ = tokio::time::timeout(
+                    STALL_TIMEOUT,
+                    handle.up_tx.send(SessionEvent::EofAt(seq)),
+                )
+                .await;
             }
             200
         } else {
@@ -4641,8 +4683,9 @@ pub async fn serve_conn(
     // Sniff: read until prefix diverges from H2 preface or matches.
     let mut prefix = Vec::new();
     let mut byte = [0u8; 1];
+    let sniff_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
     loop {
-        let n = tokio::time::timeout(std::time::Duration::from_secs(30), stream.read(&mut byte))
+        let n = tokio::time::timeout_at(sniff_deadline, stream.read(&mut byte))
             .await
             .map_err(|_| anyhow!("xhttp conn sniff deadline"))??;
         if n == 0 {
@@ -4777,11 +4820,19 @@ pub async fn serve_inbound(
             drop(tcp);
             continue;
         };
+        // Established-connection quota held for the whole
+        // multiplexed connection lifetime (pending permit is
+        // released after TLS accept).
+        let Some(established) = crate::relay::try_acquire_established() else {
+            drop(tcp);
+            continue;
+        };
         let cfg = cfg.clone();
         let scope = scope.clone();
         let on_session = on_session.clone();
         let tls_cfg = server_tls_for_xhttp(&tls_cfg);
         tokio::spawn(crate::relay::with_pending(pending, async move {
+            let _established = established;
             let result: Result<()> = async {
                 let (stream, alpn) =
                     crate::tls_util::tls_accept_alpn(Box::pin(tcp) as BoxStream, &tls_cfg)

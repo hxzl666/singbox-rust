@@ -1067,7 +1067,7 @@ async fn write_data_frame_abortable(
 
     tokio::select! {
         biased;
-        _ = abort_notify.notified(), if !aborted.load(Ordering::Acquire) => {
+        _ = abort_notify.notified() => {
             Err(None)
         }
         res = write_fut => {
