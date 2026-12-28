@@ -2837,8 +2837,12 @@ async fn handle_h3_conn(
             let headers =
                 match tokio::time::timeout(HEAD_READ_TIMEOUT, h3_read_headers(&mut recv)).await {
                     Ok(Ok(h)) => h,
-                    _ => return,
+                    other => {
+                        tracing::debug!("naive h3 read headers failed: {other:?}");
+                        return;
+                    }
                 };
+            tracing::debug!("naive h3 headers: {headers:?}");
             let method = header_get(&headers, ":method").unwrap_or("");
             if method.eq_ignore_ascii_case("GET") || method.eq_ignore_ascii_case("HEAD") {
                 let frame = h3_frame(0x01, &qpack_encode(&[(":status".into(), "404".into())]));

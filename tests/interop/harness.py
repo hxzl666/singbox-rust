@@ -101,7 +101,7 @@ def naive_outbound(quic=False, password="password", uot=None, extra=None):
     return ob
 
 def server_cfg(network):
-    return {"log": {"level": "warn"},
+    return {"log": {"level": "debug"},
             "inbounds": [naive_inbound(network)],
             "outbounds": [{"type": "direct", "tag": "direct"}],
             "route": {"final": "direct"}}
@@ -111,7 +111,7 @@ def client_cfg(ob):
     if ob.get("detour"):
         outbounds.append({"type": "socks", "tag": ob["detour"],
                           "server": "127.0.0.1", "server_port": 11081})
-    return {"log": {"level": "warn"},
+    return {"log": {"level": "debug"},
             "inbounds": [{"type": "socks", "tag": "socks-in",
                           "listen": "127.0.0.1", "listen_port": SOCKS_PORT}],
             "outbounds": outbounds,
@@ -213,12 +213,12 @@ def run_combo(label, server_bin, network, client_bin, ob, udp=False, expect_fail
     srv = cli = detour_srv = None
     try:
         if ob.get("detour"):
-            detour_srv = start(RUST, {"log": {"level": "warn"},
+            detour_srv = start(RUST, {"log": {"level": "debug"},
                 "inbounds": [{"type": "socks", "tag": "s", "listen": "127.0.0.1", "listen_port": 11081}],
                 "outbounds": [{"type": "direct", "tag": "direct"}],
                 "route": {"final": "direct"}}, "detour")
-        srv = start(server_bin, server_cfg(network), "server")
-        cli = start(client_bin, client_cfg(ob), "client")
+        srv = start(server_bin, server_cfg(network), "server-"+label.split()[0])
+        cli = start(client_bin, client_cfg(ob), "client-"+label.split()[0])
         if expect_fail:
             try:
                 s = socks5_connect("127.0.0.1", ECHO_TCP, timeout=10)
