@@ -3086,7 +3086,7 @@ fn validate_outbound_tls(v: &Value) -> Result<(String, Option<String>)> {
                 bail!("naive outbound: tls.ech must be an object, got {e}");
             }
             match e.get("enabled") {
-                None | Some(Value::Null) | Some(Value::Bool(false)) => {}
+                Some(Value::Bool(false)) => {}
                 Some(Value::Bool(true)) => bail!("ECH unsupported in this kernel build"),
                 Some(other) => bail!("naive outbound: tls.ech.enabled must be a boolean, got {other}"),
             }
