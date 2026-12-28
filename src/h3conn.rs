@@ -589,10 +589,19 @@ enum UniEvent {
 }
 
 async fn drain_discard(recv: &mut quinn::RecvStream) -> Result<()> {
+    // QPACK streams with capacity 0 should carry almost nothing;
+    // cap total drained bytes so a flooding peer cannot pin us.
     let mut buf = [0u8; SCRATCH_BUF_SIZE];
+    let mut total: u64 = 0;
     loop {
         match recv.read(&mut buf).await {
-            Ok(Some(_)) => continue,
+            Ok(Some(n)) => {
+                total = total.saturating_add(n as u64);
+                if total > 16 * 1024 * 1024 {
+                    let _ = recv.stop(H3_FRAME_ERROR.into());
+                    return Err(anyhow!("uni stream drain budget exceeded"));
+                }
+            }
             Ok(None) => return Ok(()),
             Err(e) => return Err(anyhow!("uni stream read: {e}")),
         }
@@ -623,6 +632,8 @@ async fn handle_peer_uni_stream(
                 return;
             }
             let mut got_settings = false;
+            let mut unknown_frames: u32 = 0;
+            let mut unknown_bytes: u64 = 0;
             loop {
                 let frame_ty = match read_varint_opt(&mut recv).await {
                     Ok(Some(ty)) => ty,
@@ -726,6 +737,15 @@ async fn handle_peer_uni_stream(
                         on_event(UniEvent::Goaway);
                     }
                     FRAME_CANCEL_PUSH | FRAME_MAX_PUSH_ID | _ => {
+                        unknown_frames += 1;
+                        unknown_bytes = unknown_bytes.saturating_add(frame_len);
+                        if unknown_frames > 1024 || unknown_bytes > 16 * 1024 * 1024 {
+                            on_event(UniEvent::ProtocolError(
+                                H3_FRAME_ERROR,
+                                "too many unknown control frames".into(),
+                            ));
+                            return;
+                        }
                         if let Err(e) = skip_bytes(&mut recv, frame_len, MAX_FRAME_SKIP_BYTES).await
                         {
                             if conn.close_reason().is_none() {
@@ -1358,6 +1378,22 @@ fn spawn_read_body(recv: quinn::RecvStream) -> BoxStream {
 /// is found, returning its raw QPACK block. Rejects `DATA` before `HEADERS` and
 /// control-only frames; skips unknown frames up to `MAX_FRAME_SKIP_BYTES`.
 async fn read_first_headers_block(
+    recv: &mut quinn::RecvStream,
+    max_decoded_bytes: usize,
+) -> std::result::Result<Vec<u8>, (u32, anyhow::Error)> {
+    // Overall deadline covering in-progress reads, not just loop top.
+    match tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        read_first_headers_block_inner(recv, max_decoded_bytes),
+    )
+    .await
+    {
+        Ok(r) => r,
+        Err(_) => Err((H3_MESSAGE_ERROR, anyhow!("h3 HEADERS deadline exceeded"))),
+    }
+}
+
+async fn read_first_headers_block_inner(
     recv: &mut quinn::RecvStream,
     max_decoded_bytes: usize,
 ) -> std::result::Result<Vec<u8>, (u32, anyhow::Error)> {

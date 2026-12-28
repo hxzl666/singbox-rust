@@ -417,7 +417,14 @@ fn parse_h2_params(v: Option<&Value>) -> Result<Option<H2Params>> {
         };
         match k.as_str() {
             "MaxConcurrentStreams" => p.max_concurrent_streams = u32v(val)?,
-            "MaxDecoderHeaderTableSize" => p.max_decoder_header_table_size = u32v(val)?,
+            "MaxDecoderHeaderTableSize" => {
+                p.max_decoder_header_table_size = u32v(val)?;
+                if p.max_decoder_header_table_size.is_some_and(|n| n > 16 * 1024 * 1024) {
+                    return Err(anyhow!(
+                        "xhttp h2Params.MaxDecoderHeaderTableSize: too large (max 16MiB)"
+                    ));
+                }
+            }
             "MaxEncoderHeaderTableSize" => {
                 // h2 crate exposes no encoder table knob; reject
                 // nonzero explicitly instead of swallowing it.
@@ -438,18 +445,44 @@ fn parse_h2_params(v: Option<&Value>) -> Result<Option<H2Params>> {
                 }
             }
             "MaxReceiveBufferPerConnection" => {
-                p.max_receive_buffer_per_connection = u32v(val)?
+                p.max_receive_buffer_per_connection = u32v(val)?;
+                if p.max_receive_buffer_per_connection
+                    .is_some_and(|n| n > (1 << 31) - 1)
+                {
+                    return Err(anyhow!(
+                        "xhttp h2Params.MaxReceiveBufferPerConnection: exceeds HTTP/2 window limit 2^31-1"
+                    ));
+                }
             }
-            "MaxReceiveBufferPerStream" => p.max_receive_buffer_per_stream = u32v(val)?,
+            "MaxReceiveBufferPerStream" => {
+                p.max_receive_buffer_per_stream = u32v(val)?;
+                if p.max_receive_buffer_per_stream
+                    .is_some_and(|n| n > (1 << 31) - 1)
+                {
+                    return Err(anyhow!(
+                        "xhttp h2Params.MaxReceiveBufferPerStream: exceeds HTTP/2 window limit 2^31-1"
+                    ));
+                }
+            }
             // Go durations in JSON are nanoseconds.
             "SendPingTimeout" => {
                 let n = num(val)?;
+                if !(0.0..=3.6e12).contains(&n) {
+                    return Err(anyhow!(
+                        "xhttp h2Params.SendPingTimeout: out of range (0..3600s in ns)"
+                    ));
+                }
                 if n != 0.0 {
                     p.send_ping_timeout_secs = Some(n / 1e9);
                 }
             }
             "PingTimeout" => {
                 let n = num(val)?;
+                if !(0.0..=3.6e12).contains(&n) {
+                    return Err(anyhow!(
+                        "xhttp h2Params.PingTimeout: out of range (0..3600s in ns)"
+                    ));
+                }
                 if n != 0.0 {
                     p.ping_timeout_secs = Some(n / 1e9);
                 }
@@ -501,15 +534,14 @@ pub fn parse_config(cfg: &Value) -> Result<XhttpConfig> {
                     ));
                 }
             }
-            // Xray semantics: with extra present, outer fields
-            // other than host/path/mode are ignored. Warn instead
-            // of silently swallowing them.
+            // Xray ignores outer fields other than host/path/mode
+            // when extra is present; we reject them explicitly so
+            // parameters are never silently swallowed.
             for k in outer.keys() {
                 if !matches!(k.as_str(), "type" | "host" | "path" | "mode" | "extra") {
-                    tracing::warn!(
-                        field = %k,
-                        "xhttp: outer field ignored because extra is present (Xray semantics); move it into extra"
-                    );
+                    return Err(anyhow!(
+                        "xhttp: outer field {k:?} would be ignored because extra is present; move it into extra"
+                    ));
                 }
             }
             inner_owned = extra_obj.clone();
@@ -693,6 +725,24 @@ pub fn parse_config(cfg: &Value) -> Result<XhttpConfig> {
             _ => String::new(),
         }
     });
+    if x_padding_bytes.to > 1_000_000 {
+        return Err(anyhow!("xhttp xPaddingBytes: too large (max 1000000)"));
+    }
+    if sc_max_each_post_bytes.to > 64 * 1024 * 1024 {
+        return Err(anyhow!("xhttp scMaxEachPostBytes: too large (max 64MiB)"));
+    }
+    if sc_min_posts_interval_ms.to > 60_000 {
+        return Err(anyhow!("xhttp scMinPostsIntervalMs: too large (max 60000)"));
+    }
+    if sc_stream_up_server_secs.to > 86_400 {
+        return Err(anyhow!("xhttp scStreamUpServerSecs: too large (max 86400)"));
+    }
+    if uplink_chunk_size.to > 1_000_000 {
+        return Err(anyhow!("xhttp uplinkChunkSize: too large (max 1000000)"));
+    }
+    if sc_max_buffered_posts > 100_000 {
+        return Err(anyhow!("xhttp scMaxBufferedPosts: too large (max 100000)"));
+    }
     let xmux = parse_xmux(get_field(obj, "xmux")?)?;
     let h2_params = parse_h2_params(get_field(obj, "h2Params")?)?;
     let download_settings = match get_field(obj, "downloadSettings")? {
@@ -1497,6 +1547,11 @@ pub fn decide_version(tls_cfg: &Value) -> Result<HttpVersion> {
                 "xhttp: REALITY forces HTTP/2, alpn \"h3\" is invalid with reality"
             ));
         }
+        for a in &alpn {
+            if !matches!(a.as_str(), "h3" | "h2" | "http/1.1") {
+                return Err(anyhow!("xhttp: unsupported tls.alpn value {a:?}"));
+            }
+        }
         if !alpn.is_empty() && !alpn.iter().any(|a| a == "h2") {
             return Err(anyhow!(
                 "xhttp: REALITY forces HTTP/2, tls.alpn must include \"h2\" (got {alpn:?})"
@@ -1634,11 +1689,18 @@ pub struct ChanStream {
     read_pos: usize,
     tx: Option<futures::channel::mpsc::Sender<std::io::Result<Vec<u8>>>>,
     write_pending: Option<Vec<u8>>,
+    /// Error slot for our write direction (read by peer) and the
+    /// peer's write direction (read by us). Survives a full
+    /// channel, unlike try_send of the error itself.
+    fail_out: Arc<Mutex<Option<String>>>,
+    fail_in: Arc<Mutex<Option<String>>>,
 }
 
 pub fn chan_pair() -> (ChanStream, ChanStream) {
     let (tx1, rx1) = futures::channel::mpsc::channel(8);
     let (tx2, rx2) = futures::channel::mpsc::channel(8);
+    let fail1 = Arc::new(Mutex::new(None));
+    let fail2 = Arc::new(Mutex::new(None));
     (
         ChanStream {
             rx: rx2,
@@ -1646,6 +1708,8 @@ pub fn chan_pair() -> (ChanStream, ChanStream) {
             read_pos: 0,
             tx: Some(tx1),
             write_pending: None,
+            fail_out: fail1.clone(),
+            fail_in: fail2.clone(),
         },
         ChanStream {
             rx: rx1,
@@ -1653,6 +1717,8 @@ pub fn chan_pair() -> (ChanStream, ChanStream) {
             read_pos: 0,
             tx: Some(tx2),
             write_pending: None,
+            fail_out: fail2,
+            fail_in: fail1,
         },
     )
 }
@@ -1688,7 +1754,20 @@ impl tokio::io::AsyncRead for ChanStream {
                 std::task::Poll::Ready(Ok(()))
             }
             std::task::Poll::Ready(Some(Err(e))) => std::task::Poll::Ready(Err(e)),
-            std::task::Poll::Ready(None) => std::task::Poll::Ready(Ok(())),
+            std::task::Poll::Ready(None) => {
+                if let Some(msg) = self
+                    .fail_in
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take()
+                {
+                    return std::task::Poll::Ready(Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        msg,
+                    )));
+                }
+                std::task::Poll::Ready(Ok(()))
+            }
             std::task::Poll::Pending => std::task::Poll::Pending,
         }
     }
@@ -1698,6 +1777,10 @@ impl ChanStream {
     /// Signal a framing/truncation error to the read side instead
     /// of a clean EOF.
     pub fn fail(&mut self, msg: &str) {
+        *self
+            .fail_out
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(msg.to_string());
         if let Some(tx) = self.tx.as_mut() {
             let _ = tx.try_send(Err(std::io::Error::new(
                 std::io::ErrorKind::UnexpectedEof,
@@ -1911,9 +1994,9 @@ async fn pump_h1_body<R: tokio::io::AsyncRead + Unpin>(
         'outer: loop {
             line.clear();
             loop {
-                match r.read(&mut byte).await {
-                    Ok(0) | Err(_) => return false,
-                    Ok(_) => {
+                match tokio::time::timeout(std::time::Duration::from_secs(60), r.read(&mut byte)).await {
+                    Ok(Ok(0)) | Ok(Err(_)) | Err(_) => { out.fail("h1 response body truncated/framing error"); return false; }
+                    Ok(Ok(_)) => {
                         line.push(byte[0]);
                         if line.ends_with(b"\r\n") {
                             break;
@@ -1959,7 +2042,7 @@ async fn pump_h1_body<R: tokio::io::AsyncRead + Unpin>(
             while remain > 0 {
                 let want = remain.min(buf.len());
                 match r.read(&mut buf[..want]).await {
-                    Ok(0) | Err(_) => return false,
+                    Ok(0) | Err(_) => { out.fail("h1 response body truncated/framing error"); return false; }
                     Ok(n) => {
                         if out.write_all(&buf[..n]).await.is_err() {
                             { out.fail("h1 response body truncated/framing error"); return false; }
@@ -1988,7 +2071,7 @@ async fn pump_h1_body<R: tokio::io::AsyncRead + Unpin>(
         while remain > 0 {
             let want = (remain as usize).min(buf.len());
             match r.read(&mut buf[..want]).await {
-                Ok(0) | Err(_) => return false,
+                Ok(0) | Err(_) => { out.fail("h1 response body truncated/framing error"); return false; }
                 Ok(n) => {
                     if out.write_all(&buf[..n]).await.is_err() {
                         { out.fail("h1 response body truncated/framing error"); return false; }
@@ -2026,7 +2109,7 @@ struct H1Dialer {
 
 impl H1Dialer {
     async fn dial_conn(&self) -> Result<BoxStream> {
-        if let Some(c) = self.pool.lock().unwrap().pop() {
+        if let Some(c) = self.pool.lock().unwrap_or_else(|e| e.into_inner()).pop() {
             return Ok(c);
         }
         let addr = self.server.resolve().await?;
@@ -2035,7 +2118,7 @@ impl H1Dialer {
         crate::tls_util::tls_client(stream, &tls, &self.server.host()).await
     }
     fn return_conn(&self, c: BoxStream) {
-        let mut pool = self.pool.lock().unwrap();
+        let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
         if pool.len() < 8 {
             pool.push(c);
         }
@@ -2044,7 +2127,7 @@ impl H1Dialer {
         false // dialer itself never dies; conns are per-request
     }
     fn close(&self) {
-        self.pool.lock().unwrap().clear();
+        self.pool.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
 
     /// Streaming exchange (stream-one / stream-up / download GET):
@@ -2063,8 +2146,12 @@ impl H1Dialer {
                 H1BodyKind::Chunked
             },
         );
-        conn.write_all(head.as_bytes()).await?;
-        conn.flush().await?;
+        if conn.write_all(head.as_bytes()).await.is_err() || conn.flush().await.is_err() {
+            // Pooled conn may be stale: retry once fresh.
+            conn = self.dial_conn_fresh().await?;
+            conn.write_all(head.as_bytes()).await?;
+            conn.flush().await?;
+        }
         let (send_near, mut send_far) = chan_pair();
         let (mut resp_near, resp_far) = chan_pair();
         let (mut wire_r, wire_w) = tokio::io::split(conn);
@@ -2297,7 +2384,7 @@ impl XmuxClient {
     }
     fn exhausted(&self) -> bool {
         self.conn.is_closed()
-            || *self.left_usage.lock().unwrap() == 0
+            || *self.left_usage.lock().unwrap_or_else(|e| e.into_inner()) == 0
             || self.left_requests.load(std::sync::atomic::Ordering::SeqCst) <= 0
             || self
                 .unreusable_at
@@ -2416,10 +2503,12 @@ impl XmuxManager {
                     }
                 });
                 if clients.is_empty() && *pending == 0 {
+                    *pending += 1;
                     true
                 } else if self.connections > 0
                     && ((clients.len() + *pending) as i64) < self.connections
                 {
+                    *pending += 1;
                     true
                 } else {
                     let eligible: Vec<&Arc<XmuxClient>> = if self.concurrency > 0 {
@@ -2443,11 +2532,12 @@ impl XmuxManager {
                             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
                             continue;
                         }
+                        *pending += 1;
                         true
                     } else {
                         let pick =
                             eligible[rand::random::<usize>() % eligible.len()].clone();
-                        let mut lu = pick.left_usage.lock().unwrap();
+                        let mut lu = pick.left_usage.lock().unwrap_or_else(|e| e.into_inner());
                         if *lu > 0 {
                             *lu -= 1;
                         }
@@ -2458,10 +2548,7 @@ impl XmuxManager {
                 }
             };
             if need_new {
-                {
-                    let mut guard = self.clients.lock().await;
-                    guard.1 += 1;
-                }
+                // pending was incremented under the decision lock.
                 let dialed = self.new_client().await;
                 let mut guard = self.clients.lock().await;
                 guard.1 = guard.1.saturating_sub(1);
@@ -2494,7 +2581,7 @@ fn get_manager(
         serde_json::to_string(tls_cfg).unwrap_or_default(),
         serde_json::to_string(transport_cfg).unwrap_or_default()
     );
-    let mut reg = xmux_registry().lock().unwrap();
+    let mut reg = xmux_registry().lock().unwrap_or_else(|e| e.into_inner());
     if let Some(m) = reg.get(&key) {
         return Ok(m.clone());
     }
@@ -2649,6 +2736,7 @@ async fn quic_dial(cfg: &XhttpConfig, tls_cfg: &Value, server: &Addr) -> Result<
 }
 
 fn quic_server_config(cfg: &XhttpConfig, tls_cfg: &Value) -> Result<quinn::ServerConfig> {
+    crate::tls_util::check_unsupported(tls_cfg)?;
     let cert_pem = crate::tls_util::pem_from_cfg(tls_cfg, "certificate", "certificate_path")?;
     let key_pem = crate::tls_util::pem_from_cfg(tls_cfg, "key", "key_path")?;
     let (certs, key) = match (cert_pem, key_pem) {
@@ -2678,23 +2766,10 @@ fn quic_server_config(cfg: &XhttpConfig, tls_cfg: &Value) -> Result<quinn::Serve
                 .ok_or_else(|| anyhow!("tls: no private key block in key PEM"))?;
             (certs, key)
         }
-        (Some(_), None) | (None, Some(_)) => {
-            return Err(anyhow!(
-                "tls: certificate and key must be configured together for xhttp h3"
-            ));
-        }
         _ => {
-            let name = s(tls_cfg, "server_name")
-                .filter(|x| !x.is_empty())
-                .unwrap_or("localhost")
-                .to_string();
-            let signed = rcgen::generate_simple_self_signed(vec![name])
-                .map_err(|e| anyhow!("rcgen self-signed: {e}"))?;
-            let cert = rustls::pki_types::CertificateDer::from(signed.cert.der().to_vec());
-            let key = rustls::pki_types::PrivateKeyDer::Pkcs8(
-                rustls::pki_types::PrivatePkcs8KeyDer::from(signed.key_pair.serialize_der()),
-            );
-            (vec![cert], key)
+            return Err(anyhow!(
+                "tls: certificate and key are required for xhttp h3 inbound (no silent self-signed fallback)"
+            ));
         }
     };
     let provider = Arc::new(crate::tls_util::ring_provider());
@@ -2885,10 +2960,10 @@ pub async fn dial(transport_cfg: &Value, tls_cfg: &Value, server: &Addr) -> Resu
                     .await;
                 }
             });
-            let mut guards = vec![down_client];
-            if !Arc::ptr_eq(&guards[0], &up_client) {
-                guards.push(up_client);
-            }
+            // Both legs counted separately at get_client time,
+            // even when they share one XmuxClient: keep both
+            // guards so done_running balances add_running.
+            let guards = vec![down_client, up_client];
             Ok(bridge_exchange(up_ex.send_body, down_ex.response, guards))
         }
         Mode::PacketUp => {
@@ -2943,6 +3018,20 @@ pub async fn dial(transport_cfg: &Value, tls_cfg: &Value, server: &Addr) -> Resu
     }
 }
 
+/// Decrements xmux running count on drop, including task abort.
+struct RunningGuard(Arc<XmuxClient>);
+impl Drop for RunningGuard {
+    fn drop(&mut self) {
+        self.0.done_running();
+    }
+}
+impl std::ops::Deref for RunningGuard {
+    type Target = XmuxClient;
+    fn deref(&self) -> &XmuxClient {
+        &self.0
+    }
+}
+
 async fn packet_up_loop(
     cfg: XhttpConfig,
     manager: Arc<XmuxManager>,
@@ -2962,7 +3051,7 @@ async fn packet_up_loop(
     let interval = cfg.sc_min_posts_interval();
     let mut seq: u64 = 0;
     let mut last_write: Option<std::time::Instant> = None;
-    let mut client: Option<Arc<XmuxClient>> = None;
+    let mut client: Option<RunningGuard> = None;
     let mut buf = vec![0u8; max_post.min(4 * 1024 * 1024)];
     // Batching: read up to max_post, but do not wait to fill it.
     let mut pending: Vec<u8> = Vec::new();
@@ -3014,9 +3103,7 @@ async fn packet_up_loop(
         if rotate {
             match manager.get_client().await {
                 Ok(c) => {
-                    if let Some(old) = client.replace(c) {
-                        old.done_running();
-                    }
+                    client = Some(RunningGuard(c));
                 }
                 Err(e) => {
                     tracing::debug!("xhttp packet-up: no client: {e}");
@@ -3025,23 +3112,21 @@ async fn packet_up_loop(
             }
         }
         last_write = Some(std::time::Instant::now());
-        let c = client.clone().unwrap();
+        let c = client.as_ref().unwrap().0.clone();
         c.left_requests
             .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
         if !post_packet(&cfg, &c, &authority, scheme, &session, seq, &chunk).await {
             // One retry on a fresh client, same seq (server dedups
             // by seq; a duplicate already-queued packet is dropped
             // server-side).
-            if let Some(old) = client.take() {
-                old.done_running();
-            }
+            client = None;
             match manager.get_client().await {
                 Ok(c2) => {
-                    if !post_packet(&cfg, &c2, &authority, scheme, &session, seq, &chunk).await {
-                        c2.done_running();
+                    let guard = RunningGuard(c2);
+                    if !post_packet(&cfg, &guard.0, &authority, scheme, &session, seq, &chunk).await {
                         break 'outer;
                     }
-                    client = Some(c2);
+                    client = Some(guard);
                 }
                 Err(_) => break 'outer,
             }
@@ -3054,8 +3139,7 @@ async fn packet_up_loop(
     // packet with it so half-close propagates promptly to our own
     // server while Xray servers just queue an empty packet.
     if let Some(c) = client {
-        let _ = post_packet_eof(&cfg, &c, &authority, scheme, &session, seq).await;
-        c.done_running();
+        let _ = post_packet_eof(&cfg, &c.0, &authority, scheme, &session, seq).await;
     }
 }
 
@@ -3680,7 +3764,12 @@ fn get_or_create_session(
                 || stream_up_taken.load(std::sync::atomic::Ordering::SeqCst);
             let idle_ms = crate::relay::monotonic_ms()
                 .saturating_sub(activity.load(std::sync::atomic::Ordering::Relaxed));
-            if !claimed && idle_ms >= SESSION_IDLE.as_millis() as u64 {
+            let idle_cap = if claimed {
+                24 * 3600 * 1000u64
+            } else {
+                SESSION_IDLE.as_millis() as u64
+            };
+            if idle_ms >= idle_cap {
                 break 'session;
             }
         }
@@ -3952,7 +4041,7 @@ async fn handle_request_inner(
             return;
         }
         let Ok(seq) = seq_str.parse::<u64>() else {
-            respond_status(ex, &cfg, 500);
+            respond_status(ex, &cfg, 400);
             return;
         };
         let Some(handle) = get_or_create_session(&key, false, cfg.sc_max_buffered()) else {
@@ -3968,6 +4057,18 @@ async fn handle_request_inner(
             mut recv_body,
             respond,
         } = ex;
+        // Reserve budget BEFORE buffering the packet body, so the
+        // read phase is charged against session/global budgets.
+        let Some(reservation) =
+            reserve_chunk_wait(&handle.queued_bytes, &handle.queued_notify, max_post).await
+        else {
+            let mut headers = padding_response_headers(&cfg);
+            headers.push(("cache-control".into(), "no-store".into()));
+            if let Ok(mut b) = respond(503, headers) {
+                let _ = b.shutdown().await;
+            }
+            return;
+        };
         // Uplink data placement payloads.
         let mut payload: Vec<u8> = Vec::new();
         let placement = cfg.uplink_data_placement.as_str();
@@ -4073,16 +4174,6 @@ async fn handle_request_inner(
             return;
         }
         let eof_packet = header_get(&request.headers, "x-xhttp-eof").is_some();
-        let Some(reservation) =
-            reserve_chunk_wait(&handle.queued_bytes, &handle.queued_notify, payload.len()).await
-        else {
-            let mut headers = padding_response_headers(&cfg);
-            headers.push(("cache-control".into(), "no-store".into()));
-            if let Ok(mut b) = respond(503, headers) {
-                let _ = b.shutdown().await;
-            }
-            return;
-        };
         let queued = tokio::time::timeout(
             STALL_TIMEOUT,
             handle
@@ -4116,6 +4207,10 @@ async fn handle_request_inner(
         }
         headers.push(("access-control-allow-origin".into(), "*".into()));
         if session_id.is_empty() {
+            if !matches!(cfg.mode, Mode::Auto | Mode::StreamOne) {
+                respond_status(ex, &cfg, 400);
+                return;
+            }
             // stream-one: request body = upload, response = download.
             let ServerExchange {
                 request: _,
@@ -4285,7 +4380,7 @@ impl BufferedReader {
                 line.clear();
                 loop {
                     match tokio::time::timeout(STALL_TIMEOUT, self.read_some(&mut byte)).await {
-                        Ok(Ok(0)) | Ok(Err(_)) | Err(_) => return false,
+                        Ok(Ok(0)) | Ok(Err(_)) | Err(_) => { out.fail("h1 request body truncated/framing error"); return false; }
                         Ok(Ok(_)) => {
                             line.push(byte[0]);
                             if line.ends_with(b"\r\n") {
@@ -4333,7 +4428,7 @@ impl BufferedReader {
                     match tokio::time::timeout(STALL_TIMEOUT, self.read_some(&mut buf[..want]))
                         .await
                     {
-                        Ok(Ok(0)) | Ok(Err(_)) | Err(_) => return false,
+                        Ok(Ok(0)) | Ok(Err(_)) | Err(_) => { out.fail("h1 request body truncated/framing error"); return false; }
                         Ok(Ok(n)) => {
                             if out.write_all(&buf[..n]).await.is_err() {
                                 { out.fail("h1 request body truncated/framing error"); return false; }
@@ -4363,7 +4458,7 @@ impl BufferedReader {
                 let want = (remain as usize).min(buf.len());
                 match tokio::time::timeout(STALL_TIMEOUT, self.read_some(&mut buf[..want])).await
                 {
-                    Ok(Ok(0)) | Ok(Err(_)) | Err(_) => return false,
+                    Ok(Ok(0)) | Ok(Err(_)) | Err(_) => { out.fail("h1 request body truncated/framing error"); return false; }
                     Ok(Ok(n)) => {
                         if out.write_all(&buf[..n]).await.is_err() {
                             { out.fail("h1 request body truncated/framing error"); return false; }
@@ -4426,7 +4521,7 @@ async fn serve_h1_conn(
             recv_body: Box::pin(body_near),
             respond: Box::new(move |status, resp_headers| {
                 let (near, far) = chan_pair();
-                let tx = resp_tx.lock().unwrap().take();
+                let tx = resp_tx.lock().unwrap_or_else(|e| e.into_inner()).take();
                 match tx {
                     Some(tx) => {
                         tx.send((status, resp_headers, far))
@@ -4583,7 +4678,7 @@ pub async fn first_session(
     let (tx, rx) = tokio::sync::oneshot::channel::<BoxStream>();
     let tx = Arc::new(Mutex::new(Some(tx)));
     let on_session: SessionCallback = Arc::new(move |near| {
-        if let Some(tx) = tx.lock().unwrap().take() {
+        if let Some(tx) = tx.lock().unwrap_or_else(|e| e.into_inner()).take() {
             let _ = tx.send(near);
         } else {
             tracing::warn!(
@@ -4599,11 +4694,10 @@ pub async fn first_session(
     match tokio::time::timeout(std::time::Duration::from_secs(60), rx).await {
         Ok(Ok(near)) => Ok(Box::pin(GuardStream {
             inner: near,
-            // Connection task ends on its own when the peer closes;
-            // aborting here would kill sibling streams mid-flight.
-            on_drop: Some(Box::new(move || {
-                let _ = abort;
-            })),
+            // Detour semantics: only this session was delivered,
+            // later sessions were dropped; aborting the conn task
+            // on drop is the cleanup that prevents idle leaks.
+            on_drop: Some(Box::new(move || abort.abort())),
         })),
         Ok(Err(_)) => {
             serve_task.abort();
@@ -4747,7 +4841,6 @@ mod tests {
         // extra replaces flat fields except host/path/mode
         let cfg = parse_config(&json!({
             "type":"xhttp","path":"/xh","mode":"packet-up","host":"h.example",
-            "xPaddingBytes":"1-2",
             "extra":{"xPaddingBytes":"100-200","scMaxEachPostBytes":5000,
                      "xmux":{"maxConcurrency":8,"hKeepAlivePeriod":15}}
         }))
@@ -4793,6 +4886,7 @@ mod tests {
             ("h2params unsupported", json!({"type":"xhttp","h2Params":{"WriteByteTimeout":1000}})),
             ("session table small", json!({"type":"xhttp","sessionIDTable":"hex","sessionIDLength":4})),
             ("extra host", json!({"type":"xhttp","path":"/xh","extra":{"host":"h"}})),
+            ("outer ignored by extra", json!({"type":"xhttp","path":"/xh","xPaddingBytes":"1-2","extra":{}})),
             ("h2params encoder table", json!({"type":"xhttp","h2Params":{"MaxEncoderHeaderTableSize":4096}})),
             ("h2params bool type", json!({"type":"xhttp","h2Params":{"StrictMaxConcurrentRequests":"yes"}})),
         ] {
