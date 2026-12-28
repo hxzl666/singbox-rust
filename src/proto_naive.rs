@@ -1141,6 +1141,13 @@ impl AsyncWrite for H3DataStream {
 // Parsing Helpers (Auth, Authority, MemoryBytes, Duration, PEM, QUIC Crypto)
 // ============================================================================
 
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
 fn parse_basic_auth(header: &str) -> Option<(String, String)> {
     let trimmed = header.trim();
     if !trimmed.get(..6).is_some_and(|p| p.eq_ignore_ascii_case("basic ")) {
@@ -1900,6 +1907,9 @@ async fn handle_uot_inbound(
         let dest = tokio::time::timeout(HEAD_READ_TIMEOUT, read_socks_addr(&mut stream))
             .await
             .map_err(|_| anyhow!("UoT v2 request addr timeout"))??;
+        if flag > 1 {
+            bail!("invalid UoT v2 isConnect flag: {flag}");
+        }
         (flag != 0, Some(dest))
     } else {
         (false, None)
@@ -2178,7 +2188,9 @@ struct NaiveInboundConfig {
 
 impl NaiveInboundConfig {
     fn verify_user(&self, user: &str, pass: &str) -> bool {
-        self.users.iter().any(|(u, p)| u == user && p == pass)
+        self.users.iter().fold(false, |acc, (u, p)| {
+            acc | (ct_eq(u.as_bytes(), user.as_bytes()) & ct_eq(p.as_bytes(), pass.as_bytes()))
+        })
     }
 }
 
@@ -2271,6 +2283,11 @@ fn parse_inbound_config(v: &Value) -> Result<NaiveInboundConfig> {
     }
 
     let (enable_tcp, enable_udp) = parse_inbound_network(v)?;
+    if !enable_udp
+        && matches!(v.get("quic_congestion_control"), Some(Value::String(s)) if !s.is_empty())
+    {
+        bail!("quic_congestion_control requires udp (H3) on naive inbound");
+    }
 
     let quic_cc = match v.get("quic_congestion_control") {
         None | Some(Value::Null) => CongestionControl::Bbr,
@@ -2447,7 +2464,7 @@ fn build_h3_server_config(
     transport.max_concurrent_uni_streams(H3_SERVER_MAX_CONCURRENT_UNI.into());
     transport.receive_window((2u32 << 20).into());
     transport.stream_receive_window((512u32 << 10).into());
-    transport.keep_alive_interval(Some(Duration::from_secs(15)));
+    // No server keep-alive: unauthenticated idle QUIC conns must hit idle timeout.
     if let Ok(idle) = quinn::IdleTimeout::try_from(Duration::from_secs(60)) {
         transport.max_idle_timeout(Some(idle));
     }
@@ -2692,13 +2709,18 @@ where
     builder
         .initial_window_size(1 << 20)
         .initial_connection_window_size(2 << 20)
-        .max_concurrent_streams(1024);
+        .max_concurrent_streams(1024)
+        .max_header_list_size(64 * 1024);
 
     let mut conn = tokio::time::timeout(HEAD_READ_TIMEOUT, builder.handshake(io))
         .await
         .map_err(|_| anyhow!("h2 server handshake timeout"))??;
 
-    while let Some(res) = conn.accept().await {
+    loop {
+        let res = match tokio::time::timeout(Duration::from_secs(120), conn.accept()).await {
+            Ok(Some(res)) => res,
+            _ => break, // idle H2 connection reaped (quota permit released)
+        };
         let (req, mut respond) = match res {
             Ok(pair) => pair,
             Err(e) => {
@@ -3068,7 +3090,11 @@ fn validate_outbound_tls(v: &Value) -> Result<(String, Option<String>)> {
             if !e.is_object() {
                 bail!("naive outbound: tls.ech must be an object, got {e}");
             }
-            bail!("ECH unsupported in this kernel build");
+            match e.get("enabled") {
+                None | Some(Value::Null) | Some(Value::Bool(false)) => {}
+                Some(Value::Bool(true)) => bail!("ECH unsupported in this kernel build"),
+                Some(other) => bail!("naive outbound: tls.ech.enabled must be a boolean, got {other}"),
+            }
         }
     }
 
@@ -3245,6 +3271,14 @@ pub fn build_outbound(v: &Value, reg: &Registry) -> Result<Option<OutboundRef>> 
         Some(other) => bail!("unknown quic congestion control: {other}"),
     };
 
+    if !quic {
+        if matches!(v.get("quic_congestion_control"), Some(Value::String(s)) if !s.is_empty()) {
+            bail!("quic_congestion_control requires quic=true on naive outbound");
+        }
+        if v.get("quic_session_receive_window").is_some_and(|x| !x.is_null()) {
+            bail!("quic_session_receive_window requires quic=true on naive outbound");
+        }
+    }
     let stream_receive_window = parse_memory_bytes(v, "stream_receive_window")?;
     let mut connection_receive_window = parse_memory_bytes(v, "connection_receive_window")?;
     let legacy_quic_window = parse_memory_bytes(v, "quic_session_receive_window")?;
@@ -3618,7 +3652,9 @@ impl NaiveOutbound {
             .map_err(|_| anyhow!("naive h3 handshake timeout"))?
             .map_err(|e| anyhow!("naive h3 handshake: {e}"))?;
 
-        let h3_streams = open_h3_critical_streams(&conn).await;
+        let h3_streams = tokio::time::timeout(DIAL_TIMEOUT, open_h3_critical_streams(&conn))
+            .await
+            .map_err(|_| anyhow!("naive h3 critical streams timeout"))?;
         let uni_drainer = spawn_h3_uni_drainer(conn.clone());
 
         Ok(Arc::new(H3ClientConn {
