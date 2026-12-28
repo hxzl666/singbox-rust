@@ -20,10 +20,12 @@ jobs:
       - name: Full cargo test (no seccomp UDP block)
         run: set -o pipefail; cargo test -j2 2>&1 | tee /tmp/cargo-test.log; grep -E "^test result" /tmp/cargo-test.log
       - name: Naive interop matrix vs upstream
+        if: always()
         env:
           UPSTREAM_BIN: /tmp/sing-box-1.14.11-linux-amd64/sing-box
         run: set -o pipefail; python3 tests/interop/harness.py 2>&1 | tee /tmp/interop.log
       - name: Check matrix vs upstream
+        if: always()
         env:
           UPSTREAM_BIN: /tmp/sing-box-1.14.11-linux-amd64/sing-box
         run: set -o pipefail; python3 tests/interop/check_matrix.py 2>&1 | tee /tmp/check-matrix.log
