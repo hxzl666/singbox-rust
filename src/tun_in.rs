@@ -1345,7 +1345,6 @@ pub(crate) async fn tun_packet_loop_opts(
     }
 }
 
-
 // ================= TUN config (upstream field alignment) =================
 
 #[derive(Clone, Debug)]
@@ -1369,7 +1368,9 @@ fn tun_str_list(v: &Value, key: &str) -> Result<Vec<String>> {
             for item in a {
                 out.push(
                     item.as_str()
-                        .ok_or_else(|| anyhow!("tun {key} entries must be strings"))?
+                        .ok_or_else(|| {
+                            anyhow!("tun {key} unsupported: entries must be strings (got non-string entry {item})")
+                        })?
                         .to_string(),
                 );
             }
@@ -1393,15 +1394,96 @@ fn parse_duration_value(v: &Value, key: &str) -> Result<Option<std::time::Durati
     }
 }
 
+/// Known tun inbound keys: every field read below plus upstream
+/// listen fields (type/tag/listen/listen_port/address-family bind
+/// fields are read by generic inbound plumbing; listen/listen_port
+/// are rejected for tun where inapplicable further down).
+const TUN_KNOWN_FIELDS: &[&str] = &[
+    "type",
+    "tag",
+    "listen",
+    "listen_port",
+    "interface_name",
+    "mtu",
+    "address",
+    "inet4_address",
+    "inet6_address",
+    "auto_route",
+    "strict_route",
+    "route_address",
+    "route_exclude_address",
+    "inet4_route_address",
+    "inet6_route_address",
+    "inet4_route_exclude_address",
+    "inet6_route_exclude_address",
+    "dns_mode",
+    "dns_address",
+    "udp_timeout",
+    "endpoint_independent_nat",
+    "stack",
+    // known-but-unsupported upstream fields (rejected below when set):
+    "auto_redirect",
+    "multi_queue",
+    "exclude_mptcp",
+    "gso",
+    "auto_redirect_input_mark",
+    "auto_redirect_output_mark",
+    "auto_redirect_reset_mark",
+    "auto_redirect_nfqueue",
+    "auto_redirect_iproute2_fallback_rule_index",
+    "udp_mapping",
+    "udp_filtering",
+    "udp_nat_max",
+    "route_address_set",
+    "route_exclude_address_set",
+    "include_interface",
+    "exclude_interface",
+    "include_uid",
+    "exclude_uid",
+    "include_uid_range",
+    "exclude_uid_range",
+    "include_android_user",
+    "include_android_package",
+    "exclude_android_package",
+    "include_package",
+    "exclude_package",
+    "loopback_address",
+    "netns",
+    "platform",
+    "iproute2_table_index",
+    "iproute2_rule_index",
+];
+
 pub(crate) fn parse_tun_config(v: &Value) -> Result<TunConfig> {
+    if let Some(obj) = v.as_object() {
+        for key in obj.keys() {
+            if !TUN_KNOWN_FIELDS.contains(&key.as_str()) {
+                return Err(anyhow!(
+                    "tun unknown field '{key}' unsupported in this kernel"
+                ));
+            }
+        }
+    }
+    // Non-string include/exclude uid entries (e.g. numbers) must
+    // fail loud here with the param name, before tun_str_list's
+    // generic handling could be bypassed.
+    for key in [
+        "include_uid",
+        "exclude_uid",
+        "include_uid_range",
+        "exclude_uid_range",
+    ] {
+        if let Some(arr) = v.get(key).and_then(|x| x.as_array()) {
+            if arr.iter().any(|x| !x.is_string()) {
+                return Err(anyhow!(
+                    "tun {key} unsupported in this kernel (non-string uid entries)"
+                ));
+            }
+        }
+    }
     // Fields that exist upstream but are not implemented here:
     // explicit error when set, never swallowed.
-    let unsupported_bool = [
-        "auto_redirect",
-        "multi_queue",
-        "exclude_mptcp",
-        "gso",
-    ];
+    let unsupported_bool = ["auto_redirect", "multi_queue", "exclude_mptcp", "gso"];
     for key in unsupported_bool {
         if core::b(v, key) {
             return Err(anyhow!(
@@ -1442,7 +1524,8 @@ pub(crate) fn parse_tun_config(v: &Value) -> Result<TunConfig> {
         "loopback_address",
     ] {
         if !tun_str_list(v, key)?.is_empty()
-            || v.get(key).is_some_and(|x| x.as_array().is_some_and(|a| !a.is_empty()))
+            || v.get(key)
+                .is_some_and(|x| x.as_array().is_some_and(|a| !a.is_empty()))
         {
             return Err(anyhow!("tun {key} unsupported in this kernel"));
         }
@@ -1556,15 +1639,13 @@ pub(crate) fn parse_tun_config(v: &Value) -> Result<TunConfig> {
                 match ip {
                     IpAddr::V4(v4) if !seen4 => {
                         seen4 = true;
-                        dns_hijack_addrs.push(IpAddr::V4(Ipv4Addr::from(
-                            u32::from(v4).wrapping_add(1),
-                        )));
+                        dns_hijack_addrs
+                            .push(IpAddr::V4(Ipv4Addr::from(u32::from(v4).wrapping_add(1))));
                     }
                     IpAddr::V6(v6) if !seen6 => {
                         seen6 = true;
-                        dns_hijack_addrs.push(IpAddr::V6(Ipv6Addr::from(
-                            u128::from(v6).wrapping_add(1),
-                        )));
+                        dns_hijack_addrs
+                            .push(IpAddr::V6(Ipv6Addr::from(u128::from(v6).wrapping_add(1))));
                     }
                     _ => {}
                 }
@@ -1574,8 +1655,8 @@ pub(crate) fn parse_tun_config(v: &Value) -> Result<TunConfig> {
     if dns_mode == "disabled" && dns_address.is_empty() {
         dns_hijack_addrs.clear();
     }
-    let udp_timeout = parse_duration_value(v, "udp_timeout")?
-        .unwrap_or(std::time::Duration::from_secs(300));
+    let udp_timeout =
+        parse_duration_value(v, "udp_timeout")?.unwrap_or(std::time::Duration::from_secs(300));
     Ok(TunConfig {
         name,
         mtu,
@@ -1609,14 +1690,7 @@ pub(crate) fn tun_ip_commands(
     let mut cmd = |parts: &[&str]| {
         cmds.push(parts.iter().map(|s| s.to_string()).collect());
     };
-    cmd(&[
-        "link",
-        "set",
-        &cfg.name,
-        "mtu",
-        &cfg.mtu.to_string(),
-        "up",
-    ]);
+    cmd(&["link", "set", &cfg.name, "mtu", &cfg.mtu.to_string(), "up"]);
     for addr in &cfg.addresses {
         cmd(&["addr", "replace", addr, "dev", &cfg.name]);
     }
@@ -1659,6 +1733,100 @@ pub(crate) fn tun_ip_commands(
         }
     }
     Ok(cmds)
+}
+
+/// Pure construction of cleanup `ip` commands reversing what
+/// `tun_ip_commands` installed: delete exclude routes and
+/// split-default/route_address routes, then link down. Routes via
+/// the tun device itself vanish when the device disappears; the
+/// exclude routes (via the original gateway) and a lingering
+/// device do not, so they are deleted explicitly. SIGKILL cannot
+/// run this — see the registry note in `serve_tun`.
+pub(crate) fn tun_cleanup_commands(cfg: &TunConfig) -> Vec<Vec<String>> {
+    let mut cmds: Vec<Vec<String>> = Vec::new();
+    let mut cmd = |parts: &[&str]| {
+        cmds.push(parts.iter().map(|s| s.to_string()).collect());
+    };
+    if cfg.auto_route {
+        let has_v6 = cfg
+            .addresses
+            .iter()
+            .any(|a| crate::vpn::parse_cidr(a).is_some_and(|(ip, _)| ip.is_ipv6()));
+        let routes: Vec<String> = if cfg.route_address.is_empty() {
+            let mut r = vec!["0.0.0.0/1".to_string(), "128.0.0.0/1".to_string()];
+            if has_v6 {
+                r.push("::/1".to_string());
+                r.push("8000::/1".to_string());
+            }
+            r
+        } else {
+            cfg.route_address.clone()
+        };
+        for route in &routes {
+            if route.contains(':') {
+                cmd(&["-6", "route", "delete", route, "dev", &cfg.name]);
+            } else {
+                cmd(&["route", "delete", route, "dev", &cfg.name]);
+            }
+        }
+        for excl in &cfg.route_exclude_address {
+            // Gateway unknown at cleanup time: delete by prefix on
+            // any nexthop is not expressible; the installed exclude
+            // route is `replace <prefix> via <gw> dev <dev>` — we
+            // delete by prefix (ip route delete <prefix>) which
+            // removes the matching route regardless of nexthop.
+            if excl.contains(':') {
+                cmd(&["-6", "route", "delete", excl]);
+            } else {
+                cmd(&["route", "delete", excl]);
+            }
+        }
+    }
+    cmd(&["link", "set", &cfg.name, "down"]);
+    cmds
+}
+
+/// Process-global registry of TUN cleanup command sets.
+static TUN_CLEANUPS: std::sync::OnceLock<std::sync::Mutex<Vec<Vec<Vec<String>>>>> =
+    std::sync::OnceLock::new();
+static TUN_HANDLER_INSTALLED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+
+fn tun_cleanup_registry() -> &'static std::sync::Mutex<Vec<Vec<Vec<String>>>> {
+    TUN_CLEANUPS.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
+
+#[cfg(target_os = "linux")]
+fn install_tun_cleanup_handler() {
+    TUN_HANDLER_INSTALLED.get_or_init(|| {
+        tokio::spawn(async move {
+            let mut term =
+                match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+                    Ok(s) => s,
+                    Err(_) => return,
+                };
+            let mut int =
+                match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()) {
+                    Ok(s) => s,
+                    Err(_) => return,
+                };
+            tokio::select! {
+                _ = term.recv() => {}
+                _ = int.recv() => {}
+            }
+            // Best-effort: run every registered cleanup, then exit.
+            // This handler is only installed from serve_tun.
+            let all = tun_cleanup_registry()
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_default();
+            for set in &all {
+                for args in set {
+                    let _ = std::process::Command::new("ip").args(args).output();
+                }
+            }
+            std::process::exit(0);
+        });
+    });
 }
 
 fn discover_default_gw(v6: bool) -> Option<(String, String)> {
@@ -1759,6 +1927,16 @@ async fn serve_tun(v: Value, router: Arc<crate::route::Router>) -> Result<()> {
                 String::from_utf8_lossy(&out.stderr).trim()
             );
         }
+    }
+    // Register best-effort cleanup (SIGTERM/SIGINT). SIGKILL cannot
+    // clean up: routes via the tun dev vanish with the interface,
+    // but exclude routes may remain and must be removed manually.
+    {
+        let cleanup = tun_cleanup_commands(&cfg);
+        if let Ok(mut g) = tun_cleanup_registry().lock() {
+            g.push(cleanup);
+        }
+        install_tun_cleanup_handler();
     }
     let opts = cfg.opts.clone();
     let file = unsafe { std::fs::File::from_raw_fd(fd) };
@@ -2498,9 +2676,13 @@ mod tests {
                 tokio::net::TcpStream::connect(dest.resolve().await?).await?,
             ))
         }
-        async fn dial_udp(&self, _dest: &Addr) -> Result<Box<dyn UdpSession>> {
+        async fn dial_udp(&self, dest: &Addr) -> Result<Box<dyn UdpSession>> {
+            let bind = match dest {
+                Addr::Socket(a) if a.is_ipv6() => "[::]:0",
+                _ => "127.0.0.1:0",
+            };
             Ok(Box::new(DirectUdp {
-                sock: tokio::net::UdpSocket::bind("127.0.0.1:0").await?,
+                sock: tokio::net::UdpSocket::bind(bind).await?,
             }))
         }
     }
@@ -3095,28 +3277,46 @@ mod tests {
             "mtu": 1400, "auto_route": true,
             "route_exclude_address": ["192.168.0.0/16"],
             "endpoint_independent_nat": true, "udp_timeout": "60s"
-        })).unwrap();
+        }))
+        .unwrap();
         assert_eq!(cfg.mtu, 1400);
         assert!(cfg.opts.endpoint_independent_nat);
         assert_eq!(cfg.opts.udp_timeout, std::time::Duration::from_secs(60));
         // dns hijack default with auto_route: next addr after first v4/v6
-        assert!(cfg.opts.dns_hijack_addrs.contains(&"172.18.0.2".parse::<IpAddr>().unwrap()));
+        assert!(cfg
+            .opts
+            .dns_hijack_addrs
+            .contains(&"172.18.0.2".parse::<IpAddr>().unwrap()));
         let gw = ("192.168.1.1".to_string(), "eth0".to_string());
         let cmds = tun_ip_commands(&cfg, Some(&gw), None).unwrap();
         let flat: Vec<String> = cmds.iter().map(|c| c.join(" ")).collect();
-        assert!(flat.iter().any(|c| c == "route replace 0.0.0.0/1 dev tun9"), "{flat:?}");
-        assert!(flat.iter().any(|c| c == "route replace 192.168.0.0/16 via 192.168.1.1 dev eth0"), "{flat:?}");
-        assert!(flat.iter().any(|c| c.contains("addr replace 172.18.0.1/30")), "{flat:?}");
+        assert!(
+            flat.iter().any(|c| c == "route replace 0.0.0.0/1 dev tun9"),
+            "{flat:?}"
+        );
+        assert!(
+            flat.iter()
+                .any(|c| c == "route replace 192.168.0.0/16 via 192.168.1.1 dev eth0"),
+            "{flat:?}"
+        );
+        assert!(
+            flat.iter()
+                .any(|c| c.contains("addr replace 172.18.0.1/30")),
+            "{flat:?}"
+        );
         // exclude without gateway errors
         assert!(tun_ip_commands(&cfg, None, None).is_err());
         // custom route_address
         let cfg2 = parse_tun_config(&json!({
             "type": "tun", "address": ["172.18.0.1/30"], "auto_route": true,
             "route_address": ["10.0.0.0/8"], "dns_mode": "disabled"
-        })).unwrap();
+        }))
+        .unwrap();
         assert!(cfg2.opts.dns_hijack_addrs.is_empty());
         let cmds2 = tun_ip_commands(&cfg2, None, None).unwrap();
-        assert!(cmds2.iter().any(|c| c.join(" ") == "route replace 10.0.0.0/8 dev tun0"));
+        assert!(cmds2
+            .iter()
+            .any(|c| c.join(" ") == "route replace 10.0.0.0/8 dev tun0"));
         // unsupported params explicit errors, never swallowed
         for bad in [
             json!({"type":"tun","address":["172.18.0.1/30"],"stack":"gvisor"}),
@@ -3140,8 +3340,10 @@ mod tests {
     fn ipv6_extension_headers_parsed_fragment_dropped() {
         // IPv6 + hop-by-hop (next=17) + UDP payload
         let mut pkt = vec![0x60, 0, 0, 0, 0, 16, 0, 64];
-        pkt.extend_from_slice(&[0u8; 15]); pkt.push(1);
-        pkt.extend_from_slice(&[0u8; 15]); pkt.push(2);
+        pkt.extend_from_slice(&[0u8; 15]);
+        pkt.push(1);
+        pkt.extend_from_slice(&[0u8; 15]);
+        pkt.push(2);
         pkt.extend_from_slice(&[17, 0, 0, 0, 0, 0, 0, 0]); // hbh, len 8
         pkt.extend_from_slice(&[0x04, 0xd2, 0x00, 0x35, 0, 8, 0, 0]); // udp hdr
         let parsed = parse_ip(&pkt).unwrap();
@@ -3151,5 +3353,377 @@ mod tests {
         let mut frag = pkt.clone();
         frag[6] = 44;
         assert!(parse_ip(&frag).is_none());
+    }
+    #[test]
+    fn tun_loud_fail_matrix() {
+        let base = |extra: serde_json::Value| {
+            let mut v = serde_json::json!({"type":"tun","address":["172.18.0.1/30"]});
+            v.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            v
+        };
+        let cases: Vec<(serde_json::Value, &str)> = vec![
+            (serde_json::json!({"strict_route":true}), "strict_route"),
+            (serde_json::json!({"stack":"gvisor"}), "stack"),
+            (serde_json::json!({"stack":"mixed"}), "stack"),
+            (serde_json::json!({"auto_redirect":true}), "auto_redirect"),
+            (serde_json::json!({"multi_queue":true}), "multi_queue"),
+            (serde_json::json!({"netns":"ns1"}), "netns"),
+            (
+                serde_json::json!({"route_address_set":["x"]}),
+                "route_address_set",
+            ),
+            (
+                serde_json::json!({"route_exclude_address_set":["x"]}),
+                "route_exclude_address_set",
+            ),
+            (serde_json::json!({"include_uid":[1000]}), "include_uid"),
+            (serde_json::json!({"exclude_uid":[1000]}), "exclude_uid"),
+            (
+                serde_json::json!({"include_uid_range":["0-1000"]}),
+                "include_uid_range",
+            ),
+            (
+                serde_json::json!({"exclude_uid_range":["0-1000"]}),
+                "exclude_uid_range",
+            ),
+            (
+                serde_json::json!({"include_interface":["eth0"]}),
+                "include_interface",
+            ),
+            (
+                serde_json::json!({"exclude_interface":["eth0"]}),
+                "exclude_interface",
+            ),
+            (
+                serde_json::json!({"include_package":["com.example"]}),
+                "include_package",
+            ),
+            (
+                serde_json::json!({"exclude_package":["com.example"]}),
+                "exclude_package",
+            ),
+            (
+                serde_json::json!({"include_android_user":[0]}),
+                "include_android_user",
+            ),
+            (
+                serde_json::json!({"iproute2_table_index":2022}),
+                "iproute2_table_index",
+            ),
+            (
+                serde_json::json!({"iproute2_rule_index":100}),
+                "iproute2_rule_index",
+            ),
+            (
+                serde_json::json!({"platform":{"http_proxy":{"enabled":true}}}),
+                "platform",
+            ),
+            (
+                serde_json::json!({"bogus_field_xyz":true}),
+                "bogus_field_xyz",
+            ),
+        ];
+        for (extra, name) in cases {
+            let err = parse_tun_config(&base(extra))
+                .err()
+                .unwrap_or_else(|| panic!("{name} must be rejected"));
+            assert!(
+                err.to_string().contains(name),
+                "{name}: error '{err}' must mention param"
+            );
+        }
+    }
+
+    #[test]
+    fn tun_cleanup_commands_cover_routes_and_link_down() {
+        let cfg = parse_tun_config(&serde_json::json!({
+            "type":"tun","interface_name":"tun9","address":["172.18.0.1/30"],
+            "auto_route":true,"route_exclude_address":["192.168.0.0/16"],"dns_mode":"disabled"
+        }))
+        .unwrap();
+        let flat: Vec<String> = tun_cleanup_commands(&cfg)
+            .iter()
+            .map(|c| c.join(" "))
+            .collect();
+        assert!(
+            flat.iter().any(|c| c == "route delete 0.0.0.0/1 dev tun9"),
+            "{flat:?}"
+        );
+        assert!(
+            flat.iter()
+                .any(|c| c == "route delete 128.0.0.0/1 dev tun9"),
+            "{flat:?}"
+        );
+        assert!(
+            flat.iter().any(|c| c == "route delete 192.168.0.0/16"),
+            "{flat:?}"
+        );
+        assert!(flat.iter().any(|c| c == "link set tun9 down"), "{flat:?}");
+        // explicit route_address variant
+        let cfg2 = parse_tun_config(&serde_json::json!({
+            "type":"tun","interface_name":"tun9","address":["172.18.0.1/30"],
+            "auto_route":true,"route_address":["10.0.0.0/8"],"dns_mode":"disabled"
+        }))
+        .unwrap();
+        let flat2: Vec<String> = tun_cleanup_commands(&cfg2)
+            .iter()
+            .map(|c| c.join(" "))
+            .collect();
+        assert!(
+            flat2
+                .iter()
+                .any(|c| c == "route delete 10.0.0.0/8 dev tun9"),
+            "{flat2:?}"
+        );
+        assert!(!flat2.iter().any(|c| c.contains("0.0.0.0/1")), "{flat2:?}");
+    }
+
+    #[tokio::test]
+    async fn tun_loop_ipv6_tcp_udp_memory() {
+        // TCP echo over IPv6 loopback
+        let tcp_listener = tokio::net::TcpListener::bind("[::1]:0").await.unwrap();
+        let tcp_echo = tcp_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = tcp_listener.accept().await {
+                tokio::spawn(async move {
+                    let (mut r, mut w) = s.split();
+                    let _ = tokio::io::copy(&mut r, &mut w).await;
+                });
+            }
+        });
+        let udp_sock = bind_reuse_udp_test("[::1]:0".parse().unwrap(), None).unwrap();
+        let udp_echo = udp_sock.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 65536];
+            while let Ok((n, src)) = udp_sock.recv_from(&mut buf).await {
+                if udp_sock.send_to(&buf[..n], src).await.is_err() {
+                    if let Ok(reply) = bind_reuse_udp_test(udp_echo, Some(src)) {
+                        let _ = reply.send(&buf[..n]).await;
+                    }
+                }
+            }
+        });
+        let (in_tx, in_rx) = mpsc::channel(64);
+        let (out_tx, mut out_rx) = mpsc::channel(64);
+        tokio::spawn(tun_packet_loop(
+            in_rx,
+            out_tx,
+            test_router(),
+            "tun-in".into(),
+        ));
+        let client: SocketAddr = "[fd00::2]:12345".parse().unwrap();
+        in_tx
+            .send(build_tcp(client, tcp_echo, 100, 0, TCP_SYN, b""))
+            .await
+            .unwrap();
+        let pkt = tokio::time::timeout(std::time::Duration::from_secs(5), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let ip = parse_ip(&pkt).unwrap();
+        assert!(ip.src.is_ipv6());
+        let seg = parse_tcp(&ip.payload).unwrap();
+        assert_eq!(seg.flags, TCP_SYN | TCP_ACK);
+        assert_eq!(seg.ack, 101);
+        in_tx
+            .send(build_tcp(
+                client,
+                tcp_echo,
+                101,
+                seg.seq.wrapping_add(1),
+                TCP_ACK | TCP_PSH,
+                b"v6hello",
+            ))
+            .await
+            .unwrap();
+        let mut got = Vec::new();
+        for _ in 0..4 {
+            let pkt = tokio::time::timeout(std::time::Duration::from_secs(5), out_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let ip = parse_ip(&pkt).unwrap();
+            if ip.proto == 6 {
+                let s = parse_tcp(&ip.payload).unwrap();
+                got.extend_from_slice(&s.data);
+                if got == b"v6hello" {
+                    break;
+                }
+            }
+        }
+        assert_eq!(got, b"v6hello");
+        // FIN handshake: client FIN -> tun ACKs; (upstream still open for echo)
+        in_tx
+            .send(build_tcp(
+                client,
+                tcp_echo,
+                108,
+                seg.seq.wrapping_add(1).wrapping_add(7),
+                TCP_FIN | TCP_ACK,
+                b"",
+            ))
+            .await
+            .unwrap();
+        // UDP echo over IPv6 (fresh client port to avoid flow reuse confusion)
+        let uclient: SocketAddr = "[fd00::2]:40001".parse().unwrap();
+        in_tx
+            .send(build_udp(uclient, udp_echo, b"v6udp"))
+            .await
+            .unwrap();
+        let mut got_udp = Vec::new();
+        for _ in 0..20 {
+            let pkt = tokio::time::timeout(std::time::Duration::from_secs(5), out_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let ip = parse_ip(&pkt).unwrap();
+            if ip.proto == 17 && ip.dst == uclient.ip() {
+                got_udp = ip.payload[8..].to_vec();
+                if got_udp == b"v6udp" {
+                    break;
+                }
+            }
+        }
+        assert_eq!(got_udp, b"v6udp");
+    }
+
+    #[tokio::test]
+    async fn tun_loop_tcp_hijack_dns() {
+        // Mirror tun_loop_udp_hijack_dns setup (fakeip dns + sniff/hijack-dns rules),
+        // but drive it via dns_hijack_addrs TCP path: SYN to hijack addr :53.
+        // NOTE divergence (documented): addr-based hijack in tun_packet_loop_opts
+        // bypasses route_decision entirely (checked before route) for both UDP
+        // and TCP; route-rule hijack-dns still applies to non-hijack addrs via
+        // route_decision (UDP). TCP to non-hijack addrs goes via router.route().
+        let mut outbounds: HashMap<String, OutboundRef> = HashMap::new();
+        outbounds.insert("direct".into(), Arc::new(DirectOutbound));
+        let reg = Registry {
+            outbounds,
+            order: vec!["direct".into()],
+        };
+        let cfg = serde_json::json!({
+            "dns": { "servers": [{ "type": "fakeip", "tag": "fake", "inet4_range": "198.18.0.0/15" }], "final": "fake" },
+            "route": { "final": "direct" }
+        });
+        let router = Arc::new(crate::route::Router::new(&cfg, reg).unwrap());
+        let mut opts = TunOptions::default();
+        opts.dns_hijack_addrs = vec![IpAddr::V4(Ipv4Addr::new(172, 18, 0, 2))];
+        let (in_tx, in_rx) = mpsc::channel(64);
+        let (out_tx, mut out_rx) = mpsc::channel(64);
+        tokio::spawn(tun_packet_loop_opts(
+            in_rx,
+            out_tx,
+            router,
+            "tun-in".into(),
+            opts,
+        ));
+        let client: SocketAddr = "10.0.0.2:40000".parse().unwrap();
+        let dns_srv: SocketAddr = "172.18.0.2:53".parse().unwrap();
+        in_tx
+            .send(build_tcp(client, dns_srv, 100, 0, TCP_SYN, b""))
+            .await
+            .unwrap();
+        let pkt = tokio::time::timeout(std::time::Duration::from_secs(3), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let seg = parse_tcp(&parse_ip(&pkt).unwrap().payload).unwrap();
+        assert_eq!(seg.flags, TCP_SYN | TCP_ACK);
+        let server_seq = seg.seq.wrapping_add(1);
+        let q = crate::dns::build_query(0x66BB, "tun-tcp-hijack.test", 1).unwrap();
+        let mut wire = Vec::new();
+        wire.extend_from_slice(&(q.len() as u16).to_be_bytes());
+        wire.extend_from_slice(&q);
+        in_tx
+            .send(build_tcp(
+                client,
+                dns_srv,
+                101,
+                server_seq,
+                TCP_ACK | TCP_PSH,
+                &wire,
+            ))
+            .await
+            .unwrap();
+        let mut got: Vec<u8> = Vec::new();
+        for _ in 0..6 {
+            let pkt = tokio::time::timeout(std::time::Duration::from_secs(3), out_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let ip = parse_ip(&pkt).unwrap();
+            if ip.proto == 6 {
+                let s = parse_tcp(&ip.payload).unwrap();
+                got.extend_from_slice(&s.data);
+                if got.len() >= 2 && got.len() >= 2 + u16::from_be_bytes([got[0], got[1]]) as usize
+                {
+                    break;
+                }
+            }
+        }
+        assert!(got.len() >= 2, "no TCP DNS reply, got {got:?}");
+        let rlen = u16::from_be_bytes([got[0], got[1]]) as usize;
+        assert_eq!(got.len() - 2, rlen);
+        let resp = &got[2..2 + rlen];
+        assert_eq!(&resp[0..2], &[0x66, 0xBB]);
+        let ips = crate::dns::parse_response(resp).unwrap();
+        assert_eq!(ips, vec![IpAddr::V4(Ipv4Addr::new(198, 18, 0, 1))]);
+    }
+
+    #[tokio::test]
+    async fn tun_two_instances_concurrent_memory() {
+        // Two tun_packet_loop_opts instances run concurrently and
+        // independently (memory). Same interface_name on a real
+        // device is an OS-level EBUSY collision at TUNSETIFF time,
+        // not something parse_tun_config can detect process-wide.
+        let (in1_tx, in1_rx) = mpsc::channel(64);
+        let (out1_tx, mut out1_rx) = mpsc::channel(64);
+        tokio::spawn(tun_packet_loop(
+            in1_rx,
+            out1_tx,
+            test_router(),
+            "tun-a".into(),
+        ));
+        let (in2_tx, in2_rx) = mpsc::channel(64);
+        let (out2_tx, mut out2_rx) = mpsc::channel(64);
+        tokio::spawn(tun_packet_loop(
+            in2_rx,
+            out2_tx,
+            test_router(),
+            "tun-b".into(),
+        ));
+        let udp_sock = bind_reuse_udp_test("127.0.0.1:0".parse().unwrap(), None).unwrap();
+        let server = udp_sock.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 65536];
+            while let Ok((n, src)) = udp_sock.recv_from(&mut buf).await {
+                if udp_sock.send_to(&buf[..n], src).await.is_err() {
+                    if let Ok(reply) = bind_reuse_udp_test(server, Some(src)) {
+                        let _ = reply.send(&buf[..n]).await;
+                    }
+                }
+            }
+        });
+        let client: SocketAddr = "10.0.0.2:11111".parse().unwrap();
+        in1_tx
+            .send(build_udp(client, server, b"one"))
+            .await
+            .unwrap();
+        in2_tx
+            .send(build_udp(client, server, b"two"))
+            .await
+            .unwrap();
+        let p1 = tokio::time::timeout(std::time::Duration::from_secs(3), out1_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let p2 = tokio::time::timeout(std::time::Duration::from_secs(3), out2_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&parse_ip(&p1).unwrap().payload[8..], b"one");
+        assert_eq!(&parse_ip(&p2).unwrap().payload[8..], b"two");
     }
 }

@@ -45,16 +45,22 @@
 //! - Shadowsocks 2022 multi-user (SIP023 identity headers): inbound
 //!   `password`=iPSK + `users:[{name,password=uPSK}]` (AES methods only,
 //!   chacha multi-user is an explicit error as upstream), client outbound
-//!   password `iPSK:uPSK` (client may emit extra iPSK layers for relay
-//!   chains; this server strips exactly one layer, relay forwarding
-//!   to a next-layer server is not implemented). TCP identity headers
-//!   between salt and AEAD chunks; UDP identity headers between separate
-//!   header and AEAD body, replies carry no identity header and use uPSK.
+//!   password `iPSK:uPSK`. Multi-layer client password
+//!   `iPSK1:iPSK2:uPSK` relays through an inbound with
+//!   `password`=iPSK1 + `destinations:[{name,server,server_port,
+//!   password=iPSK2}]` (TCP strips one identity header and splices the
+//!   remaining stream untouched; UDP re-encrypts only the separate
+//!   header to the destination PSK). `users`+`destinations` combined,
+//!   a chain in `users[].password`, destinations on classic/chacha
+//!   methods, `destinations` on an outbound, and plugin+destinations
+//!   are all explicit config errors. TCP identity headers between salt
+//!   and AEAD chunks; UDP identity headers between separate header and
+//!   AEAD body, replies carry no identity header and use uPSK.
 //!   Classic AEAD inbound `users` also supported (per-user password tried
 //!   on TCP first chunk / UDP packet).
 //!
 //! NOT implemented (explicit errors where configured, never faked):
-//! - `managed` (SSM API dynamic users) and relay `destinations`.
+//! - `managed` (SSM API dynamic users).
 //! - `v2ray-plugin` `mux` mode (`mux` enabled / non-zero errors) and `quic` mode.
 //! - Unknown `plugin` names, unknown `obfs` modes, `multiplex`.
 //!   `udp_over_tcp` (UoT v1/v2) is implemented client+server via crate::uot.
@@ -183,6 +189,14 @@ struct SsUser {
 }
 
 #[derive(Clone)]
+struct SsDestination {
+    name: String,
+    server: Addr,
+    /// Raw next-layer iPSK bytes (2022 key length).
+    psk: Vec<u8>,
+}
+
+#[derive(Clone)]
 struct SsConfig {
     tag: String,
     server: Addr,
@@ -195,6 +209,8 @@ struct SsConfig {
     identity_psks: Vec<Vec<u8>>,
     /// Server multi-user table (empty = single-user).
     users: Vec<SsUser>,
+    /// SIP023 relay destinations (inbound only; empty = terminal server).
+    destinations: Vec<SsDestination>,
     /// udp_over_tcp version when enabled (outbound).
     uot_version: Option<u8>,
     /// network restriction: None = tcp+udp, Some("tcp"/"udp").
@@ -211,6 +227,7 @@ impl SsConfig {
         c.key_material = key_material;
         c.identity_psks = Vec::new();
         c.users = Vec::new();
+        c.destinations = Vec::new();
         c.uot_version = None;
         c
     }
@@ -574,26 +591,14 @@ fn tcp_identity_header(
     let mut material = ipsk.to_vec();
     material.extend_from_slice(salt);
     let derived = blake3_derive_key(b"shadowsocks 2022 identity subkey", &material);
-    ss2022_aes_encrypt_block(
-        cipher,
-        &derived[..cipher.key_len()],
-        &psk_hash16(next_psk),
-    )
+    ss2022_aes_encrypt_block(cipher, &derived[..cipher.key_len()], &psk_hash16(next_psk))
 }
 
-fn tcp_identity_lookup(
-    cfg: &SsConfig,
-    salt: &[u8],
-    header: &[u8; 16],
-) -> Result<SsUser> {
+fn tcp_identity_lookup(cfg: &SsConfig, salt: &[u8], header: &[u8; 16]) -> Result<SsUser> {
     let mut material = cfg.key_material.clone();
     material.extend_from_slice(salt);
     let derived = blake3_derive_key(b"shadowsocks 2022 identity subkey", &material);
-    let plain = ss2022_aes_decrypt_block(
-        cfg.cipher,
-        &derived[..cfg.cipher.key_len()],
-        header,
-    )?;
+    let plain = ss2022_aes_decrypt_block(cfg.cipher, &derived[..cfg.cipher.key_len()], header)?;
     cfg.users
         .iter()
         .find(|u| psk_hash16(&u.key_material) == plain)
@@ -1244,9 +1249,7 @@ fn ss_bridge_ctr_init(
                         }
                         match cfg.cipher.decrypt(&key, c, &payload_enc) {
                             Ok(plain) => {
-                                if !plain.is_empty()
-                                    && far_w.write_all(&plain).await.is_err()
-                                {
+                                if !plain.is_empty() && far_w.write_all(&plain).await.is_err() {
                                     return;
                                 }
                             }
@@ -1258,9 +1261,7 @@ fn ss_bridge_ctr_init(
                 (key, c)
             }
         };
-        if !initial_dec_plain.is_empty()
-            && far_w.write_all(&initial_dec_plain).await.is_err()
-        {
+        if !initial_dec_plain.is_empty() && far_w.write_all(&initial_dec_plain).await.is_err() {
             return;
         }
         loop {
@@ -1490,7 +1491,10 @@ fn ss2022_udp_encode_packet(
             // identity header per layer; body subkey from final uPSK.
             // Server replies (is_server) carry no identity headers.
             let layers: &[Vec<u8>] = if is_server { &[] } else { &cfg.identity_psks };
-            let sep_key: &[u8] = layers.first().map(|v| v.as_slice()).unwrap_or(&cfg.key_material);
+            let sep_key: &[u8] = layers
+                .first()
+                .map(|v| v.as_slice())
+                .unwrap_or(&cfg.key_material);
             let enc_hdr = ss2022_aes_encrypt_block(cfg.cipher, sep_key, &sep_hdr)?;
             let subkey = ss2022_udp_session_subkey(cfg, session_id);
             let mut nonce = [0u8; 12];
@@ -1545,10 +1549,28 @@ struct Ss2022UdpDecoded {
     payload: Vec<u8>,
 }
 
+/// Shared SIP022 timestamp freshness check (30s skew), used by both
+/// the UDP decode path and the TCP request-header check.
+fn ss2022_check_timestamp(ts: u64, now: u64) -> Result<()> {
+    if ts.abs_diff(now) > SS2022_UDP_MAX_TIMESTAMP_SKEW {
+        return Err(anyhow!("ss2022 timestamp skew exceeded ({ts} vs {now})"));
+    }
+    Ok(())
+}
+
 fn ss2022_udp_decode_packet(
     cfg: &SsConfig,
     expect_server: bool,
     pkt: &[u8],
+) -> Result<Ss2022UdpDecoded> {
+    ss2022_udp_decode_at(cfg, expect_server, pkt, now_secs())
+}
+
+fn ss2022_udp_decode_at(
+    cfg: &SsConfig,
+    expect_server: bool,
+    pkt: &[u8],
+    now: u64,
 ) -> Result<Ss2022UdpDecoded> {
     let mut decoded_user: Option<SsUser> = None;
     let (session_id, packet_id, main_plain) = match cfg.cipher {
@@ -1569,8 +1591,7 @@ fn ss2022_udp_decode_packet(
             let pid = u64::from_be_bytes(sep_hdr[8..16].try_into().unwrap());
             let body_key: Vec<u8> = if identity_len == 16 {
                 let enc_id: [u8; 16] = pkt[16..32].try_into().unwrap();
-                let mut plain =
-                    ss2022_aes_decrypt_block(cfg.cipher, &cfg.key_material, &enc_id)?;
+                let mut plain = ss2022_aes_decrypt_block(cfg.cipher, &cfg.key_material, &enc_id)?;
                 for j in 0..16 {
                     plain[j] ^= sep_hdr[j];
                 }
@@ -1634,12 +1655,8 @@ fn ss2022_udp_decode_packet(
         ));
     }
     let timestamp = u64::from_be_bytes(main_plain[1..9].try_into().unwrap());
-    if timestamp.abs_diff(now_secs()) > SS2022_UDP_MAX_TIMESTAMP_SKEW {
-        return Err(anyhow!(
-            "ss2022 udp timestamp skew exceeded ({timestamp} vs {})",
-            now_secs()
-        ));
-    }
+    ss2022_check_timestamp(timestamp, now)
+        .map_err(|e| anyhow!("ss2022 udp timestamp skew exceeded ({timestamp} vs {now}): {e}"))?;
     let (client_session_id, pos) = if expect_server {
         let csid = u64::from_be_bytes(main_plain[9..17].try_into().unwrap());
         (Some(csid), 17usize)
@@ -1816,12 +1833,7 @@ impl SsOutbound {
                     .get(i + 1)
                     .map(|v| v.as_slice())
                     .unwrap_or(&self.cfg.key_material);
-                raw.extend_from_slice(&tcp_identity_header(
-                    self.cfg.cipher,
-                    ipsk,
-                    &salt,
-                    next,
-                )?);
+                raw.extend_from_slice(&tcp_identity_header(self.cfg.cipher, ipsk, &salt, next)?);
             }
             raw.extend_from_slice(&header_enc);
             raw.extend_from_slice(&pad_enc);
@@ -1989,6 +2001,10 @@ pub fn parse_socks_addr_bytes(cur: &mut std::io::Cursor<Vec<u8>>) -> Result<Addr
     }
 }
 
+fn user_values_is_empty(v: &Value) -> bool {
+    arr(v, "users").is_empty()
+}
+
 fn config_from_value(v: &Value, need_server: bool) -> Result<SsConfig> {
     let method = s(v, "method").ok_or_else(|| anyhow!("shadowsocks: missing method"))?;
     let (cipher, is2022) = parse_method(method)?;
@@ -2004,9 +2020,15 @@ fn config_from_value(v: &Value, need_server: bool) -> Result<SsConfig> {
             }
         }
     }
-    if !arr(v, "destinations").is_empty() {
+    let dest_values = arr(v, "destinations");
+    if need_server && !dest_values.is_empty() {
         return Err(anyhow!(
-            "shadowsocks relay `destinations` unsupported in this kernel"
+            "shadowsocks outbound `destinations` is not a sing-box outbound field (destinations is an inbound relay field)"
+        ));
+    }
+    if !user_values_is_empty(v) && !dest_values.is_empty() {
+        return Err(anyhow!(
+            "shadowsocks users and destinations options must not be combined"
         ));
     }
     let user_values = arr(v, "users");
@@ -2028,9 +2050,7 @@ fn config_from_value(v: &Value, need_server: bool) -> Result<SsConfig> {
         Some(uot @ Value::Object(_)) => {
             for key in uot.as_object().unwrap().keys() {
                 if key != "enabled" && key != "version" {
-                    return Err(anyhow!(
-                        "shadowsocks udp_over_tcp unknown field '{key}'"
-                    ));
+                    return Err(anyhow!("shadowsocks udp_over_tcp unknown field '{key}'"));
                 }
             }
             let version = u(uot, "version").unwrap_or(2);
@@ -2135,7 +2155,7 @@ fn config_from_value(v: &Value, need_server: bool) -> Result<SsConfig> {
             Some(Value::Number(n)) => crate::core::duration_from_secs_f64(
                 n.as_f64()
                     .ok_or_else(|| anyhow!("shadowsocks udp_timeout bad number"))?,
-            )?, 
+            )?,
             Some(Value::String(s)) => crate::core::parse_go_duration(s)
                 .map_err(|e| anyhow!("shadowsocks udp_timeout: {e}"))?,
             Some(other) => {
@@ -2162,14 +2182,14 @@ fn config_from_value(v: &Value, need_server: bool) -> Result<SsConfig> {
     };
     let mut identity_psks: Vec<Vec<u8>> = Vec::new();
     let mut users: Vec<SsUser> = Vec::new();
+    let mut destinations: Vec<SsDestination> = Vec::new();
     let key_material = if is2022 {
-        let password =
-            password.ok_or_else(|| anyhow!("shadowsocks: missing password"))?;
+        let password = password.ok_or_else(|| anyhow!("shadowsocks: missing password"))?;
         if cipher == Cipher::ChaCha
-            && (password.contains(':') || !user_values.is_empty())
+            && (password.contains(':') || !user_values.is_empty() || !dest_values.is_empty())
         {
             return Err(anyhow!(
-                "shadowsocks 2022 multi-user: only 2022-blake3-aes-*-gcm methods are supported"
+                "shadowsocks 2022 multi-user: only 2022-blake3-aes-*-gcm methods are supported (destinations/multi-user on chacha is an explicit error)"
             ));
         }
         if need_server {
@@ -2188,11 +2208,46 @@ fn config_from_value(v: &Value, need_server: bool) -> Result<SsConfig> {
                     "shadowsocks 2022 inbound password must be the single iPSK (users carry uPSKs)"
                 ));
             }
+            if !dest_values.is_empty() {
+                if plugin != SsPlugin::None {
+                    return Err(anyhow!(
+                        "shadowsocks plugin + destinations: upstream relay inbound has no plugin; plugin with destinations is unsupported"
+                    ));
+                }
+                let mut seen_hashes: Vec<[u8; 16]> = Vec::new();
+                for d in &dest_values {
+                    let name = s(d, "name").unwrap_or("").to_string();
+                    let server = server_addr(d).map_err(|e| {
+                        anyhow!("shadowsocks destination {name}: missing/invalid server/server_port: {e}")
+                    })?;
+                    let dpw = s(d, "password").ok_or_else(|| {
+                        anyhow!("shadowsocks destination {name}: missing password")
+                    })?;
+                    if dpw.contains(':') {
+                        return Err(anyhow!(
+                            "shadowsocks destination {name} password must be a single PSK (no chain)"
+                        ));
+                    }
+                    let psk = decode_psk(dpw, "destination password")?;
+                    let h = psk_hash16(&psk);
+                    if seen_hashes.contains(&h) {
+                        return Err(anyhow!(
+                            "shadowsocks destinations: duplicate destination PSK (hash16 collision) for '{name}'"
+                        ));
+                    }
+                    seen_hashes.push(h);
+                    destinations.push(SsDestination { name, server, psk });
+                }
+            }
             for u in &user_values {
                 let name = s(u, "name").unwrap_or("").to_string();
-                let upw = s(u, "password").ok_or_else(|| {
-                    anyhow!("shadowsocks user {name}: missing password")
-                })?;
+                let upw = s(u, "password")
+                    .ok_or_else(|| anyhow!("shadowsocks user {name}: missing password"))?;
+                if upw.contains(':') {
+                    return Err(anyhow!(
+                        "shadowsocks user {name} password must be a single uPSK (chain in users[].password is rejected upstream; use a relay destinations layer)"
+                    ));
+                }
                 users.push(SsUser {
                     name,
                     key_material: decode_psk(upw, "user password")?,
@@ -2201,20 +2256,22 @@ fn config_from_value(v: &Value, need_server: bool) -> Result<SsConfig> {
             decode_psk(password, "password")?
         }
     } else {
+        if !dest_values.is_empty() {
+            return Err(anyhow!(
+                "shadowsocks destinations only supported for 2022-blake3-aes-128-gcm/2022-blake3-aes-256-gcm (classic methods have no relay destinations)"
+            ));
+        }
         for u in &user_values {
             let name = s(u, "name").unwrap_or("").to_string();
-            let upw = s(u, "password").ok_or_else(|| {
-                anyhow!("shadowsocks user {name}: missing password")
-            })?;
+            let upw = s(u, "password")
+                .ok_or_else(|| anyhow!("shadowsocks user {name}: missing password"))?;
             users.push(SsUser {
                 name,
                 key_material: evp_bytes_to_key(upw.as_bytes(), cipher.key_len()),
             });
         }
         match password {
-            Some(pw) if !pw.is_empty() => {
-                evp_bytes_to_key(pw.as_bytes(), cipher.key_len())
-            }
+            Some(pw) if !pw.is_empty() => evp_bytes_to_key(pw.as_bytes(), cipher.key_len()),
             _ if !users.is_empty() => Vec::new(),
             _ => return Err(anyhow!("shadowsocks: missing password")),
         }
@@ -2232,6 +2289,7 @@ fn config_from_value(v: &Value, need_server: bool) -> Result<SsConfig> {
         key_material,
         identity_psks,
         users,
+        destinations,
         uot_version,
         network,
         udp_timeout,
@@ -2319,10 +2377,7 @@ fn ss2022_parse_dest(b: &[u8]) -> Result<(Addr, &[u8])> {
             let mut ip = [0u8; 16];
             ip.copy_from_slice(&b[1..17]);
             Ok((
-                Addr::Socket(SocketAddr::from((
-                    ip,
-                    u16::from_be_bytes([b[17], b[18]]),
-                ))),
+                Addr::Socket(SocketAddr::from((ip, u16::from_be_bytes([b[17], b[18]])))),
                 &b[19..],
             ))
         }
@@ -2340,6 +2395,33 @@ async fn handle_tcp_conn(
     let kl = cfg.cipher.key_len();
     let mut salt = vec![0u8; kl];
     wire.read_exact(&mut salt).await?;
+    if !cfg.destinations.is_empty() {
+        // SIP023 relay: read ONE identity header (under our iPSK),
+        // resolve the destination, then splice salt + remaining
+        // stream (next identity header + AEAD chunks) untouched.
+        let mut id_hdr = [0u8; 16];
+        wire.read_exact(&mut id_hdr).await?;
+        let mut material = cfg.key_material.clone();
+        material.extend_from_slice(&salt);
+        let derived = blake3_derive_key(b"shadowsocks 2022 identity subkey", &material);
+        let plain =
+            ss2022_aes_decrypt_block(cfg.cipher, &derived[..cfg.cipher.key_len()], &id_hdr)?;
+        let idx = cfg
+            .destinations
+            .iter()
+            .position(|d| psk_hash16(&d.psk) == plain)
+            .ok_or_else(|| anyhow!("ss2022 relay: unknown identity (no destination matches)"))?;
+        let dest = cfg.destinations[idx].clone();
+        tracing::debug!("ss2022 relay tcp destination={}", dest.name);
+        let server_addr = dest.server.resolve().await?;
+        let permit =
+            crate::relay::try_acquire_established().ok_or_else(crate::relay::quota_error)?;
+        let mut upstream: BoxStream = Box::pin(connect_tcp(server_addr).await?);
+        upstream.write_all(&salt).await?;
+        upstream.flush().await?;
+        crate::relay::relay_bidirectional_with_permit(&mut wire, &mut upstream, permit).await?;
+        return Ok(());
+    }
     // Multi-user resolution. 2022: SIP023 identity header after salt.
     // Classic: try each user's key on the first AEAD length chunk.
     let mut initial_dec_plain: Vec<u8> = Vec::new();
@@ -2374,8 +2456,8 @@ async fn handle_tcp_conn(
                 }
             }
         }
-        let (user, key, len) = resolved
-            .ok_or_else(|| anyhow!("shadowsocks classic multi-user: no user matched"))?;
+        let (user, key, len) =
+            resolved.ok_or_else(|| anyhow!("shadowsocks classic multi-user: no user matched"))?;
         let mut payload_enc = vec![0u8; len + 16];
         wire.read_exact(&mut payload_enc).await?;
         initial_dec_plain = cfg.cipher.decrypt(&key, 1, &payload_enc)?;
@@ -2399,9 +2481,7 @@ async fn handle_tcp_conn(
             return Err(anyhow!("ss2022: bad request header type {}", header[0]));
         }
         let ts = u64::from_be_bytes(header[1..9].try_into().unwrap());
-        if ts.abs_diff(now_secs()) > 30 {
-            return Err(anyhow!("ss2022 timestamp skew {ts}"));
-        }
+        ss2022_check_timestamp(ts, now_secs())?;
         let var_len = u16::from_be_bytes([header[9], header[10]]) as usize;
         if var_len > 0xffff {
             return Err(anyhow!("ss2022 tcp variable header too large"));
@@ -2507,12 +2587,151 @@ impl Ss2022ServerSession {
     }
 }
 
+/// SIP023 UDP relay packet transform: decrypt the separate header
+/// with our iPSK, decrypt the first identity header, resolve the
+/// destination by `hash16(dest.psk) XOR sep_hdr`, re-encrypt only the
+/// separate header with the destination PSK. Everything after the
+/// separate header (remaining identity headers + body) is forwarded
+/// untouched; sep_hdr plaintext (session_id||packet_id) is preserved.
+fn ss2022_udp_relay_transform(cfg: &SsConfig, pkt: &[u8]) -> Result<(usize, Vec<u8>)> {
+    if !matches!(cfg.cipher, Cipher::Aes128Gcm | Cipher::Aes256Gcm) {
+        return Err(anyhow!("ss2022 udp relay destinations: AES methods only"));
+    }
+    if pkt.len() < 32 + 16 {
+        return Err(anyhow!("ss2022 udp relay packet too short"));
+    }
+    let enc_hdr: [u8; 16] = pkt[..16].try_into().unwrap();
+    let sep_hdr = ss2022_aes_decrypt_block(cfg.cipher, &cfg.key_material, &enc_hdr)?;
+    let enc_id: [u8; 16] = pkt[16..32].try_into().unwrap();
+    let mut plain = ss2022_aes_decrypt_block(cfg.cipher, &cfg.key_material, &enc_id)?;
+    for j in 0..16 {
+        plain[j] ^= sep_hdr[j];
+    }
+    let idx = cfg
+        .destinations
+        .iter()
+        .position(|d| psk_hash16(&d.psk) == plain)
+        .ok_or_else(|| anyhow!("ss2022 udp relay: unknown identity"))?;
+    let new_hdr = ss2022_aes_encrypt_block(cfg.cipher, &cfg.destinations[idx].psk, &sep_hdr)?;
+    let mut fwd = Vec::with_capacity(pkt.len());
+    fwd.extend_from_slice(&new_hdr);
+    fwd.extend_from_slice(&pkt[32..]);
+    Ok((idx, fwd))
+}
+
+async fn udp_relay_2022_destinations(sock: Arc<dyn Ss2022UdpTransport>, cfg: SsConfig) {
+    // (client addr, destination index) -> connected upstream socket.
+    let sessions: Arc<
+        tokio::sync::Mutex<
+            HashMap<
+                (SocketAddr, usize),
+                (
+                    Arc<UdpSocket>,
+                    crate::relay::UdpActivity,
+                    tokio::task::JoinHandle<()>,
+                    tokio::sync::OwnedSemaphorePermit,
+                ),
+            >,
+        >,
+    > = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+    let mut buf = vec![0u8; 65536];
+    loop {
+        let (n, client) =
+            match tokio::time::timeout(Duration::from_secs(30), sock.recv_from(&mut buf)).await {
+                Ok(Ok(x)) => x,
+                Ok(Err(_)) => break,
+                Err(_) => {
+                    let mut map = sessions.lock().await;
+                    map.retain(|_, (_, last, task, _)| {
+                        if last.idle_for() >= cfg.udp_timeout {
+                            task.abort();
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                    continue;
+                }
+            };
+        let (idx, fwd) = match ss2022_udp_relay_transform(&cfg, &buf[..n]) {
+            Ok(x) => x,
+            Err(e) => {
+                tracing::debug!("ss2022 udp relay drop invalid packet: {e}");
+                continue;
+            }
+        };
+        let key = (client, idx);
+        let upstream = {
+            let mut map = sessions.lock().await;
+            map.retain(|_, (_, last, task, _)| {
+                if last.idle_for() >= cfg.udp_timeout {
+                    task.abort();
+                    false
+                } else {
+                    true
+                }
+            });
+            if let Some((u, last, _, _)) = map.get_mut(&key) {
+                last.touch();
+                u.clone()
+            } else {
+                if map.len() >= crate::relay::UDP_MAX_SESSIONS {
+                    continue;
+                }
+                let Some(udp_permit) = crate::relay::try_acquire_udp_session() else {
+                    continue;
+                };
+                let server = match cfg.destinations[idx].server.resolve().await {
+                    Ok(a) => a,
+                    Err(_) => continue,
+                };
+                let bind: SocketAddr = if server.is_ipv6() {
+                    "[::]:0".parse().unwrap()
+                } else {
+                    "0.0.0.0:0".parse().unwrap()
+                };
+                let up = match UdpSocket::bind(bind).await {
+                    Ok(u) => match u.connect(server).await {
+                        Ok(()) => Arc::new(u),
+                        Err(_) => continue,
+                    },
+                    Err(_) => continue,
+                };
+                let activity = crate::relay::UdpActivity::new();
+                let act_r = activity.clone();
+                let u_r = up.clone();
+                let sock_r = sock.clone();
+                let task = tokio::spawn(async move {
+                    let mut rbuf = vec![0u8; 65536];
+                    loop {
+                        match u_r.recv(&mut rbuf).await {
+                            Ok(rn) => {
+                                act_r.touch();
+                                // Replies forwarded verbatim to the client.
+                                let _ = sock_r.send_to(&rbuf[..rn], client).await;
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                });
+                map.insert(key, (up.clone(), activity, task, udp_permit));
+                up
+            }
+        };
+        let _ = upstream.send(&fwd).await;
+    }
+}
+
 async fn udp_relay_2022(
     sock: Arc<dyn Ss2022UdpTransport>,
     cfg: SsConfig,
     router: Arc<crate::route::Router>,
     inbound_tag: String,
 ) {
+    if !cfg.destinations.is_empty() {
+        udp_relay_2022_destinations(sock, cfg).await;
+        return;
+    }
     let sessions: Arc<tokio::sync::Mutex<HashMap<(u64, Vec<u8>), Ss2022ServerSession>>> =
         Arc::new(tokio::sync::Mutex::new(HashMap::new()));
     let mut buf = vec![0u8; 65536];
@@ -2580,7 +2799,8 @@ async fn udp_relay_2022(
                 }
             }
 
-            if !map.contains_key(&session_key_id) && map.len() >= crate::relay::UDP_MAX_SESSIONS * 2 {
+            if !map.contains_key(&session_key_id) && map.len() >= crate::relay::UDP_MAX_SESSIONS * 2
+            {
                 continue; // refuse new client session past cap
             }
             let entry = map
@@ -2837,7 +3057,10 @@ async fn udp_relay(sock: UdpSocket, cfg: SsConfig) {
                                     }
                                 }
                             });
-                            map.insert((client, cfg.key_material.clone()), (u.clone(), activity, task, udp_permit));
+                            map.insert(
+                                (client, cfg.key_material.clone()),
+                                (u.clone(), activity, task, udp_permit),
+                            );
                             u
                         }
                         Err(_) => return,
@@ -2861,8 +3084,7 @@ pub async fn serve_inbound(v: Value, router: Arc<crate::route::Router>) -> Resul
         // UDP-only inbound: no TCP listener (upstream network field).
         let udp = UdpSocket::bind(bind).await?;
         if cfg.is2022 {
-            let transport: Arc<dyn Ss2022UdpTransport> =
-                Arc::new(RealUdpTransport(Arc::new(udp)));
+            let transport: Arc<dyn Ss2022UdpTransport> = Arc::new(RealUdpTransport(Arc::new(udp)));
             udp_relay_2022(transport, cfg, router, inbound_tag).await;
         } else {
             udp_relay(udp, cfg).await;
@@ -2968,6 +3190,18 @@ mod tests {
                         }
                     }
                 });
+            }
+        });
+        addr
+    }
+
+    async fn spawn_udp_echo() -> SocketAddr {
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = sock.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 65536];
+            while let Ok((n, src)) = sock.recv_from(&mut buf).await {
+                let _ = sock.send_to(&buf[..n], src).await;
             }
         });
         addr
@@ -3203,6 +3437,7 @@ mod tests {
             key_material: vec![9u8; 16],
             identity_psks: Vec::new(),
             users: Vec::new(),
+            destinations: Vec::new(),
             uot_version: None,
             network: None,
             udp_timeout: SS_UDP_TIMEOUT_DEFAULT,
@@ -3285,6 +3520,61 @@ mod tests {
             buf[..n].copy_from_slice(&pkt[..n]);
             Ok((n, from))
         }
+    }
+
+    /// Address-demuxed memory datagram hub: many clients <-> one server,
+    /// replies routed by destination address (for concurrent tests).
+    struct HubDgramTransport {
+        my_addr: SocketAddr,
+        tx: tokio::sync::mpsc::UnboundedSender<(Vec<u8>, SocketAddr, SocketAddr)>,
+        rx: tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<(Vec<u8>, SocketAddr)>>,
+    }
+    #[async_trait]
+    impl Ss2022UdpTransport for HubDgramTransport {
+        async fn send_to(&self, data: &[u8], addr: SocketAddr) -> std::io::Result<usize> {
+            self.tx
+                .send((data.to_vec(), self.my_addr, addr))
+                .map_err(|_| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "closed"))?;
+            Ok(data.len())
+        }
+        async fn recv_from(&self, buf: &mut [u8]) -> std::io::Result<(usize, SocketAddr)> {
+            let (pkt, from) = self
+                .rx
+                .lock()
+                .await
+                .recv()
+                .await
+                .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "eof"))?;
+            let n = std::cmp::min(buf.len(), pkt.len());
+            buf[..n].copy_from_slice(&pkt[..n]);
+            Ok((n, from))
+        }
+    }
+    fn make_hub(addrs: &[SocketAddr]) -> Vec<Arc<dyn Ss2022UdpTransport>> {
+        let (hub_tx, mut hub_rx) =
+            tokio::sync::mpsc::unbounded_channel::<(Vec<u8>, SocketAddr, SocketAddr)>();
+        let mut routes: std::collections::HashMap<
+            SocketAddr,
+            tokio::sync::mpsc::UnboundedSender<(Vec<u8>, SocketAddr)>,
+        > = std::collections::HashMap::new();
+        let mut out: Vec<Arc<dyn Ss2022UdpTransport>> = Vec::new();
+        for a in addrs {
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            routes.insert(*a, tx);
+            out.push(Arc::new(HubDgramTransport {
+                my_addr: *a,
+                tx: hub_tx.clone(),
+                rx: tokio::sync::Mutex::new(rx),
+            }));
+        }
+        tokio::spawn(async move {
+            while let Some((pkt, from, to)) = hub_rx.recv().await {
+                if let Some(tx) = routes.get(&to) {
+                    let _ = tx.send((pkt, from));
+                }
+            }
+        });
+        out
     }
 
     fn udp_echo_router() -> Arc<Router> {
@@ -3392,6 +3682,7 @@ mod tests {
             key_material: psk_bytes.to_vec(),
             identity_psks: Vec::new(),
             users: Vec::new(),
+            destinations: Vec::new(),
             uot_version: None,
             network: None,
             udp_timeout: SS_UDP_TIMEOUT_DEFAULT,
@@ -3717,42 +4008,66 @@ mod tests {
             });
             tokio::time::sleep(Duration::from_millis(80)).await;
             for upsk in [&upsk1, &upsk2] {
-                let ob = build_outbound(&json!({
-                    "type":"shadowsocks","tag":"ss-mu-out","server":"127.0.0.1",
-                    "server_port":port,"method":method,
-                    "password":format!("{ipsk}:{upsk}")
-                }), &Registry::default()).unwrap().unwrap();
+                let ob = build_outbound(
+                    &json!({
+                        "type":"shadowsocks","tag":"ss-mu-out","server":"127.0.0.1",
+                        "server_port":port,"method":method,
+                        "password":format!("{ipsk}:{upsk}")
+                    }),
+                    &Registry::default(),
+                )
+                .unwrap()
+                .unwrap();
                 let mut stream = ob.dial_tcp(&Addr::Socket(echo)).await.unwrap();
                 stream.write_all(b"multiuser-tcp").await.unwrap();
                 let mut got = [0u8; 13];
                 tokio::time::timeout(Duration::from_secs(3), stream.read_exact(&mut got))
-                    .await.unwrap().unwrap();
+                    .await
+                    .unwrap()
+                    .unwrap();
                 assert_eq!(&got, b"multiuser-tcp");
             }
             // unknown user must fail (no echo)
             let bad = STANDARD.encode(vec![0x44u8; kl]);
-            let ob = build_outbound(&json!({
-                "type":"shadowsocks","tag":"ss-mu-bad","server":"127.0.0.1",
-                "server_port":port,"method":method,
-                "password":format!("{ipsk}:{bad}")
-            }), &Registry::default()).unwrap().unwrap();
+            let ob = build_outbound(
+                &json!({
+                    "type":"shadowsocks","tag":"ss-mu-bad","server":"127.0.0.1",
+                    "server_port":port,"method":method,
+                    "password":format!("{ipsk}:{bad}")
+                }),
+                &Registry::default(),
+            )
+            .unwrap()
+            .unwrap();
             let mut stream = ob.dial_tcp(&Addr::Socket(echo)).await.unwrap();
             let _ = stream.write_all(b"multiuser-tcp").await;
             let mut got = [0u8; 13];
-            assert!(tokio::time::timeout(Duration::from_secs(2), stream.read_exact(&mut got))
-                .await.map(|r| r.is_err()).unwrap_or(true));
+            assert!(
+                tokio::time::timeout(Duration::from_secs(2), stream.read_exact(&mut got))
+                    .await
+                    .map(|r| r.is_err())
+                    .unwrap_or(true)
+            );
             srv.abort();
         }
         // chacha multi-user explicit error both sides
         let psk32 = STANDARD.encode([1u8; 32]);
-        assert!(config_from_value(&json!({
-            "type":"shadowsocks","tag":"x","method":"2022-blake3-chacha20-poly1305",
-            "password":format!("{psk32}:{psk32}")
-        }), true).is_err());
-        assert!(config_from_value(&json!({
-            "type":"shadowsocks","tag":"x","method":"2022-blake3-chacha20-poly1305",
-            "password":psk32,"users":[{"name":"a","password":psk32}]
-        }), false).is_err());
+        assert!(config_from_value(
+            &json!({
+                "type":"shadowsocks","tag":"x","method":"2022-blake3-chacha20-poly1305",
+                "password":format!("{psk32}:{psk32}")
+            }),
+            true
+        )
+        .is_err());
+        assert!(config_from_value(
+            &json!({
+                "type":"shadowsocks","tag":"x","method":"2022-blake3-chacha20-poly1305",
+                "password":psk32,"users":[{"name":"a","password":psk32}]
+            }),
+            false
+        )
+        .is_err());
     }
 
     #[tokio::test]
@@ -3760,31 +4075,44 @@ mod tests {
         let ipsk = STANDARD.encode([0x11u8; 16]);
         let upsk1 = STANDARD.encode([0x22u8; 16]);
         let upsk2 = STANDARD.encode([0x33u8; 16]);
-        let srv_cfg = config_from_value(&json!({
-            "type":"shadowsocks","tag":"mu","method":"2022-blake3-aes-128-gcm",
-            "password":ipsk,
-            "users":[{"name":"alice","password":upsk1},{"name":"bob","password":upsk2}]
-        }), false).unwrap();
+        let srv_cfg = config_from_value(
+            &json!({
+                "type":"shadowsocks","tag":"mu","method":"2022-blake3-aes-128-gcm",
+                "password":ipsk,
+                "users":[{"name":"alice","password":upsk1},{"name":"bob","password":upsk2}]
+            }),
+            false,
+        )
+        .unwrap();
         let (cli_tr, srv_tr, srv_addr) = make_dgram_pair();
         let router = udp_echo_router();
         let srv = tokio::spawn(async move {
             udp_relay_2022(srv_tr, srv_cfg, router, "mu-in".into()).await;
         });
         for upsk in [&upsk1, &upsk2] {
-            let cfg = config_from_value(&json!({
-                "type":"shadowsocks","tag":"mu-out","server":"127.0.0.1","server_port":40002,
-                "method":"2022-blake3-aes-128-gcm",
-                "password":format!("{ipsk}:{upsk}")
-            }), true).unwrap();
+            let cfg = config_from_value(
+                &json!({
+                    "type":"shadowsocks","tag":"mu-out","server":"127.0.0.1","server_port":40002,
+                    "method":"2022-blake3-aes-128-gcm",
+                    "password":format!("{ipsk}:{upsk}")
+                }),
+                true,
+            )
+            .unwrap();
             let sess = Ss2022UdpSession {
-                cfg, transport: cli_tr.clone(), server: srv_addr,
-                session_id: rand::random::<u64>(), next_packet_id: AtomicU64::new(0),
+                cfg,
+                transport: cli_tr.clone(),
+                server: srv_addr,
+                session_id: rand::random::<u64>(),
+                next_packet_id: AtomicU64::new(0),
                 server_replay: tokio::sync::Mutex::new(None),
             };
             let dest = Addr::Socket("127.0.0.1:5301".parse().unwrap());
             sess.send(&dest, b"mu-udp").await.unwrap();
             let (from, got) = tokio::time::timeout(Duration::from_secs(3), sess.recv())
-                .await.unwrap().unwrap();
+                .await
+                .unwrap()
+                .unwrap();
             assert_eq!(from, dest);
             assert_eq!(got, b"mu-udp");
         }
@@ -3804,17 +4132,736 @@ mod tests {
         });
         tokio::time::sleep(Duration::from_millis(80)).await;
         for pw in ["pw-alice", "pw-bob"] {
-            let ob = build_outbound(&json!({
-                "type":"shadowsocks","tag":"o","server":"127.0.0.1","server_port":port,
-                "method":"aes-256-gcm","password":pw
-            }), &Registry::default()).unwrap().unwrap();
+            let ob = build_outbound(
+                &json!({
+                    "type":"shadowsocks","tag":"o","server":"127.0.0.1","server_port":port,
+                    "method":"aes-256-gcm","password":pw
+                }),
+                &Registry::default(),
+            )
+            .unwrap()
+            .unwrap();
             let mut stream = ob.dial_tcp(&Addr::Socket(echo)).await.unwrap();
             stream.write_all(b"classic-mu").await.unwrap();
             let mut got = [0u8; 10];
             tokio::time::timeout(Duration::from_secs(3), stream.read_exact(&mut got))
-                .await.unwrap().unwrap();
+                .await
+                .unwrap()
+                .unwrap();
             assert_eq!(&got, b"classic-mu");
         }
+        srv.abort();
+    }
+    // ---------- TASK2: packet-level / relay / concurrency / replay / timestamp ----------
+
+    fn psk_b64(v: u8, kl: usize) -> String {
+        STANDARD.encode(vec![v; kl])
+    }
+
+    #[test]
+    fn ss2022_udp_packet_roundtrip_multiuser_both_directions() {
+        for (method, kl) in [
+            ("2022-blake3-aes-128-gcm", 16usize),
+            ("2022-blake3-aes-256-gcm", 32usize),
+        ] {
+            let ipsk = psk_b64(0x11, kl);
+            let upsk = psk_b64(0x22, kl);
+            let srv_cfg = config_from_value(
+                &json!({
+                    "type":"shadowsocks","tag":"s","method":method,"password":ipsk,
+                    "users":[{"name":"alice","password":upsk}]
+                }),
+                false,
+            )
+            .unwrap();
+            let cli_cfg = config_from_value(
+                &json!({
+                    "type":"shadowsocks","tag":"c","server":"127.0.0.1","server_port":1,
+                    "method":method,"password":format!("{ipsk}:{upsk}")
+                }),
+                true,
+            )
+            .unwrap();
+            let dest = Addr::Domain("example.test".into(), 53);
+            let pkt = ss2022_udp_encode_packet(
+                &cli_cfg,
+                false,
+                4242,
+                0,
+                None,
+                now_secs(),
+                &dest,
+                b"hello-payload",
+            )
+            .unwrap();
+            let dec = ss2022_udp_decode_packet(&srv_cfg, false, &pkt).unwrap();
+            assert_eq!(dec.user.as_ref().unwrap().name, "alice");
+            assert_eq!(dec.addr, dest);
+            assert_eq!(dec.payload, b"hello-payload");
+            // server -> client
+            let reply_cfg = srv_cfg.for_user(upsk_bytes_for_test(&srv_cfg));
+            let spkt = ss2022_udp_encode_packet(
+                &reply_cfg,
+                true,
+                9999,
+                0,
+                Some(4242),
+                now_secs(),
+                &dest,
+                b"reply-data",
+            )
+            .unwrap();
+            let sdec = ss2022_udp_decode_packet(&cli_cfg, true, &spkt).unwrap();
+            assert_eq!(sdec.client_session_id, Some(4242));
+            assert_eq!(sdec.payload, b"reply-data");
+            assert_eq!(sdec.addr, dest);
+        }
+    }
+
+    fn upsk_bytes_for_test(cfg: &SsConfig) -> Vec<u8> {
+        cfg.users[0].key_material.clone()
+    }
+
+    #[test]
+    fn ss2022_udp_relay_transform_packet_level() {
+        for (method, kl) in [
+            ("2022-blake3-aes-128-gcm", 16usize),
+            ("2022-blake3-aes-256-gcm", 32usize),
+        ] {
+            let i1 = psk_b64(0x11, kl);
+            let i2 = psk_b64(0x22, kl);
+            let upsk = psk_b64(0x33, kl);
+            let relay_cfg = config_from_value(&json!({
+                "type":"shadowsocks","tag":"r","method":method,"password":i1,
+                "destinations":[{"name":"final","server":"127.0.0.1","server_port":8388,"password":i2}]
+            }), false).unwrap();
+            let final_cfg = config_from_value(
+                &json!({
+                    "type":"shadowsocks","tag":"f","method":method,"password":i2,
+                    "users":[{"name":"carol","password":upsk}]
+                }),
+                false,
+            )
+            .unwrap();
+            let cli_cfg = config_from_value(
+                &json!({
+                    "type":"shadowsocks","tag":"c","server":"127.0.0.1","server_port":1,
+                    "method":method,"password":format!("{i1}:{i2}:{upsk}")
+                }),
+                true,
+            )
+            .unwrap();
+            let dest = Addr::Socket("127.0.0.1:9999".parse().unwrap());
+            let pkt = ss2022_udp_encode_packet(
+                &cli_cfg,
+                false,
+                777,
+                3,
+                None,
+                now_secs(),
+                &dest,
+                b"relayed",
+            )
+            .unwrap();
+            let (idx, fwd) = ss2022_udp_relay_transform(&relay_cfg, &pkt).unwrap();
+            assert_eq!(idx, 0);
+            // sep_hdr plaintext preserved: final server sees same sid/pid
+            let dec = ss2022_udp_decode_packet(&final_cfg, false, &fwd).unwrap();
+            assert_eq!(dec.user.as_ref().unwrap().name, "carol");
+            assert_eq!(dec.session_id, 777);
+            assert_eq!(dec.packet_id, 3);
+            assert_eq!(dec.payload, b"relayed");
+            // unknown identity drops
+            let bad_cfg = config_from_value(
+                &json!({
+                    "type":"shadowsocks","tag":"c2","server":"127.0.0.1","server_port":1,
+                    "method":method,"password":format!("{}:{}:{}", psk_b64(0x99, kl), i2, upsk)
+                }),
+                true,
+            )
+            .unwrap();
+            let badpkt =
+                ss2022_udp_encode_packet(&bad_cfg, false, 1, 0, None, now_secs(), &dest, b"x")
+                    .unwrap();
+            assert!(ss2022_udp_relay_transform(&relay_cfg, &badpkt).is_err());
+        }
+    }
+
+    #[test]
+    fn ss2022_timestamp_boundary_udp_and_helper() {
+        let now = 1_700_000_000u64;
+        assert!(ss2022_check_timestamp(now - 30, now).is_ok());
+        assert!(ss2022_check_timestamp(now + 30, now).is_ok());
+        assert!(ss2022_check_timestamp(now - 31, now).is_err());
+        assert!(ss2022_check_timestamp(now + 31, now).is_err());
+        let cfg = SsConfig {
+            tag: "t".into(),
+            server: Addr::Domain(String::new(), 0),
+            cipher: Cipher::Aes128Gcm,
+            is2022: true,
+            key_material: vec![9u8; 16],
+            identity_psks: Vec::new(),
+            users: Vec::new(),
+            destinations: Vec::new(),
+            uot_version: None,
+            network: None,
+            udp_timeout: SS_UDP_TIMEOUT_DEFAULT,
+            plugin: SsPlugin::None,
+        };
+        let dest = Addr::Socket("127.0.0.1:9999".parse().unwrap());
+        for (ts, ok) in [
+            (now - 30, true),
+            (now + 30, true),
+            (now - 31, false),
+            (now + 31, false),
+        ] {
+            let pkt = ss2022_udp_encode_packet(&cfg, false, 42, 0, None, ts, &dest, b"hi").unwrap();
+            assert_eq!(
+                ss2022_udp_decode_at(&cfg, false, &pkt, now).is_ok(),
+                ok,
+                "ts={ts}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn ss2022_multilayer_relay_tcp_udp_loopback() {
+        for (method, kl) in [
+            ("2022-blake3-aes-128-gcm", 16usize),
+            ("2022-blake3-aes-256-gcm", 32usize),
+        ] {
+            let i1 = psk_b64(0x11, kl);
+            let i2 = psk_b64(0x22, kl);
+            let upsk = psk_b64(0x33, kl);
+            let echo = spawn_tcp_echo().await;
+            let relay_port = reserve_port().await;
+            let final_port = reserve_port().await;
+            let router_final = direct_router();
+            let final_cfg = json!({
+                "type":"shadowsocks","tag":"final","listen":"127.0.0.1","listen_port":final_port,
+                "method":method,"password":i2,"users":[{"name":"u1","password":upsk}]
+            });
+            let srv_final = tokio::spawn(async move {
+                let _ = serve_inbound(final_cfg, router_final).await;
+            });
+            let router_relay = direct_router();
+            let relay_cfg = json!({
+                "type":"shadowsocks","tag":"relay","listen":"127.0.0.1","listen_port":relay_port,
+                "method":method,"password":i1,
+                "destinations":[{"name":"final","server":"127.0.0.1","server_port":final_port,"password":i2}]
+            });
+            let srv_relay = tokio::spawn(async move {
+                let _ = serve_inbound(relay_cfg, router_relay).await;
+            });
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            // TCP echo through relay
+            let ob = build_outbound(
+                &json!({
+                    "type":"shadowsocks","tag":"c","server":"127.0.0.1","server_port":relay_port,
+                    "method":method,"password":format!("{i1}:{i2}:{upsk}")
+                }),
+                &Registry::default(),
+            )
+            .unwrap()
+            .unwrap();
+            let mut stream = ob.dial_tcp(&Addr::Socket(echo)).await.unwrap();
+            stream.write_all(b"relay-tcp-works").await.unwrap();
+            let mut got = [0u8; 15];
+            tokio::time::timeout(Duration::from_secs(3), stream.read_exact(&mut got))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(&got, b"relay-tcp-works");
+            drop(stream);
+            // UDP echo through relay. Client->relay uses memory
+            // transport (sandbox seccomp blocks unconnected sendto,
+            // which the production server reply path uses; connected
+            // sockets and memory transports are unaffected). The
+            // relay's real upstream connected socket talks to a fake
+            // final server that decodes with the real final config,
+            // echoes, and replies via connected socket.
+            let final_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let final_udp_addr = final_udp.local_addr().unwrap();
+            let final_cfg_udp = config_from_value(
+                &json!({
+                    "type":"shadowsocks","tag":"final","method":method,"password":i2,
+                    "users":[{"name":"u1","password":upsk}]
+                }),
+                false,
+            )
+            .unwrap();
+            let fake_final = tokio::spawn(async move {
+                let mut buf = vec![0u8; 65536];
+                let mut server_pid = 0u64;
+                loop {
+                    let Ok((n, src)) = final_udp.recv_from(&mut buf).await else {
+                        break;
+                    };
+                    let Ok(dec) = ss2022_udp_decode_packet(&final_cfg_udp, false, &buf[..n]) else {
+                        continue;
+                    };
+                    let reply_cfg = final_cfg_udp.for_user(dec.user.unwrap().key_material);
+                    let pkt = ss2022_udp_encode_packet(
+                        &reply_cfg,
+                        true,
+                        4242,
+                        server_pid,
+                        Some(dec.session_id),
+                        now_secs(),
+                        &dec.addr,
+                        &dec.payload,
+                    )
+                    .unwrap();
+                    server_pid += 1;
+                    // connected reply socket (sandbox sendto EPERM)
+                    if let Ok(s) = UdpSocket::bind("127.0.0.1:0").await {
+                        if s.connect(src).await.is_ok() {
+                            let _ = s.send(&pkt).await;
+                        }
+                    }
+                }
+            });
+            let relay_cfg_udp = config_from_value(
+                &json!({
+                    "type":"shadowsocks","tag":"relay","method":method,"password":i1,
+                    "destinations":[{"name":"final","server":"127.0.0.1","server_port":final_udp_addr.port(),"password":i2}]
+                }),
+                false,
+            )
+            .unwrap();
+            let (cli_tr, relay_tr, relay_addr) = make_dgram_pair();
+            let relay_task = tokio::spawn(async move {
+                udp_relay_2022(relay_tr, relay_cfg_udp, direct_router(), "relay".into()).await;
+            });
+            let cli_cfg = config_from_value(
+                &json!({
+                    "type":"shadowsocks","tag":"c2","server":"127.0.0.1","server_port":relay_addr.port(),
+                    "method":method,"password":format!("{i1}:{i2}:{upsk}")
+                }),
+                true,
+            )
+            .unwrap();
+            let dest = Addr::Socket("127.0.0.1:5301".parse().unwrap());
+            let sess = Ss2022UdpSession {
+                cfg: cli_cfg,
+                transport: cli_tr.clone(),
+                server: relay_addr,
+                session_id: rand::random::<u64>(),
+                next_packet_id: AtomicU64::new(0),
+                server_replay: tokio::sync::Mutex::new(None),
+            };
+            sess.send(&dest, b"relay-udp").await.unwrap();
+            let (from, got2) = tokio::time::timeout(Duration::from_secs(3), sess.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(from, dest);
+            assert_eq!(got2, b"relay-udp");
+            // wrong iPSK2 fails: TCP no echo
+            let wrong_i2 = psk_b64(0x77, kl);
+            let obb = build_outbound(
+                &json!({
+                    "type":"shadowsocks","tag":"bad","server":"127.0.0.1","server_port":relay_port,
+                    "method":method,"password":format!("{i1}:{wrong_i2}:{upsk}")
+                }),
+                &Registry::default(),
+            )
+            .unwrap()
+            .unwrap();
+            let mut bs = obb.dial_tcp(&Addr::Socket(echo)).await.unwrap();
+            let _ = bs.write_all(b"relay-tcp-works").await;
+            let mut bg = [0u8; 15];
+            assert!(
+                tokio::time::timeout(Duration::from_secs(2), bs.read_exact(&mut bg))
+                    .await
+                    .map(|r| r.is_err())
+                    .unwrap_or(true),
+                "wrong iPSK2 must fail"
+            );
+            // wrong iPSK2 UDP: no reply (memory transport session)
+            let bad_cfg = config_from_value(
+                &json!({
+                    "type":"shadowsocks","tag":"bad2","server":"127.0.0.1","server_port":relay_addr.port(),
+                    "method":method,"password":format!("{i1}:{wrong_i2}:{upsk}")
+                }),
+                true,
+            )
+            .unwrap();
+            let bsess = Ss2022UdpSession {
+                cfg: bad_cfg,
+                transport: cli_tr.clone(),
+                server: relay_addr,
+                session_id: rand::random::<u64>(),
+                next_packet_id: AtomicU64::new(0),
+                server_replay: tokio::sync::Mutex::new(None),
+            };
+            let _ = bsess.send(&dest, b"relay-udp").await;
+            assert!(
+                tokio::time::timeout(Duration::from_millis(600), bsess.recv())
+                    .await
+                    .is_err(),
+                "wrong iPSK2 UDP must get no reply"
+            );
+            relay_task.abort();
+            fake_final.abort();
+            srv_relay.abort();
+            srv_final.abort();
+        }
+        // config errors
+        let (m, kl) = ("2022-blake3-aes-128-gcm", 16usize);
+        let i1 = psk_b64(0x11, kl);
+        let i2 = psk_b64(0x22, kl);
+        let upsk = psk_b64(0x33, kl);
+        // users+destinations
+        assert!(config_from_value(
+            &json!({
+                "type":"shadowsocks","tag":"x","method":m,"password":i1,
+                "users":[{"name":"a","password":upsk}],
+                "destinations":[{"name":"f","server":"127.0.0.1","server_port":1,"password":i2}]
+            }),
+            false
+        )
+        .is_err());
+        // chain in users[].password
+        assert!(config_from_value(
+            &json!({
+                "type":"shadowsocks","tag":"x","method":m,"password":i1,
+                "users":[{"name":"a","password":format!("{i2}:{upsk}")}]
+            }),
+            false
+        )
+        .is_err());
+        // classic destinations
+        assert!(config_from_value(
+            &json!({
+                "type":"shadowsocks","tag":"x","method":"aes-128-gcm","password":"pw",
+                "destinations":[{"name":"f","server":"127.0.0.1","server_port":1,"password":"pw2"}]
+            }),
+            false
+        )
+        .is_err());
+        // chacha destinations
+        let p32 = psk_b64(0x11, 32);
+        assert!(config_from_value(&json!({
+            "type":"shadowsocks","tag":"x","method":"2022-blake3-chacha20-poly1305","password":p32,
+            "destinations":[{"name":"f","server":"127.0.0.1","server_port":1,"password":p32}]
+        }), false).is_err());
+        // outbound destinations
+        assert!(config_from_value(&json!({
+            "type":"shadowsocks","tag":"x","server":"127.0.0.1","server_port":1,"method":m,"password":i1,
+            "destinations":[{"name":"f","server":"127.0.0.1","server_port":1,"password":i2}]
+        }), true).is_err());
+        // duplicate destination PSK
+        assert!(config_from_value(
+            &json!({
+                "type":"shadowsocks","tag":"x","method":m,"password":i1,
+                "destinations":[
+                    {"name":"a","server":"127.0.0.1","server_port":1,"password":i2},
+                    {"name":"b","server":"127.0.0.1","server_port":2,"password":i2}]
+            }),
+            false
+        )
+        .is_err());
+        // missing server in destination
+        assert!(config_from_value(
+            &json!({
+                "type":"shadowsocks","tag":"x","method":m,"password":i1,
+                "destinations":[{"name":"a","password":i2}]
+            }),
+            false
+        )
+        .is_err());
+        // plugin+destinations
+        assert!(config_from_value(&json!({
+            "type":"shadowsocks","tag":"x","method":m,"password":i1,"plugin":"obfs-server","plugin_opts":"obfs=http",
+            "destinations":[{"name":"a","server":"127.0.0.1","server_port":1,"password":i2}]
+        }), false).is_err());
+    }
+
+    #[tokio::test]
+    async fn ss2022_wrong_key_rejection_udp_and_tcp() {
+        let (method, kl) = ("2022-blake3-aes-128-gcm", 16usize);
+        let ipsk = psk_b64(0x11, kl);
+        let upsk = psk_b64(0x22, kl);
+        let srv_cfg = config_from_value(
+            &json!({
+                "type":"shadowsocks","tag":"s","method":method,"password":ipsk,
+                "users":[{"name":"alice","password":upsk}]
+            }),
+            false,
+        )
+        .unwrap();
+        let (cli_tr, srv_tr, srv_addr) = make_dgram_pair();
+        let srv = tokio::spawn(async move {
+            udp_relay_2022(srv_tr, srv_cfg, udp_echo_router(), "wr-in".into()).await;
+        });
+        let dest = Addr::Socket("127.0.0.1:5301".parse().unwrap());
+        // wrong uPSK
+        let bad_u = config_from_value(
+            &json!({
+                "type":"shadowsocks","tag":"c","server":"127.0.0.1","server_port":1,"method":method,
+                "password":format!("{ipsk}:{}", psk_b64(0x99, kl))
+            }),
+            true,
+        )
+        .unwrap();
+        let pkt = ss2022_udp_encode_packet(&bad_u, false, 1, 0, None, now_secs(), &dest, b"nope")
+            .unwrap();
+        cli_tr.send_to(&pkt, srv_addr).await.unwrap();
+        let mut rbuf = [0u8; 2048];
+        assert!(
+            tokio::time::timeout(Duration::from_millis(400), cli_tr.recv_from(&mut rbuf))
+                .await
+                .is_err(),
+            "wrong uPSK UDP must be dropped"
+        );
+        // wrong iPSK
+        let bad_i = config_from_value(
+            &json!({
+                "type":"shadowsocks","tag":"c","server":"127.0.0.1","server_port":1,"method":method,
+                "password":format!("{}:{upsk}", psk_b64(0x88, kl))
+            }),
+            true,
+        )
+        .unwrap();
+        let pkt2 = ss2022_udp_encode_packet(&bad_i, false, 2, 0, None, now_secs(), &dest, b"nope2")
+            .unwrap();
+        cli_tr.send_to(&pkt2, srv_addr).await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(400), cli_tr.recv_from(&mut rbuf))
+                .await
+                .is_err(),
+            "wrong iPSK UDP must be dropped"
+        );
+        srv.abort();
+        // wrong-iPSK TCP fails (unknown user already covered; wrong iPSK here)
+        let echo = spawn_tcp_echo().await;
+        let port = reserve_port().await;
+        let inbound_cfg = json!({
+            "type":"shadowsocks","tag":"in","listen":"127.0.0.1","listen_port":port,
+            "method":method,"password":ipsk,"users":[{"name":"alice","password":upsk}]
+        });
+        let srv2 = tokio::spawn(async move {
+            let _ = serve_inbound(inbound_cfg, direct_router()).await;
+        });
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let ob = build_outbound(&json!({
+            "type":"shadowsocks","tag":"o","server":"127.0.0.1","server_port":port,"method":method,
+            "password":format!("{}:{upsk}", psk_b64(0x88, kl))
+        }), &Registry::default()).unwrap().unwrap();
+        let mut stream = ob.dial_tcp(&Addr::Socket(echo)).await.unwrap();
+        let _ = stream.write_all(b"hello-wrong-ipsk").await;
+        let mut got = [0u8; 16];
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), stream.read_exact(&mut got))
+                .await
+                .map(|r| r.is_err())
+                .unwrap_or(true)
+        );
+        srv2.abort();
+    }
+
+    #[tokio::test]
+    async fn ss2022_concurrent_multiuser_tcp_udp() {
+        let (method, kl) = ("2022-blake3-aes-256-gcm", 32usize);
+        let ipsk = psk_b64(0x11, kl);
+        let users_b64: Vec<String> = (0..4).map(|i| psk_b64(0x22 + i as u8, kl)).collect();
+        let echo = spawn_tcp_echo().await;
+        let port = reserve_port().await;
+        let users_json: Vec<Value> = users_b64
+            .iter()
+            .enumerate()
+            .map(|(i, u)| json!({"name":format!("user{i}"),"password":u}))
+            .collect();
+        let inbound_cfg = json!({
+            "type":"shadowsocks","tag":"in","listen":"127.0.0.1","listen_port":port,
+            "method":method,"password":ipsk,"users":users_json.clone()
+        });
+        let srv = tokio::spawn(async move {
+            let _ = serve_inbound(inbound_cfg, direct_router()).await;
+        });
+        let srv_addr: SocketAddr = "127.0.0.1:40002".parse().unwrap();
+        let client_addrs: Vec<SocketAddr> = (0..4)
+            .map(|i| format!("127.0.0.1:{}", 40010 + i).parse().unwrap())
+            .collect();
+        let mut hub = make_hub(
+            &std::iter::once(srv_addr)
+                .chain(client_addrs.iter().copied())
+                .collect::<Vec<_>>(),
+        )
+        .into_iter();
+        let srv_tr = hub.next().unwrap();
+        let client_trs: Vec<Arc<dyn Ss2022UdpTransport>> = hub.collect();
+        let udp_srv_cfg = config_from_value(
+            &json!({
+                "type":"shadowsocks","tag":"in-udp","method":method,"password":ipsk,
+                "users":users_json
+            }),
+            false,
+        )
+        .unwrap();
+        let udp_srv = tokio::spawn(async move {
+            udp_relay_2022(srv_tr, udp_srv_cfg, udp_echo_router(), "in-udp".into()).await;
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let mut handles = Vec::new();
+        for (i, upsk) in users_b64.iter().enumerate() {
+            let ob = build_outbound(&json!({
+                "type":"shadowsocks","tag":format!("o{i}"),"server":"127.0.0.1","server_port":port,
+                "method":method,"password":format!("{ipsk}:{upsk}")
+            }), &Registry::default()).unwrap().unwrap();
+            let msg = format!("user-{i}-tcp-payload");
+            handles.push(tokio::spawn(async move {
+                let mut s = ob.dial_tcp(&Addr::Socket(echo)).await.unwrap();
+                s.write_all(msg.as_bytes()).await.unwrap();
+                let mut got = vec![0u8; msg.len()];
+                tokio::time::timeout(Duration::from_secs(5), s.read_exact(&mut got))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(got, msg.as_bytes());
+            }));
+            // UDP concurrently via memory transport (sandbox blocks
+            // unconnected sendto used by real server replies)
+            let ucfg = config_from_value(&json!({
+                "type":"shadowsocks","tag":format!("u{i}"),"server":"127.0.0.1","server_port":40002,
+                "method":method,"password":format!("{ipsk}:{upsk}")
+            }), true).unwrap();
+            let dest = Addr::Socket("127.0.0.1:5301".parse().unwrap());
+            let umsg = format!("user-{i}-udp-payload");
+            let cli_tr = client_trs[i].clone();
+            handles.push(tokio::spawn(async move {
+                let sess = Ss2022UdpSession {
+                    cfg: ucfg,
+                    transport: cli_tr,
+                    server: srv_addr,
+                    session_id: rand::random::<u64>(),
+                    next_packet_id: AtomicU64::new(0),
+                    server_replay: tokio::sync::Mutex::new(None),
+                };
+                sess.send(&dest, umsg.as_bytes()).await.unwrap();
+                let (_f, got) = tokio::time::timeout(Duration::from_secs(5), sess.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(got, umsg.as_bytes());
+            }));
+        }
+        for h in handles {
+            h.await.unwrap();
+        }
+        srv.abort();
+        udp_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn ss2022_client_replay_via_session_memory_transport() {
+        let psk = psk_b64(0x22, 16);
+        let cfg = config_from_value(
+            &json!({
+                "type":"shadowsocks","tag":"c","server":"127.0.0.1","server_port":1,
+                "method":"2022-blake3-aes-128-gcm","password":psk
+            }),
+            true,
+        )
+        .unwrap();
+        let (cli_tr, srv_tr, srv_addr) = make_dgram_pair();
+        let sess = Arc::new(Ss2022UdpSession {
+            cfg: cfg.clone(),
+            transport: cli_tr,
+            server: srv_addr,
+            session_id: 555,
+            next_packet_id: AtomicU64::new(0),
+            server_replay: tokio::sync::Mutex::new(None),
+        });
+        let dest = Addr::Socket("127.0.0.1:5301".parse().unwrap());
+        let p0 =
+            ss2022_udp_encode_packet(&cfg, true, 111, 0, Some(555), now_secs(), &dest, b"first")
+                .unwrap();
+        srv_tr.send_to(&p0, srv_addr).await.unwrap();
+        let (_a, got) = tokio::time::timeout(Duration::from_secs(2), sess.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(got, b"first");
+        // replay same packet: recv must drop it (no duplicate within timeout)
+        srv_tr.send_to(&p0, srv_addr).await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(400), sess.recv())
+                .await
+                .is_err(),
+            "replayed server packet must be dropped client-side"
+        );
+        // fresh packet_id returns
+        // (the timed-out recv future was dropped; replay state persists in sess)
+        let p1 =
+            ss2022_udp_encode_packet(&cfg, true, 111, 1, Some(555), now_secs(), &dest, b"second")
+                .unwrap();
+        srv_tr.send_to(&p1, srv_addr).await.unwrap();
+        let (_a2, got2) = tokio::time::timeout(Duration::from_secs(2), sess.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(got2, b"second");
+    }
+
+    #[tokio::test]
+    async fn ss2022_session_id_collision_different_users_same_sid_ok_same_user_replay_dropped() {
+        // Two different users using SAME client session_id concurrently
+        // both get correct replies (server session key includes user).
+        // Same user+same sid+same packet_id from a second source is
+        // dropped as replay.
+        let (method, kl) = ("2022-blake3-aes-128-gcm", 16usize);
+        let ipsk = psk_b64(0x11, kl);
+        let upsk1 = psk_b64(0x22, kl);
+        let upsk2 = psk_b64(0x33, kl);
+        let srv_cfg = config_from_value(
+            &json!({
+                "type":"shadowsocks","tag":"s","method":method,"password":ipsk,
+                "users":[{"name":"a","password":upsk1},{"name":"b","password":upsk2}]
+            }),
+            false,
+        )
+        .unwrap();
+        let (cli_tr, srv_tr, srv_addr) = make_dgram_pair();
+        let srv = tokio::spawn(async move {
+            udp_relay_2022(srv_tr, srv_cfg, udp_echo_router(), "coll-in".into()).await;
+        });
+        let dest = Addr::Socket("127.0.0.1:5301".parse().unwrap());
+        let mk = |upsk: &str| {
+            config_from_value(&json!({
+            "type":"shadowsocks","tag":"c","server":"127.0.0.1","server_port":1,"method":method,
+            "password":format!("{ipsk}:{upsk}")
+        }), true).unwrap()
+        };
+        let (c1, c2) = (mk(&upsk1), mk(&upsk2));
+        // same session_id 777 for both users, packet_id 0 for both: both valid (different user keys)
+        for (cc, payload) in [(&c1, b"from-a".as_slice()), (&c2, b"from-b".as_slice())] {
+            let pkt = ss2022_udp_encode_packet(cc, false, 777, 0, None, now_secs(), &dest, payload)
+                .unwrap();
+            cli_tr.send_to(&pkt, srv_addr).await.unwrap();
+            let mut rbuf = [0u8; 4096];
+            let (n, _) = tokio::time::timeout(Duration::from_secs(2), cli_tr.recv_from(&mut rbuf))
+                .await
+                .unwrap()
+                .unwrap();
+            let by_user = if payload == b"from-a" { &c1 } else { &c2 };
+            // reply cfg: decode with the sending user's outbound cfg (key_material = uPSK)
+            let dec = ss2022_udp_decode_packet(by_user, true, &rbuf[..n]).unwrap();
+            assert_eq!(dec.payload, payload.to_vec());
+            assert_eq!(dec.client_session_id, Some(777));
+        }
+        // same user + same sid + same pid from second source dropped as replay:
+        let pkt = ss2022_udp_encode_packet(&c1, false, 777, 0, None, now_secs(), &dest, b"from-a")
+            .unwrap();
+        cli_tr.send_to(&pkt, srv_addr).await.unwrap();
+        let mut rbuf = [0u8; 4096];
+        assert!(
+            tokio::time::timeout(Duration::from_millis(400), cli_tr.recv_from(&mut rbuf))
+                .await
+                .is_err(),
+            "same user+sid+pid replay must be dropped"
+        );
         srv.abort();
     }
 }
