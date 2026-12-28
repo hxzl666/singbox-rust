@@ -13,7 +13,9 @@
 //!   `domain_regex`, `query_type`, `inbound`, `invert`, logical `and`/`or`),
 //!   and actions (`route` + legacy `{server,...}`, `reject`, `predefined`).
 //! - Response cache keyed `(server_key, strategy, host, ecs, rewrite_ttl)` for lookups and
-//!   `(server_key, qtype, qname, ecs, rewrite_ttl)` for wire exchanges, honouring
+//!   `(server_key, qtype, qclass, qname, ecs, rewrite_ttl, edns(do,udp_size), rd, ad, cd)` for wire
+//!   exchanges (hits decrement RR TTLs by entry age; queries whose response may depend on
+//!   client EDNS options or other non-keyed fields bypass the wire cache), honouring
 //!   `dns.disable_cache`, `dns.cache_capacity` (LRU eviction; `< 1024` ignored -> default 4096),
 //!   `dns.disable_expire`, `dns.independent_cache` (false=shared across servers, true=per-server),
 //!   and per-rule `disable_cache`/`rewrite_ttl`.
@@ -229,11 +231,27 @@ impl ClientSubnet {
 
 /// `(server_key, strategy, host, effective_ecs, rewrite_ttl)`
 type LookupCacheKey = (String, String, String, Option<ClientSubnet>, Option<u32>);
-/// `(server_key, qtype, qname, effective_ecs, rewrite_ttl)`
-type WireCacheKey = (String, u16, String, Option<ClientSubnet>, Option<u32>);
+/// `(server_key, qtype, qclass, qname, effective_ecs, rewrite_ttl, edns, rd, ad, cd)`
+/// where `edns` is `None` for a plain (no-OPT) query or `Some((do_bit,
+/// udp_payload_size))`. QCLASS, EDNS presence/DO/UDP-size and RD/AD/CD all
+/// change upstream answers, so all are in the key: a DO=1/DNSSEC answer must
+/// never serve a DO=0 or no-OPT query and vice versa (DNS-01).
+type WireCacheKey = (
+    String,
+    u16,
+    u16,
+    String,
+    Option<ClientSubnet>,
+    Option<u32>,
+    Option<(bool, u16)>,
+    bool,
+    bool,
+    bool,
+);
 
 struct TimedEntry<V> {
     value: V,
+    inserted_at: Instant,
     expires_at: Instant,
     seq: u64,
 }
@@ -264,6 +282,12 @@ impl<K: Eq + std::hash::Hash + Clone, V: Clone> BoundedCache<K, V> {
     }
 
     fn get(&mut self, key: &K, disable_expire: bool) -> Option<V> {
+        self.get_with_age(key, disable_expire).map(|(v, _)| v)
+    }
+
+    /// Like `get`, but also returns how long ago the entry was inserted so
+    /// wire-cache hits can decrement RR TTLs by the entry age (DNS-01).
+    fn get_with_age(&mut self, key: &K, disable_expire: bool) -> Option<(V, Duration)> {
         let now = Instant::now();
         let expired = match self.map.get(key) {
             Some(entry) => !disable_expire && now >= entry.expires_at,
@@ -275,22 +299,23 @@ impl<K: Eq + std::hash::Hash + Clone, V: Clone> BoundedCache<K, V> {
         }
         self.use_seq = self.use_seq.wrapping_add(1);
         let seq = self.use_seq;
-        let val = {
+        let (val, age) = {
             let entry = self.map.get_mut(key)?;
             entry.seq = seq;
-            entry.value.clone()
+            (entry.value.clone(), now.duration_since(entry.inserted_at))
         };
         self.order.push_back((seq, key.clone()));
         let len = self.map.len();
         self.compact(len);
-        Some(val)
+        Some((val, age))
     }
 
     fn insert(&mut self, key: K, value: V, ttl: Duration, capacity: usize) {
         if capacity == 0 {
             return;
         }
-        let expires_at = Instant::now() + ttl;
+        let inserted_at = Instant::now();
+        let expires_at = inserted_at + ttl;
         self.use_seq = self.use_seq.wrapping_add(1);
         let seq = self.use_seq;
         if self.map.contains_key(&key) {
@@ -298,6 +323,7 @@ impl<K: Eq + std::hash::Hash + Clone, V: Clone> BoundedCache<K, V> {
                 key.clone(),
                 TimedEntry {
                     value,
+                    inserted_at,
                     expires_at,
                     seq,
                 },
@@ -320,6 +346,7 @@ impl<K: Eq + std::hash::Hash + Clone, V: Clone> BoundedCache<K, V> {
             key,
             TimedEntry {
                 value,
+                inserted_at,
                 expires_at,
                 seq,
             },
@@ -383,12 +410,12 @@ impl DnsCache {
         );
     }
 
-    fn get_wire(&self, key: &WireCacheKey) -> Option<Vec<u8>> {
+    fn get_wire(&self, key: &WireCacheKey) -> Option<(Vec<u8>, Duration)> {
         if self.disable_cache {
             return None;
         }
         let mut guard = self.wire.lock().unwrap_or_else(|e| e.into_inner());
-        guard.get(key, self.disable_expire)
+        guard.get_with_age(key, self.disable_expire)
     }
 
     fn put_wire(&self, key: WireCacheKey, resp: Vec<u8>, ttl_secs: u32) {
@@ -1244,13 +1271,7 @@ impl DnsClient {
         };
         if let Some(action) = self.match_rule(&norm_host, qtype_hint, inbound) {
             return self
-                .exec_lookup_action(
-                    action,
-                    host,
-                    &norm_host,
-                    caller_strat,
-                    caller_disable_cache,
-                )
+                .exec_lookup_action(action, host, &norm_host, caller_strat, caller_disable_cache)
                 .await;
         }
 
@@ -1497,7 +1518,7 @@ impl DnsClient {
             ));
         }
 
-        let (qname, qtype, _qclass, q_end) = parse_dns_query_details(query)?;
+        let (qname, qtype, qclass, q_end) = parse_dns_query_details(query)?;
 
         let (sv, rule_disable_cache, rewrite_ttl, rule_ecs) =
             match self.match_rule(&qname, Some(qtype), inbound) {
@@ -1517,7 +1538,9 @@ impl DnsClient {
                                     .record_and_should_drop()
                             };
                             if dropped {
-                                Err(anyhow!("dns exchange rejected (drop: throttled) for {qname}"))
+                                Err(anyhow!(
+                                    "dns exchange rejected (drop: throttled) for {qname}"
+                                ))
                             } else {
                                 Ok(build_rcode_response(query, q_end, RCODE_REFUSED))
                             }
@@ -1548,20 +1571,40 @@ impl DnsClient {
         let eff_ecs = rule_ecs
             .or(sv.client_subnet.as_ref())
             .or(self.client_subnet.as_ref());
-        let use_cache = !rule_disable_cache && !matches!(sv.kind, ServerKind::FakeIp { .. });
+        // DNS-01: only reuse a cached wire response when every query field
+        // that can change the upstream answer is in the key. Queries with
+        // client EDNS options (ECS/cookie/NSID/...), multiple questions, or
+        // transfer/ANY qtypes bypass the cache in both directions.
+        let edns = query_wire_cacheable(query, qtype);
+        let use_cache =
+            !rule_disable_cache && edns.is_some() && !matches!(sv.kind, ServerKind::FakeIp { .. });
+        let flags = u16::from_be_bytes([query[2], query[3]]);
         let wire_key = (
             self.cache.server_key(&sv.tag),
             qtype,
+            qclass,
             qname.clone(),
             eff_ecs.cloned(),
             rewrite_ttl,
+            edns.flatten(),
+            flags & 0x0100 != 0, // RD
+            flags & 0x0020 != 0, // AD
+            flags & 0x0010 != 0, // CD
         );
         if use_cache {
-            if let Some(mut cached) = self.cache.get_wire(&wire_key) {
+            if let Some((mut cached, age)) = self.cache.get_wire(&wire_key) {
                 if cached.len() >= 2 {
                     cached[0] = query[0];
                     cached[1] = query[1];
                 }
+                // Echo this client's question section (0x20 case) when the
+                // cached question has the same wire length.
+                if let Ok((_, _, _, cached_q_end)) = parse_dns_query_details(&cached) {
+                    if cached_q_end == q_end && cached.len() >= q_end {
+                        cached[12..q_end].copy_from_slice(&query[12..q_end]);
+                    }
+                }
+                decrement_response_ttls(&mut cached, age.as_secs());
                 return Ok(cached);
             }
         }
@@ -1689,9 +1732,14 @@ impl DnsClient {
 
         if use_cache {
             if let Some((rcode, min_ttl)) = extract_wire_response_rcode_and_min_ttl(&resp) {
-                if rcode == RCODE_NOERROR {
-                    let ttl = rewrite_ttl.or(min_ttl).unwrap_or(DEFAULT_CACHE_TTL_SECS);
-                    self.cache.put_wire(wire_key, resp.clone(), ttl);
+                let truncated = resp.len() >= 3 && resp[2] & 0x02 != 0;
+                // Never cache TC responses, and never invent a TTL for
+                // negative/NODATA answers without an SOA-derived min TTL
+                // (rewrite_ttl, when set, is the operator's explicit TTL).
+                if rcode == RCODE_NOERROR as u16 && !truncated {
+                    if let Some(ttl) = rewrite_ttl.or(min_ttl) {
+                        self.cache.put_wire(wire_key, resp.clone(), ttl);
+                    }
                 }
             }
         }
@@ -1955,7 +2003,9 @@ fn parse_str_list_strict(v: &Value, k: &str, ctx: &str) -> Result<Vec<String>> {
             }
             Ok(out)
         }
-        Some(_) => Err(anyhow!("{ctx}: field '{k}' must be a string or string array")),
+        Some(_) => Err(anyhow!(
+            "{ctx}: field '{k}' must be a string or string array"
+        )),
     }
 }
 
@@ -2032,46 +2082,52 @@ fn parse_server(
     }
 
     let is_legacy = parse_opt_str(v, "type", &ctx)?.is_none();
-    let (kind_tag, kind_label, legacy_addr) = if let Some(kind_str) =
-        parse_opt_str(v, "type", &ctx)?
-    {
-        let kt = match kind_str {
-            "local" => ParsedKindTag::Local,
-            "fakeip" => ParsedKindTag::FakeIp,
-            "hosts" => ParsedKindTag::Hosts,
-            "udp" => ParsedKindTag::Udp,
-            "tcp" => ParsedKindTag::Tcp,
-            "tls" => ParsedKindTag::Tls,
-            "https" => ParsedKindTag::Https,
-            other => return Err(anyhow!("unsupported dns server type '{other}'")),
-        };
-        (kt, kind_str, None)
-    } else {
-        let addr = parse_opt_str(v, "address", &ctx)?
-            .filter(|a| !a.is_empty())
-            .ok_or_else(|| anyhow!("{ctx} missing both type and address"))?;
-        if let Some(scheme) = ["quic://", "h3://", "dhcp://", "mdns://", "rcode://"]
-            .iter()
-            .find(|p| addr.starts_with(*p))
-        {
-            let name = scheme.trim_end_matches("://");
-            return Err(anyhow!("unsupported dns server type '{name}'"));
-        }
-        let (kt, label) = if addr == "local" {
-            (ParsedKindTag::Local, "local")
-        } else if addr == "fakeip" {
-            (ParsedKindTag::FakeIp, "fakeip")
-        } else if addr.starts_with("https://") {
-            (ParsedKindTag::Https, "https")
-        } else if addr.starts_with("tls://") {
-            (ParsedKindTag::Tls, "tls")
-        } else if addr.starts_with("tcp://") {
-            (ParsedKindTag::Tcp, "tcp")
+    let (kind_tag, kind_label, legacy_addr) =
+        if let Some(kind_str) = parse_opt_str(v, "type", &ctx)? {
+            let kt = match kind_str {
+                "local" => ParsedKindTag::Local,
+                "fakeip" => ParsedKindTag::FakeIp,
+                "hosts" => ParsedKindTag::Hosts,
+                "udp" => ParsedKindTag::Udp,
+                "tcp" => ParsedKindTag::Tcp,
+                "tls" => ParsedKindTag::Tls,
+                "https" => ParsedKindTag::Https,
+                other => return Err(anyhow!("unsupported dns server type '{other}'")),
+            };
+            (kt, kind_str, None)
         } else {
-            (ParsedKindTag::Udp, "udp")
+            let addr = parse_opt_str(v, "address", &ctx)?
+                .filter(|a| !a.is_empty())
+                .ok_or_else(|| anyhow!("{ctx} missing both type and address"))?;
+            // Scheme matching is case-insensitive (RFC 3986): "QUIC://..." must
+            // hit the same loud error as "quic://...", never fall through to UDP.
+            let addr_low = addr.to_ascii_lowercase();
+            if let Some(scheme) = ["quic://", "h3://", "dhcp://", "mdns://", "rcode://"]
+                .iter()
+                .find(|p| addr_low.starts_with(*p))
+            {
+                let name = scheme.trim_end_matches("://");
+                return Err(anyhow!("unsupported dns server type '{name}'"));
+            }
+            let (kt, label) = if addr_low == "local" {
+                (ParsedKindTag::Local, "local")
+            } else if addr_low == "fakeip" {
+                (ParsedKindTag::FakeIp, "fakeip")
+            } else if addr_low.starts_with("https://") {
+                (ParsedKindTag::Https, "https")
+            } else if addr_low.starts_with("tls://") {
+                (ParsedKindTag::Tls, "tls")
+            } else if addr_low.starts_with("tcp://") {
+                (ParsedKindTag::Tcp, "tcp")
+            } else if addr.contains("://") {
+                return Err(anyhow!(
+                    "{ctx}: unsupported dns server address scheme in '{addr}'"
+                ));
+            } else {
+                (ParsedKindTag::Udp, "udp")
+            };
+            (kt, label, Some(addr))
         };
-        (kt, label, Some(addr))
-    };
 
     let extra_allowed: &[&str] = match kind_tag {
         ParsedKindTag::Local => &[],
@@ -2349,7 +2405,9 @@ fn load_hosts_file_optional(path: &str, out: &mut HashMap<String, Vec<IpAddr>>) 
             Ok(())
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(anyhow!("dns hosts: failed to read default hosts '{path}': {e}")),
+        Err(e) => Err(anyhow!(
+            "dns hosts: failed to read default hosts '{path}': {e}"
+        )),
     }
 }
 
@@ -3068,9 +3126,7 @@ async fn query_https(
         format!("{server}:{port}")
     };
 
-    let has_custom_host = headers
-        .iter()
-        .any(|(k, _)| k.eq_ignore_ascii_case("host"));
+    let has_custom_host = headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("host"));
     let has_custom_ct = headers
         .iter()
         .any(|(k, _)| k.eq_ignore_ascii_case("content-type"));
@@ -3126,6 +3182,11 @@ async fn query_https(
             return Err(anyhow!("doh HTTP error: {status_line}"));
         }
 
+        // DOH3-01 analogue: a DoH response without
+        // `Content-Type: application/dns-message` is not a DNS message
+        // (captive portals / error pages must not be parsed as DNS).
+        validate_doh_content_type(hdr_str)?;
+
         let mut content_length: Option<usize> = None;
         let mut is_chunked = false;
         for line in hdr_str.split("\r\n").skip(1) {
@@ -3170,6 +3231,60 @@ async fn query_https(
         }
     })
     .await?
+}
+
+/// Require `Content-Type: application/dns-message` (parameters allowed)
+/// in an HTTP response header block. Missing or different type is an error.
+fn validate_doh_content_type(hdr_block: &str) -> Result<()> {
+    let mut seen: Option<String> = None;
+    for line in hdr_block.split("\r\n").skip(1) {
+        // obs-fold / leading whitespace before a field name is invalid
+        // (RFC 9112) and must not be able to forge a Content-Type.
+        if line.starts_with([' ', '\t']) {
+            return Err(anyhow!("doh: malformed response header line"));
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            if k != k.trim() || k.is_empty() {
+                return Err(anyhow!("doh: malformed response header name"));
+            }
+            if k.eq_ignore_ascii_case("content-type") {
+                if seen.is_some() {
+                    return Err(anyhow!("doh: duplicate Content-Type header"));
+                }
+                let v = v.trim();
+                if v.bytes().any(|b| b < 0x20 || b == 0x7f) {
+                    return Err(anyhow!("doh: malformed Content-Type value"));
+                }
+                let mut parts = v.split(';');
+                let media = parts.next().unwrap_or("").trim();
+                // Parameters, when present, must be token=token pairs.
+                for param in parts {
+                    let param = param.trim();
+                    let valid = param.split_once('=').is_some_and(|(pk, pv)| {
+                        !pk.trim().is_empty()
+                            && !pv.trim().is_empty()
+                            && pk
+                                .trim()
+                                .bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || b"-!#$&^_.+".contains(&b))
+                    });
+                    if !valid {
+                        return Err(anyhow!("doh: malformed Content-Type parameter"));
+                    }
+                }
+                seen = Some(media.to_string());
+            }
+        }
+    }
+    match seen {
+        Some(media) if media.eq_ignore_ascii_case("application/dns-message") => Ok(()),
+        Some(media) => Err(anyhow!(
+            "doh: unexpected Content-Type '{media}' (expected application/dns-message)"
+        )),
+        None => Err(anyhow!(
+            "doh: missing Content-Type header (expected application/dns-message)"
+        )),
+    }
 }
 
 fn decode_chunked(mut data: &[u8]) -> Result<Vec<u8>> {
@@ -3558,12 +3673,87 @@ fn append_ecs_to_query(query: &[u8], ecs: &ClientSubnet) -> Vec<u8> {
     out
 }
 
-fn rewrite_response_ttl(buf: &mut [u8], new_ttl: u32) {
-    if buf.len() < 12 {
+/// Decide whether a wire query may use the response cache, returning the
+/// EDNS key part: `Some(None)` = plain query (no OPT), `Some(Some((do,
+/// udp_payload_size)))` = EDNS0 query. Outer `None` = bypass cache (read
+/// and write): multiple questions, OPT/IXFR/AXFR/ANY qtypes, any client
+/// EDNS option (response may depend on it and it is not in the key),
+/// multiple/misplaced OPT, non-zero EDNS version or extended RCODE bits,
+/// any non-OPT record in answer/authority/additional (TSIG, SIG(0), ...),
+/// or malformed sections.
+fn query_wire_cacheable(query: &[u8], qtype: u16) -> Option<Option<(bool, u16)>> {
+    if matches!(qtype, QTYPE_OPT | 251 | 252 | 255) || query.len() < 12 {
+        return None;
+    }
+    let qdcount = u16::from_be_bytes([query[4], query[5]]) as usize;
+    let ancount = u16::from_be_bytes([query[6], query[7]]) as usize;
+    let nscount = u16::from_be_bytes([query[8], query[9]]) as usize;
+    let arcount = u16::from_be_bytes([query[10], query[11]]) as usize;
+    if qdcount != 1 {
+        return None;
+    }
+    let mut pos = 12usize;
+    for _ in 0..qdcount {
+        pos = skip_dns_name(query, pos).ok()?;
+        if pos + 4 > query.len() {
+            return None;
+        }
+        pos += 4;
+    }
+    let mut edns: Option<(bool, u16)> = None;
+    for section in 0..3 {
+        let count = [ancount, nscount, arcount][section];
+        for _ in 0..count {
+            let p = skip_dns_name(query, pos).ok()?;
+            if p + 10 > query.len() {
+                return None;
+            }
+            let rtype = u16::from_be_bytes([query[p], query[p + 1]]);
+            let rdlen = u16::from_be_bytes([query[p + 8], query[p + 9]]) as usize;
+            if p + 10 + rdlen > query.len() {
+                return None;
+            }
+            if rtype != QTYPE_OPT || section != 2 {
+                // Any non-OPT record (TSIG/SIG(0)/data in a query) or an
+                // OPT outside additional: answer may depend on it.
+                return None;
+            }
+            if edns.is_some() || rdlen > 0 {
+                // Multiple OPT, or EDNS options present (ECS, cookie,
+                // NSID, padding, ...): answer may depend on them.
+                return None;
+            }
+            let opt_ttl =
+                u32::from_be_bytes([query[p + 4], query[p + 5], query[p + 6], query[p + 7]]);
+            // Extended RCODE (bits 24-31) and EDNS version (bits 16-23)
+            // must be zero; anything else gets a different (BADVERS)
+            // answer and must not share a cache entry.
+            if opt_ttl >> 16 != 0 {
+                return None;
+            }
+            let udp_size = u16::from_be_bytes([query[p + 2], query[p + 3]]);
+            edns = Some((opt_ttl & 0x8000 != 0, udp_size));
+            pos = p + 10 + rdlen;
+        }
+    }
+    Some(edns)
+}
+
+/// Decrement every RR TTL in answer/authority/additional by `elapsed_secs`
+/// (saturating at 0) for a wire-cache hit. OPT pseudo-RRs are skipped:
+/// their TTL field carries extended RCODE/flags, not a TTL. Malformed
+/// input stops the walk silently; never panics.
+fn decrement_response_ttls(buf: &mut [u8], elapsed_secs: u64) {
+    if elapsed_secs == 0 || buf.len() < 12 {
         return;
     }
+    let dec = u32::try_from(elapsed_secs).unwrap_or(u32::MAX);
     let qdcount = u16::from_be_bytes([buf[4], buf[5]]) as usize;
-    let ancount = u16::from_be_bytes([buf[6], buf[7]]) as usize;
+    let counts = [
+        u16::from_be_bytes([buf[6], buf[7]]) as usize,
+        u16::from_be_bytes([buf[8], buf[9]]) as usize,
+        u16::from_be_bytes([buf[10], buf[11]]) as usize,
+    ];
     let mut pos = 12usize;
     for _ in 0..qdcount {
         match skip_dns_name(buf, pos) {
@@ -3571,29 +3761,81 @@ fn rewrite_response_ttl(buf: &mut [u8], new_ttl: u32) {
             _ => return,
         }
     }
-    for _ in 0..ancount {
-        let Ok(p) = skip_dns_name(buf, pos) else {
-            return;
-        };
-        if p + 10 > buf.len() {
-            return;
+    for count in counts {
+        for _ in 0..count {
+            let Ok(p) = skip_dns_name(buf, pos) else {
+                return;
+            };
+            if p + 10 > buf.len() {
+                return;
+            }
+            let rtype = u16::from_be_bytes([buf[p], buf[p + 1]]);
+            if rtype != QTYPE_OPT {
+                let ttl = u32::from_be_bytes([buf[p + 4], buf[p + 5], buf[p + 6], buf[p + 7]]);
+                buf[p + 4..p + 8].copy_from_slice(&ttl.saturating_sub(dec).to_be_bytes());
+            }
+            let rdlen = u16::from_be_bytes([buf[p + 8], buf[p + 9]]) as usize;
+            if p + 10 + rdlen > buf.len() {
+                return;
+            }
+            pos = p + 10 + rdlen;
         }
-        buf[p + 4..p + 8].copy_from_slice(&new_ttl.to_be_bytes());
-        let rdlen = u16::from_be_bytes([buf[p + 8], buf[p + 9]]) as usize;
-        if p + 10 + rdlen > buf.len() {
-            return;
-        }
-        pos = p + 10 + rdlen;
     }
 }
 
-fn extract_wire_response_rcode_and_min_ttl(buf: &[u8]) -> Option<(u8, Option<u32>)> {
+fn rewrite_response_ttl(buf: &mut [u8], new_ttl: u32) {
+    if buf.len() < 12 {
+        return;
+    }
+    let qdcount = u16::from_be_bytes([buf[4], buf[5]]) as usize;
+    let counts = [
+        u16::from_be_bytes([buf[6], buf[7]]) as usize,
+        u16::from_be_bytes([buf[8], buf[9]]) as usize,
+        u16::from_be_bytes([buf[10], buf[11]]) as usize,
+    ];
+    let mut pos = 12usize;
+    for _ in 0..qdcount {
+        match skip_dns_name(buf, pos) {
+            Ok(p) if p + 4 <= buf.len() => pos = p + 4,
+            _ => return,
+        }
+    }
+    for count in counts {
+        for _ in 0..count {
+            let Ok(p) = skip_dns_name(buf, pos) else {
+                return;
+            };
+            if p + 10 > buf.len() {
+                return;
+            }
+            let rtype = u16::from_be_bytes([buf[p], buf[p + 1]]);
+            if rtype != QTYPE_OPT {
+                buf[p + 4..p + 8].copy_from_slice(&new_ttl.to_be_bytes());
+            }
+            let rdlen = u16::from_be_bytes([buf[p + 8], buf[p + 9]]) as usize;
+            if p + 10 + rdlen > buf.len() {
+                return;
+            }
+            pos = p + 10 + rdlen;
+        }
+    }
+}
+
+/// Full RCODE (header low bits plus EDNS extended RCODE, so BADVERS=16 is
+/// not mistaken for NOERROR) and the minimum TTL across answer, authority
+/// and additional (OPT excluded). `None` if any section is malformed or
+/// truncated — such responses are never cached.
+fn extract_wire_response_rcode_and_min_ttl(buf: &[u8]) -> Option<(u16, Option<u32>)> {
     if buf.len() < 12 {
         return None;
     }
-    let rcode = buf[3] & 0x0F;
+    let mut rcode = (buf[3] & 0x0F) as u16;
     let qdcount = u16::from_be_bytes([buf[4], buf[5]]) as usize;
-    let ancount = u16::from_be_bytes([buf[6], buf[7]]) as usize;
+    let counts = [
+        u16::from_be_bytes([buf[6], buf[7]]) as usize,
+        u16::from_be_bytes([buf[8], buf[9]]) as usize,
+        u16::from_be_bytes([buf[10], buf[11]]) as usize,
+    ];
     let mut pos = 12usize;
     for _ in 0..qdcount {
         pos = skip_dns_name(buf, pos).ok()?;
@@ -3603,19 +3845,26 @@ fn extract_wire_response_rcode_and_min_ttl(buf: &[u8]) -> Option<(u8, Option<u32
         pos += 4;
     }
     let mut min_ttl: Option<u32> = None;
-    for _ in 0..ancount {
-        pos = skip_dns_name(buf, pos).ok()?;
-        if pos + 10 > buf.len() {
-            return None;
+    for count in counts {
+        for _ in 0..count {
+            pos = skip_dns_name(buf, pos).ok()?;
+            if pos + 10 > buf.len() {
+                return None;
+            }
+            let rtype = u16::from_be_bytes([buf[pos], buf[pos + 1]]);
+            let ttl = u32::from_be_bytes([buf[pos + 4], buf[pos + 5], buf[pos + 6], buf[pos + 7]]);
+            let rdlen = u16::from_be_bytes([buf[pos + 8], buf[pos + 9]]) as usize;
+            pos += 10;
+            if pos + rdlen > buf.len() {
+                return None;
+            }
+            if rtype == QTYPE_OPT {
+                rcode |= ((ttl >> 24) as u16) << 4;
+            } else {
+                min_ttl = Some(min_ttl.map_or(ttl, |cur| cur.min(ttl)));
+            }
+            pos += rdlen;
         }
-        let ttl = u32::from_be_bytes([buf[pos + 4], buf[pos + 5], buf[pos + 6], buf[pos + 7]]);
-        let rdlen = u16::from_be_bytes([buf[pos + 8], buf[pos + 9]]) as usize;
-        pos += 10;
-        if pos + rdlen > buf.len() {
-            return None;
-        }
-        min_ttl = Some(min_ttl.map_or(ttl, |cur| cur.min(ttl)));
-        pos += rdlen;
     }
     Some((rcode, min_ttl))
 }
@@ -4310,7 +4559,10 @@ mod tests {
         let q_aaaa = build_query(0x2001, "dual.test", QTYPE_AAAA).unwrap();
         let resp_aaaa = client.exchange(&q_aaaa).await.unwrap();
         assert_eq!(resp_aaaa[3] & 0x0F, RCODE_REFUSED);
-        assert!(client.lookup_with("dual.test", None, "ipv6_only").await.is_err());
+        assert!(client
+            .lookup_with("dual.test", None, "ipv6_only")
+            .await
+            .is_err());
         assert_eq!(
             client.lookup("dual.test").await.unwrap(),
             vec![IpAddr::V4(Ipv4Addr::new(10, 0, 0, 4))]
@@ -4643,9 +4895,15 @@ mod tests {
         );
 
         // First lookup hits stub; second hits cache.
-        let _ = client.lookup_with("a.test", None, "ipv4_only").await.unwrap();
+        let _ = client
+            .lookup_with("a.test", None, "ipv4_only")
+            .await
+            .unwrap();
         let c1 = hits.load(Ordering::SeqCst);
-        let _ = client.lookup_with("a.test", None, "ipv4_only").await.unwrap();
+        let _ = client
+            .lookup_with("a.test", None, "ipv4_only")
+            .await
+            .unwrap();
         assert_eq!(hits.load(Ordering::SeqCst), c1, "expected lookup cache hit");
 
         // BoundedCache LRU eviction: get() refreshes recency so oldest un-accessed entry is evicted.
@@ -5056,8 +5314,14 @@ mod tests {
 
         // Different rewrite_ttl must NOT share wire cache entry.
         let q_tk = build_query(0x7101, "ttl-key.test", QTYPE_A).unwrap();
-        let r10 = client_shared.exchange_ctx(&q_tk, Some("ttl10")).await.unwrap();
-        let r99 = client_shared.exchange_ctx(&q_tk, Some("ttl99")).await.unwrap();
+        let r10 = client_shared
+            .exchange_ctx(&q_tk, Some("ttl10"))
+            .await
+            .unwrap();
+        let r99 = client_shared
+            .exchange_ctx(&q_tk, Some("ttl99"))
+            .await
+            .unwrap();
         assert_eq!(parse_response_with_ttl(&r10).unwrap().1, Some(10));
         assert_eq!(parse_response_with_ttl(&r99).unwrap().1, Some(99));
 
@@ -5183,8 +5447,11 @@ mod tests {
 
         // Missing default file helper returns Ok (empty table).
         let mut empty = HashMap::new();
-        load_hosts_file_optional("/nonexistent/singbox_missing_default_hosts_12345", &mut empty)
-            .expect("missing default hosts file must not error");
+        load_hosts_file_optional(
+            "/nonexistent/singbox_missing_default_hosts_12345",
+            &mut empty,
+        )
+        .expect("missing default hosts file must not error");
         assert!(empty.is_empty());
 
         // Default hosts server (no hosts_path/path) loads /etc/hosts if present.
@@ -5200,6 +5467,301 @@ mod tests {
             assert!(
                 ips.iter().any(|ip| ip.is_loopback()),
                 "expected loopback for localhost from default /etc/hosts, got {ips:?}"
+            );
+        }
+    }
+
+    fn append_opt(query: &[u8], do_bit: bool, options: &[u8]) -> Vec<u8> {
+        let mut q = query.to_vec();
+        q[10] = 0;
+        q[11] = 1; // ARCOUNT=1
+        q.push(0); // root name
+        q.extend_from_slice(&QTYPE_OPT.to_be_bytes());
+        q.extend_from_slice(&4096u16.to_be_bytes());
+        q.extend_from_slice(&(if do_bit { 0x8000u32 } else { 0 }).to_be_bytes());
+        q.extend_from_slice(&(options.len() as u16).to_be_bytes());
+        q.extend_from_slice(options);
+        q
+    }
+
+    #[test]
+    fn test_dns01_wire_cacheable_edns_do_and_bypass_cases() {
+        let q = build_query(0x1001, "example.com", QTYPE_A).unwrap();
+        assert_eq!(query_wire_cacheable(&q, QTYPE_A), Some(None));
+        assert_eq!(
+            query_wire_cacheable(&append_opt(&q, true, &[]), QTYPE_A),
+            Some(Some((true, 4096))),
+            "EDNS DO=1 + UDP size must be captured for the cache key"
+        );
+        assert_eq!(
+            query_wire_cacheable(&append_opt(&q, false, &[]), QTYPE_A),
+            Some(Some((false, 4096))),
+            "EDNS present with DO=0 differs from no-OPT"
+        );
+        // Non-zero EDNS version -> bypass (BADVERS answer must not be shared).
+        let mut q_ver = append_opt(&q, false, &[]);
+        let n = q_ver.len();
+        q_ver[n - 5] = 1; // version byte in OPT TTL (ext-rcode|version|flags)
+        assert_eq!(query_wire_cacheable(&q_ver, QTYPE_A), None);
+        // Non-OPT record in additional (e.g. TSIG) -> bypass.
+        let mut q_tsig = q.clone();
+        q_tsig[11] = 1;
+        q_tsig.push(0);
+        q_tsig.extend_from_slice(&250u16.to_be_bytes());
+        q_tsig.extend_from_slice(&255u16.to_be_bytes());
+        q_tsig.extend_from_slice(&0u32.to_be_bytes());
+        q_tsig.extend_from_slice(&0u16.to_be_bytes());
+        assert_eq!(query_wire_cacheable(&q_tsig, QTYPE_A), None);
+        // Client ECS option: response may depend on it -> bypass cache.
+        let ecs_opt = [0u8, 8, 0, 7, 0, 1, 24, 0, 1, 1, 1];
+        assert_eq!(
+            query_wire_cacheable(&append_opt(&q, true, &ecs_opt), QTYPE_A),
+            None
+        );
+        // Multiple questions -> bypass.
+        let mut q2 = q.clone();
+        q2[5] = 2;
+        assert_eq!(query_wire_cacheable(&q2, QTYPE_A), None);
+        // ANY / AXFR -> bypass.
+        assert_eq!(query_wire_cacheable(&q, 255), None);
+        assert_eq!(query_wire_cacheable(&q, 252), None);
+        // Truncated OPT -> bypass, no panic.
+        let mut qt = append_opt(&q, true, &[]);
+        qt.truncate(qt.len() - 3);
+        assert_eq!(query_wire_cacheable(&qt, QTYPE_A), None);
+        assert_eq!(query_wire_cacheable(&[0u8; 5], QTYPE_A), None);
+    }
+
+    #[test]
+    fn test_dns01_decrement_response_ttls_skips_opt_and_saturates() {
+        let q = build_query(0x1002, "example.com", QTYPE_A).unwrap();
+        let mut resp = q.clone();
+        resp[2] = 0x81;
+        resp[3] = 0x80;
+        resp[6..8].copy_from_slice(&1u16.to_be_bytes()); // ANCOUNT
+        resp[8..10].copy_from_slice(&1u16.to_be_bytes()); // NSCOUNT
+        resp[10..12].copy_from_slice(&2u16.to_be_bytes()); // ARCOUNT (OPT + A)
+        let rr = |rtype: u16, ttl: u32, rdata: &[u8]| {
+            let mut v = vec![0xC0, 0x0C];
+            v.extend_from_slice(&rtype.to_be_bytes());
+            v.extend_from_slice(&1u16.to_be_bytes());
+            v.extend_from_slice(&ttl.to_be_bytes());
+            v.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+            v.extend_from_slice(rdata);
+            v
+        };
+        resp.extend(rr(QTYPE_A, 300, &[1, 2, 3, 4]));
+        resp.extend(rr(QTYPE_NS, 200, &[0xC0, 0x0C]));
+        // OPT pseudo-RR: TTL field is ext-rcode/flags incl. DO bit.
+        resp.push(0);
+        resp.extend_from_slice(&QTYPE_OPT.to_be_bytes());
+        resp.extend_from_slice(&4096u16.to_be_bytes());
+        resp.extend_from_slice(&0x0000_8000u32.to_be_bytes());
+        resp.extend_from_slice(&0u16.to_be_bytes());
+        resp.extend(rr(QTYPE_A, 100, &[5, 6, 7, 8]));
+
+        let mut aged = resp.clone();
+        decrement_response_ttls(&mut aged, 30);
+        assert_eq!(parse_response_with_ttl(&aged).unwrap().1, Some(270));
+        assert!(
+            aged.windows(4).any(|w| w == 170u32.to_be_bytes()),
+            "authority TTL 200 must decrement to 170"
+        );
+        assert!(
+            aged.windows(4).any(|w| w == 0x0000_8000u32.to_be_bytes()),
+            "OPT TTL/flags field must be untouched"
+        );
+        assert!(
+            aged.windows(4).any(|w| w == 70u32.to_be_bytes()),
+            "additional TTL 100 must decrement to 70"
+        );
+        // Saturates at 0, malformed input never panics.
+        decrement_response_ttls(&mut aged, 1_000_000);
+        assert_eq!(parse_response_with_ttl(&aged).unwrap().1, Some(0));
+        let mut junk = vec![0xFFu8; 20];
+        decrement_response_ttls(&mut junk, 10);
+        decrement_response_ttls(&mut [], 10);
+    }
+
+    #[test]
+    fn test_dns01_wire_cache_key_separates_qclass_and_do() {
+        let cache = DnsCache::new(false, false, false, 4096);
+        let key = |qclass: u16, do_bit: bool| {
+            (
+                String::new(),
+                QTYPE_A,
+                qclass,
+                "example.com".to_string(),
+                None,
+                None,
+                Some((do_bit, 4096)),
+                true,
+                false,
+                false,
+            )
+        };
+        cache.put_wire(key(1, false), vec![1, 2, 3], 300);
+        assert!(cache.get_wire(&key(1, false)).is_some());
+        assert!(
+            cache.get_wire(&key(3, false)).is_none(),
+            "QCLASS CH must not hit the IN entry"
+        );
+        assert!(
+            cache.get_wire(&key(1, true)).is_none(),
+            "DO=1 must not hit the DO=0 entry"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_dns01_exchange_qclass_do_and_client_ecs_bypass() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        #[cfg(unix)]
+        let sock = bind_reuse_udp("127.0.0.1:0".parse().unwrap(), None).unwrap();
+        #[cfg(not(unix))]
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let stub_addr = sock.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = hits.clone();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            loop {
+                let Ok((n, peer)) = sock.recv_from(&mut buf).await else {
+                    break;
+                };
+                let req = &buf[..n];
+                if let Ok((_qname, qtype, _qclass, q_end)) = parse_dns_query_details(req) {
+                    hits_bg.fetch_add(1, Ordering::SeqCst);
+                    let resp = build_synthetic_response_ttl(
+                        req,
+                        q_end,
+                        &[IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))],
+                        qtype,
+                        300,
+                    );
+                    udp_stub_reply(&sock, stub_addr, &resp, peer).await;
+                }
+            }
+        });
+        let client = DnsClient::new(&json!({
+            "dns": {
+                "servers": [{ "type": "udp", "tag": "s1", "server": "127.0.0.1",
+                              "server_port": stub_addr.port() }],
+                "final": "s1"
+            }
+        }))
+        .unwrap();
+        let q_in = build_query(0x2001, "cache01.test", QTYPE_A).unwrap();
+        client.exchange(&q_in).await.unwrap();
+        client.exchange(&q_in).await.unwrap();
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "second IN query must hit cache"
+        );
+        // Backdate the entry 30s: a cache hit must decrement TTL 300 -> 270
+        // and still not touch upstream (DNS-01).
+        {
+            let mut guard = client.cache.wire.lock().unwrap();
+            for entry in guard.map.values_mut() {
+                entry.inserted_at -= Duration::from_secs(30);
+            }
+        }
+        let aged = client.exchange(&q_in).await.unwrap();
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert_eq!(parse_response_with_ttl(&aged).unwrap().1, Some(270));
+        // Different QCLASS (CH=3): must not reuse IN entry.
+        let mut q_ch = q_in.clone();
+        let n = q_ch.len();
+        q_ch[n - 2..].copy_from_slice(&3u16.to_be_bytes());
+        client.exchange(&q_ch).await.unwrap();
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            2,
+            "CH query must miss IN cache entry"
+        );
+        // DO=1: must not reuse DO=0 entry; repeat DO=1 hits its own entry.
+        let q_do = append_opt(&q_in, true, &[]);
+        client.exchange(&q_do).await.unwrap();
+        client.exchange(&q_do).await.unwrap();
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            3,
+            "DO=1 has its own cache entry"
+        );
+        // Client ECS option: bypass in both directions, every time.
+        let ecs_opt = [0u8, 8, 0, 7, 0, 1, 24, 0, 1, 1, 1];
+        let q_ecs = append_opt(&q_in, false, &ecs_opt);
+        client.exchange(&q_ecs).await.unwrap();
+        client.exchange(&q_ecs).await.unwrap();
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            5,
+            "client-ECS queries must never be served from cache"
+        );
+    }
+
+    #[test]
+    fn test_doh_content_type_validation() {
+        assert!(validate_doh_content_type(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nContent-Length: 12"
+        )
+        .is_ok());
+        assert!(validate_doh_content_type(
+            "HTTP/1.1 200 OK\r\ncontent-type: Application/DNS-Message; charset=binary"
+        )
+        .is_ok());
+        assert!(
+            validate_doh_content_type("HTTP/1.1 200 OK\r\nContent-Length: 12").is_err(),
+            "missing Content-Type must be rejected (DOH3-01 analogue)"
+        );
+        assert!(validate_doh_content_type(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8"
+        )
+        .is_err());
+        // Duplicate Content-Type (first good, second bad) must not pass.
+        assert!(validate_doh_content_type(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nContent-Type: text/html"
+        )
+        .is_err());
+        // obs-fold forged Content-Type must not pass.
+        assert!(validate_doh_content_type(
+            "HTTP/1.1 200 OK\r\nX-Foo: bar\r\n Content-Type: application/dns-message\r\nContent-Type: text/html"
+        )
+        .is_err());
+        // Malformed parameter must not pass.
+        assert!(validate_doh_content_type(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/dns-message; garbage"
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn test_doh3_doq_server_types_error_loudly() {
+        for stype in ["quic", "h3"] {
+            let err = DnsClient::new(&json!({
+                "dns": { "servers": [{ "type": stype, "tag": "x", "server": "127.0.0.1" }] }
+            }))
+            .err()
+            .expect("unsupported type must error");
+            assert!(
+                err.to_string().contains("unsupported dns server type"),
+                "{err}"
+            );
+        }
+        for addr in [
+            "quic://127.0.0.1",
+            "h3://127.0.0.1/dns-query",
+            "QUIC://127.0.0.1:853",
+            "H3://127.0.0.1:443",
+        ] {
+            let err = DnsClient::new(&json!({
+                "dns": { "servers": [{ "tag": "x", "address": addr }] }
+            }))
+            .err()
+            .expect("unsupported scheme must error");
+            assert!(
+                err.to_string().contains("unsupported dns server type"),
+                "{err}"
             );
         }
     }

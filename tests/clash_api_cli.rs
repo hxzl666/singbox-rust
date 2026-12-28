@@ -236,9 +236,10 @@ async fn clash_api_full_tcp_localhost() {
     let cfgs2_json: Value = serde_json::from_str(&cfgs2.body).unwrap();
     assert_eq!(cfgs2_json["mode"], "direct");
 
-    // 5b. PUT /configs returns 204 no-op.
+    // 5b. PUT /configs: reload not implemented, explicit 501 (API-01;
+    // was unconditional fake 204).
     let put_cfg = http_req(addr, "PUT", "/configs?force=true", &auth, Some("{}")).await;
-    assert_eq!(put_cfg.status, 204);
+    assert_eq!(put_cfg.status, 501);
 
     // 6. GET /proxies reflects real registry + selector/urltest accessors; PUT switches selector.
     let proxies = http_req(addr, "GET", "/proxies", &auth, None).await;

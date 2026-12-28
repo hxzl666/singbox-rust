@@ -7,7 +7,6 @@
 //!   `allow-lan`, `bind-address`, live `mode`, `log-level`, `ipv6`
 //! - `PATCH /configs` — validates and updates live `mode` (`rule` | `global` | `direct`), shared
 //!   with `Router` so mode changes actively affect routing decisions
-//! - `PUT /configs` — returns `204 No Content` no-op
 //! - `GET /proxies` & `GET /proxies/{name}` — live registry view (`all`/`now` read from real
 //!   `selector`/`urltest` accessors; `now` omitted when inaccessible, never fabricated)
 //! - `PUT /proxies/{name}` — switches active outbound on `selector` groups (400 for non-selectors)
@@ -15,10 +14,15 @@
 //! - `OPTIONS *` — CORS preflight honoring `access_control_allow_origin` and
 //!   `access_control_allow_private_network`
 //!
-//! Explicitly unimplemented (`501 Not Implemented` JSON):
+//! Explicitly unimplemented (`501 Not Implemented` JSON, never fake success):
+//! - `PUT /configs` — config reload not implemented (API-01; was unconditional 204)
 //! - `GET /connections` — live connection tracking not implemented
-//! - `GET /proxies/{name}/delay` — active latency probing not implemented (returns 404 first if proxy does not exist)
-//! - `GET /traffic`, `GET /logs`, `GET /memory` — WebSocket streaming not implemented
+//! - `GET /proxies/{name}/delay`, `GET /group/{name}/delay` — active latency
+//!   probing not implemented (API-02; proxy delay returns 404 first if the
+//!   proxy does not exist). No TCP-only probe is reported as HTTP delay.
+//! - `GET /traffic`, `GET /logs`, `GET /memory` — WebSocket streaming not
+//!   implemented (API-04; 501 also when `Upgrade: websocket` is sent, no
+//!   write-only socket pretending to be a stream)
 
 use crate::core::{arr, kind_of, s, u, Registry};
 use anyhow::{anyhow, Result};
@@ -112,9 +116,9 @@ fn normalize_controller_addr(raw: &str) -> Result<String> {
         return Ok(normalized);
     }
     // Also permit host:port (e.g. localhost:9090) with a valid numeric u16 port.
-    let (host, port_s) = normalized
-        .rsplit_once(':')
-        .ok_or_else(|| anyhow!("experimental.clash_api.external_controller: invalid address '{raw}'"))?;
+    let (host, port_s) = normalized.rsplit_once(':').ok_or_else(|| {
+        anyhow!("experimental.clash_api.external_controller: invalid address '{raw}'")
+    })?;
     if host.is_empty() {
         return Err(anyhow!(
             "experimental.clash_api.external_controller: missing host in '{raw}'"
@@ -287,9 +291,11 @@ pub(crate) fn has_direct_outbound(reg: &Registry) -> bool {
     if reg.outbounds.contains_key("direct") {
         return true;
     }
-    reg.order
-        .iter()
-        .any(|tag| reg.outbounds.get(tag).is_some_and(|ob| ob.kind() == "direct"))
+    reg.order.iter().any(|tag| {
+        reg.outbounds
+            .get(tag)
+            .is_some_and(|ob| ob.kind() == "direct")
+    })
 }
 
 pub struct ClashApi {
@@ -393,7 +399,10 @@ impl ClashApi {
                 headers.push(("Access-Control-Allow-Origin".to_string(), "*".to_string()));
             } else if let Some(origin) = req_origin {
                 if self.cfg.allow_origin.iter().any(|o| o == origin) {
-                    headers.push(("Access-Control-Allow-Origin".to_string(), origin.to_string()));
+                    headers.push((
+                        "Access-Control-Allow-Origin".to_string(),
+                        origin.to_string(),
+                    ));
                     headers.push(("Vary".to_string(), "Origin".to_string()));
                 }
             } else if self.cfg.allow_origin.len() == 1 {
@@ -445,7 +454,8 @@ impl ClashApi {
         let cors = self.cors_headers(origin, false);
 
         if !self.check_auth(&req.headers) {
-            let mut resp = HttpResponse::json(401, "Unauthorized", &json!({"message": "Unauthorized"}));
+            let mut resp =
+                HttpResponse::json(401, "Unauthorized", &json!({"message": "Unauthorized"}));
             resp.extra_headers = cors;
             resp.extra_headers
                 .push(("WWW-Authenticate".to_string(), "Bearer".to_string()));
@@ -472,7 +482,14 @@ impl ClashApi {
             "/configs" => match req.method.as_str() {
                 "GET" => self.handle_get_configs(),
                 "PATCH" => self.handle_patch_configs(&req.body),
-                "PUT" => HttpResponse::no_content(),
+                // API-01: reload is not implemented; never fake 204.
+                "PUT" => HttpResponse::json(
+                    501,
+                    "Not Implemented",
+                    &json!({
+                        "message": "config reload (PUT /configs) is not implemented in this kernel"
+                    }),
+                ),
                 _ => HttpResponse::method_not_allowed(),
             },
             "/proxies" => match req.method.as_str() {
@@ -506,7 +523,50 @@ impl ClashApi {
                 _ => HttpResponse::method_not_allowed(),
             },
             _ => {
-                if let Some(rest) = path.strip_prefix("/proxies/") {
+                if let Some(rest) = path.strip_prefix("/group/") {
+                    // API-02: mihomo group delay endpoint; explicit 501
+                    // instead of a misleading 404 or TCP-only probe.
+                    match rest.strip_suffix("/delay") {
+                        Some(encoded) if !encoded.is_empty() && !encoded.contains('/') => {
+                            if req.method != "GET" {
+                                HttpResponse::method_not_allowed()
+                            } else {
+                                match percent_decode(encoded) {
+                                    Err(e) => HttpResponse::bad_request(&format!(
+                                        "invalid group name encoding: {e}"
+                                    )),
+                                    Ok(name) if !self.registry.outbounds.contains_key(&name) => {
+                                        HttpResponse::not_found(&format!("group not found: {name}"))
+                                    }
+                                    Ok(_) => HttpResponse::json(
+                                        501,
+                                        "Not Implemented",
+                                        &json!({
+                                            "message": "group delay test is not implemented in this kernel"
+                                        }),
+                                    ),
+                                }
+                            }
+                        }
+                        _ => HttpResponse::not_found("not found"),
+                    }
+                } else if let Some(rest) = path.strip_prefix("/connections/") {
+                    // DELETE /connections/{id}: same explicit 501 as the list.
+                    if !rest.is_empty() && !rest.contains('/') {
+                        match req.method.as_str() {
+                            "DELETE" | "GET" => HttpResponse::json(
+                                501,
+                                "Not Implemented",
+                                &json!({
+                                    "message": "connection tracking is not implemented in this kernel"
+                                }),
+                            ),
+                            _ => HttpResponse::method_not_allowed(),
+                        }
+                    } else {
+                        HttpResponse::not_found("not found")
+                    }
+                } else if let Some(rest) = path.strip_prefix("/proxies/") {
                     self.handle_proxy_subroute(&req.method, rest, &req.body)
                 } else {
                     HttpResponse::not_found("not found")
@@ -548,6 +608,25 @@ impl ClashApi {
         let Some(obj) = parsed.as_object() else {
             return HttpResponse::bad_request("request body must be a JSON object");
         };
+        // Only `mode` is live-updatable; any other field must not be
+        // silently ignored behind a 204 (API-01 class).
+        let unsupported: Vec<&str> = obj
+            .keys()
+            .map(|k| k.as_str())
+            .filter(|k| *k != "mode")
+            .collect();
+        if !unsupported.is_empty() {
+            return HttpResponse::json(
+                501,
+                "Not Implemented",
+                &json!({
+                    "message": format!(
+                        "PATCH /configs fields not implemented in this kernel: {}",
+                        unsupported.join(", ")
+                    )
+                }),
+            );
+        }
         if let Some(mode_val) = obj.get("mode") {
             let Some(mode_str) = mode_val.as_str() else {
                 return HttpResponse::bad_request("mode must be a string (rule|global|direct)");
@@ -624,7 +703,9 @@ impl ClashApi {
 
         let name = match percent_decode(rest) {
             Ok(n) => n,
-            Err(e) => return HttpResponse::bad_request(&format!("invalid proxy name encoding: {e}")),
+            Err(e) => {
+                return HttpResponse::bad_request(&format!("invalid proxy name encoding: {e}"))
+            }
         };
 
         match method {
@@ -873,7 +954,9 @@ async fn read_http_request(stream: &mut TcpStream) -> Result<Option<HttpRequest>
             break pos;
         }
         if buf.len() >= MAX_HEADER_BYTES {
-            return Err(anyhow!("http request header exceeds {MAX_HEADER_BYTES} bytes"));
+            return Err(anyhow!(
+                "http request header exceeds {MAX_HEADER_BYTES} bytes"
+            ));
         }
         let n = tokio::time::timeout(IO_TIMEOUT, stream.read(&mut tmp))
             .await
@@ -969,4 +1052,111 @@ async fn handle_connection(mut stream: TcpStream, api: Arc<ClashApi>) -> Result<
         .map_err(|_| anyhow!("http write timeout"))??;
     let _ = stream.shutdown().await;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::Registry;
+
+    fn test_api(with_direct: bool) -> Arc<ClashApi> {
+        let cfg = json!({
+            "experimental": { "clash_api": { "external_controller": "127.0.0.1:0" } },
+            "outbounds": [{ "type": "direct", "tag": "direct" }]
+        });
+        let mut registry = Registry::default();
+        if with_direct {
+            let ob = crate::outbound_basic::build(
+                &json!({ "type": "direct", "tag": "direct" }),
+                &registry,
+            )
+            .expect("direct build")
+            .expect("direct outbound");
+            registry.order.push("direct".to_string());
+            registry.outbounds.insert("direct".to_string(), ob);
+        }
+        ClashApi::from_config(&cfg, registry)
+            .expect("clash api config")
+            .expect("clash api present")
+    }
+
+    fn req(method: &str, target: &str, headers: &[(&str, &str)], body: &[u8]) -> HttpRequest {
+        HttpRequest {
+            method: method.to_string(),
+            target: target.to_string(),
+            headers: headers
+                .iter()
+                .map(|(k, v)| (k.to_ascii_lowercase(), v.to_string()))
+                .collect(),
+            body: body.to_vec(),
+        }
+    }
+
+    #[test]
+    fn api01_put_configs_is_501_not_fake_204() {
+        let api = test_api(false);
+        let resp = api.dispatch(&req("PUT", "/configs", &[], b"{\"path\":\"x.json\"}"));
+        assert_eq!(resp.status, 501);
+        // PATCH mode update remains implemented (regression).
+        let resp = api.dispatch(&req("PATCH", "/configs", &[], b"{\"mode\":\"rule\"}"));
+        assert_eq!(resp.status, 204);
+        let resp = api.dispatch(&req("GET", "/configs", &[], b""));
+        assert_eq!(resp.status, 200);
+        // PATCH with non-mode fields: explicit 501, never silent 204.
+        let resp = api.dispatch(&req(
+            "PATCH",
+            "/configs",
+            &[],
+            b"{\"mode\":\"rule\",\"port\":7890}",
+        ));
+        assert_eq!(resp.status, 501);
+        // DELETE /connections/{id}: explicit 501, not 404.
+        let resp = api.dispatch(&req("DELETE", "/connections/abc-123", &[], b""));
+        assert_eq!(resp.status, 501);
+    }
+
+    #[test]
+    fn api02_delay_endpoints_are_explicit_501() {
+        let api = test_api(true);
+        // Existing proxy: 501, never a TCP-only "delay" number.
+        let resp = api.dispatch(&req(
+            "GET",
+            "/proxies/direct/delay?url=https://www.gstatic.com/generate_204&timeout=5000",
+            &[],
+            b"",
+        ));
+        assert_eq!(resp.status, 501);
+        // Missing proxy: 404 first.
+        let resp = api.dispatch(&req("GET", "/proxies/nope/delay", &[], b""));
+        assert_eq!(resp.status, 404);
+        // Group delay: explicit 501, not 404.
+        let resp = api.dispatch(&req("GET", "/group/direct/delay", &[], b""));
+        assert_eq!(resp.status, 501);
+        let resp = api.dispatch(&req("POST", "/group/direct/delay", &[], b""));
+        assert_eq!(resp.status, 405);
+        // Missing group: 404 first, like /proxies/{name}/delay.
+        let resp = api.dispatch(&req("GET", "/group/nope/delay", &[], b""));
+        assert_eq!(resp.status, 404);
+        let resp = api.dispatch(&req("GET", "/group/%ZZ/delay", &[], b""));
+        assert_eq!(resp.status, 400);
+    }
+
+    #[test]
+    fn api04_websocket_endpoints_are_501_even_with_upgrade() {
+        let api = test_api(false);
+        for path in ["/traffic", "/logs", "/memory", "/connections"] {
+            let resp = api.dispatch(&req(
+                "GET",
+                path,
+                &[
+                    ("upgrade", "websocket"),
+                    ("connection", "Upgrade"),
+                    ("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ=="),
+                    ("sec-websocket-version", "13"),
+                ],
+                b"",
+            ));
+            assert_eq!(resp.status, 501, "{path} must not fake a WS stream");
+        }
+    }
 }
