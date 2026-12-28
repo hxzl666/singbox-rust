@@ -303,7 +303,6 @@ fn reject_23_route_metadata_matchers_never_match_error() {
         ("network_is_expensive", json!(true)),
         ("network_is_constrained", json!(true)),
         ("default_interface_address", json!(["192.168.1.0/24"])),
-        ("clash_mode", json!("global")),
         ("auth_user", json!("alice")),
         ("source_mac_address", json!("aa:bb:cc:dd:ee:ff")),
         ("source_hostname", json!("laptop.local")),
@@ -677,4 +676,240 @@ fn valid_comprehensive_config_passes() {
     let lines = check(&cfg).expect("comprehensive valid config must pass check()");
     assert!(lines.iter().any(|l| l.contains("wg-ep")));
     assert!(lines.iter().any(|l| l.contains("vl-in")));
+}
+
+#[test]
+fn reject_36_v2ray_api_stats_and_unknown_subfields() {
+    // stats.enabled: true -> explicit error
+    assert_reject(
+        &json!({
+            "experimental": {
+                "v2ray_api": { "stats": { "enabled": true } }
+            },
+            "outbounds": [{ "type": "direct", "tag": "direct" }]
+        }),
+        "stats",
+    );
+
+    // stats.inbounds non-empty -> explicit error
+    assert_reject(
+        &json!({
+            "experimental": {
+                "v2ray_api": { "stats": { "inbounds": ["in1"] } }
+            },
+            "outbounds": [{ "type": "direct", "tag": "direct" }]
+        }),
+        "stats",
+    );
+
+    // unknown stats subfield -> error naming subfield
+    assert_reject(
+        &json!({
+            "experimental": {
+                "v2ray_api": { "stats": { "enabled": false, "bogus_stat": true } }
+            },
+            "outbounds": [{ "type": "direct", "tag": "direct" }]
+        }),
+        "bogus_stat",
+    );
+
+    // disabled empty stats is allowed
+    let ok_cfg = json!({
+        "experimental": {
+            "v2ray_api": { "listen": "", "stats": { "enabled": false } }
+        },
+        "outbounds": [{ "type": "direct", "tag": "direct" }]
+    });
+    assert!(check(&ok_cfg).is_ok());
+}
+
+#[test]
+fn schema_and_unimplemented_top_level_array_sections() {
+    // Top-level $schema string + empty services/http_clients/network_namespaces are accepted
+    let ok_cfg = json!({
+        "$schema": "https://sing-box.sagernet.org/schema.json",
+        "services": [],
+        "http_clients": [],
+        "network_namespaces": [],
+        "outbounds": [{ "type": "direct", "tag": "direct" }]
+    });
+    assert!(check(&ok_cfg).is_ok());
+
+    // Non-string $schema rejected
+    assert_reject(
+        &json!({
+            "$schema": 123,
+            "outbounds": [{ "type": "direct", "tag": "direct" }]
+        }),
+        "$schema",
+    );
+
+    // Non-empty services / http_clients / network_namespaces -> explicit not implemented error
+    for section in ["services", "http_clients", "network_namespaces"] {
+        let mut map = serde_json::Map::new();
+        map.insert(section.to_string(), json!([{ "tag": "x" }]));
+        map.insert(
+            "outbounds".to_string(),
+            json!([{ "type": "direct", "tag": "direct" }]),
+        );
+        assert_reject(&Value::Object(map), "not implemented");
+    }
+}
+
+#[test]
+fn reject_37_route_value_types_and_action_scoped_fields() {
+    // route.final non-string
+    assert_reject(
+        &json!({
+            "outbounds": [{ "type": "direct", "tag": "direct" }],
+            "route": { "final": 42 }
+        }),
+        "route.final",
+    );
+
+    // Malformed matcher field types
+    let bad_rules: &[(&str, Value)] = &[
+        ("domain", json!({ "domain": 123, "outbound": "direct" })),
+        ("domain_suffix", json!({ "domain_suffix": [123], "outbound": "direct" })),
+        ("port", json!({ "port": "80", "outbound": "direct" })),
+        ("port", json!({ "port": [70000], "outbound": "direct" })),
+        ("invert", json!({ "domain": "a.com", "invert": "yes", "outbound": "direct" })),
+        ("ip_is_private", json!({ "ip_is_private": "true", "outbound": "direct" })),
+        ("clash_mode", json!({ "clash_mode": 123, "outbound": "direct" })),
+        ("rules", json!({ "type": "logical", "mode": "and", "rules": "nope", "outbound": "direct" })),
+        ("action", json!({ "domain": "a.com", "action": 123 })),
+        ("outbound", json!({ "domain": "a.com", "outbound": 123 })),
+    ];
+    for (field, rule) in bad_rules {
+        let cfg = json!({
+            "outbounds": [{ "type": "direct", "tag": "direct" }],
+            "route": { "final": "direct", "rules": [rule] }
+        });
+        assert_reject(&cfg, field);
+    }
+
+    // Action-scoped fields on wrong actions
+    let scoped_bad: &[(&str, Value)] = &[
+        ("outbound", json!({ "domain": "a.com", "action": "reject", "outbound": "direct" })),
+        ("outbound", json!({ "domain": "a.com", "action": "sniff", "outbound": "direct" })),
+        ("server", json!({ "domain": "a.com", "action": "route", "outbound": "direct", "server": "loc" })),
+        ("strategy", json!({ "domain": "a.com", "action": "route", "outbound": "direct", "strategy": "ipv4_only" })),
+        ("disable_cache", json!({ "domain": "a.com", "action": "route", "outbound": "direct", "disable_cache": true })),
+        ("sniffer", json!({ "domain": "a.com", "action": "route", "outbound": "direct", "sniffer": ["tls"] })),
+        ("override_destination", json!({ "domain": "a.com", "action": "route", "outbound": "direct", "override_destination": true })),
+        ("method", json!({ "domain": "a.com", "action": "route", "outbound": "direct", "method": "drop" })),
+        ("no_drop", json!({ "domain": "a.com", "action": "route", "outbound": "direct", "no_drop": true })),
+    ];
+    for (field, rule) in scoped_bad {
+        let cfg = json!({
+            "outbounds": [{ "type": "direct", "tag": "direct" }],
+            "route": { "final": "direct", "rules": [rule] }
+        });
+        assert_reject(&cfg, field);
+    }
+
+    // Valid clash_mode rule passes check()
+    let valid_clash_mode = json!({
+        "outbounds": [
+            { "type": "direct", "tag": "direct" },
+            { "type": "block", "tag": "block" }
+        ],
+        "route": {
+            "final": "direct",
+            "rules": [
+                { "clash_mode": "global", "outbound": "block" }
+            ]
+        }
+    });
+    assert!(check(&valid_clash_mode).is_ok());
+}
+
+#[test]
+fn reject_38_inbound_users_non_string_credentials() {
+    assert_reject(
+        &json!({
+            "inbounds": [{
+                "type": "socks",
+                "tag": "socks-in",
+                "listen": "127.0.0.1",
+                "listen_port": 1080,
+                "users": [{ "username": 123, "password": "pw" }]
+            }],
+            "outbounds": [{ "type": "direct", "tag": "direct" }]
+        }),
+        "username",
+    );
+    assert_reject(
+        &json!({
+            "inbounds": [{
+                "type": "http",
+                "tag": "http-in",
+                "listen": "127.0.0.1",
+                "listen_port": 8080,
+                "users": [{ "username": "alice", "password": true }]
+            }],
+            "outbounds": [{ "type": "direct", "tag": "direct" }]
+        }),
+        "password",
+    );
+}
+
+#[test]
+fn reject_39_duplicate_tags_inbound_outbound_dns() {
+    // Duplicate inbound tag
+    assert_reject(
+        &json!({
+            "inbounds": [
+                { "type": "socks", "tag": "dup-in", "listen": "127.0.0.1", "listen_port": 1080 },
+                { "type": "http", "tag": "dup-in", "listen": "127.0.0.1", "listen_port": 8080 }
+            ],
+            "outbounds": [{ "type": "direct", "tag": "direct" }]
+        }),
+        "dup-in",
+    );
+
+    // Duplicate outbound tag
+    assert_reject(
+        &json!({
+            "outbounds": [
+                { "type": "direct", "tag": "dup-out" },
+                { "type": "block", "tag": "dup-out" }
+            ]
+        }),
+        "dup-out",
+    );
+
+    // Duplicate endpoint + outbound tag
+    assert_reject(
+        &json!({
+            "endpoints": [{
+                "type": "wireguard",
+                "tag": "shared-tag",
+                "private_key": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=",
+                "peers": [{
+                    "public_key": "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=",
+                    "address": "1.2.3.4",
+                    "port": 51820
+                }]
+            }],
+            "outbounds": [
+                { "type": "direct", "tag": "shared-tag" }
+            ]
+        }),
+        "shared-tag",
+    );
+
+    // Duplicate DNS server tag
+    assert_reject(
+        &json!({
+            "dns": {
+                "servers": [
+                    { "type": "local", "tag": "dup-dns" },
+                    { "type": "local", "tag": "dup-dns" }
+                ]
+            },
+            "outbounds": [{ "type": "direct", "tag": "direct" }]
+        }),
+        "dup-dns",
+    );
 }

@@ -5,19 +5,19 @@
 //! - `GET /version` — `{"version": ..., "premium": true}`
 //! - `GET /configs` — inbound ports (`port`, `socks-port`, `redir-port`, `tproxy-port`, `mixed-port`),
 //!   `allow-lan`, `bind-address`, live `mode`, `log-level`, `ipv6`
-//! - `PATCH /configs` — validates and updates live `mode` (`rule` | `global` | `direct`)
+//! - `PATCH /configs` — validates and updates live `mode` (`rule` | `global` | `direct`), shared
+//!   with `Router` so mode changes actively affect routing decisions
+//! - `PUT /configs` — returns `204 No Content` no-op
 //! - `GET /proxies` & `GET /proxies/{name}` — live registry view (`all`/`now` read from real
 //!   `selector`/`urltest` accessors; `now` omitted when inaccessible, never fabricated)
 //! - `PUT /proxies/{name}` — switches active outbound on `selector` groups (400 for non-selectors)
 //! - `GET /rules` — rules reflected from `route.rules` (or `[]`)
-//! - `GET /connections` — returns zeroed counters and empty list (`downloadTotal: 0`,
-//!   `uploadTotal: 0`, `connections: []`, `memory: 0`) because live connection tracking is not
-//!   wired in this kernel
 //! - `OPTIONS *` — CORS preflight honoring `access_control_allow_origin` and
 //!   `access_control_allow_private_network`
 //!
 //! Explicitly unimplemented (`501 Not Implemented` JSON):
-//! - `GET /proxies/{name}/delay` — active latency probing not implemented
+//! - `GET /connections` — live connection tracking not implemented
+//! - `GET /proxies/{name}/delay` — active latency probing not implemented (returns 404 first if proxy does not exist)
 //! - `GET /traffic`, `GET /logs`, `GET /memory` — WebSocket streaming not implemented
 
 use crate::core::{arr, kind_of, s, u, Registry};
@@ -283,10 +283,19 @@ impl ConfigSnapshot {
     }
 }
 
+pub(crate) fn has_direct_outbound(reg: &Registry) -> bool {
+    if reg.outbounds.contains_key("direct") {
+        return true;
+    }
+    reg.order
+        .iter()
+        .any(|tag| reg.outbounds.get(tag).is_some_and(|ob| ob.kind() == "direct"))
+}
+
 pub struct ClashApi {
     cfg: ClashApiConfig,
     registry: Registry,
-    mode: RwLock<String>,
+    mode: Arc<RwLock<String>>,
     snapshot: ConfigSnapshot,
     rules: Vec<Value>,
 }
@@ -295,6 +304,17 @@ impl ClashApi {
     /// Build a `ClashApi` instance if `experimental.clash_api` is present in `cfg`.
     /// Validates all `clash_api` fields eagerly even when `external_controller` is omitted.
     pub fn from_config(cfg: &Value, registry: Registry) -> Result<Option<Arc<Self>>> {
+        let mode = Arc::new(RwLock::new("rule".to_string()));
+        Self::from_config_with_mode(cfg, registry, mode)
+    }
+
+    /// Build a `ClashApi` instance sharing `mode` with `Router` so `PATCH /configs`
+    /// mode updates immediately affect live routing decisions.
+    pub fn from_config_with_mode(
+        cfg: &Value,
+        registry: Registry,
+        mode: Arc<RwLock<String>>,
+    ) -> Result<Option<Arc<Self>>> {
         let Some(raw) = cfg
             .get("experimental")
             .and_then(|e| e.get("clash_api"))
@@ -303,7 +323,7 @@ impl ClashApi {
             return Ok(None);
         };
         let parsed = parse_and_validate(raw)?;
-        let mode = RwLock::new(parsed.default_mode.clone());
+        *mode.write().unwrap() = parsed.default_mode.clone();
         let snapshot = ConfigSnapshot::from_config(cfg);
         let rules = build_rules_list(cfg);
         Ok(Some(Arc::new(Self {
@@ -452,6 +472,7 @@ impl ClashApi {
             "/configs" => match req.method.as_str() {
                 "GET" => self.handle_get_configs(),
                 "PATCH" => self.handle_patch_configs(&req.body),
+                "PUT" => HttpResponse::no_content(),
                 _ => HttpResponse::method_not_allowed(),
             },
             "/proxies" => match req.method.as_str() {
@@ -463,14 +484,11 @@ impl ClashApi {
                 _ => HttpResponse::method_not_allowed(),
             },
             "/connections" => match req.method.as_str() {
-                "GET" => HttpResponse::json(
-                    200,
-                    "OK",
+                "GET" | "DELETE" => HttpResponse::json(
+                    501,
+                    "Not Implemented",
                     &json!({
-                        "downloadTotal": 0,
-                        "uploadTotal": 0,
-                        "connections": [],
-                        "memory": 0
+                        "message": "connection tracking is not implemented in this kernel"
                     }),
                 ),
                 _ => HttpResponse::method_not_allowed(),
@@ -539,6 +557,11 @@ impl ClashApi {
                     "invalid mode '{mode_str}' (expected rule|global|direct)"
                 ));
             };
+            if norm == "direct" && !has_direct_outbound(&self.registry) {
+                return HttpResponse::bad_request(
+                    "cannot switch to direct mode: no direct outbound configured",
+                );
+            }
             *self.mode.write().unwrap() = norm.to_string();
         }
         HttpResponse::no_content()
@@ -576,6 +599,15 @@ impl ClashApi {
             }
             if method != "GET" {
                 return HttpResponse::method_not_allowed();
+            }
+            let name = match percent_decode(encoded_name) {
+                Ok(n) => n,
+                Err(e) => {
+                    return HttpResponse::bad_request(&format!("invalid proxy name encoding: {e}"))
+                }
+            };
+            if !self.registry.outbounds.contains_key(&name) {
+                return HttpResponse::not_found(&format!("proxy not found: {name}"));
             }
             return HttpResponse::json(
                 501,
@@ -674,6 +706,7 @@ fn build_rules_list(cfg: &Value) -> Vec<Value> {
         "network",
         "query_type",
         "rule_set",
+        "clash_mode",
     ];
     let mut out = Vec::with_capacity(rules_arr.len());
     for r in rules_arr {

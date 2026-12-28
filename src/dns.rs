@@ -12,10 +12,11 @@
 //! - `dns.rules[]` routing with matchers (`domain`, `domain_suffix`, `domain_keyword`,
 //!   `domain_regex`, `query_type`, `inbound`, `invert`, logical `and`/`or`),
 //!   and actions (`route` + legacy `{server,...}`, `reject`, `predefined`).
-//! - Response cache keyed `(server_tag, strategy, host)` for lookups and
-//!   `(server_tag, qtype, qname)` for wire exchanges, honouring `dns.disable_cache`,
-//!   `dns.cache_capacity` (evict oldest), `dns.disable_expire`, `dns.independent_cache`
-//!   (always independent per server tag), and per-rule `disable_cache`/`rewrite_ttl`.
+//! - Response cache keyed `(server_key, strategy, host, ecs, rewrite_ttl)` for lookups and
+//!   `(server_key, qtype, qname, ecs, rewrite_ttl)` for wire exchanges, honouring
+//!   `dns.disable_cache`, `dns.cache_capacity` (LRU eviction; `< 1024` ignored -> default 4096),
+//!   `dns.disable_expire`, `dns.independent_cache` (false=shared across servers, true=per-server),
+//!   and per-rule `disable_cache`/`rewrite_ttl`.
 //! - EDNS0 Client Subnet (RFC 7871) wired for global/server/rule `client_subnet`.
 //! - Strict validation: unknown top-level, server, fakeip, or rule fields and
 //!   unsupported server types/fields/rule matchers/actions return explicit errors
@@ -47,7 +48,10 @@ const DNS_MAX_CONCURRENT: usize = 256;
 /// still parks at most this many caller tasks.
 const DNS_MAX_WAITERS: usize = DNS_MAX_CONCURRENT + 2048;
 const DEFAULT_CACHE_CAPACITY: usize = 4096;
+const MIN_CACHE_CAPACITY: usize = 1024;
 const DEFAULT_CACHE_TTL_SECS: u32 = 60;
+const REJECT_THROTTLE_LIMIT: usize = 50;
+const REJECT_THROTTLE_WINDOW: Duration = Duration::from_secs(30);
 
 const QTYPE_A: u16 = 1;
 const QTYPE_NS: u16 = 2;
@@ -99,9 +103,9 @@ pub struct DnsClient {
     /// Bounded response cache for lookups and wire exchanges.
     /// Notes on top-level cache flags:
     /// - `disable_cache`: bypasses cache read/write completely when true.
-    /// - `cache_capacity`: bounds entries and evicts oldest on insert (default 4096).
+    /// - `cache_capacity`: bounds entries with LRU eviction (default 4096; values <1024 use default).
     /// - `disable_expire`: keeps expired entries alive until evicted by capacity.
-    /// - `independent_cache`: always honoured because cache keys include `server_tag`.
+    /// - `independent_cache`: false (default) shares cache across servers; true keys per server tag.
     /// - `reverse_mapping` / `optimistic`: rejected with explicit error when true.
     cache: DnsCache,
     /// Concurrency cap: exchange/lookup are spawned per query by
@@ -146,7 +150,7 @@ enum ServerKind {
     Local,
     Hosts(HostsTable),
     FakeIp {
-        v4: FakeIpPool,
+        v4: Option<FakeIpPool>,
         v6: Option<FakeIpPoolV6>,
     },
 }
@@ -163,7 +167,7 @@ impl HostsTable {
 }
 
 /// EDNS0 Client Subnet (RFC 7871) option payload.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct ClientSubnet {
     family: u16, // 1 = IPv4, 2 = IPv6
     source_prefix: u8,
@@ -223,17 +227,21 @@ impl ClientSubnet {
 // Response Cache (lookup + wire exchange)
 // ============================================================================
 
-type LookupCacheKey = (String, String, String); // (server_tag, strategy, host)
-type WireCacheKey = (String, u16, String); // (server_tag, qtype, qname)
+/// `(server_key, strategy, host, effective_ecs, rewrite_ttl)`
+type LookupCacheKey = (String, String, String, Option<ClientSubnet>, Option<u32>);
+/// `(server_key, qtype, qname, effective_ecs, rewrite_ttl)`
+type WireCacheKey = (String, u16, String, Option<ClientSubnet>, Option<u32>);
 
 struct TimedEntry<V> {
     value: V,
     expires_at: Instant,
+    seq: u64,
 }
 
 struct BoundedCache<K, V> {
     map: HashMap<K, TimedEntry<V>>,
-    order: VecDeque<K>,
+    order: VecDeque<(u64, K)>,
+    use_seq: u64,
 }
 
 impl<K, V> Default for BoundedCache<K, V> {
@@ -241,20 +249,41 @@ impl<K, V> Default for BoundedCache<K, V> {
         Self {
             map: HashMap::new(),
             order: VecDeque::new(),
+            use_seq: 0,
         }
     }
 }
 
 impl<K: Eq + std::hash::Hash + Clone, V: Clone> BoundedCache<K, V> {
+    fn compact(&mut self, bound: usize) {
+        if self.order.len() > bound.saturating_mul(2).max(256) {
+            let map = &self.map;
+            self.order
+                .retain(|(seq, k)| map.get(k).is_some_and(|e| e.seq == *seq));
+        }
+    }
+
     fn get(&mut self, key: &K, disable_expire: bool) -> Option<V> {
         let now = Instant::now();
-        if let Some(entry) = self.map.get(key) {
-            if disable_expire || now < entry.expires_at {
-                return Some(entry.value.clone());
-            }
+        let expired = match self.map.get(key) {
+            Some(entry) => !disable_expire && now >= entry.expires_at,
+            None => return None,
+        };
+        if expired {
             self.map.remove(key);
+            return None;
         }
-        None
+        self.use_seq = self.use_seq.wrapping_add(1);
+        let seq = self.use_seq;
+        let val = {
+            let entry = self.map.get_mut(key)?;
+            entry.seq = seq;
+            entry.value.clone()
+        };
+        self.order.push_back((seq, key.clone()));
+        let len = self.map.len();
+        self.compact(len);
+        Some(val)
     }
 
     fn insert(&mut self, key: K, value: V, ttl: Duration, capacity: usize) {
@@ -262,44 +291,74 @@ impl<K: Eq + std::hash::Hash + Clone, V: Clone> BoundedCache<K, V> {
             return;
         }
         let expires_at = Instant::now() + ttl;
+        self.use_seq = self.use_seq.wrapping_add(1);
+        let seq = self.use_seq;
         if self.map.contains_key(&key) {
-            self.map.insert(key, TimedEntry { value, expires_at });
+            self.map.insert(
+                key.clone(),
+                TimedEntry {
+                    value,
+                    expires_at,
+                    seq,
+                },
+            );
+            self.order.push_back((seq, key));
+            self.compact(capacity);
             return;
         }
         while self.map.len() >= capacity {
-            let Some(oldest) = self.order.pop_front() else {
+            let Some((old_seq, oldest)) = self.order.pop_front() else {
                 break;
             };
-            if self.map.remove(&oldest).is_some() {
+            if self.map.get(&oldest).is_some_and(|e| e.seq == old_seq) {
+                self.map.remove(&oldest);
                 break;
             }
         }
-        self.order.push_back(key.clone());
-        self.map.insert(key, TimedEntry { value, expires_at });
-        // Compact stale keys in `order` if expired removals left excess entries.
-        if self.order.len() > (capacity * 2).max(256) {
-            let map = &self.map;
-            self.order.retain(|k| map.contains_key(k));
-        }
+        self.order.push_back((seq, key.clone()));
+        self.map.insert(
+            key,
+            TimedEntry {
+                value,
+                expires_at,
+                seq,
+            },
+        );
+        self.compact(capacity);
     }
 }
 
 struct DnsCache {
     disable_cache: bool,
     disable_expire: bool,
+    independent_cache: bool,
     capacity: usize,
     lookup: Mutex<BoundedCache<LookupCacheKey, Vec<IpAddr>>>,
     wire: Mutex<BoundedCache<WireCacheKey, Vec<u8>>>,
 }
 
 impl DnsCache {
-    fn new(disable_cache: bool, disable_expire: bool, capacity: usize) -> Self {
+    fn new(
+        disable_cache: bool,
+        disable_expire: bool,
+        independent_cache: bool,
+        capacity: usize,
+    ) -> Self {
         Self {
             disable_cache,
             disable_expire,
+            independent_cache,
             capacity,
             lookup: Mutex::new(BoundedCache::default()),
             wire: Mutex::new(BoundedCache::default()),
+        }
+    }
+
+    fn server_key(&self, server_tag: &str) -> String {
+        if self.independent_cache {
+            server_tag.to_string()
+        } else {
+            String::new()
         }
     }
 
@@ -473,6 +532,34 @@ fn match_suffix(host: &str, suf: &str) -> bool {
     }
 }
 
+#[derive(Default)]
+struct RejectThrottle {
+    timestamps: VecDeque<Instant>,
+}
+
+impl RejectThrottle {
+    /// Upstream sing-box reject throttling: after 50 rejects within 30s,
+    /// subsequent rejections drop instead of sending REFUSED until the window clears.
+    fn record_and_should_drop(&mut self) -> bool {
+        let now = Instant::now();
+        while let Some(&front) = self.timestamps.front() {
+            if now.saturating_duration_since(front) >= REJECT_THROTTLE_WINDOW {
+                self.timestamps.pop_front();
+            } else {
+                break;
+            }
+        }
+        if self.timestamps.len() >= REJECT_THROTTLE_LIMIT {
+            self.timestamps.pop_front();
+            self.timestamps.push_back(now);
+            true
+        } else {
+            self.timestamps.push_back(now);
+            false
+        }
+    }
+}
+
 enum DnsRuleAction {
     Route {
         server_idx: usize,
@@ -483,6 +570,8 @@ enum DnsRuleAction {
     },
     Reject {
         method: RejectMethod,
+        no_drop: bool,
+        throttle: Mutex<RejectThrottle>,
     },
     Predefined(PredefinedResponse),
 }
@@ -541,17 +630,15 @@ impl FakeIpPool {
             .ok_or_else(|| anyhow!("invalid fakeip inet4_range: {cidr}"))?;
         let ip: Ipv4Addr = ip_s.parse()?;
         let pfx: u32 = pfx_s.parse()?;
-        if pfx > 32 {
-            return Err(anyhow!("invalid fakeip prefix > 32: {cidr}"));
+        if pfx > 30 {
+            return Err(anyhow!(
+                "invalid fakeip inet4_range prefix /{pfx} (must be <= 30): {cidr}"
+            ));
         }
         let mask = if pfx == 0 { 0 } else { !0u32 << (32 - pfx) };
         let net = u32::from(ip) & mask;
         let broadcast = net | !mask;
-        let (first_host, last_host) = if pfx <= 30 {
-            (net.saturating_add(1), broadcast.saturating_sub(1))
-        } else {
-            (net, broadcast)
-        };
+        let (first_host, last_host) = (net.saturating_add(1), broadcast.saturating_sub(1));
         Ok(Self {
             net,
             mask,
@@ -680,17 +767,15 @@ impl FakeIpPoolV6 {
         let pfx: u32 = pfx_s
             .parse()
             .map_err(|e| anyhow!("invalid fakeip inet6_range prefix '{cidr}': {e}"))?;
-        if pfx > 128 {
-            return Err(anyhow!("invalid fakeip inet6 prefix > 128: {cidr}"));
+        if pfx > 126 {
+            return Err(anyhow!(
+                "invalid fakeip inet6_range prefix /{pfx} (must be <= 126): {cidr}"
+            ));
         }
         let mask = if pfx == 0 { 0 } else { !0u128 << (128 - pfx) };
         let net = u128::from(ip) & mask;
         let last = net | !mask;
-        let (first_host, last_host) = if pfx <= 126 {
-            (net.saturating_add(1), last.saturating_sub(1))
-        } else {
-            (net, last)
-        };
+        let (first_host, last_host) = (net.saturating_add(1), last.saturating_sub(1));
         Ok(Self {
             net,
             mask,
@@ -823,9 +908,7 @@ impl DnsClient {
 
         let disable_cache = parse_opt_bool(dns_cfg, "disable_cache", "dns")?.unwrap_or(false);
         let disable_expire = parse_opt_bool(dns_cfg, "disable_expire", "dns")?.unwrap_or(false);
-        // `independent_cache` is validated as bool and always honoured because
-        // cache keys include `server_tag`.
-        let _independent_cache =
+        let independent_cache =
             parse_opt_bool(dns_cfg, "independent_cache", "dns")?.unwrap_or(false);
         let reverse_mapping = parse_opt_bool(dns_cfg, "reverse_mapping", "dns")?.unwrap_or(false);
         if reverse_mapping {
@@ -842,11 +925,11 @@ impl DnsClient {
                 let cap = n
                     .as_u64()
                     .ok_or_else(|| anyhow!("dns.cache_capacity must be a non-negative integer"))?;
-                if cap == 0 {
+                // Upstream sing-box ignores cache_capacity < 1024 and uses the default (4096).
+                if cap < MIN_CACHE_CAPACITY as u64 {
                     DEFAULT_CACHE_CAPACITY
                 } else {
-                    usize::try_from(cap)
-                        .map_err(|_| anyhow!("dns.cache_capacity too large: {cap}"))?
+                    usize::try_from(cap).unwrap_or(usize::MAX)
                 }
             }
             Some(_) => return Err(anyhow!("dns.cache_capacity must be an integer")),
@@ -886,7 +969,6 @@ impl DnsClient {
                 }
             }
         }
-        let default_fakeip_v4 = global_fakeip_v4.unwrap_or("198.18.0.0/15");
 
         let mut servers = Vec::new();
         if let Some(svs_val) = dns_cfg.get("servers") {
@@ -898,7 +980,7 @@ impl DnsClient {
                     servers.push(parse_server(
                         sv,
                         fakeip_enabled,
-                        default_fakeip_v4,
+                        global_fakeip_v4,
                         global_fakeip_v6,
                     )?);
                 }
@@ -938,12 +1020,14 @@ impl DnsClient {
             .to_ascii_lowercase();
         validate_strategy(&default_strategy)?;
 
-        // Build tag -> index lookup for rule validation.
+        // Build tag -> index lookup for rule validation and reject duplicate tags.
         let mut server_idx_by_tag: HashMap<String, usize> = HashMap::new();
         if explicit_servers {
             for (i, sv) in servers.iter().enumerate() {
                 if !sv.tag.is_empty() {
-                    server_idx_by_tag.insert(sv.tag.clone(), i);
+                    if server_idx_by_tag.insert(sv.tag.clone(), i).is_some() {
+                        return Err(anyhow!("duplicate dns server tag '{}'", sv.tag));
+                    }
                 }
             }
         }
@@ -968,7 +1052,12 @@ impl DnsClient {
             default_idx,
             default_strategy,
             client_subnet,
-            cache: DnsCache::new(disable_cache, disable_expire, cache_capacity),
+            cache: DnsCache::new(
+                disable_cache,
+                disable_expire,
+                independent_cache,
+                cache_capacity,
+            ),
             sem: Arc::new(tokio::sync::Semaphore::new(DNS_MAX_CONCURRENT)),
             waiters: Arc::new(tokio::sync::Semaphore::new(DNS_MAX_WAITERS)),
         })
@@ -987,7 +1076,7 @@ impl DnsClient {
             default_idx: 0,
             default_strategy: "prefer_ipv4".into(),
             client_subnet: None,
-            cache: DnsCache::new(false, false, DEFAULT_CACHE_CAPACITY),
+            cache: DnsCache::new(false, false, false, DEFAULT_CACHE_CAPACITY),
             sem: Arc::new(tokio::sync::Semaphore::new(DNS_MAX_CONCURRENT)),
             waiters: Arc::new(tokio::sync::Semaphore::new(DNS_MAX_WAITERS)),
         }
@@ -1216,11 +1305,25 @@ impl DnsClient {
         caller_disable_cache: bool,
     ) -> Result<Vec<IpAddr>> {
         match action {
-            DnsRuleAction::Reject { method } => {
-                let m = match method {
-                    RejectMethod::Default => "refused",
-                    RejectMethod::Drop => "drop",
+            DnsRuleAction::Reject {
+                method,
+                no_drop,
+                throttle,
+            } => {
+                let dropped = match method {
+                    RejectMethod::Drop => true,
+                    RejectMethod::Default => {
+                        if *no_drop {
+                            false
+                        } else {
+                            throttle
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .record_and_should_drop()
+                        }
+                    }
                 };
+                let m = if dropped { "drop" } else { "refused" };
                 Err(anyhow!("dns lookup rejected ({m}) for {host}"))
             }
             DnsRuleAction::Predefined(pred) => {
@@ -1350,17 +1453,23 @@ impl DnsClient {
         rewrite_ttl: Option<u32>,
         rule_ecs: Option<&ClientSubnet>,
     ) -> Result<Vec<IpAddr>> {
+        let eff_ecs = rule_ecs
+            .or(sv.client_subnet.as_ref())
+            .or(self.client_subnet.as_ref());
         let use_cache = !disable_cache && !matches!(sv.kind, ServerKind::FakeIp { .. });
-        let cache_key = (sv.tag.clone(), strategy.to_string(), norm_host.to_string());
+        let cache_key = (
+            self.cache.server_key(&sv.tag),
+            strategy.to_string(),
+            norm_host.to_string(),
+            eff_ecs.cloned(),
+            rewrite_ttl,
+        );
         if use_cache {
             if let Some(cached) = self.cache.get_lookup(&cache_key) {
                 return Ok(cached);
             }
         }
 
-        let eff_ecs = rule_ecs
-            .or(sv.client_subnet.as_ref())
-            .or(self.client_subnet.as_ref());
         let (ips, upstream_ttl) = sv.query_with_strategy(host, strategy, eff_ecs).await?;
 
         if use_cache && !ips.is_empty() {
@@ -1392,10 +1501,26 @@ impl DnsClient {
 
         let (sv, rule_disable_cache, rewrite_ttl, rule_ecs) =
             match self.match_rule(&qname, Some(qtype), inbound) {
-                Some(DnsRuleAction::Reject { method }) => {
+                Some(DnsRuleAction::Reject {
+                    method,
+                    no_drop,
+                    throttle,
+                }) => {
                     return match method {
                         RejectMethod::Default => {
-                            Ok(build_rcode_response(query, q_end, RCODE_REFUSED))
+                            let dropped = if *no_drop {
+                                false
+                            } else {
+                                throttle
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .record_and_should_drop()
+                            };
+                            if dropped {
+                                Err(anyhow!("dns exchange rejected (drop: throttled) for {qname}"))
+                            } else {
+                                Ok(build_rcode_response(query, q_end, RCODE_REFUSED))
+                            }
                         }
                         RejectMethod::Drop => {
                             Err(anyhow!("dns exchange rejected (drop) for {qname}"))
@@ -1403,7 +1528,7 @@ impl DnsClient {
                     };
                 }
                 Some(DnsRuleAction::Predefined(pred)) => {
-                    return Ok(build_predefined_response(query, q_end, pred));
+                    return Ok(build_predefined_response(query, q_end, &qname, pred));
                 }
                 Some(DnsRuleAction::Route {
                     server_idx,
@@ -1420,8 +1545,17 @@ impl DnsClient {
                 None => (&self.servers[self.default_idx], false, None, None),
             };
 
+        let eff_ecs = rule_ecs
+            .or(sv.client_subnet.as_ref())
+            .or(self.client_subnet.as_ref());
         let use_cache = !rule_disable_cache && !matches!(sv.kind, ServerKind::FakeIp { .. });
-        let wire_key = (sv.tag.clone(), qtype, qname.clone());
+        let wire_key = (
+            self.cache.server_key(&sv.tag),
+            qtype,
+            qname.clone(),
+            eff_ecs.cloned(),
+            rewrite_ttl,
+        );
         if use_cache {
             if let Some(mut cached) = self.cache.get_wire(&wire_key) {
                 if cached.len() >= 2 {
@@ -1432,9 +1566,6 @@ impl DnsClient {
             }
         }
 
-        let eff_ecs = rule_ecs
-            .or(sv.client_subnet.as_ref())
-            .or(self.client_subnet.as_ref());
         let wire_query: std::borrow::Cow<'_, [u8]> = match eff_ecs {
             Some(ecs)
                 if matches!(
@@ -1491,8 +1622,18 @@ impl DnsClient {
             }
             ServerKind::FakeIp { v4, v6 } => match qtype {
                 QTYPE_A => {
-                    let ip = v4.allocate(&qname)?;
-                    build_synthetic_response_ttl(query, q_end, &[IpAddr::V4(ip)], QTYPE_A, synth_ttl)
+                    if let Some(pool4) = v4 {
+                        let ip = pool4.allocate(&qname)?;
+                        build_synthetic_response_ttl(
+                            query,
+                            q_end,
+                            &[IpAddr::V4(ip)],
+                            QTYPE_A,
+                            synth_ttl,
+                        )
+                    } else {
+                        build_synthetic_response_ttl(query, q_end, &[], QTYPE_A, synth_ttl)
+                    }
                 }
                 QTYPE_AAAA => {
                     if let Some(pool6) = v6 {
@@ -1581,7 +1722,7 @@ impl DnsClient {
         match ip {
             IpAddr::V4(v4) => {
                 for sv in &self.servers {
-                    if let ServerKind::FakeIp { v4: pool, .. } = &sv.kind {
+                    if let ServerKind::FakeIp { v4: Some(pool), .. } = &sv.kind {
                         if let Some(host) = pool.reverse(v4) {
                             return Some(host);
                         }
@@ -1605,7 +1746,7 @@ impl DnsClient {
     pub fn is_fakeip(&self, ip: IpAddr) -> bool {
         match ip {
             IpAddr::V4(v4) => self.servers.iter().any(|sv| match &sv.kind {
-                ServerKind::FakeIp { v4: pool, .. } => pool.contains(v4),
+                ServerKind::FakeIp { v4: Some(pool), .. } => pool.contains(v4),
                 _ => false,
             }),
             IpAddr::V6(v6) => self.servers.iter().any(|sv| match &sv.kind {
@@ -1636,7 +1777,15 @@ impl DnsServer {
                 Ok((apply_strategy(ips, strategy, host)?, None))
             }
             ServerKind::FakeIp { v4, v6 } => match strategy {
-                "ipv4_only" => Ok((vec![IpAddr::V4(v4.allocate(host)?)], None)),
+                "ipv4_only" => {
+                    let Some(pool4) = v4 else {
+                        return Err(anyhow!(
+                            "fakeip server '{}' has no inet4_range for ipv4_only ({host})",
+                            self.tag
+                        ));
+                    };
+                    Ok((vec![IpAddr::V4(pool4.allocate(host)?)], None))
+                }
                 "ipv6_only" => {
                     let Some(pool6) = v6 else {
                         return Err(anyhow!(
@@ -1647,7 +1796,10 @@ impl DnsServer {
                     Ok((vec![IpAddr::V6(pool6.allocate(host)?)], None))
                 }
                 _ => {
-                    let mut ips = vec![IpAddr::V4(v4.allocate(host)?)];
+                    let mut ips = Vec::new();
+                    if let Some(pool4) = v4 {
+                        ips.push(IpAddr::V4(pool4.allocate(host)?));
+                    }
                     if let Some(pool6) = v6 {
                         ips.push(IpAddr::V6(pool6.allocate(host)?));
                     }
@@ -1853,7 +2005,7 @@ const SERVER_COMMON_FIELDS: &[&str] = &[
 fn parse_server(
     v: &Value,
     fakeip_enabled: bool,
-    default_fakeip_v4: &str,
+    default_fakeip_v4: Option<&str>,
     default_fakeip_v6: Option<&str>,
 ) -> Result<DnsServer> {
     let obj = v
@@ -1976,12 +2128,17 @@ fn parse_server(
             }
             let range4 = parse_opt_str(v, "inet4_range", &ctx)?
                 .filter(|x| !x.is_empty())
-                .unwrap_or(default_fakeip_v4);
+                .or(default_fakeip_v4);
             let range6 = parse_opt_str(v, "inet6_range", &ctx)?
                 .filter(|x| !x.is_empty())
                 .or(default_fakeip_v6);
+            if range4.is_none() && range6.is_none() {
+                return Err(anyhow!(
+                    "fakeip server '{tag}' requires at least one of inet4_range or inet6_range"
+                ));
+            }
             ServerKind::FakeIp {
-                v4: FakeIpPool::from_cidr(range4)?,
+                v4: range4.map(FakeIpPool::from_cidr).transpose()?,
                 v6: range6.map(FakeIpPoolV6::from_cidr).transpose()?,
             }
         }
@@ -2117,11 +2274,18 @@ fn parse_hosts_server(v: &Value, ctx: &str) -> Result<HostsTable> {
     let mut entries: HashMap<String, Vec<IpAddr>> = HashMap::new();
 
     // Read `/etc/hosts`-format files from `hosts_path` (and `path` alias).
+    // When neither is explicitly configured, default to `/etc/hosts` (missing default file = empty table).
+    let has_explicit_path = v.get("hosts_path").is_some_and(|x| !x.is_null())
+        || v.get("path").is_some_and(|x| !x.is_null());
     let mut paths = parse_str_list_strict(v, "hosts_path", ctx)?;
     paths.extend(parse_str_list_strict(v, "path", ctx)?);
-    for p in paths {
-        if !p.is_empty() {
-            load_hosts_file(&p, &mut entries)?;
+    if !has_explicit_path {
+        load_hosts_file_optional("/etc/hosts", &mut entries)?;
+    } else {
+        for p in paths {
+            if !p.is_empty() {
+                load_hosts_file(&p, &mut entries)?;
+            }
         }
     }
 
@@ -2174,6 +2338,22 @@ fn parse_hosts_server(v: &Value, ctx: &str) -> Result<HostsTable> {
 fn load_hosts_file(path: &str, out: &mut HashMap<String, Vec<IpAddr>>) -> Result<()> {
     let content = std::fs::read_to_string(path)
         .map_err(|e| anyhow!("dns hosts: failed to read hosts_path '{path}': {e}"))?;
+    parse_hosts_content(&content, out);
+    Ok(())
+}
+
+fn load_hosts_file_optional(path: &str, out: &mut HashMap<String, Vec<IpAddr>>) -> Result<()> {
+    match std::fs::read_to_string(path) {
+        Ok(content) => {
+            parse_hosts_content(&content, out);
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(anyhow!("dns hosts: failed to read default hosts '{path}': {e}")),
+    }
+}
+
+fn parse_hosts_content(content: &str, out: &mut HashMap<String, Vec<IpAddr>>) {
     for line in content.lines() {
         let clean = line.split('#').next().unwrap_or("").trim();
         if clean.is_empty() {
@@ -2199,7 +2379,6 @@ fn load_hosts_file(path: &str, out: &mut HashMap<String, Vec<IpAddr>>) -> Result
             }
         }
     }
-    Ok(())
 }
 
 // ============================================================================
@@ -2308,8 +2487,15 @@ fn parse_dns_rule(v: &Value, server_idx_by_tag: &HashMap<String, usize>) -> Resu
                 Some("drop") => RejectMethod::Drop,
                 Some(other) => return Err(anyhow!("unsupported dns reject method '{other}'")),
             };
-            let _no_drop = parse_opt_bool(v, "no_drop", "dns reject rule")?;
-            (DnsRuleAction::Reject { method }, &["action", "method", "no_drop"])
+            let no_drop = parse_opt_bool(v, "no_drop", "dns reject rule")?.unwrap_or(false);
+            (
+                DnsRuleAction::Reject {
+                    method,
+                    no_drop,
+                    throttle: Mutex::new(RejectThrottle::default()),
+                },
+                &["action", "method", "no_drop"],
+            )
         }
         Some("predefined") => {
             let pred = parse_predefined_action(v)?;
@@ -3212,7 +3398,26 @@ fn build_rcode_response(query: &[u8], q_end: usize, rcode: u8) -> Vec<u8> {
     resp
 }
 
-fn build_predefined_response(query: &[u8], q_end: usize, pred: &PredefinedResponse) -> Vec<u8> {
+fn resolve_predefined_owner<'a>(rr_name: &'a str, qname: &'a str) -> &'a str {
+    let trimmed = rr_name.trim_end_matches('.');
+    if trimmed == "*" {
+        return qname;
+    }
+    if let Some(suffix) = trimmed.strip_prefix("*.") {
+        let suffix_lc = suffix.to_ascii_lowercase();
+        if !suffix_lc.is_empty() && match_suffix(qname, &suffix_lc) {
+            return qname;
+        }
+    }
+    rr_name
+}
+
+fn build_predefined_response(
+    query: &[u8],
+    q_end: usize,
+    qname: &str,
+    pred: &PredefinedResponse,
+) -> Vec<u8> {
     let mut resp = Vec::with_capacity(q_end + 128);
     resp.push(query[0]);
     resp.push(query[1]);
@@ -3225,7 +3430,8 @@ fn build_predefined_response(query: &[u8], q_end: usize, pred: &PredefinedRespon
     resp.extend_from_slice(&query[12..q_end]);
 
     let append_rr = |buf: &mut Vec<u8>, rr: &PredefinedRecord| {
-        if let Ok(name_wire) = encode_dns_name(&rr.name) {
+        let owner = resolve_predefined_owner(&rr.name, qname);
+        if let Ok(name_wire) = encode_dns_name(owner) {
             buf.extend_from_slice(&name_wire);
             buf.extend_from_slice(&rr.rtype.to_be_bytes());
             buf.extend_from_slice(&rr.rclass.to_be_bytes());
@@ -3440,6 +3646,7 @@ pub(crate) fn build_query(id: u16, host: &str, qtype: u16) -> Result<Vec<u8>> {
     Ok(pkt)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn parse_response(buf: &[u8]) -> Result<Vec<IpAddr>> {
     Ok(parse_response_with_ttl(buf)?.0)
 }
@@ -4412,7 +4619,7 @@ mod tests {
             }
         });
 
-        // 1) Cache enabled + cache_capacity=2 + per-rule disable_cache + rewrite_ttl
+        // 1) Cache enabled + cache_capacity < 1024 ignored (defaults to 4096) + per-rule disable_cache + rewrite_ttl
         let cfg = json!({
             "dns": {
                 "cache_capacity": 2,
@@ -4430,6 +4637,10 @@ mod tests {
             }
         });
         let client = DnsClient::new(&cfg).unwrap();
+        assert_eq!(
+            client.cache.capacity, DEFAULT_CACHE_CAPACITY,
+            "cache_capacity < 1024 should default to 4096 per upstream sing-box"
+        );
 
         // First lookup hits stub; second hits cache.
         let _ = client.lookup_with("a.test", None, "ipv4_only").await.unwrap();
@@ -4437,16 +4648,31 @@ mod tests {
         let _ = client.lookup_with("a.test", None, "ipv4_only").await.unwrap();
         assert_eq!(hits.load(Ordering::SeqCst), c1, "expected lookup cache hit");
 
-        // Eviction test (capacity=2): insert b.test and c.test -> evicts oldest (a.test).
-        let _ = client.lookup_with("b.test", None, "ipv4_only").await.unwrap();
-        let _ = client.lookup_with("c.test", None, "ipv4_only").await.unwrap();
-        let before_a = hits.load(Ordering::SeqCst);
-        let _ = client.lookup_with("a.test", None, "ipv4_only").await.unwrap();
-        assert_eq!(
-            hits.load(Ordering::SeqCst),
-            before_a + 1,
-            "oldest entry a.test should have been evicted"
-        );
+        // BoundedCache LRU eviction: get() refreshes recency so oldest un-accessed entry is evicted.
+        {
+            let mut lru: BoundedCache<String, u32> = BoundedCache::default();
+            lru.insert("a".into(), 1, Duration::from_secs(60), 2);
+            lru.insert("b".into(), 2, Duration::from_secs(60), 2);
+            // Touch "a" -> "b" becomes LRU victim
+            assert_eq!(lru.get(&"a".to_string(), false), Some(1));
+            lru.insert("c".into(), 3, Duration::from_secs(60), 2);
+            assert_eq!(lru.get(&"a".to_string(), false), Some(1));
+            assert_eq!(lru.get(&"b".to_string(), false), None);
+            assert_eq!(lru.get(&"c".to_string(), false), Some(3));
+            // Saturating capacity check (usize::MAX must not overflow)
+            lru.insert("d".into(), 4, Duration::from_secs(60), usize::MAX);
+            assert_eq!(lru.get(&"d".to_string(), false), Some(4));
+        }
+
+        // cache_capacity >= 1024 is honoured verbatim
+        let client_1024 = DnsClient::new(&json!({
+            "dns": {
+                "cache_capacity": 1024,
+                "servers": [{ "type": "local", "tag": "loc" }]
+            }
+        }))
+        .unwrap();
+        assert_eq!(client_1024.cache.capacity, 1024);
 
         // Per-rule disable_cache always hits stub.
         let before_nc = hits.load(Ordering::SeqCst);
@@ -4706,5 +4932,275 @@ mod tests {
         let c = pool6.allocate("c.v6").unwrap();
         assert_eq!(c, b, "v6 LRU victim should be b");
         assert_eq!(pool6.reverse(c).as_deref(), Some("c.v6"));
+    }
+
+    #[tokio::test]
+    async fn test_dns_reject_no_drop_throttling() {
+        let cfg = json!({
+            "dns": {
+                "servers": [{ "type": "local", "tag": "loc" }],
+                "rules": [
+                    { "domain": ["throttle.test"], "action": "reject", "method": "default" },
+                    { "domain": ["nodrop.test"], "action": "reject", "method": "default", "no_drop": true }
+                ],
+                "final": "loc"
+            }
+        });
+        let client = DnsClient::new(&cfg).unwrap();
+
+        // no_drop=false (default): first 50 return REFUSED, 51st drops (Err).
+        let q_th = build_query(0x7001, "throttle.test", QTYPE_A).unwrap();
+        for i in 0..50 {
+            let r = client
+                .exchange(&q_th)
+                .await
+                .unwrap_or_else(|e| panic!("reject #{i} should return REFUSED, got {e}"));
+            assert_eq!(r[3] & 0x0F, RCODE_REFUSED);
+        }
+        let err = client
+            .exchange(&q_th)
+            .await
+            .expect_err("51st reject within 30s should be dropped");
+        assert!(err.to_string().contains("drop"), "{err}");
+
+        // no_drop=true: never drops even after 60 rejects.
+        let q_nd = build_query(0x7002, "nodrop.test", QTYPE_A).unwrap();
+        for i in 0..60 {
+            let r = client
+                .exchange(&q_nd)
+                .await
+                .unwrap_or_else(|e| panic!("no_drop reject #{i} must not drop: {e}"));
+            assert_eq!(r[3] & 0x0F, RCODE_REFUSED);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_dns_cache_key_ecs_rewrite_ttl_and_independent_cache() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[cfg(unix)]
+        let sock = bind_reuse_udp("127.0.0.1:0".parse().unwrap(), None).unwrap();
+        #[cfg(not(unix))]
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let stub_addr = sock.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = hits.clone();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            loop {
+                let Ok((n, peer)) = sock.recv_from(&mut buf).await else {
+                    break;
+                };
+                let req = &buf[..n];
+                if let Ok((_qname, qtype, _qclass, q_end)) = parse_dns_query_details(req) {
+                    let count = hits_bg.fetch_add(1, Ordering::SeqCst) as u8;
+                    let resp = build_synthetic_response_ttl(
+                        req,
+                        q_end,
+                        &[IpAddr::V4(Ipv4Addr::new(10, 20, 0, count + 1))],
+                        qtype,
+                        300,
+                    );
+                    udp_stub_reply(&sock, stub_addr, &resp, peer).await;
+                }
+            }
+        });
+
+        // 1) independent_cache: false (default) shares cache across servers s1 & s2;
+        //    but different ECS or different rewrite_ttl produce distinct cache keys.
+        let cfg_shared = json!({
+            "dns": {
+                "independent_cache": false,
+                "servers": [
+                    { "type": "udp", "tag": "s1", "server": "127.0.0.1", "server_port": stub_addr.port() },
+                    { "type": "udp", "tag": "s2", "server": "127.0.0.1", "server_port": stub_addr.port() }
+                ],
+                "rules": [
+                    { "inbound": ["ecs1"], "domain": ["ecs-key.test"], "server": "s1", "client_subnet": "1.1.1.0/24" },
+                    { "inbound": ["ecs2"], "domain": ["ecs-key.test"], "server": "s1", "client_subnet": "2.2.2.0/24" },
+                    { "inbound": ["ttl10"], "domain": ["ttl-key.test"], "server": "s1", "rewrite_ttl": 10 },
+                    { "inbound": ["ttl99"], "domain": ["ttl-key.test"], "server": "s1", "rewrite_ttl": 99 }
+                ],
+                "final": "s1"
+            }
+        });
+        let client_shared = DnsClient::new(&cfg_shared).unwrap();
+        let before = hits.load(Ordering::SeqCst);
+        let ip_s1 = client_shared
+            .lookup_with("shared.test", Some("s1"), "ipv4_only")
+            .await
+            .unwrap();
+        let ip_s2 = client_shared
+            .lookup_with("shared.test", Some("s2"), "ipv4_only")
+            .await
+            .unwrap();
+        assert_eq!(ip_s1, ip_s2);
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            before + 1,
+            "independent_cache=false must share cache between s1 and s2"
+        );
+
+        // Different ECS must NOT share cache entry.
+        let before_ecs = hits.load(Ordering::SeqCst);
+        let ip_e1 = client_shared
+            .lookup_ctx("ecs-key.test", None, "ipv4_only", Some("ecs1"))
+            .await
+            .unwrap();
+        let ip_e2 = client_shared
+            .lookup_ctx("ecs-key.test", None, "ipv4_only", Some("ecs2"))
+            .await
+            .unwrap();
+        assert_ne!(ip_e1, ip_e2);
+        assert_eq!(hits.load(Ordering::SeqCst), before_ecs + 2);
+
+        // Different rewrite_ttl must NOT share wire cache entry.
+        let q_tk = build_query(0x7101, "ttl-key.test", QTYPE_A).unwrap();
+        let r10 = client_shared.exchange_ctx(&q_tk, Some("ttl10")).await.unwrap();
+        let r99 = client_shared.exchange_ctx(&q_tk, Some("ttl99")).await.unwrap();
+        assert_eq!(parse_response_with_ttl(&r10).unwrap().1, Some(10));
+        assert_eq!(parse_response_with_ttl(&r99).unwrap().1, Some(99));
+
+        // 2) independent_cache: true keeps per-server caches separate.
+        let cfg_indep = json!({
+            "dns": {
+                "independent_cache": true,
+                "servers": [
+                    { "type": "udp", "tag": "s1", "server": "127.0.0.1", "server_port": stub_addr.port() },
+                    { "type": "udp", "tag": "s2", "server": "127.0.0.1", "server_port": stub_addr.port() }
+                ],
+                "final": "s1"
+            }
+        });
+        let client_indep = DnsClient::new(&cfg_indep).unwrap();
+        let before_ind = hits.load(Ordering::SeqCst);
+        let a = client_indep
+            .lookup_with("indep.test", Some("s1"), "ipv4_only")
+            .await
+            .unwrap();
+        let b = client_indep
+            .lookup_with("indep.test", Some("s2"), "ipv4_only")
+            .await
+            .unwrap();
+        assert_ne!(a, b);
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            before_ind + 2,
+            "independent_cache=true must separate cache entries per server"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_dns_predefined_wildcard_owner_rewrite() {
+        let cfg = json!({
+            "dns": {
+                "servers": [{ "type": "local", "tag": "loc" }],
+                "rules": [{
+                    "domain_suffix": ["wild.test"],
+                    "action": "predefined",
+                    "answer": ["*.wild.test. 60 IN A 10.9.9.9"]
+                }],
+                "final": "loc"
+            }
+        });
+        let client = DnsClient::new(&cfg).unwrap();
+        let q = build_query(0x7201, "foo.wild.test", QTYPE_A).unwrap();
+        let resp = client.exchange(&q).await.unwrap();
+        assert_eq!(
+            parse_response(&resp).unwrap(),
+            vec![IpAddr::V4(Ipv4Addr::new(10, 9, 9, 9))]
+        );
+        // Parse the answer RR owner name directly from the wire response.
+        let q_end = skip_dns_name(&resp, 12).unwrap() + 4;
+        let (ans_owner, _) = read_dns_name(&resp, q_end).unwrap();
+        assert_eq!(
+            ans_owner, "foo.wild.test",
+            "wildcard owner *.wild.test must be rewritten to queried qname"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_dns_fakeip_reject_small_prefixes_and_require_range() {
+        // /31, /32, /127, /128 rejected
+        for cidr4 in ["198.18.0.0/31", "198.18.0.1/32"] {
+            assert!(
+                FakeIpPool::from_cidr(cidr4).is_err(),
+                "expected {cidr4} to be rejected"
+            );
+        }
+        for cidr6 in ["fc00::/127", "fc00::1/128"] {
+            assert!(
+                FakeIpPoolV6::from_cidr(cidr6).is_err(),
+                "expected {cidr6} to be rejected"
+            );
+        }
+
+        // Fakeip server without any range and without global dns.fakeip range -> error
+        let err = DnsClient::new(&json!({
+            "dns": {
+                "servers": [{ "type": "fakeip", "tag": "fake" }],
+                "final": "fake"
+            }
+        }))
+        .err()
+        .expect("fakeip server with no range must error");
+        assert!(err.to_string().contains("inet4_range"), "{err}");
+
+        // Fakeip server with only inet6_range -> works for AAAA/ipv6_only, NODATA for A
+        let client6 = DnsClient::new(&json!({
+            "dns": {
+                "servers": [{ "type": "fakeip", "tag": "fake6", "inet6_range": "fc00::/120" }],
+                "final": "fake6"
+            }
+        }))
+        .unwrap();
+        let qa = build_query(0x7301, "only6.test", QTYPE_A).unwrap();
+        let ra = client6.exchange(&qa).await.unwrap();
+        assert!(parse_response(&ra).unwrap().is_empty());
+        let q6 = build_query(0x7302, "only6.test", QTYPE_AAAA).unwrap();
+        let r6 = client6.exchange(&q6).await.unwrap();
+        assert_eq!(
+            parse_response(&r6).unwrap(),
+            vec![IpAddr::V6("fc00::1".parse().unwrap())]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_dns_hosts_default_and_missing_explicit_error() {
+        // Explicit missing path must error.
+        let err = DnsClient::new(&json!({
+            "dns": {
+                "servers": [{
+                    "type": "hosts",
+                    "tag": "h",
+                    "hosts_path": "/nonexistent/singbox_missing_hosts_file_12345"
+                }]
+            }
+        }))
+        .err()
+        .expect("missing explicit hosts_path must error");
+        assert!(err.to_string().contains("hosts_path"), "{err}");
+
+        // Missing default file helper returns Ok (empty table).
+        let mut empty = HashMap::new();
+        load_hosts_file_optional("/nonexistent/singbox_missing_default_hosts_12345", &mut empty)
+            .expect("missing default hosts file must not error");
+        assert!(empty.is_empty());
+
+        // Default hosts server (no hosts_path/path) loads /etc/hosts if present.
+        let client = DnsClient::new(&json!({
+            "dns": {
+                "servers": [{ "type": "hosts", "tag": "h" }],
+                "final": "h"
+            }
+        }))
+        .unwrap();
+        if std::path::Path::new("/etc/hosts").exists() {
+            let ips = client.lookup("localhost").await.unwrap();
+            assert!(
+                ips.iter().any(|ip| ip.is_loopback()),
+                "expected loopback for localhost from default /etc/hosts, got {ips:?}"
+            );
+        }
     }
 }

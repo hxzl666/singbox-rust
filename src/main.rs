@@ -1,7 +1,7 @@
 use anyhow::{anyhow, Result};
 use serde_json::Value;
 use singbox_native::config_util::{
-    expand_config_sources, load_config_file, load_merged_configs, ConfigSource,
+    expand_config_sources, load_merged_configs, parse_json_with_comments, ConfigSource,
 };
 use singbox_native::engine::{check, Engine};
 use std::fs::OpenOptions;
@@ -69,7 +69,7 @@ fn init_tracing(opts: &LogOpts, open_output_file: bool, disable_color: bool) -> 
             .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(opts.level.clone()))
     };
 
-    if open_output_file && !opts.disabled {
+    if !opts.disabled {
         if let Some(ref out) = opts.output {
             match out.as_str() {
                 "stdout" => {
@@ -84,8 +84,19 @@ fn init_tracing(opts: &LogOpts, open_output_file: bool, disable_color: bool) -> 
                     }
                     return Ok(());
                 }
-                "stderr" => {}
-                path => {
+                "stderr" => {
+                    let b = tracing_subscriber::fmt()
+                        .with_env_filter(filter)
+                        .with_writer(std::io::stderr)
+                        .with_ansi(!disable_color);
+                    if opts.timestamp {
+                        b.init();
+                    } else {
+                        b.without_time().init();
+                    }
+                    return Ok(());
+                }
+                path if open_output_file => {
                     let file = OpenOptions::new()
                         .create(true)
                         .append(true)
@@ -103,6 +114,7 @@ fn init_tracing(opts: &LogOpts, open_output_file: bool, disable_color: bool) -> 
                     }
                     return Ok(());
                 }
+                _ => {}
             }
         }
     }
@@ -239,11 +251,16 @@ async fn main() -> Result<()> {
             let sources = default_sources(&opts);
             let paths = expand_config_sources(&sources)?;
             for path in paths {
-                let val = load_config_file(&path)?;
+                let raw = std::fs::read_to_string(&path)
+                    .map_err(|e| anyhow!("failed to read config '{}': {e}", path.display()))?;
+                let val = parse_json_with_comments(&raw)
+                    .map_err(|e| anyhow!("failed to parse config '{}': {e}", path.display()))?;
                 let formatted = format!("{}\n", serde_json::to_string_pretty(&val)?);
                 if write_in_place {
-                    std::fs::write(&path, formatted)
-                        .map_err(|e| anyhow!("failed to write '{}': {e}", path.display()))?;
+                    if formatted != raw {
+                        std::fs::write(&path, formatted)
+                            .map_err(|e| anyhow!("failed to write '{}': {e}", path.display()))?;
+                    }
                 } else {
                     print!("{formatted}");
                 }

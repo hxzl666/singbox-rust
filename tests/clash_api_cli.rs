@@ -1,8 +1,11 @@
 use serde_json::{json, Value};
 use singbox_native::config_util::{
-    load_merged_configs, merge_json, parse_json_with_comments, strip_json_comments, ConfigSource,
+    expand_config_sources, load_merged_configs, merge_json, parse_json_with_comments,
+    strip_json_comments, ConfigSource,
 };
+use singbox_native::core::Addr;
 use singbox_native::engine::{check, Engine};
+use singbox_native::route::{RouteContext, RouteDecision};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -233,6 +236,10 @@ async fn clash_api_full_tcp_localhost() {
     let cfgs2_json: Value = serde_json::from_str(&cfgs2.body).unwrap();
     assert_eq!(cfgs2_json["mode"], "direct");
 
+    // 5b. PUT /configs returns 204 no-op.
+    let put_cfg = http_req(addr, "PUT", "/configs?force=true", &auth, Some("{}")).await;
+    assert_eq!(put_cfg.status, 204);
+
     // 6. GET /proxies reflects real registry + selector/urltest accessors; PUT switches selector.
     let proxies = http_req(addr, "GET", "/proxies", &auth, None).await;
     assert_eq!(proxies.status, 200);
@@ -304,7 +311,7 @@ async fn clash_api_full_tcp_localhost() {
     .await;
     assert_eq!(put_missing.status, 404);
 
-    // 7. GET /rules & GET /connections
+    // 7. GET /rules & GET /connections (explicit 501)
     let rules = http_req(addr, "GET", "/rules", &auth, None).await;
     assert_eq!(rules.status, 200);
     let rj: Value = serde_json::from_str(&rules.body).unwrap();
@@ -313,13 +320,22 @@ async fn clash_api_full_tcp_localhost() {
     assert_eq!(rj["rules"][1]["proxy"], "reject");
 
     let conns = http_req(addr, "GET", "/connections", &auth, None).await;
-    assert_eq!(conns.status, 200);
+    assert_eq!(conns.status, 501);
     let cj: Value = serde_json::from_str(&conns.body).unwrap();
-    assert_eq!(cj["downloadTotal"], 0);
-    assert_eq!(cj["uploadTotal"], 0);
-    assert_eq!(cj["connections"], json!([]));
+    assert!(cj.get("message").is_some());
 
-    // 8. Explicit 501 endpoints: delay, traffic, logs, memory.
+    // 8. Delay on unknown proxy returns 404 before 501; existing proxy returns 501.
+    let delay_missing = http_req(
+        addr,
+        "GET",
+        "/proxies/no-such-proxy/delay?timeout=1000&url=https://www.gstatic.com/generate_204",
+        &auth,
+        None,
+    )
+    .await;
+    assert_eq!(delay_missing.status, 404);
+
+    // Explicit 501 endpoints: delay (existing proxy), traffic, logs, memory.
     for ep in [
         "/proxies/proxy/delay?timeout=5000&url=https://www.gstatic.com/generate_204",
         "/traffic",
@@ -430,14 +446,172 @@ fn jsonc_comment_stripping_and_deep_merge() {
         "outbounds": [{ "type": "block", "tag": "block" }],
         "route": { "final": "block", "rules": [{ "domain": "b.com", "outbound": "block" }] }
     });
-    let merged = merge_json(a, b);
-    assert_eq!(merged["log"]["level"], "debug");
+    let merged = merge_json(a, b).expect("merge compatible JSON");
+    // Upstream sing-box merge semantics: earlier scalar (first file) wins, arrays append.
+    assert_eq!(merged["log"]["level"], "info");
     assert_eq!(merged["log"]["timestamp"], true);
     assert_eq!(merged["outbounds"].as_array().unwrap().len(), 2);
     assert_eq!(merged["outbounds"][0]["tag"], "direct");
     assert_eq!(merged["outbounds"][1]["tag"], "block");
-    assert_eq!(merged["route"]["final"], "block");
+    assert_eq!(merged["route"]["final"], "direct");
     assert_eq!(merged["route"]["rules"].as_array().unwrap().len(), 2);
+
+    // Type conflict must return explicit error
+    let conflict = merge_json(
+        json!({ "log": { "level": "info" } }),
+        json!({ "log": { "level": 42 } }),
+    );
+    let err = conflict.expect_err("type conflict must fail merge");
+    assert!(
+        err.to_string().contains("log.level") && err.to_string().contains("conflict"),
+        "unexpected merge conflict error: {err}"
+    );
+}
+
+#[tokio::test]
+async fn clash_api_mode_wired_to_router_and_clash_mode_rule() {
+    // 1) PATCH mode direct/global changes Router::route_decision live.
+    let cfg = json!({
+        "experimental": {
+            "clash_api": {
+                "external_controller": "127.0.0.1:0",
+                "default_mode": "rule"
+            }
+        },
+        "outbounds": [
+            { "type": "direct", "tag": "direct" },
+            { "type": "block", "tag": "block" },
+            { "type": "selector", "tag": "GLOBAL", "outbounds": ["block", "direct"], "default": "block" }
+        ],
+        "route": {
+            "final": "direct",
+            "rules": [
+                { "domain_suffix": ["blocked.example"], "outbound": "block" }
+            ]
+        }
+    });
+    let eng = Engine::new(&cfg).expect("Engine::new");
+    let api = eng.clash_api().expect("clash_api");
+    let (addr, handle) = api.spawn().await.expect("spawn clash_api");
+
+    let dest = Addr::Domain("sub.blocked.example".into(), 443);
+    let other = Addr::Domain("other.example".into(), 443);
+
+    // mode=rule: blocked.example -> block, other.example -> direct
+    let RouteDecision::Outbound { outbound, .. } = eng
+        .router
+        .route_decision("in", &dest, &RouteContext::default())
+        .await
+        .unwrap()
+    else {
+        panic!("expected outbound");
+    };
+    assert_eq!(outbound.tag(), "block");
+
+    // PATCH mode -> direct: blocked.example now routes to direct!
+    let r = http_req(addr, "PATCH", "/configs", &[], Some(r#"{"mode":"direct"}"#)).await;
+    assert_eq!(r.status, 204);
+    let RouteDecision::Outbound { outbound, .. } = eng
+        .router
+        .route_decision("in", &dest, &RouteContext::default())
+        .await
+        .unwrap()
+    else {
+        panic!("expected outbound");
+    };
+    assert_eq!(outbound.tag(), "direct");
+
+    // PATCH mode -> global: uses GLOBAL selector (whose active tag is GLOBAL)!
+    let r = http_req(addr, "PATCH", "/configs", &[], Some(r#"{"mode":"global"}"#)).await;
+    assert_eq!(r.status, 204);
+    let RouteDecision::Outbound { outbound, .. } = eng
+        .router
+        .route_decision("in", &other, &RouteContext::default())
+        .await
+        .unwrap()
+    else {
+        panic!("expected outbound");
+    };
+    assert_eq!(outbound.tag(), "GLOBAL");
+
+    handle.abort();
+
+    // 2) Explicit clash_mode route rules match current mode.
+    let cfg_cm = json!({
+        "experimental": {
+            "clash_api": {
+                "external_controller": "127.0.0.1:0",
+                "default_mode": "rule"
+            }
+        },
+        "outbounds": [
+            { "type": "direct", "tag": "direct" },
+            { "type": "block", "tag": "block" }
+        ],
+        "route": {
+            "final": "direct",
+            "rules": [
+                { "clash_mode": "global", "outbound": "block" },
+                { "clash_mode": "rule", "domain": "rule-only.example", "outbound": "block" }
+            ]
+        }
+    });
+    let eng2 = Engine::new(&cfg_cm).unwrap();
+    let api2 = eng2.clash_api().unwrap();
+    let (addr2, handle2) = api2.spawn().await.unwrap();
+
+    // mode=rule: rule-only.example -> block, other -> direct
+    assert_eq!(
+        eng2.router
+            .route("in", &Addr::Domain("rule-only.example".into(), 443))
+            .await
+            .unwrap()
+            .tag(),
+        "block"
+    );
+    assert_eq!(
+        eng2.router.route("in", &other).await.unwrap().tag(),
+        "direct"
+    );
+
+    // mode=global: clash_mode="global" rule matches -> block
+    let r = http_req(addr2, "PATCH", "/configs", &[], Some(r#"{"mode":"global"}"#)).await;
+    assert_eq!(r.status, 204);
+    assert_eq!(
+        eng2.router.route("in", &other).await.unwrap().tag(),
+        "block"
+    );
+
+    // mode=direct: rule-only.example no longer matches rule, routes to direct
+    let r = http_req(addr2, "PATCH", "/configs", &[], Some(r#"{"mode":"direct"}"#)).await;
+    assert_eq!(r.status, 204);
+    assert_eq!(
+        eng2.router
+            .route("in", &Addr::Domain("rule-only.example".into(), 443))
+            .await
+            .unwrap()
+            .tag(),
+        "direct"
+    );
+    handle2.abort();
+
+    // 3) PATCH mode=direct fails with 400 if no direct outbound exists.
+    let cfg_nodirect = json!({
+        "experimental": {
+            "clash_api": {
+                "external_controller": "127.0.0.1:0",
+                "default_mode": "rule"
+            }
+        },
+        "outbounds": [{ "type": "block", "tag": "block" }],
+        "route": { "final": "block" }
+    });
+    let eng3 = Engine::new(&cfg_nodirect).unwrap();
+    let api3 = eng3.clash_api().unwrap();
+    let (addr3, handle3) = api3.spawn().await.unwrap();
+    let r = http_req(addr3, "PATCH", "/configs", &[], Some(r#"{"mode":"direct"}"#)).await;
+    assert_eq!(r.status, 400);
+    handle3.abort();
 }
 
 #[test]
@@ -477,7 +651,7 @@ fn cli_format_merge_dir_and_unimplemented_commands() {
     let parsed_fmt: Value = serde_json::from_str(&stdout).unwrap();
     assert_eq!(parsed_fmt["log"]["level"], "info");
 
-    // 2. format -w in-place
+    // 2. format -w in-place (rewrites changed file, skips unchanged file)
     let fmt_copy = dir.join("fmt-write.json");
     std::fs::write(&fmt_copy, "// comment\n{\"a\":1}\n").unwrap();
     let fmt_w = Command::new(bin)
@@ -489,23 +663,51 @@ fn cli_format_merge_dir_and_unimplemented_commands() {
     assert!(!written.contains("// comment"));
     assert_eq!(serde_json::from_str::<Value>(&written).unwrap(), json!({"a": 1}));
 
-    // 3. merge <output> -c a -c b
+    // Re-running format -w on an already-formatted file must skip writing (preserve mtime).
+    let old_time = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&fmt_copy)
+        .unwrap()
+        .set_modified(old_time)
+        .unwrap();
+    let mtime_before = std::fs::metadata(&fmt_copy).unwrap().modified().unwrap();
+    let fmt_w2 = Command::new(bin)
+        .args(["format", "-w", "-c", fmt_copy.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(fmt_w2.status.success());
+    let mtime_after = std::fs::metadata(&fmt_copy).unwrap().modified().unwrap();
+    assert_eq!(mtime_before, mtime_after, "format -w must skip unchanged file");
+
+    // 3. merge <output> -c b -c a (globally sorted by path string; earlier scalar wins!)
     let m_out = Command::new(bin)
         .args([
             "merge",
             merged_out.to_str().unwrap(),
             "-c",
-            cfg_a.to_str().unwrap(),
-            "-c",
             cfg_b.to_str().unwrap(),
+            "-c",
+            cfg_a.to_str().unwrap(),
         ])
         .output()
         .unwrap();
     assert!(m_out.status.success(), "merge failed: {:?}", m_out);
     let merged_val: Value =
         serde_json::from_str(&std::fs::read_to_string(&merged_out).unwrap()).unwrap();
-    assert_eq!(merged_val["log"]["level"], "warn");
+    // 01-base.json sorts before 02-override.json -> 01-base.json's scalar "info" wins!
+    assert_eq!(merged_val["log"]["level"], "info");
     assert_eq!(merged_val["outbounds"].as_array().unwrap().len(), 2);
+    assert_eq!(merged_val["outbounds"][0]["tag"], "direct");
+    assert_eq!(merged_val["outbounds"][1]["tag"], "block");
+
+    // Verify expand_config_sources globally sorts mixed -c and -C paths
+    let expanded = expand_config_sources(&[
+        ConfigSource::File(cfg_b.clone()),
+        ConfigSource::File(cfg_a.clone()),
+    ])
+    .unwrap();
+    assert_eq!(expanded, vec![cfg_a.clone(), cfg_b.clone()]);
 
     // 4. multiple -c merge for check + --disable-color
     let chk_multi = Command::new(bin)
@@ -531,7 +733,7 @@ fn cli_format_merge_dir_and_unimplemented_commands() {
     std::fs::write(conf_d.join("notes.txt"), "ignored").unwrap();
 
     let loaded = load_merged_configs(&[ConfigSource::Dir(conf_d.clone())]).unwrap();
-    assert_eq!(loaded["log"]["level"], "warn");
+    assert_eq!(loaded["log"]["level"], "info");
     assert_eq!(loaded["outbounds"].as_array().unwrap().len(), 2);
 
     let chk_dir = Command::new(bin)
@@ -569,6 +771,38 @@ fn cli_format_merge_dir_and_unimplemented_commands() {
         .output()
         .unwrap();
     assert!(ver_out.status.success());
+
+    // 9. log.output "stderr" writes tracing logs to stderr (not stdout).
+    let stderr_cfg = dir.join("log-stderr.json");
+    std::fs::write(
+        &stderr_cfg,
+        json!({
+            "log": { "level": "info", "output": "stderr", "timestamp": false },
+            "experimental": { "clash_api": { "external_controller": "127.0.0.1:0" } },
+            "outbounds": [{ "type": "direct", "tag": "direct" }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let mut child = Command::new(bin)
+        .args(["--disable-color", "run", "-c", stderr_cfg.to_str().unwrap()])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(250));
+    let _ = child.kill();
+    let run_out = child.wait_with_output().unwrap();
+    let run_stdout = String::from_utf8_lossy(&run_out.stdout);
+    let run_stderr = String::from_utf8_lossy(&run_out.stderr);
+    assert!(
+        run_stderr.contains("clash_api listening on"),
+        "expected tracing info on stderr, got stdout={run_stdout:?} stderr={run_stderr:?}"
+    );
+    assert!(
+        !run_stdout.contains("clash_api listening on"),
+        "log.output=stderr must not write logs to stdout, got stdout={run_stdout:?}"
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }

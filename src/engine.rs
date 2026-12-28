@@ -40,6 +40,19 @@ impl Engine {
             reg.order.push("direct".into());
             reg.outbounds.insert("direct".into(), ob);
         }
+        // Reject duplicate outbound/endpoint tags before dependency ordering.
+        {
+            let mut seen = std::collections::HashSet::new();
+            for v in &all {
+                let tag = tag_of(v);
+                if tag.is_empty() {
+                    return Err(anyhow!("outbound missing tag: {v}"));
+                }
+                if !seen.insert(tag.clone()) {
+                    return Err(anyhow!("duplicate outbound/endpoint tag '{tag}'"));
+                }
+            }
+        }
         // Build in dependency order: a detour target (or group member)
         // must exist before the outbound that references it. sing-box
         // configs commonly list the inner outbound before its shadowtls
@@ -50,13 +63,6 @@ impl Engine {
             let mut next: Vec<&Value> = Vec::new();
             for v in pending {
                 let tag = tag_of(v);
-                if tag.is_empty() {
-                    return Err(anyhow!("outbound missing tag: {v}"));
-                }
-                if reg.outbounds.contains_key(&tag) {
-                    progressed = true;
-                    continue;
-                }
                 let deps_ready = outbound_deps(v)
                     .iter()
                     .all(|d| reg.outbounds.contains_key(d));
@@ -83,7 +89,11 @@ impl Engine {
         }
         let router = Arc::new(Router::new(cfg, reg.clone())?);
         let inbounds = arr(cfg, "inbounds").into_iter().cloned().collect();
-        let clash_api = crate::clash_api::ClashApi::from_config(cfg, reg.clone())?;
+        let clash_api = crate::clash_api::ClashApi::from_config_with_mode(
+            cfg,
+            reg.clone(),
+            router.clash_mode(),
+        )?;
         Ok(Self { router, registry: reg, inbounds, clash_api })
     }
 

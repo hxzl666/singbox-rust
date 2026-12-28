@@ -4,9 +4,11 @@
 
 use anyhow::{anyhow, Result};
 use serde_json::Value;
+use std::collections::HashSet;
 
 /// Top-level keys permitted in a sing-box configuration.
 const TOP_LEVEL_KEYS: &[&str] = &[
+    "$schema",
     "log",
     "dns",
     "ntp",
@@ -17,6 +19,9 @@ const TOP_LEVEL_KEYS: &[&str] = &[
     "experimental",
     "certificate",
     "certificate_providers",
+    "services",
+    "http_clients",
+    "network_namespaces",
 ];
 
 const LOG_KEYS: &[&str] = &["disabled", "level", "output", "timestamp"];
@@ -55,6 +60,7 @@ const NTP_KEYS: &[&str] = &[
 
 const EXPERIMENTAL_KEYS: &[&str] = &["clash_api", "v2ray_api", "cache_file", "debug"];
 const V2RAY_API_KEYS: &[&str] = &["listen", "stats"];
+const V2RAY_API_STATS_KEYS: &[&str] = &["enabled", "inbounds", "outbounds", "users"];
 const CACHE_FILE_KEYS: &[&str] = &[
     "enabled",
     "path",
@@ -212,6 +218,7 @@ const ROUTE_RULE_MATCHER_KEYS: &[&str] = &[
     "network",
     "query_type",
     "rule_set",
+    "clash_mode",
 ];
 
 /// Wired route-rule action keys (only valid on top-level route rules, not inside headless rule_set).
@@ -223,6 +230,8 @@ const ROUTE_RULE_ACTION_KEYS: &[&str] = &[
     "server",
     "strategy",
     "disable_cache",
+    "method",
+    "no_drop",
 ];
 
 /// Never-match OS/device/session metadata matchers that must explicitly error.
@@ -237,7 +246,6 @@ pub const ROUTE_UNSUPPORTED_METADATA_MATCHERS: &[&str] = &[
     "network_is_expensive",
     "network_is_constrained",
     "default_interface_address",
-    "clash_mode",
     "auth_user",
     "source_mac_address",
     "source_hostname",
@@ -256,8 +264,6 @@ const ROUTE_RULE_UNWIRED_KEYS: &[&str] = &[
     "geoip",
     "geosite",
     "source_geoip",
-    "method",
-    "no_drop",
     "timeout",
     "rewrite_ttl",
     "client_subnet",
@@ -424,6 +430,25 @@ pub fn validate_config(cfg: &Value) -> Result<()> {
         }
     }
 
+    // 1b. Optional JSON schema URI
+    if let Some(v) = obj.get("$schema").filter(|v| !v.is_null()) {
+        if !v.is_string() {
+            return Err(anyhow!("$schema must be a string"));
+        }
+    }
+
+    // 1c. Unimplemented top-level array sections (empty/absent ok, non-empty -> explicit error)
+    for section in ["services", "http_clients", "network_namespaces"] {
+        if let Some(v) = obj.get(section).filter(|v| !v.is_null()) {
+            let arr = v
+                .as_array()
+                .ok_or_else(|| anyhow!("{section} not implemented (must be an array)"))?;
+            if !arr.is_empty() {
+                return Err(anyhow!("{section} not implemented"));
+            }
+        }
+    }
+
     // 2. Global scan for tls.acme / tls.certificate_provider anywhere in config
     scan_tls_forbidden_anywhere(cfg, "$")?;
 
@@ -450,9 +475,10 @@ pub fn validate_config(cfg: &Value) -> Result<()> {
         validate_experimental(v)?;
     }
 
-    // 7. endpoints
+    // 7 & 9. endpoints + outbounds share one tag namespace in Registry.
+    let mut outbound_tags = HashSet::new();
     if let Some(v) = obj.get("endpoints").filter(|v| !v.is_null()) {
-        validate_endpoints(v)?;
+        validate_endpoints(v, &mut outbound_tags)?;
     }
 
     // 8. inbounds
@@ -462,7 +488,7 @@ pub fn validate_config(cfg: &Value) -> Result<()> {
 
     // 9. outbounds
     if let Some(v) = obj.get("outbounds").filter(|v| !v.is_null()) {
-        validate_outbounds(v)?;
+        validate_outbounds(v, &mut outbound_tags)?;
     }
 
     // 10. route (note: Router::new also calls validate_route_section + checks route.final)
@@ -626,9 +652,50 @@ fn validate_experimental(v: &Value) -> Result<()> {
                     }
                 }
                 if let Some(listen) = va.get("listen") {
+                    if !listen.is_null() && !listen.is_string() {
+                        return Err(anyhow!("experimental.v2ray_api.listen must be a string"));
+                    }
                     if is_non_default(listen) {
                         return Err(anyhow!(
                             "experimental.v2ray_api not implemented (listen is unsupported)"
+                        ));
+                    }
+                }
+                if let Some(stats) = va.get("stats").filter(|s| !s.is_null()) {
+                    let sobj = stats.as_object().ok_or_else(|| {
+                        anyhow!("experimental.v2ray_api.stats must be a JSON object")
+                    })?;
+                    for (sk, sv) in sobj {
+                        if !V2RAY_API_STATS_KEYS.contains(&sk.as_str()) {
+                            return Err(anyhow!(
+                                "experimental.v2ray_api.stats: unknown field '{sk}'"
+                            ));
+                        }
+                        if sv.is_null() {
+                            continue;
+                        }
+                        match sk.as_str() {
+                            "enabled" => {
+                                if !sv.is_boolean() {
+                                    return Err(anyhow!(
+                                        "experimental.v2ray_api.stats.enabled must be a boolean"
+                                    ));
+                                }
+                            }
+                            "inbounds" | "outbounds" | "users" => {
+                                validate_str_or_str_array(
+                                    sv,
+                                    &format!("experimental.v2ray_api.stats.{sk}"),
+                                )?;
+                            }
+                            _ => {}
+                        }
+                    }
+                    if sobj.get("enabled") == Some(&Value::Bool(true))
+                        || sobj.values().any(is_non_default)
+                    {
+                        return Err(anyhow!(
+                            "experimental.v2ray_api.stats is not implemented"
                         ));
                     }
                 }
@@ -665,7 +732,7 @@ fn validate_experimental(v: &Value) -> Result<()> {
     Ok(())
 }
 
-fn validate_endpoints(v: &Value) -> Result<()> {
+fn validate_endpoints(v: &Value, seen_tags: &mut HashSet<String>) -> Result<()> {
     let arr = v
         .as_array()
         .ok_or_else(|| anyhow!("endpoints must be a JSON array"))?;
@@ -673,6 +740,14 @@ fn validate_endpoints(v: &Value) -> Result<()> {
         let obj = ep
             .as_object()
             .ok_or_else(|| anyhow!("endpoints[{idx}] must be a JSON object"))?;
+        if let Some(tag_val) = obj.get("tag").filter(|x| !x.is_null()) {
+            let tag = tag_val
+                .as_str()
+                .ok_or_else(|| anyhow!("endpoints[{idx}].tag must be a string"))?;
+            if !tag.is_empty() && !seen_tags.insert(tag.to_string()) {
+                return Err(anyhow!("duplicate outbound/endpoint tag '{tag}'"));
+            }
+        }
         let kind = obj.get("type").and_then(|x| x.as_str()).unwrap_or("");
         match kind {
             "wireguard" => validate_wireguard_endpoint(obj, &format!("endpoints[{idx}]"))?,
@@ -727,6 +802,72 @@ fn validate_wireguard_endpoint(obj: &serde_json::Map<String, Value>, ctx: &str) 
     Ok(())
 }
 
+fn validate_str_or_str_array(v: &Value, ctx: &str) -> Result<()> {
+    match v {
+        Value::Null | Value::String(_) => Ok(()),
+        Value::Array(arr) => {
+            for (i, item) in arr.iter().enumerate() {
+                if !item.is_string() {
+                    return Err(anyhow!("{ctx}[{i}] must be a string"));
+                }
+            }
+            Ok(())
+        }
+        _ => Err(anyhow!("{ctx} must be a string or array of strings")),
+    }
+}
+
+fn validate_port_val(v: &Value, ctx: &str) -> Result<()> {
+    let check_one = |item: &Value, label: &str| -> Result<()> {
+        let Some(n) = item.as_u64() else {
+            return Err(anyhow!("{label} must be a port number (0..=65535)"));
+        };
+        if n > u16::MAX as u64 {
+            return Err(anyhow!("{label} port {n} out of range (0..=65535)"));
+        }
+        Ok(())
+    };
+    match v {
+        Value::Null => Ok(()),
+        Value::Number(_) => check_one(v, ctx),
+        Value::Array(arr) => {
+            for (i, item) in arr.iter().enumerate() {
+                check_one(item, &format!("{ctx}[{i}]"))?;
+            }
+            Ok(())
+        }
+        _ => Err(anyhow!("{ctx} must be a port number or array of port numbers")),
+    }
+}
+
+fn validate_query_type_val(v: &Value, ctx: &str) -> Result<()> {
+    let check_one = |item: &Value, label: &str| -> Result<()> {
+        match item {
+            Value::String(_) => Ok(()),
+            Value::Number(n) => {
+                let Some(u) = n.as_u64() else {
+                    return Err(anyhow!("{label} must be a string or u16 integer"));
+                };
+                if u > u16::MAX as u64 {
+                    return Err(anyhow!("{label} query_type {u} out of u16 range"));
+                }
+                Ok(())
+            }
+            _ => Err(anyhow!("{label} must be a string or u16 integer")),
+        }
+    };
+    match v {
+        Value::Null => Ok(()),
+        Value::Array(arr) => {
+            for (i, item) in arr.iter().enumerate() {
+                check_one(item, &format!("{ctx}[{i}]"))?;
+            }
+            Ok(())
+        }
+        other => check_one(other, ctx),
+    }
+}
+
 /// Validate the `route` section (also called directly from `Router::new`).
 pub fn validate_route_section(v: &Value) -> Result<()> {
     let obj = v
@@ -745,12 +886,18 @@ pub fn validate_route_section(v: &Value) -> Result<()> {
         }
         return Err(anyhow!("route: unknown field '{k}'"));
     }
+    if let Some(final_val) = obj.get("final").filter(|x| !x.is_null()) {
+        if !final_val.is_string() {
+            return Err(anyhow!("route.final must be a string"));
+        }
+    }
     if let Some(rs_val) = obj.get("rule_set").filter(|x| !x.is_null()) {
         let arr = rs_val
             .as_array()
             .ok_or_else(|| anyhow!("route.rule_set must be a JSON array"))?;
+        let mut seen_rs = HashSet::new();
         for (idx, rs) in arr.iter().enumerate() {
-            validate_rule_set_entry(rs, idx)?;
+            validate_rule_set_entry(rs, idx, &mut seen_rs)?;
         }
     }
     if let Some(rules_val) = obj.get("rules").filter(|x| !x.is_null()) {
@@ -764,14 +911,27 @@ pub fn validate_route_section(v: &Value) -> Result<()> {
     Ok(())
 }
 
-fn validate_rule_set_entry(v: &Value, idx: usize) -> Result<()> {
+fn validate_rule_set_entry(v: &Value, idx: usize, seen_tags: &mut HashSet<String>) -> Result<()> {
     let obj = v
         .as_object()
         .ok_or_else(|| anyhow!("route.rule_set[{idx}] must be a JSON object"))?;
-    let rs_type = match obj.get("type").and_then(|x| x.as_str()).filter(|s| !s.is_empty()) {
-        Some(t) => t,
-        None if obj.get("rules").and_then(|x| x.as_array()).is_some() => "inline",
-        None => return Err(anyhow!("route.rule_set[{idx}]: missing type")),
+    if let Some(tag_val) = obj.get("tag").filter(|x| !x.is_null()) {
+        let tag = tag_val
+            .as_str()
+            .ok_or_else(|| anyhow!("route.rule_set[{idx}].tag must be a string"))?;
+        if !tag.is_empty() && !seen_tags.insert(tag.to_string()) {
+            return Err(anyhow!("duplicate rule_set tag '{tag}'"));
+        }
+    }
+    let rs_type = match obj.get("type") {
+        Some(Value::String(t)) if !t.is_empty() => t.as_str(),
+        None | Some(Value::Null) if obj.get("rules").and_then(|x| x.as_array()).is_some() => {
+            "inline"
+        }
+        Some(Value::String(_)) | None | Some(Value::Null) => {
+            return Err(anyhow!("route.rule_set[{idx}]: missing type"))
+        }
+        Some(_) => return Err(anyhow!("route.rule_set[{idx}].type must be a string")),
     };
     let allowed: &[&str] = match rs_type {
         "inline" => &["tag", "type", "rules"],
@@ -787,18 +947,32 @@ fn validate_rule_set_entry(v: &Value, idx: usize) -> Result<()> {
         ],
         other => return Err(anyhow!("route.rule_set[{idx}]: unsupported type '{other}'")),
     };
-    for k in obj.keys() {
-        if !allowed.contains(&k.as_str()) {
+    for (k, val) in obj {
+        let ks = k.as_str();
+        if !allowed.contains(&ks) {
             return Err(anyhow!(
                 "route.rule_set[{idx}] (type '{rs_type}'): unknown field '{k}'"
             ));
+        }
+        if val.is_null() {
+            continue;
+        }
+        if matches!(
+            ks,
+            "tag" | "type" | "format" | "path" | "url" | "download_detour" | "update_interval"
+        ) && !val.is_string()
+        {
+            return Err(anyhow!("route.rule_set[{idx}].{k} must be a string"));
         }
     }
     if let Some(tls) = obj.get("tls").filter(|x| !x.is_null()) {
         validate_tls(tls, &format!("route.rule_set[{idx}].tls"))?;
     }
     if rs_type == "inline" {
-        if let Some(rules) = obj.get("rules").and_then(|x| x.as_array()) {
+        if let Some(rules_val) = obj.get("rules").filter(|x| !x.is_null()) {
+            let rules = rules_val
+                .as_array()
+                .ok_or_else(|| anyhow!("route.rule_set[{idx}].rules must be a JSON array"))?;
             for (ri, r) in rules.iter().enumerate() {
                 validate_route_rule(r, false, &format!("route.rule_set[{idx}].rules[{ri}]"))?;
             }
@@ -812,6 +986,36 @@ pub fn validate_route_rule(v: &Value, allow_action: bool, ctx: &str) -> Result<(
     let obj = v
         .as_object()
         .ok_or_else(|| anyhow!("{ctx} must be a JSON object"))?;
+
+    let rule_type = match obj.get("type") {
+        None | Some(Value::Null) => "default",
+        Some(Value::String(s)) if s.is_empty() => "default",
+        Some(Value::String(s)) if s == "default" || s == "logical" => s.as_str(),
+        Some(Value::String(other)) => {
+            return Err(anyhow!("{ctx}.type: unsupported rule type '{other}'"));
+        }
+        Some(_) => return Err(anyhow!("{ctx}.type must be a string")),
+    };
+
+    let eff_action = if allow_action {
+        match obj.get("action") {
+            None | Some(Value::Null) => "route",
+            Some(Value::String(s)) if s.is_empty() => "route",
+            Some(Value::String(s)) => {
+                if !matches!(
+                    s.as_str(),
+                    "route" | "reject" | "sniff" | "resolve" | "hijack-dns"
+                ) {
+                    return Err(anyhow!("{ctx}.action: unsupported action '{s}'"));
+                }
+                s.as_str()
+            }
+            Some(_) => return Err(anyhow!("{ctx}.action must be a string")),
+        }
+    } else {
+        ""
+    };
+
     for (k, val) in obj {
         let ks = k.as_str();
         if ROUTE_UNSUPPORTED_METADATA_MATCHERS.contains(&ks) {
@@ -823,9 +1027,137 @@ pub fn validate_route_rule(v: &Value, allow_action: bool, ctx: &str) -> Result<(
             continue;
         }
         if ROUTE_RULE_MATCHER_KEYS.contains(&ks) {
+            if val.is_null() {
+                continue;
+            }
+            match ks {
+                "type" => {} // already checked above
+                "mode" => {
+                    if rule_type != "logical" {
+                        return Err(anyhow!("{ctx}.mode is only valid for logical rules"));
+                    }
+                    let Some(m) = val.as_str() else {
+                        return Err(anyhow!("{ctx}.mode must be a string ('and' or 'or')"));
+                    };
+                    if !matches!(m, "and" | "or") {
+                        return Err(anyhow!("{ctx}.mode: invalid logical mode '{m}'"));
+                    }
+                }
+                "rules" => {
+                    if rule_type != "logical" {
+                        return Err(anyhow!("{ctx}.rules is only valid for logical rules"));
+                    }
+                    if !val.is_array() {
+                        return Err(anyhow!("{ctx}.rules must be a JSON array"));
+                    }
+                }
+                "invert" | "ip_is_private" | "source_ip_is_private" => {
+                    if !val.is_boolean() {
+                        return Err(anyhow!("{ctx}.{k} must be a boolean"));
+                    }
+                }
+                "clash_mode" => {
+                    if !val.is_string() {
+                        return Err(anyhow!("{ctx}.clash_mode must be a string"));
+                    }
+                }
+                "inbound" | "protocol" | "domain" | "domain_suffix" | "domain_keyword"
+                | "domain_regex" | "ip_cidr" | "source_ip_cidr" | "port_range"
+                | "source_port_range" | "network" | "rule_set" => {
+                    validate_str_or_str_array(val, &format!("{ctx}.{k}"))?;
+                }
+                "port" | "source_port" => {
+                    validate_port_val(val, &format!("{ctx}.{k}"))?;
+                }
+                "query_type" => {
+                    validate_query_type_val(val, &format!("{ctx}.query_type"))?;
+                }
+                _ => {}
+            }
             continue;
         }
         if allow_action && ROUTE_RULE_ACTION_KEYS.contains(&ks) {
+            if val.is_null() {
+                continue;
+            }
+            match ks {
+                "action" => {} // already checked above
+                "outbound" => {
+                    if eff_action != "route" {
+                        return Err(anyhow!(
+                            "{ctx}: field 'outbound' is only valid for action 'route' (got '{eff_action}')"
+                        ));
+                    }
+                    if !val.is_string() {
+                        return Err(anyhow!("{ctx}.outbound must be a string"));
+                    }
+                }
+                "server" | "strategy" => {
+                    if eff_action != "resolve" {
+                        return Err(anyhow!(
+                            "{ctx}: field '{k}' is only valid for action 'resolve' (got '{eff_action}')"
+                        ));
+                    }
+                    if !val.is_string() {
+                        return Err(anyhow!("{ctx}.{k} must be a string"));
+                    }
+                }
+                "disable_cache" => {
+                    if eff_action != "resolve" {
+                        return Err(anyhow!(
+                            "{ctx}: field 'disable_cache' is only valid for action 'resolve' (got '{eff_action}')"
+                        ));
+                    }
+                    if !val.is_boolean() {
+                        return Err(anyhow!("{ctx}.disable_cache must be a boolean"));
+                    }
+                }
+                "sniffer" => {
+                    if eff_action != "sniff" {
+                        return Err(anyhow!(
+                            "{ctx}: field 'sniffer' is only valid for action 'sniff' (got '{eff_action}')"
+                        ));
+                    }
+                    validate_str_or_str_array(val, &format!("{ctx}.sniffer"))?;
+                }
+                "override_destination" => {
+                    if eff_action != "sniff" {
+                        return Err(anyhow!(
+                            "{ctx}: field 'override_destination' is only valid for action 'sniff' (got '{eff_action}')"
+                        ));
+                    }
+                    if !val.is_boolean() {
+                        return Err(anyhow!("{ctx}.override_destination must be a boolean"));
+                    }
+                }
+                "method" => {
+                    if eff_action != "reject" {
+                        return Err(anyhow!(
+                            "{ctx}: field 'method' is only valid for action 'reject' (got '{eff_action}')"
+                        ));
+                    }
+                    if !val.is_string() {
+                        return Err(anyhow!("{ctx}.method must be a string"));
+                    }
+                    if is_non_default(val) {
+                        return Err(anyhow!("{ctx}: field 'method' is not implemented"));
+                    }
+                }
+                "no_drop" => {
+                    if eff_action != "reject" {
+                        return Err(anyhow!(
+                            "{ctx}: field 'no_drop' is only valid for action 'reject' (got '{eff_action}')"
+                        ));
+                    }
+                    if !val.is_boolean() {
+                        return Err(anyhow!("{ctx}.no_drop must be a boolean"));
+                    }
+                    if is_non_default(val) {
+                        return Err(anyhow!("{ctx}: field 'no_drop' is not implemented"));
+                    }
+                }
+                _ => {}
+            }
             continue;
         }
         if ROUTE_RULE_UNWIRED_KEYS.contains(&ks) {
@@ -836,11 +1168,16 @@ pub fn validate_route_rule(v: &Value, allow_action: bool, ctx: &str) -> Result<(
         }
         return Err(anyhow!("{ctx}: unknown field '{k}'"));
     }
-    if obj.get("type").and_then(|x| x.as_str()) == Some("logical") {
-        if let Some(sub_rules) = obj.get("rules").and_then(|x| x.as_array()) {
-            for (si, sr) in sub_rules.iter().enumerate() {
-                validate_route_rule(sr, false, &format!("{ctx}.rules[{si}]"))?;
-            }
+
+    if rule_type == "logical" {
+        if obj.get("mode").is_none_or(|x| x.is_null()) {
+            return Err(anyhow!("{ctx}: logical rule missing 'mode'"));
+        }
+        let Some(sub_rules) = obj.get("rules").and_then(|x| x.as_array()) else {
+            return Err(anyhow!("{ctx}: logical rule missing 'rules' array"));
+        };
+        for (si, sr) in sub_rules.iter().enumerate() {
+            validate_route_rule(sr, false, &format!("{ctx}.rules[{si}]"))?;
         }
     }
     Ok(())
@@ -1056,9 +1393,26 @@ fn validate_users(v: &Value, allowed: &[&str], ctx: &str) -> Result<()> {
         let obj = u
             .as_object()
             .ok_or_else(|| anyhow!("{ctx}[{i}] must be a JSON object"))?;
-        for k in obj.keys() {
-            if !allowed.contains(&k.as_str()) {
+        for (k, val) in obj {
+            let ks = k.as_str();
+            if !allowed.contains(&ks) {
                 return Err(anyhow!("{ctx}[{i}]: unknown field '{k}'"));
+            }
+            if val.is_null() {
+                continue;
+            }
+            match ks {
+                "username" | "password" | "name" | "uuid" | "flow" | "psk" => {
+                    if !val.is_string() {
+                        return Err(anyhow!("{ctx}[{i}].{k} must be a string"));
+                    }
+                }
+                "alterId" | "alter_id" => {
+                    if val.as_u64().is_none() {
+                        return Err(anyhow!("{ctx}[{i}].{k} must be a non-negative integer"));
+                    }
+                }
+                _ => {}
             }
         }
     }
@@ -1086,11 +1440,20 @@ fn validate_inbounds(v: &Value) -> Result<()> {
     let arr = v
         .as_array()
         .ok_or_else(|| anyhow!("inbounds must be a JSON array"))?;
+    let mut seen_tags = HashSet::new();
     for (idx, item) in arr.iter().enumerate() {
         let obj = item
             .as_object()
             .ok_or_else(|| anyhow!("inbounds[{idx}] must be a JSON object"))?;
         let kind = obj.get("type").and_then(|x| x.as_str()).unwrap_or("");
+        if let Some(tag_val) = obj.get("tag").filter(|x| !x.is_null()) {
+            let tag = tag_val
+                .as_str()
+                .ok_or_else(|| anyhow!("inbounds[{idx}].tag must be a string"))?;
+            if !tag.is_empty() && !seen_tags.insert(tag.to_string()) {
+                return Err(anyhow!("duplicate inbound tag '{tag}'"));
+            }
+        }
         let tag = obj.get("tag").and_then(|x| x.as_str()).unwrap_or("");
         let ctx = if tag.is_empty() {
             format!("inbounds[{idx}] ({kind})")
@@ -1488,7 +1851,7 @@ fn validate_inbounds(v: &Value) -> Result<()> {
     Ok(())
 }
 
-fn validate_outbounds(v: &Value) -> Result<()> {
+fn validate_outbounds(v: &Value, seen_tags: &mut HashSet<String>) -> Result<()> {
     let arr = v
         .as_array()
         .ok_or_else(|| anyhow!("outbounds must be a JSON array"))?;
@@ -1496,6 +1859,14 @@ fn validate_outbounds(v: &Value) -> Result<()> {
         let obj = item
             .as_object()
             .ok_or_else(|| anyhow!("outbounds[{idx}] must be a JSON object"))?;
+        if let Some(tag_val) = obj.get("tag").filter(|x| !x.is_null()) {
+            let tag = tag_val
+                .as_str()
+                .ok_or_else(|| anyhow!("outbounds[{idx}].tag must be a string"))?;
+            if !tag.is_empty() && !seen_tags.insert(tag.to_string()) {
+                return Err(anyhow!("duplicate outbound tag '{tag}'"));
+            }
+        }
         let kind = obj.get("type").and_then(|x| x.as_str()).unwrap_or("");
         let tag = obj.get("tag").and_then(|x| x.as_str()).unwrap_or("");
         let ctx = if tag.is_empty() {
