@@ -836,6 +836,7 @@ struct H3DataStream {
     write_buf: Vec<u8>,
     write_pos: usize,
     pending_payload_len: usize,
+    consecutive_empty_frames: usize,
     _keepalive: Option<Arc<H3ClientConn>>,
 }
 
@@ -855,6 +856,7 @@ impl H3DataStream {
             write_buf: Vec::new(),
             write_pos: 0,
             pending_payload_len: 0,
+            consecutive_empty_frames: 0,
             _keepalive: keepalive,
         }
     }
@@ -954,6 +956,17 @@ impl AsyncRead for H3DataStream {
                             if *vlen == need {
                                 let frame_ty = *ty;
                                 let payload_len = decode_varint_exact(&vbuf[..need]);
+                                if payload_len == 0 {
+                                    this.consecutive_empty_frames += 1;
+                                    if this.consecutive_empty_frames > 64 {
+                                        return Poll::Ready(Err(io::Error::new(
+                                            io::ErrorKind::InvalidData,
+                                            "too many consecutive empty h3 frames",
+                                        )));
+                                    }
+                                } else {
+                                    this.consecutive_empty_frames = 0;
+                                }
                                 if frame_ty == 0x00 {
                                     if payload_len == 0 {
                                         this.read_state = H3ReadState::ReadType {
@@ -1130,7 +1143,7 @@ impl AsyncWrite for H3DataStream {
 
 fn parse_basic_auth(header: &str) -> Option<(String, String)> {
     let trimmed = header.trim();
-    if trimmed.len() < 6 || !trimmed[..6].eq_ignore_ascii_case("basic ") {
+    if !trimmed.get(..6).is_some_and(|p| p.eq_ignore_ascii_case("basic ")) {
         return None;
     }
     let decoded = B64.decode(trimmed[6..].trim().as_bytes()).ok()?;
@@ -1574,6 +1587,11 @@ impl FallbackUdpSocket {
         let _guard = self.handle.enter();
         let sock = Arc::new(tokio::net::UdpSocket::from_std(std_sock)?);
         let mut map = self.peers.lock().unwrap();
+        if map.len() >= 256 && !map.contains_key(&dest) {
+            if let Some(old) = map.keys().next().copied() {
+                map.remove(&old);
+            }
+        }
         let entry = map.entry(dest).or_insert_with(|| sock.clone()).clone();
         drop(map);
         if let Some(w) = self.rx_waker.lock().unwrap().take() {
@@ -3190,6 +3208,9 @@ pub fn build_outbound(v: &Value, reg: &Registry) -> Result<Option<OutboundRef>> 
                 .ok_or_else(|| anyhow!("invalid insecure_concurrency: expected integer"))?;
             if n < 0 {
                 bail!("invalid insecure_concurrency: must be >= 0");
+            }
+            if n > 4096 {
+                bail!("invalid insecure_concurrency: {n} exceeds kernel pool limit 4096");
             }
             n
         }
@@ -6199,5 +6220,11 @@ mod tests {
         assert_eq!(&got, b"ok");
         h2_drv.abort();
         h2_srv.abort();
+    }
+
+    #[test]
+    fn test_parse_basic_auth_multibyte_no_panic() {
+        assert!(parse_basic_auth("abcde\u{e9}x").is_none());
+        assert!(parse_basic_auth("basic dTpw").is_some());
     }
 }

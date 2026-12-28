@@ -127,6 +127,9 @@ impl Engine {
                     "hysteria2" | "tuic" | "masque" => {
                         crate::tls_util::warn_utls_quic_if_enabled(tls);
                     }
+                    "shadowtls" => {
+                        crate::tls_util::warn_utls_shadowtls_if_enabled(tls);
+                    }
                     _ => {
                         crate::tls_util::warn_utls_if_enabled(tls);
                     }
@@ -157,24 +160,28 @@ impl Engine {
                 .map(|v| (tag_of(v), v.clone()))
                 .collect(),
         );
-        let mut handles = Vec::new();
+        let mut handles = tokio::task::JoinSet::new();
         for v in self.inbounds.clone() {
             if detour_targets.contains(&tag_of(&v)) && u(&v, "listen_port").is_none() {
                 continue;
             }
             let router = self.router.clone();
             let by_tag = inbounds_by_tag.clone();
-            handles.push(tokio::spawn(async move {
-                serve_inbound(v, router, by_tag).await
-            }));
+            handles.spawn(async move { serve_inbound(v, router, by_tag).await });
         }
         if handles.is_empty() {
             return Err(anyhow!("no listenable inbounds configured"));
         }
-        for h in handles {
-            h.await??;
+        // First inbound to exit (error or clean) ends run(): a partial
+        // config must never serve silently while a sibling failed to bind.
+        let first = handles.join_next().await;
+        handles.abort_all();
+        match first {
+            Some(Ok(Ok(()))) => Err(anyhow!("an inbound exited unexpectedly")),
+            Some(Ok(Err(e))) => Err(e),
+            Some(Err(e)) => Err(anyhow!("inbound task failed: {e}")),
+            None => Ok(()),
         }
-        Ok(())
     }
 }
 

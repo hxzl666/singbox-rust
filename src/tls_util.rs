@@ -382,6 +382,19 @@ pub fn warn_utls_quic_if_enabled(tls_cfg: &Value) {
     }
 }
 
+/// ShadowTLS builds its own TLS handshake wire; uTLS shaping is not applied.
+pub fn warn_utls_shadowtls_if_enabled(tls_cfg: &Value) {
+    if let Some(fp) = utls_fingerprint(tls_cfg) {
+        if claim_utls_warn_slot("shadowtls", &fp) {
+            tracing::warn!(
+                fingerprint = fp.as_str(),
+                "tls.utls fingerprint shaping is not applied on shadowtls \
+                 (uses its own stock rustls ClientHello)"
+            );
+        }
+    }
+}
+
 /// If `tls.utls.enabled` is true with a valid fingerprint, emit the appropriate
 /// one-time warning for its effective fingerprint (REALITY ignored vs plain-TLS
 /// best-effort shaping).
