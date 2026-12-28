@@ -3021,21 +3021,34 @@ impl NaiveOutbound {
         &self,
         slots: &[Mutex<Option<Arc<H2ClientConn>>>],
         slot_idx: usize,
-        force_new: bool,
-    ) -> Result<Arc<H2ClientConn>> {
+    ) -> Result<(Arc<H2ClientConn>, bool)> {
         let mut guard = slots[slot_idx].lock().await;
-        if !force_new {
-            if let Some(existing) = guard.as_ref() {
-                if existing.alive.load(Ordering::Acquire)
-                    && existing.created_at.elapsed() < self.rotation_interval
-                {
-                    return Ok(existing.clone());
-                }
+        if let Some(existing) = guard.as_ref() {
+            if existing.alive.load(Ordering::Acquire)
+                && existing.created_at.elapsed() < self.rotation_interval
+            {
+                return Ok((existing.clone(), true));
             }
         }
         let fresh = self.connect_h2_conn().await?;
         *guard = Some(fresh.clone());
-        Ok(fresh)
+        Ok((fresh, false))
+    }
+
+    async fn evict_h2_conn(
+        slots: &[Mutex<Option<Arc<H2ClientConn>>>],
+        slot_idx: usize,
+        conn: &Arc<H2ClientConn>,
+    ) {
+        conn.alive.store(false, Ordering::Release);
+        let mut guard = slots[slot_idx].lock().await;
+        if guard.as_ref().is_some_and(|c| Arc::ptr_eq(c, conn)) {
+            *guard = None;
+        }
+    }
+
+    fn is_h2_conn_dead(conn: &H2ClientConn, err: &h2::Error) -> bool {
+        !conn.alive.load(Ordering::Acquire) || !err.is_reset()
     }
 
     async fn dial_h2_stream(&self, dest: &Addr) -> Result<BoxStream> {
@@ -3043,27 +3056,6 @@ impl NaiveOutbound {
             unreachable!();
         };
         let slot_idx = self.rr.fetch_add(1, Ordering::Relaxed) % slots.len();
-
-        let mut force_new = false;
-        let ready_sr = loop {
-            let conn = self.get_h2_conn(slots, slot_idx, force_new).await?;
-            let sr = conn.send_request.clone();
-            match tokio::time::timeout(DIAL_TIMEOUT, sr.ready()).await {
-                Ok(Ok(ready)) => break ready,
-                Ok(Err(e)) => {
-                    conn.alive.store(false, Ordering::Release);
-                    if !force_new {
-                        force_new = true;
-                        continue;
-                    }
-                    bail!("naive h2 send_request not ready: {e}");
-                }
-                Err(_) => {
-                    conn.alive.store(false, Ordering::Release);
-                    bail!("naive h2 send_request ready timeout");
-                }
-            }
-        };
 
         let authority = dest.to_string();
         let mut uri_parts = http::uri::Parts::default();
@@ -3073,40 +3065,86 @@ impl NaiveOutbound {
         );
         let uri = http::Uri::from_parts(uri_parts)?;
 
-        let mut req_builder = Request::builder()
-            .method(Method::CONNECT)
-            .uri(uri)
-            .header("padding", generate_padding_header());
-        if let Some(auth) = self.auth_header_value() {
-            req_builder = req_builder.header("proxy-authorization", auth);
+        let mut retried = false;
+        loop {
+            let (conn, reused) = self.get_h2_conn(slots, slot_idx).await?;
+            let sr = conn.send_request.clone();
+            let mut ready_sr = match tokio::time::timeout(DIAL_TIMEOUT, sr.ready()).await {
+                Ok(Ok(ready)) => ready,
+                Ok(Err(e)) => {
+                    Self::evict_h2_conn(slots, slot_idx, &conn).await;
+                    if reused && !retried {
+                        retried = true;
+                        continue;
+                    }
+                    bail!("naive h2 send_request not ready: {e}");
+                }
+                Err(_) => {
+                    Self::evict_h2_conn(slots, slot_idx, &conn).await;
+                    bail!("naive h2 send_request ready timeout");
+                }
+            };
+
+            let mut req_builder = Request::builder()
+                .method(Method::CONNECT)
+                .uri(uri.clone())
+                .header("padding", generate_padding_header());
+            if let Some(auth) = self.auth_header_value() {
+                req_builder = req_builder.header("proxy-authorization", auth);
+            }
+            for (k, v) in &self.extra_headers {
+                req_builder = req_builder.header(k.as_str(), v.as_str());
+            }
+            let req = req_builder.body(())?;
+
+            let (resp_fut, send_stream) = match ready_sr.send_request(req, false) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    if Self::is_h2_conn_dead(&conn, &e) {
+                        Self::evict_h2_conn(slots, slot_idx, &conn).await;
+                        if reused && !retried {
+                            retried = true;
+                            continue;
+                        }
+                    }
+                    bail!("naive h2 send CONNECT: {e}");
+                }
+            };
+
+            let resp = match tokio::time::timeout(DIAL_TIMEOUT, resp_fut).await {
+                Ok(Ok(resp)) => resp,
+                Ok(Err(e)) => {
+                    if Self::is_h2_conn_dead(&conn, &e) {
+                        Self::evict_h2_conn(slots, slot_idx, &conn).await;
+                        if reused && !retried {
+                            retried = true;
+                            continue;
+                        }
+                    }
+                    bail!("naive h2 CONNECT response error: {e}");
+                }
+                Err(_) => {
+                    if !conn.alive.load(Ordering::Acquire) {
+                        Self::evict_h2_conn(slots, slot_idx, &conn).await;
+                    }
+                    bail!("naive h2 CONNECT response timeout");
+                }
+            };
+
+            if !resp.status().is_success() {
+                // Per-stream HTTP rejection (e.g. 407/403/502): keep healthy pooled conn.
+                bail!(
+                    "naive h2 CONNECT rejected with status {}",
+                    resp.status().as_u16()
+                );
+            }
+
+            let recv_stream = resp.into_body();
+            return Ok(Box::pin(PaddingStream::new(H2Stream::new(
+                recv_stream,
+                send_stream,
+            ))));
         }
-        for (k, v) in &self.extra_headers {
-            req_builder = req_builder.header(k.as_str(), v.as_str());
-        }
-        let req = req_builder.body(())?;
-
-        let mut ready_sr = ready_sr;
-        let (resp_fut, send_stream) = ready_sr
-            .send_request(req, false)
-            .map_err(|e| anyhow!("naive h2 send CONNECT: {e}"))?;
-
-        let resp = tokio::time::timeout(DIAL_TIMEOUT, resp_fut)
-            .await
-            .map_err(|_| anyhow!("naive h2 CONNECT response timeout"))?
-            .map_err(|e| anyhow!("naive h2 CONNECT response error: {e}"))?;
-
-        if !resp.status().is_success() {
-            bail!(
-                "naive h2 CONNECT rejected with status {}",
-                resp.status().as_u16()
-            );
-        }
-
-        let recv_stream = resp.into_body();
-        Ok(Box::pin(PaddingStream::new(H2Stream::new(
-            recv_stream,
-            send_stream,
-        ))))
     }
 
     fn build_h3_client_config(&self) -> Result<quinn::ClientConfig> {
@@ -3187,21 +3225,29 @@ impl NaiveOutbound {
         &self,
         slots: &[Mutex<Option<Arc<H3ClientConn>>>],
         slot_idx: usize,
-        force_new: bool,
-    ) -> Result<Arc<H3ClientConn>> {
+    ) -> Result<(Arc<H3ClientConn>, bool)> {
         let mut guard = slots[slot_idx].lock().await;
-        if !force_new {
-            if let Some(existing) = guard.as_ref() {
-                if existing.conn.close_reason().is_none()
-                    && existing.created_at.elapsed() < self.rotation_interval
-                {
-                    return Ok(existing.clone());
-                }
+        if let Some(existing) = guard.as_ref() {
+            if existing.conn.close_reason().is_none()
+                && existing.created_at.elapsed() < self.rotation_interval
+            {
+                return Ok((existing.clone(), true));
             }
         }
         let fresh = self.connect_h3_conn().await?;
         *guard = Some(fresh.clone());
-        Ok(fresh)
+        Ok((fresh, false))
+    }
+
+    async fn evict_h3_conn(
+        slots: &[Mutex<Option<Arc<H3ClientConn>>>],
+        slot_idx: usize,
+        conn: &Arc<H3ClientConn>,
+    ) {
+        let mut guard = slots[slot_idx].lock().await;
+        if guard.as_ref().is_some_and(|c| Arc::ptr_eq(c, conn)) {
+            *guard = None;
+        }
     }
 
     async fn dial_h3_stream(&self, dest: &Addr) -> Result<BoxStream> {
@@ -3210,57 +3256,95 @@ impl NaiveOutbound {
         };
         let slot_idx = self.rr.fetch_add(1, Ordering::Relaxed) % slots.len();
 
-        let mut force_new = false;
-        let (h3_conn, (mut send, mut recv)) = loop {
-            let conn_state = self.get_h3_conn(slots, slot_idx, force_new).await?;
-            match tokio::time::timeout(DIAL_TIMEOUT, conn_state.conn.open_bi()).await {
-                Ok(Ok(pair)) => break (conn_state, pair),
-                Ok(Err(e)) => {
-                    if !force_new {
-                        force_new = true;
-                        continue;
+        let mut retried = false;
+        loop {
+            let (h3_conn, reused) = self.get_h3_conn(slots, slot_idx).await?;
+            let (mut send, mut recv) =
+                match tokio::time::timeout(DIAL_TIMEOUT, h3_conn.conn.open_bi()).await {
+                    Ok(Ok(pair)) => pair,
+                    Ok(Err(e)) => {
+                        Self::evict_h3_conn(slots, slot_idx, &h3_conn).await;
+                        if reused && !retried {
+                            retried = true;
+                            continue;
+                        }
+                        bail!("naive h3 open_bi: {e}");
                     }
-                    bail!("naive h3 open_bi: {e}");
+                    Err(_) => {
+                        Self::evict_h3_conn(slots, slot_idx, &h3_conn).await;
+                        bail!("naive h3 open_bi timeout");
+                    }
+                };
+
+            let mut headers = vec![
+                (":method".into(), "CONNECT".into()),
+                (":authority".into(), dest.to_string()),
+                ("padding".into(), generate_padding_header()),
+            ];
+            if let Some(auth) = self.auth_header_value() {
+                headers.push(("proxy-authorization".into(), auth));
+            }
+            for (k, v) in &self.extra_headers {
+                headers.push((k.clone(), v.clone()));
+            }
+
+            let frame = h3_frame(0x01, &qpack_encode(&headers));
+            match tokio::time::timeout(DIAL_TIMEOUT, send.write_all(&frame)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    let conn_dead = matches!(e, quinn::WriteError::ConnectionLost(_))
+                        || h3_conn.conn.close_reason().is_some();
+                    if conn_dead {
+                        Self::evict_h3_conn(slots, slot_idx, &h3_conn).await;
+                        if reused && !retried {
+                            retried = true;
+                            continue;
+                        }
+                    }
+                    bail!("naive h3 write CONNECT: {e}");
                 }
                 Err(_) => {
-                    bail!("naive h3 open_bi timeout");
+                    if h3_conn.conn.close_reason().is_some() {
+                        Self::evict_h3_conn(slots, slot_idx, &h3_conn).await;
+                    }
+                    bail!("naive h3 write CONNECT timeout");
                 }
             }
-        };
 
-        let mut headers = vec![
-            (":method".into(), "CONNECT".into()),
-            (":authority".into(), dest.to_string()),
-            ("padding".into(), generate_padding_header()),
-        ];
-        if let Some(auth) = self.auth_header_value() {
-            headers.push(("proxy-authorization".into(), auth));
+            let resp_headers =
+                match tokio::time::timeout(DIAL_TIMEOUT, h3_read_headers(&mut recv)).await {
+                    Ok(Ok(hdrs)) => hdrs,
+                    Ok(Err(e)) => {
+                        if h3_conn.conn.close_reason().is_some() {
+                            Self::evict_h3_conn(slots, slot_idx, &h3_conn).await;
+                            if reused && !retried {
+                                retried = true;
+                                continue;
+                            }
+                        }
+                        bail!("naive h3 CONNECT response error: {e}");
+                    }
+                    Err(_) => {
+                        if h3_conn.conn.close_reason().is_some() {
+                            Self::evict_h3_conn(slots, slot_idx, &h3_conn).await;
+                        }
+                        bail!("naive h3 CONNECT response timeout");
+                    }
+                };
+
+            let status = header_get(&resp_headers, ":status").unwrap_or("");
+            let status_code = status.parse::<u16>().unwrap_or(0);
+            if !(200..300).contains(&status_code) {
+                // Per-stream HTTP rejection (e.g. 407/403/502): keep healthy pooled conn.
+                bail!("naive h3 CONNECT rejected with status {status}");
+            }
+
+            return Ok(Box::pin(PaddingStream::new(H3DataStream::new(
+                send,
+                recv,
+                Some(h3_conn),
+            ))));
         }
-        for (k, v) in &self.extra_headers {
-            headers.push((k.clone(), v.clone()));
-        }
-
-        let frame = h3_frame(0x01, &qpack_encode(&headers));
-        tokio::time::timeout(DIAL_TIMEOUT, send.write_all(&frame))
-            .await
-            .map_err(|_| anyhow!("naive h3 write CONNECT timeout"))?
-            .map_err(|e| anyhow!("naive h3 write CONNECT: {e}"))?;
-
-        let resp_headers = tokio::time::timeout(DIAL_TIMEOUT, h3_read_headers(&mut recv))
-            .await
-            .map_err(|_| anyhow!("naive h3 CONNECT response timeout"))??;
-
-        let status = header_get(&resp_headers, ":status").unwrap_or("");
-        let status_code = status.parse::<u16>().unwrap_or(0);
-        if !(200..300).contains(&status_code) {
-            bail!("naive h3 CONNECT rejected with status {status}");
-        }
-
-        Ok(Box::pin(PaddingStream::new(H3DataStream::new(
-            send,
-            recv,
-            Some(h3_conn),
-        ))))
     }
 }
 
@@ -4533,6 +4617,346 @@ mod tests {
         let mut got_h3 = Vec::new();
         s_h3.read_to_end(&mut got_h3).await.unwrap();
         assert_eq!(got_h3, b"dual-h3-echo");
+
+        srv.abort();
+    }
+
+    fn build_naive_outbound_concrete(cfg: &Value) -> NaiveOutbound {
+        let reg = Registry::default();
+        // Reuse build_outbound validation/config by constructing directly via same helper.
+        let _ = build_outbound(cfg, &reg).unwrap().unwrap();
+        let server = server_addr(cfg).unwrap();
+        let (tls_sni, trusted_ca_pem) = validate_outbound_tls(cfg).unwrap();
+        let sni = if !tls_sni.is_empty() {
+            tls_sni
+        } else {
+            server.host()
+        };
+        let quic = b(cfg, "quic");
+        let mut tls_h2_obj = serde_json::Map::new();
+        tls_h2_obj.insert("enabled".into(), Value::Bool(true));
+        tls_h2_obj.insert("server_name".into(), Value::String(sni.clone()));
+        tls_h2_obj.insert("alpn".into(), Value::Array(vec![Value::String("h2".into())]));
+        if let Some(ca) = &trusted_ca_pem {
+            tls_h2_obj.insert("certificate".into(), Value::String(ca.clone()));
+        }
+        NaiveOutbound {
+            tag: tag_of(cfg),
+            server,
+            sni,
+            username: s(cfg, "username").unwrap_or("").to_string(),
+            password: s(cfg, "password").unwrap_or("").to_string(),
+            extra_headers: Vec::new(),
+            tls_h2_cfg: Value::Object(tls_h2_obj),
+            trusted_ca_pem,
+            stream_receive_window: None,
+            connection_receive_window: None,
+            rotation_interval: DEFAULT_ROTATION_INTERVAL,
+            uot: UotConfig {
+                enabled: false,
+                version: 2,
+            },
+            quic_cc: CongestionControl::Cubic,
+            detour: None,
+            pool: if quic {
+                NaivePool::H3(vec![Mutex::new(None)])
+            } else {
+                NaivePool::H2(vec![Mutex::new(None)])
+            },
+            rr: AtomicUsize::new(0),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_naive_h2_pool_preserves_healthy_conn_on_rejection_and_retries_once_on_dead_conn() {
+        let (cert_pem, key_pem) = gen_test_cert();
+        let tls_srv_cfg = json!({
+            "enabled": true,
+            "alpn": ["h2"],
+            "certificate": cert_pem,
+            "key": key_pem
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let srv_addr = listener.local_addr().unwrap();
+        let conn_count = Arc::new(AtomicUsize::new(0));
+        let conn_count_srv = conn_count.clone();
+
+        // Custom H2 server:
+        // - "reject-407.test:443" -> 407 on that stream only (conn stays healthy)
+        // - "kill-conn.test:443" on conn #1 -> drops the H2 connection abruptly without replying
+        // - "ok.test:443" (or any other dest on conn #2) -> 200 + padding + echo
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((tcp, _)) = listener.accept().await else {
+                    break;
+                };
+                let conn_id = conn_count_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                let tls_cfg = tls_srv_cfg.clone();
+                tokio::spawn(async move {
+                    let TlsAccept::Stream(tls_s) = tls_accept(Box::pin(tcp), &tls_cfg).await.unwrap()
+                    else {
+                        return;
+                    };
+                    let mut h2_srv = h2::server::handshake(tls_s).await.unwrap();
+                    while let Some(Ok((req, mut respond))) = h2_srv.accept().await {
+                        let auth = req
+                            .uri()
+                            .authority()
+                            .map(|a| a.as_str().to_string())
+                            .unwrap_or_default();
+                        if auth == "reject-407.test:443" {
+                            let resp = Response::builder()
+                                .status(StatusCode::PROXY_AUTHENTICATION_REQUIRED)
+                                .body(())
+                                .unwrap();
+                            let _ = respond.send_response(resp, true);
+                        } else if auth == "kill-conn.test:443" && conn_id == 1 {
+                            // Drop entire H2 server connection abruptly to simulate dead pooled conn.
+                            drop(respond);
+                            drop(h2_srv);
+                            return;
+                        } else {
+                            let resp = Response::builder()
+                                .status(StatusCode::OK)
+                                .header("padding", generate_padding_header())
+                                .body(())
+                                .unwrap();
+                            let send = respond.send_response(resp, false).unwrap();
+                            let recv = req.into_body();
+                            tokio::spawn(async move {
+                                let mut s = PaddingStream::new(H2Stream::new(recv, send));
+                                let mut buf = [0u8; 64];
+                                while let Ok(n) = s.read(&mut buf).await {
+                                    if n == 0 {
+                                        break;
+                                    }
+                                    if s.write_all(&buf[..n]).await.is_err() {
+                                        break;
+                                    }
+                                }
+                                let _ = s.shutdown().await;
+                            });
+                        }
+                    }
+                });
+            }
+        });
+
+        let ob = build_naive_outbound_concrete(&json!({
+            "type": "naive",
+            "tag": "pool-h2",
+            "server": "127.0.0.1",
+            "server_port": srv_addr.port(),
+            "username": "u",
+            "password": "p",
+            "tls": {
+                "enabled": true,
+                "server_name": "localhost",
+                "certificate": cert_pem
+            }
+        }));
+
+        // 1. Initial dial warms slot 0.
+        let mut s1 = ob
+            .dial_tcp(&Addr::Domain("ok.test".into(), 443))
+            .await
+            .unwrap();
+        s1.write_all(b"first").await.unwrap();
+        s1.shutdown().await.unwrap();
+        let mut buf = Vec::new();
+        s1.read_to_end(&mut buf).await.unwrap();
+        assert_eq!(buf, b"first");
+        let conn1 = match &ob.pool {
+            NaivePool::H2(slots) => slots[0].lock().await.as_ref().unwrap().clone(),
+            _ => unreachable!(),
+        };
+        assert_eq!(conn_count.load(Ordering::SeqCst), 1);
+
+        // 2. Per-stream 407 rejection must NOT evict the healthy pooled conn.
+        let err = ob
+            .dial_tcp(&Addr::Domain("reject-407.test".into(), 443))
+            .await
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(err.contains("407"), "expected 407, got {err}");
+        let conn_after_407 = match &ob.pool {
+            NaivePool::H2(slots) => slots[0].lock().await.as_ref().unwrap().clone(),
+            _ => unreachable!(),
+        };
+        assert!(
+            Arc::ptr_eq(&conn1, &conn_after_407),
+            "per-stream 407 must not evict healthy pooled H2 conn"
+        );
+        assert_eq!(conn_count.load(Ordering::SeqCst), 1);
+
+        // 3. Dead pooled conn (dropped on conn #1) must evict and retry ONCE on conn #2.
+        let mut s2 = ob
+            .dial_tcp(&Addr::Domain("kill-conn.test".into(), 443))
+            .await
+            .expect("dead pooled H2 conn should retry once and succeed");
+        s2.write_all(b"retried").await.unwrap();
+        s2.shutdown().await.unwrap();
+        let mut buf2 = Vec::new();
+        s2.read_to_end(&mut buf2).await.unwrap();
+        assert_eq!(buf2, b"retried");
+        let conn2 = match &ob.pool {
+            NaivePool::H2(slots) => slots[0].lock().await.as_ref().unwrap().clone(),
+            _ => unreachable!(),
+        };
+        assert!(
+            !Arc::ptr_eq(&conn1, &conn2),
+            "dead H2 conn must have been replaced in pool"
+        );
+        assert_eq!(conn_count.load(Ordering::SeqCst), 2);
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn test_naive_h3_pool_preserves_healthy_conn_on_rejection_and_retries_once_on_dead_conn() {
+        let (cert_pem, key_pem) = gen_test_cert();
+        let in_cfg = parse_inbound_config(&json!({
+            "type": "naive",
+            "tag": "pool-h3-in",
+            "listen": "127.0.0.1",
+            "listen_port": 0,
+            "network": "udp",
+            "users": [{"username": "u", "password": "p"}],
+            "tls": {
+                "enabled": true,
+                "certificate": cert_pem,
+                "key": key_pem
+            }
+        }))
+        .unwrap();
+        let sc = build_h3_server_config(&in_cfg, &cert_pem, &key_pem).unwrap();
+        let ep = make_quic_endpoint("127.0.0.1:0".parse().unwrap(), Some(sc)).unwrap();
+        let srv_addr = ep.local_addr().unwrap();
+        let conn_count = Arc::new(AtomicUsize::new(0));
+        let conn_count_srv = conn_count.clone();
+
+        let srv = tokio::spawn(async move {
+            while let Some(incoming) = ep.accept().await {
+                let conn_count_srv = conn_count_srv.clone();
+                tokio::spawn(async move {
+                    let Ok(conn) = incoming.await else {
+                        return;
+                    };
+                    let conn_id = conn_count_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                    let _crit = open_h3_critical_streams(&conn).await;
+                    spawn_h3_uni_drainer(conn.clone());
+                    while let Ok((mut send, mut recv)) = conn.accept_bi().await {
+                        let conn_c = conn.clone();
+                        tokio::spawn(async move {
+                            let Ok(hdrs) = h3_read_headers(&mut recv).await else {
+                                return;
+                            };
+                            let auth = header_get(&hdrs, ":authority").unwrap_or("");
+                            if auth == "reject-407.test:443" {
+                                let frame =
+                                    h3_frame(0x01, &qpack_encode(&[(":status".into(), "407".into())]));
+                                let _ = send.write_all(&frame).await;
+                                let _ = send.finish();
+                            } else if auth == "kill-conn.test:443" && conn_id == 1 {
+                                conn_c.close(0u32.into(), b"server restart");
+                            } else {
+                                let frame = h3_frame(
+                                    0x01,
+                                    &qpack_encode(&[
+                                        (":status".into(), "200".into()),
+                                        ("padding".into(), generate_padding_header()),
+                                    ]),
+                                );
+                                if send.write_all(&frame).await.is_err() {
+                                    return;
+                                }
+                                let mut s = PaddingStream::new(H3DataStream::new(send, recv, None));
+                                let mut buf = [0u8; 64];
+                                while let Ok(n) = s.read(&mut buf).await {
+                                    if n == 0 {
+                                        break;
+                                    }
+                                    if s.write_all(&buf[..n]).await.is_err() {
+                                        break;
+                                    }
+                                }
+                                let _ = s.shutdown().await;
+                            }
+                        });
+                    }
+                });
+            }
+        });
+
+        let ob = build_naive_outbound_concrete(&json!({
+            "type": "naive",
+            "tag": "pool-h3",
+            "server": "127.0.0.1",
+            "server_port": srv_addr.port(),
+            "username": "u",
+            "password": "p",
+            "quic": true,
+            "tls": {
+                "enabled": true,
+                "server_name": "localhost",
+                "certificate": cert_pem
+            }
+        }));
+
+        // 1. Initial dial warms slot 0.
+        let mut s1 = ob
+            .dial_tcp(&Addr::Domain("ok.test".into(), 443))
+            .await
+            .unwrap();
+        s1.write_all(b"h3-one").await.unwrap();
+        s1.shutdown().await.unwrap();
+        let mut buf = Vec::new();
+        s1.read_to_end(&mut buf).await.unwrap();
+        assert_eq!(buf, b"h3-one");
+        let conn1 = match &ob.pool {
+            NaivePool::H3(slots) => slots[0].lock().await.as_ref().unwrap().clone(),
+            _ => unreachable!(),
+        };
+        assert_eq!(conn_count.load(Ordering::SeqCst), 1);
+
+        // 2. Per-stream 407 rejection must NOT evict the healthy pooled H3 conn.
+        let err = ob
+            .dial_tcp(&Addr::Domain("reject-407.test".into(), 443))
+            .await
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(err.contains("407"), "expected 407, got {err}");
+        let conn_after_407 = match &ob.pool {
+            NaivePool::H3(slots) => slots[0].lock().await.as_ref().unwrap().clone(),
+            _ => unreachable!(),
+        };
+        assert!(
+            Arc::ptr_eq(&conn1, &conn_after_407),
+            "per-stream 407 must not evict healthy pooled H3 conn"
+        );
+        assert_eq!(conn_count.load(Ordering::SeqCst), 1);
+
+        // 3. Dead pooled H3 conn must evict and retry ONCE on conn #2.
+        let mut s2 = ob
+            .dial_tcp(&Addr::Domain("kill-conn.test".into(), 443))
+            .await
+            .expect("dead pooled H3 conn should retry once and succeed");
+        s2.write_all(b"h3-retried").await.unwrap();
+        s2.shutdown().await.unwrap();
+        let mut buf2 = Vec::new();
+        s2.read_to_end(&mut buf2).await.unwrap();
+        assert_eq!(buf2, b"h3-retried");
+        let conn2 = match &ob.pool {
+            NaivePool::H3(slots) => slots[0].lock().await.as_ref().unwrap().clone(),
+            _ => unreachable!(),
+        };
+        assert!(
+            !Arc::ptr_eq(&conn1, &conn2),
+            "dead H3 conn must have been replaced in pool"
+        );
+        assert_eq!(conn_count.load(Ordering::SeqCst), 2);
 
         srv.abort();
     }

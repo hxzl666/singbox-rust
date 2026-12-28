@@ -677,7 +677,8 @@ async fn xhttp_redial(cfg: &Value, server: &Addr) -> Result<BoxStream> {
     match cfg.get("_tls_cfg") {
         Some(tls) if !tls.is_null() => {
             let sni = s(cfg, "_sni").unwrap_or("");
-            crate::tls_util::tls_client(stream, tls, sni).await
+            let tls = pin_http1_alpn_for_utls(tls);
+            crate::tls_util::tls_client(stream, &tls, sni).await
         }
         _ => Ok(stream),
     }
@@ -2380,6 +2381,43 @@ fn transport_type(cfg: &Value) -> Option<String> {
         .map(|x| x.to_lowercase())
 }
 
+pub(crate) fn is_http1_only_transport(cfg: &Value) -> bool {
+    matches!(
+        transport_type(cfg).as_deref(),
+        Some("ws" | "websocket" | "httpupgrade" | "xhttp" | "splithttp")
+    )
+}
+
+fn pin_http1_alpn_for_utls(tls_cfg: &Value) -> Value {
+    if !crate::tls_util::tls_enabled(tls_cfg)
+        || !crate::tls_util::utls_enabled(tls_cfg)
+        || crate::reality::reality_enabled(tls_cfg)
+        || !crate::tls_util::alpn_list(tls_cfg).is_empty()
+    {
+        return tls_cfg.clone();
+    }
+    let mut out = tls_cfg.clone();
+    if let Some(obj) = out.as_object_mut() {
+        obj.insert(
+            "alpn".into(),
+            Value::Array(vec![Value::String("http/1.1".into())]),
+        );
+    }
+    out
+}
+
+/// Pin `alpn = ["http/1.1"]` when uTLS is enabled with no explicit user ALPN
+/// on HTTP/1.1-only transports (`ws`, `httpupgrade`, `xhttp`/`splithttp`),
+/// preventing uTLS's default `["h2", "http/1.1"]` from negotiating HTTP/2 on a
+/// stream that speaks HTTP/1.1 text.
+pub(crate) fn client_tls_for_transport(tls_cfg: &Value, tr_cfg: &Value) -> Value {
+    if is_http1_only_transport(tr_cfg) {
+        pin_http1_alpn_for_utls(tls_cfg)
+    } else {
+        tls_cfg.clone()
+    }
+}
+
 pub async fn wrap_client(stream: BoxStream, cfg: &Value, server: &Addr) -> Result<BoxStream> {
     match transport_type(cfg).as_deref() {
         None => Ok(stream),
@@ -3368,5 +3406,107 @@ mod xhttp_tests {
         assert_eq!(&buf, b"cd");
         drop(client2);
         drop(get_client);
+    }
+
+    #[test]
+    fn utls_http1_transports_pin_alpn_without_breaking_plain_or_explicit() {
+        let base_tls = json!({
+            "enabled": true,
+            "server_name": "example.com",
+            "utls": {"enabled": true, "fingerprint": "chrome"}
+        });
+
+        // HTTP/1.1-only transports pin alpn=["http/1.1"] when utls enabled & no explicit alpn.
+        for ty in ["ws", "websocket", "httpupgrade", "xhttp", "splithttp"] {
+            let adjusted = client_tls_for_transport(&base_tls, &json!({"type": ty}));
+            assert_eq!(
+                crate::tls_util::alpn_list(&adjusted),
+                vec![b"http/1.1".to_vec()],
+                "expected http/1.1 ALPN pin for transport {ty}"
+            );
+        }
+
+        // Explicit user ALPN is preserved.
+        let explicit = json!({
+            "enabled": true,
+            "server_name": "example.com",
+            "alpn": ["h2"],
+            "utls": {"enabled": true, "fingerprint": "chrome"}
+        });
+        let adjusted = client_tls_for_transport(&explicit, &json!({"type": "ws"}));
+        assert_eq!(crate::tls_util::alpn_list(&adjusted), vec![b"h2".to_vec()]);
+
+        // Plain TLS (absent/null/tcp) and grpc (HTTP/2) are NOT pinned to http/1.1.
+        for tr in [Value::Null, json!({}), json!({"type": "tcp"}), json!({"type": "grpc"})] {
+            let adjusted = client_tls_for_transport(&base_tls, &tr);
+            assert!(
+                crate::tls_util::alpn_list(&adjusted).is_empty(),
+                "unexpected ALPN pin for transport {tr}"
+            );
+        }
+
+        // Without utls.enabled, TLS config is unchanged.
+        let no_utls = json!({"enabled": true, "server_name": "example.com"});
+        let adjusted = client_tls_for_transport(&no_utls, &json!({"type": "ws"}));
+        assert!(crate::tls_util::alpn_list(&adjusted).is_empty());
+    }
+
+    #[tokio::test]
+    async fn ws_with_utls_negotiates_http11_not_h2() {
+        let certified = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let cert_pem = certified.cert.pem();
+        let key_pem = certified.key_pair.serialize_pem();
+        // Server offers h2 ahead of http/1.1, like a real CDN/reverse proxy.
+        let server_tls = json!({
+            "enabled": true,
+            "alpn": ["h2", "http/1.1"],
+            "certificate": cert_pem,
+            "key": key_pem
+        });
+        let acceptor = crate::tls_util::tls_acceptor(&server_tls).unwrap().unwrap();
+        let (client_end, server_end) = tokio::io::duplex(65536);
+
+        let srv_task = tokio::spawn(async move {
+            let tls_stream = acceptor.accept(server_end).await.unwrap();
+            assert_eq!(
+                tls_stream.get_ref().1.alpn_protocol(),
+                Some(b"http/1.1".as_slice()),
+                "server must negotiate http/1.1, not h2, for ws+utls"
+            );
+            let mut ws = wrap_server(Box::pin(tls_stream), &json!({"type": "ws"}))
+                .await
+                .unwrap();
+            let mut buf = [0u8; 5];
+            ws.read_exact(&mut buf).await.unwrap();
+            ws.write_all(&buf).await.unwrap();
+            ws.flush().await.unwrap();
+        });
+
+        let tr_cfg = json!({"type": "ws", "path": "/ws", "host": "localhost"});
+        let client_tls = client_tls_for_transport(
+            &json!({
+                "enabled": true,
+                "server_name": "localhost",
+                "certificate": cert_pem,
+                "utls": {"enabled": true, "fingerprint": "chrome"}
+            }),
+            &tr_cfg,
+        );
+        let tls_stream = crate::tls_util::tls_client(Box::pin(client_end), &client_tls, "localhost")
+            .await
+            .unwrap();
+        let mut ws = wrap_client(
+            tls_stream,
+            &tr_cfg,
+            &Addr::Domain("localhost".into(), 443),
+        )
+        .await
+        .unwrap();
+        ws.write_all(b"hello").await.unwrap();
+        ws.flush().await.unwrap();
+        let mut got = [0u8; 5];
+        ws.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got, b"hello");
+        srv_task.await.unwrap();
     }
 }

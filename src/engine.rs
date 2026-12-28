@@ -118,12 +118,19 @@ impl Engine {
             }
             pending = next;
         }
-        // Surface the one-time best-effort uTLS warning during config check as
-        // well as run/dial (only after outbound build succeeds so protocols
-        // like naive that forbid uTLS error out without emitting a shaping warn).
+        // Surface the one-time uTLS warning during config check as well as
+        // run/dial (only after outbound build succeeds so protocols like naive
+        // that forbid uTLS error out without emitting a shaping warn).
         for v in &all {
             if let Some(tls) = v.get("tls") {
-                crate::tls_util::warn_utls_if_enabled(tls);
+                match kind_of(v).as_str() {
+                    "hysteria2" | "tuic" | "masque" => {
+                        crate::tls_util::warn_utls_quic_if_enabled(tls);
+                    }
+                    _ => {
+                        crate::tls_util::warn_utls_if_enabled(tls);
+                    }
+                }
             }
         }
         let router = Arc::new(Router::new(cfg, reg.clone())?);
