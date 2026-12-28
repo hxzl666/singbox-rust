@@ -1,6 +1,6 @@
 //! v2ray transports (ws / httpupgrade / xhttp / grpc-gun), client + server,
 //! implemented from public protocol specs (RFC6455, HTTP/1.1 chunked,
-//! Xray xhttp modes, HTTP/2 RFC9113 + gRPC framing). No Concord code used.
+//! Xray xhttp modes, HTTP/2 RFC9113 + gRPC framing).
 //!
 //! Honest limits:
 //! - ws: early data is received (Sec-WebSocket-Protocol) but not sent

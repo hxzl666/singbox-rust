@@ -1,16 +1,21 @@
 //! TLS client/server helpers (rustls + webpki-roots), written from public
-//! sing-box config semantics. No Concord code used.
+//! sing-box config semantics.
 //!
 //! Implemented: client TLS (SNI, ALPN, insecure, custom CA PEM inline/path),
-//! server TLS (cert/key PEM inline/path, rcgen self-signed fallback, ALPN),
-//! REALITY client + server (see `crate::reality`: two-pass ClientHello on
-//! stock rustls, dest splice on auth failure; no uTLS fingerprint, no dest
-//! mimicry, no spider), and record-gated extractable Vision wires
-//! (`VisionWire` / `tls_client_vision` / `tls_accept_vision`) for VLESS
-//! Vision `CommandPaddingDirect (0x02)` raw splice (emit + unwrap, split
+//! uTLS config validation (`validate_utls`, `utls_enabled`, `utls_fingerprint`)
+//! with best-effort ClientHello shaping within rustls (per-profile cipher suite
+//! order, key-exchange group order, protocol versions, and default ALPN, with a
+//! one-time warning per fingerprint; not byte-identical browser mimicry — no
+//! GREASE, extension-order, or ALPS emulation), server TLS (cert/key PEM
+//! inline/path, rcgen self-signed fallback, ALPN), REALITY client + server
+//! (see `crate::reality`: two-pass ClientHello on stock rustls, dest splice on
+//! auth failure; no dest mimicry, no spider), and record-gated extractable
+//! Vision wires (`VisionWire` / `tls_client_vision` / `tls_accept_vision`) for
+//! VLESS Vision `CommandPaddingDirect (0x02)` raw splice (emit + unwrap, split
 //! read/write direct state via raw bypass of rustls).
 //! NOT implemented (explicit errors, never faked):
-//! - ECH, uTLS fingerprint mimicry (utls field is ignored: rustls hello).
+//! - ECH.
+//! - Byte-identical browser uTLS ClientHello mimicry (GREASE/extension-order/ALPS).
 
 use crate::core::{b, s, BoxStream};
 use anyhow::{anyhow, Result};
@@ -22,9 +27,10 @@ use rustls::pki_types::{
 };
 use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, ServerConfig, SignatureScheme};
 use serde_json::Value;
+use std::collections::HashSet;
 use std::io;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll};
 use tokio::io::{AsyncBufRead, AsyncRead, AsyncWrite, ReadBuf};
 
@@ -39,6 +45,326 @@ pub(crate) fn ring_provider() -> rustls::crypto::CryptoProvider {
 
 pub fn tls_enabled(cfg: &Value) -> bool {
     b(cfg, "enabled")
+}
+
+/// Process-lifetime selection for the `"random"` uTLS fingerprint, matching
+/// upstream sing-box picking one of chrome/firefox/safari once at init.
+fn process_random_fingerprint() -> &'static str {
+    static RANDOM_FP: OnceLock<&'static str> = OnceLock::new();
+    RANDOM_FP.get_or_init(|| {
+        const CHOICES: [&str; 3] = ["chrome", "firefox", "safari"];
+        use rand::Rng;
+        let idx = rand::thread_rng().gen_range(0..CHOICES.len());
+        CHOICES[idx]
+    })
+}
+
+/// Resolve a raw sing-box `tls.utls.fingerprint` string to its effective
+/// profile name, or return upstream's exact error on unknown names.
+fn resolve_utls_fingerprint(raw: &str) -> Result<&'static str> {
+    match raw {
+        ""
+        | "chrome"
+        | "chrome_psk"
+        | "chrome_psk_shuffle"
+        | "chrome_padding_psk_shuffle"
+        | "chrome_pq"
+        | "chrome_pq_psk" => Ok("chrome"),
+        "firefox" => Ok("firefox"),
+        "edge" => Ok("edge"),
+        "safari" => Ok("safari"),
+        "360" => Ok("360"),
+        "qq" => Ok("qq"),
+        "ios" => Ok("ios"),
+        "android" => Ok("android"),
+        "random" => Ok(process_random_fingerprint()),
+        "randomized" => Ok("randomized"),
+        other => Err(anyhow!("unknown uTLS fingerprint: {other}")),
+    }
+}
+
+/// Validate the optional `tls.utls` configuration on a sing-box `tls` object.
+///
+/// Strictness note: upstream sing-box only constructs a uTLS client when
+/// `utls.enabled == true`, so an unknown `fingerprint` alongside
+/// `enabled == false` would not be reached there. Here we validate any
+/// non-empty `fingerprint` regardless of `enabled` (returning the exact error
+/// `unknown uTLS fingerprint: {name}`) so bogus parameters are rejected
+/// explicitly instead of silently swallowed.
+pub fn validate_utls(tls_cfg: &Value) -> Result<()> {
+    if tls_cfg.is_null() {
+        return Ok(());
+    }
+    let Some(utls) = tls_cfg.get("utls") else {
+        return Ok(());
+    };
+    if utls.is_null() {
+        return Ok(());
+    }
+    let Some(obj) = utls.as_object() else {
+        return Err(anyhow!("tls.utls must be an object"));
+    };
+    let enabled = match obj.get("enabled") {
+        None => false,
+        Some(Value::Bool(v)) => *v,
+        Some(_) => return Err(anyhow!("tls.utls.enabled must be a bool")),
+    };
+    let fp = match obj.get("fingerprint") {
+        None => None,
+        Some(Value::String(v)) => Some(v.as_str()),
+        Some(_) => return Err(anyhow!("tls.utls.fingerprint must be a string")),
+    };
+    if enabled {
+        resolve_utls_fingerprint(fp.unwrap_or(""))?;
+    } else if let Some(name) = fp {
+        if !name.is_empty() {
+            resolve_utls_fingerprint(name)?;
+        }
+    }
+    Ok(())
+}
+
+/// Return true if `tls.utls.enabled` is true on the sing-box `tls` object.
+pub fn utls_enabled(tls_cfg: &Value) -> bool {
+    tls_cfg
+        .get("utls")
+        .map(|u| b(u, "enabled"))
+        .unwrap_or(false)
+}
+
+/// Return the resolved effective uTLS fingerprint name when `tls.utls.enabled`
+/// is true (aliases and empty string resolve to `"chrome"`; `"random"` resolves
+/// to the process-lifetime choice), or `None` when uTLS is disabled (or the
+/// fingerprint is unrecognized).
+pub fn utls_fingerprint(tls_cfg: &Value) -> Option<String> {
+    if !utls_enabled(tls_cfg) {
+        return None;
+    }
+    let raw = tls_cfg
+        .get("utls")
+        .and_then(|u| s(u, "fingerprint"))
+        .unwrap_or("");
+    resolve_utls_fingerprint(raw).ok().map(str::to_string)
+}
+
+struct RandomizedUtlsOrder {
+    cipher_suites: Vec<rustls::SupportedCipherSuite>,
+    kx_groups: Vec<&'static dyn rustls::crypto::SupportedKxGroup>,
+}
+
+/// Deterministic-per-process randomized cipher suite and key-exchange group
+/// ordering (seeded once). Always retains TLS 1.3 suites and X25519.
+fn process_randomized_order() -> &'static RandomizedUtlsOrder {
+    static ORDER: OnceLock<RandomizedUtlsOrder> = OnceLock::new();
+    ORDER.get_or_init(|| {
+        use rand::seq::SliceRandom;
+        use rustls::crypto::ring::{cipher_suite as cs, kx_group as kx};
+
+        let mut rng = rand::thread_rng();
+        let mut tls13 = vec![
+            cs::TLS13_AES_128_GCM_SHA256,
+            cs::TLS13_AES_256_GCM_SHA384,
+            cs::TLS13_CHACHA20_POLY1305_SHA256,
+        ];
+        tls13.shuffle(&mut rng);
+
+        let mut tls12 = vec![
+            cs::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+            cs::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+            cs::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+            cs::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+            cs::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
+            cs::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
+        ];
+        tls12.shuffle(&mut rng);
+
+        let mut cipher_suites = tls13;
+        cipher_suites.extend(tls12);
+
+        let mut kx_groups: Vec<&'static dyn rustls::crypto::SupportedKxGroup> =
+            vec![kx::X25519, kx::SECP256R1, kx::SECP384R1];
+        kx_groups.shuffle(&mut rng);
+
+        RandomizedUtlsOrder {
+            cipher_suites,
+            kx_groups,
+        }
+    })
+}
+
+struct UtlsProfile {
+    provider: rustls::crypto::CryptoProvider,
+    versions: &'static [&'static rustls::SupportedProtocolVersion],
+    default_alpn: Vec<Vec<u8>>,
+}
+
+/// Build a best-effort rustls `CryptoProvider`, protocol versions, and default
+/// ALPN list for a resolved uTLS fingerprint profile using only suites and
+/// key-exchange groups supported by `ring`.
+fn utls_profile(effective_fp: &str) -> UtlsProfile {
+    use rustls::crypto::ring::{cipher_suite as cs, kx_group as kx};
+    use rustls::version::{TLS12, TLS13};
+
+    // Never disable TLS 1.3 for any profile — interop first.
+    static TLS13_AND_12: &[&rustls::SupportedProtocolVersion] = &[&TLS13, &TLS12];
+
+    let mut provider = ring_provider();
+    let (cipher_suites, kx_groups, default_alpn): (
+        Vec<rustls::SupportedCipherSuite>,
+        Vec<&'static dyn rustls::crypto::SupportedKxGroup>,
+        Vec<Vec<u8>>,
+    ) = match effective_fp {
+        "firefox" => (
+            // NSS prefers AES-128-GCM then ChaCha20 then AES-256-GCM.
+            vec![
+                cs::TLS13_AES_128_GCM_SHA256,
+                cs::TLS13_CHACHA20_POLY1305_SHA256,
+                cs::TLS13_AES_256_GCM_SHA384,
+                cs::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+                cs::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+                cs::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
+                cs::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
+                cs::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+                cs::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+            ],
+            vec![kx::X25519, kx::SECP256R1, kx::SECP384R1],
+            vec![b"h2".to_vec(), b"http/1.1".to_vec()],
+        ),
+        "safari" | "ios" => (
+            // Apple TLS groups ECDSA suites ahead of RSA suites in TLS 1.2.
+            vec![
+                cs::TLS13_AES_128_GCM_SHA256,
+                cs::TLS13_AES_256_GCM_SHA384,
+                cs::TLS13_CHACHA20_POLY1305_SHA256,
+                cs::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+                cs::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+                cs::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
+                cs::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+                cs::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+                cs::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
+            ],
+            vec![kx::X25519, kx::SECP256R1, kx::SECP384R1],
+            vec![b"h2".to_vec(), b"http/1.1".to_vec()],
+        ),
+        "android" => (
+            // Conscrypt/OkHttp mobile ordering: AES-128 & ChaCha20 forward, X25519 + P256.
+            vec![
+                cs::TLS13_AES_128_GCM_SHA256,
+                cs::TLS13_CHACHA20_POLY1305_SHA256,
+                cs::TLS13_AES_256_GCM_SHA384,
+                cs::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+                cs::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+                cs::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
+                cs::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+                cs::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+                cs::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
+            ],
+            vec![kx::X25519, kx::SECP256R1],
+            vec![b"h2".to_vec(), b"http/1.1".to_vec()],
+        ),
+        "360" => (
+            // Older 360 profile: TLS 1.2 suites listed first, TLS 1.3 retained for interop.
+            vec![
+                cs::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+                cs::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+                cs::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+                cs::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+                cs::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
+                cs::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
+                cs::TLS13_AES_128_GCM_SHA256,
+                cs::TLS13_AES_256_GCM_SHA384,
+                cs::TLS13_CHACHA20_POLY1305_SHA256,
+            ],
+            vec![kx::SECP256R1, kx::X25519, kx::SECP384R1],
+            vec![b"http/1.1".to_vec()],
+        ),
+        "qq" => (
+            // Older QQ profile: TLS 1.2 suites listed first, TLS 1.3 retained for interop.
+            vec![
+                cs::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+                cs::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+                cs::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+                cs::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+                cs::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
+                cs::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
+                cs::TLS13_AES_128_GCM_SHA256,
+                cs::TLS13_AES_256_GCM_SHA384,
+                cs::TLS13_CHACHA20_POLY1305_SHA256,
+            ],
+            vec![kx::SECP256R1, kx::SECP384R1, kx::X25519],
+            vec![b"http/1.1".to_vec()],
+        ),
+        "randomized" => {
+            let ord = process_randomized_order();
+            (
+                ord.cipher_suites.clone(),
+                ord.kx_groups.clone(),
+                vec![b"h2".to_vec(), b"http/1.1".to_vec()],
+            )
+        }
+        // "chrome", "edge" (Chromium/BoringSSL), and aliases resolved to "chrome".
+        _ => (
+            vec![
+                cs::TLS13_AES_128_GCM_SHA256,
+                cs::TLS13_AES_256_GCM_SHA384,
+                cs::TLS13_CHACHA20_POLY1305_SHA256,
+                cs::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+                cs::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+                cs::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+                cs::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+                cs::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
+                cs::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
+            ],
+            vec![kx::X25519, kx::SECP256R1, kx::SECP384R1],
+            vec![b"h2".to_vec(), b"http/1.1".to_vec()],
+        ),
+    };
+
+    provider.cipher_suites = cipher_suites;
+    provider.kx_groups = kx_groups;
+    UtlsProfile {
+        provider,
+        versions: TLS13_AND_12,
+        default_alpn,
+    }
+}
+
+/// Emit a one-time warning per effective uTLS fingerprint explaining rustls
+/// shaping limits so uTLS is never silently ignored or misrepresented.
+fn warn_utls_once(effective_fp: &str) {
+    static WARNED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    let set = WARNED.get_or_init(|| Mutex::new(HashSet::new()));
+    let first_time = match set.lock() {
+        Ok(mut guard) => guard.insert(effective_fp.to_string()),
+        Err(poisoned) => poisoned.into_inner().insert(effective_fp.to_string()),
+    };
+    if first_time {
+        tracing::warn!(
+            fingerprint = effective_fp,
+            "tls.utls fingerprint shaping is best-effort within rustls \
+             (cipher/kx/ALPN/version order on plain TLS; stock rustls ClientHello \
+             on REALITY), not a byte-identical browser ClientHello \
+             (no GREASE/extension-order/ALPS mimicry)"
+        );
+    }
+}
+
+/// If `tls.utls.enabled` is true with a valid fingerprint, emit the one-time
+/// best-effort warning for its effective fingerprint.
+pub fn warn_utls_if_enabled(tls_cfg: &Value) {
+    if let Some(fp) = utls_fingerprint(tls_cfg) {
+        warn_utls_once(&fp);
+    }
+}
+
+fn validate_server_utls(tls_cfg: &Value) -> Result<()> {
+    validate_utls(tls_cfg)?;
+    if utls_enabled(tls_cfg) {
+        return Err(anyhow!(
+            "tls.utls is client-only and not supported on inbound/server TLS"
+        ));
+    }
+    Ok(())
 }
 
 pub(crate) fn alpn_list(cfg: &Value) -> Vec<Vec<u8>> {
@@ -652,10 +978,22 @@ fn plain_client_config(
     default_sni: &str,
 ) -> Result<(Arc<ClientConfig>, ServerName<'static>)> {
     check_unsupported(cfg)?;
-    let provider = Arc::new(ring_provider());
-    let builder = ClientConfig::builder_with_provider(provider.clone())
-        .with_safe_default_protocol_versions()
-        .map_err(|e| anyhow!("tls versions: {e}"))?;
+    validate_utls(cfg)?;
+    let (provider, builder, default_utls_alpn) = if let Some(fp) = utls_fingerprint(cfg) {
+        warn_utls_once(&fp);
+        let profile = utls_profile(&fp);
+        let provider = Arc::new(profile.provider);
+        let builder = ClientConfig::builder_with_provider(provider.clone())
+            .with_protocol_versions(profile.versions)
+            .map_err(|e| anyhow!("tls versions: {e}"))?;
+        (provider, builder, Some(profile.default_alpn))
+    } else {
+        let provider = Arc::new(ring_provider());
+        let builder = ClientConfig::builder_with_provider(provider.clone())
+            .with_safe_default_protocol_versions()
+            .map_err(|e| anyhow!("tls versions: {e}"))?;
+        (provider, builder, None)
+    };
     let mut config = if b(cfg, "insecure") {
         builder
             .dangerous()
@@ -678,6 +1016,8 @@ fn plain_client_config(
     let alpn = alpn_list(cfg);
     if !alpn.is_empty() {
         config.alpn_protocols = alpn;
+    } else if let Some(default_alpn) = default_utls_alpn {
+        config.alpn_protocols = default_alpn;
     }
     let sni = s(cfg, "server_name")
         .filter(|x| !x.is_empty())
@@ -696,8 +1036,10 @@ pub async fn tls_client(stream: BoxStream, cfg: &Value, default_sni: &str) -> Re
     if cfg.is_null() {
         return Ok(stream);
     }
+    validate_utls(cfg)?;
     if crate::reality::reality_enabled(cfg) {
         check_unsupported(cfg)?;
+        warn_utls_if_enabled(cfg);
         return crate::reality::client(stream, cfg, default_sni).await;
     }
     if !tls_enabled(cfg) {
@@ -728,8 +1070,10 @@ pub async fn tls_client_vision(
     if cfg.is_null() {
         return Ok(VisionWire::boxed(stream));
     }
+    validate_utls(cfg)?;
     if crate::reality::reality_enabled(cfg) {
         check_unsupported(cfg)?;
+        warn_utls_if_enabled(cfg);
         return crate::reality::client_vision(stream, cfg, default_sni).await;
     }
     if !tls_enabled(cfg) {
@@ -749,6 +1093,7 @@ pub async fn tls_client_vision(
 /// Server TLS acceptor from the sing-box `tls` object. `Ok(None)` when TLS
 /// disabled. Self-signed (rcgen) when no cert/key supplied.
 pub fn tls_acceptor(cfg: &Value) -> Result<Option<tokio_rustls::TlsAcceptor>> {
+    validate_server_utls(cfg)?;
     if crate::reality::reality_enabled(cfg) {
         return Err(anyhow!(
             "tls.reality server is per-connection; use tls_accept, not tls_acceptor"
@@ -821,6 +1166,7 @@ pub enum TlsAccept {
 
 /// Accept-side TLS wrap, REALITY-aware.
 pub async fn tls_accept(stream: BoxStream, cfg: &Value) -> Result<TlsAccept> {
+    validate_server_utls(cfg)?;
     if crate::reality::reality_enabled(cfg) {
         check_unsupported(cfg)?;
         return Ok(match crate::reality::server(stream, cfg).await? {
@@ -848,6 +1194,7 @@ pub enum TlsAcceptVision {
 /// rustls stream sits on a [`RecordGatedStream`] and stays extractable for
 /// `CommandPaddingDirect (0x02)` raw splice.
 pub async fn tls_accept_vision(stream: BoxStream, cfg: &Value) -> Result<TlsAcceptVision> {
+    validate_server_utls(cfg)?;
     if crate::reality::reality_enabled(cfg) {
         check_unsupported(cfg)?;
         return Ok(match crate::reality::server_vision(stream, cfg).await? {
@@ -989,5 +1336,258 @@ mod tests {
             }
         }
         assert_eq!(got, record(23, b"0123456789"));
+    }
+
+    #[test]
+    fn utls_validate_valid_fingerprints_and_aliases() {
+        use serde_json::json;
+
+        assert!(validate_utls(&Value::Null).is_ok());
+        assert!(validate_utls(&json!({"enabled": true})).is_ok());
+        assert!(validate_utls(&json!({"utls": null})).is_ok());
+        assert!(validate_utls(&json!({"utls": {"enabled": true}})).is_ok());
+        assert!(validate_utls(&json!({"utls": {"enabled": false, "fingerprint": ""}})).is_ok());
+
+        let valid = [
+            "",
+            "chrome",
+            "firefox",
+            "edge",
+            "safari",
+            "360",
+            "qq",
+            "ios",
+            "android",
+            "random",
+            "randomized",
+            "chrome_psk",
+            "chrome_psk_shuffle",
+            "chrome_padding_psk_shuffle",
+            "chrome_pq",
+            "chrome_pq_psk",
+        ];
+        for fp in valid {
+            let cfg = json!({"utls": {"enabled": true, "fingerprint": fp}});
+            assert!(
+                validate_utls(&cfg).is_ok(),
+                "expected valid fingerprint {fp:?}"
+            );
+            assert!(utls_enabled(&cfg));
+            let disabled_cfg = json!({"utls": {"enabled": false, "fingerprint": fp}});
+            assert!(
+                validate_utls(&disabled_cfg).is_ok(),
+                "expected valid disabled fingerprint {fp:?}"
+            );
+        }
+
+        for alias in [
+            "",
+            "chrome",
+            "chrome_psk",
+            "chrome_psk_shuffle",
+            "chrome_padding_psk_shuffle",
+            "chrome_pq",
+            "chrome_pq_psk",
+        ] {
+            let cfg = json!({"utls": {"enabled": true, "fingerprint": alias}});
+            assert_eq!(utls_fingerprint(&cfg).as_deref(), Some("chrome"));
+        }
+        assert_eq!(
+            utls_fingerprint(&json!({"utls": {"enabled": true}})).as_deref(),
+            Some("chrome")
+        );
+    }
+
+    #[test]
+    fn utls_validate_unknown_and_malformed_errors() {
+        use serde_json::json;
+
+        let err = validate_utls(&json!({"utls": {"enabled": true, "fingerprint": "bogus"}}))
+            .unwrap_err();
+        assert_eq!(err.to_string(), "unknown uTLS fingerprint: bogus");
+
+        // Strictness: non-empty unknown fingerprint errors even when disabled.
+        let err = validate_utls(&json!({"utls": {"enabled": false, "fingerprint": "nope"}}))
+            .unwrap_err();
+        assert_eq!(err.to_string(), "unknown uTLS fingerprint: nope");
+
+        let err = validate_utls(&json!({"utls": {"fingerprint": "badfp"}})).unwrap_err();
+        assert_eq!(err.to_string(), "unknown uTLS fingerprint: badfp");
+
+        // Type validation on utls, enabled, fingerprint.
+        assert!(validate_utls(&json!({"utls": "chrome"})).is_err());
+        assert!(validate_utls(&json!({"utls": true})).is_err());
+        assert!(validate_utls(&json!({"utls": []})).is_err());
+        assert!(validate_utls(&json!({"utls": {"enabled": "true"}})).is_err());
+        assert!(validate_utls(&json!({"utls": {"enabled": 1}})).is_err());
+        assert!(validate_utls(&json!({"utls": {"enabled": null}})).is_err());
+        assert!(validate_utls(&json!({"utls": {"enabled": true, "fingerprint": 42}})).is_err());
+        assert!(validate_utls(&json!({"utls": {"enabled": false, "fingerprint": []}})).is_err());
+        assert!(validate_utls(&json!({"utls": {"enabled": true, "fingerprint": null}})).is_err());
+
+        // Server TLS rejects client-only uTLS when enabled.
+        let srv_err = tls_acceptor(&json!({
+            "enabled": true,
+            "utls": {"enabled": true, "fingerprint": "chrome"}
+        }))
+        .err()
+        .expect("tls_acceptor must reject enabled uTLS");
+        assert!(srv_err.to_string().contains("client-only"));
+    }
+
+    #[test]
+    fn utls_random_and_randomized_resolution() {
+        use serde_json::json;
+
+        let random_cfg = json!({"utls": {"enabled": true, "fingerprint": "random"}});
+        let first = utls_fingerprint(&random_cfg).expect("random resolves");
+        assert!(
+            matches!(first.as_str(), "chrome" | "firefox" | "safari"),
+            "unexpected random choice: {first}"
+        );
+        for _ in 0..16 {
+            assert_eq!(utls_fingerprint(&random_cfg).as_deref(), Some(first.as_str()));
+        }
+
+        let randomized_cfg = json!({"utls": {"enabled": true, "fingerprint": "randomized"}});
+        assert_eq!(
+            utls_fingerprint(&randomized_cfg).as_deref(),
+            Some("randomized")
+        );
+        let p1 = utls_profile("randomized");
+        let p2 = utls_profile("randomized");
+        assert_eq!(
+            p1.provider
+                .cipher_suites
+                .iter()
+                .map(|c| c.suite())
+                .collect::<Vec<_>>(),
+            p2.provider
+                .cipher_suites
+                .iter()
+                .map(|c| c.suite())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            p1.provider
+                .kx_groups
+                .iter()
+                .map(|g| g.name())
+                .collect::<Vec<_>>(),
+            p2.provider
+                .kx_groups
+                .iter()
+                .map(|g| g.name())
+                .collect::<Vec<_>>()
+        );
+        assert!(p1
+            .provider
+            .cipher_suites
+            .iter()
+            .any(|c| c.version() == &rustls::version::TLS13));
+        assert!(p1
+            .provider
+            .kx_groups
+            .iter()
+            .any(|g| g.name() == rustls::NamedGroup::X25519));
+    }
+
+    #[test]
+    fn utls_absent_and_disabled_return_none() {
+        use serde_json::json;
+
+        for cfg in [
+            Value::Null,
+            json!({}),
+            json!({"enabled": true}),
+            json!({"utls": null}),
+            json!({"utls": {}}),
+            json!({"utls": {"enabled": false, "fingerprint": "firefox"}}),
+        ] {
+            assert!(!utls_enabled(&cfg));
+            assert_eq!(utls_fingerprint(&cfg), None);
+        }
+    }
+
+    #[test]
+    fn utls_shaping_builds_client_config_and_alpn() {
+        use serde_json::json;
+
+        let modern = [
+            "",
+            "chrome",
+            "firefox",
+            "edge",
+            "safari",
+            "ios",
+            "android",
+            "random",
+            "randomized",
+            "chrome_psk",
+            "chrome_pq_psk",
+        ];
+        for fp in modern {
+            let cfg = json!({
+                "enabled": true,
+                "insecure": true,
+                "server_name": "example.com",
+                "utls": {"enabled": true, "fingerprint": fp}
+            });
+            let (client_cfg, _) =
+                plain_client_config(&cfg, "example.com").expect("plain_client_config ok");
+            assert_eq!(
+                client_cfg.alpn_protocols,
+                vec![b"h2".to_vec(), b"http/1.1".to_vec()],
+                "modern default ALPN for {fp:?}"
+            );
+        }
+
+        for legacy in ["360", "qq"] {
+            let cfg = json!({
+                "enabled": true,
+                "insecure": true,
+                "server_name": "example.com",
+                "utls": {"enabled": true, "fingerprint": legacy}
+            });
+            let (client_cfg, _) =
+                plain_client_config(&cfg, "example.com").expect("plain_client_config ok");
+            assert_eq!(
+                client_cfg.alpn_protocols,
+                vec![b"http/1.1".to_vec()],
+                "legacy default ALPN for {legacy:?}"
+            );
+            // Verify TLS 1.2 is listed first while TLS 1.3 remains enabled.
+            let p = utls_profile(legacy);
+            assert_eq!(
+                p.provider.cipher_suites[0].version(),
+                &rustls::version::TLS12
+            );
+            assert!(p
+                .provider
+                .cipher_suites
+                .iter()
+                .any(|c| c.version() == &rustls::version::TLS13));
+        }
+
+        // Explicit user ALPN overrides uTLS default ALPN.
+        let custom_alpn_cfg = json!({
+            "enabled": true,
+            "insecure": true,
+            "server_name": "example.com",
+            "alpn": ["http/1.1"],
+            "utls": {"enabled": true, "fingerprint": "chrome"}
+        });
+        let (client_cfg, _) = plain_client_config(&custom_alpn_cfg, "example.com").unwrap();
+        assert_eq!(client_cfg.alpn_protocols, vec![b"http/1.1".to_vec()]);
+
+        // Dial path rejects unknown fingerprint even if validate_utls wasn't called beforehand.
+        let bad_cfg = json!({
+            "enabled": true,
+            "insecure": true,
+            "server_name": "example.com",
+            "utls": {"enabled": true, "fingerprint": "nonexistent"}
+        });
+        let err = plain_client_config(&bad_cfg, "example.com").unwrap_err();
+        assert_eq!(err.to_string(), "unknown uTLS fingerprint: nonexistent");
     }
 }

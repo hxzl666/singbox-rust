@@ -3,7 +3,7 @@ name = "singbox-native"
 version = "0.4.10"
 edition = "2021"
 license = "GPL-3.0-or-later"
-description = "Pure Rust native sing-box compatible kernel (no Concord dependency)"
+description = "Pure Rust native sing-box compatible kernel"
 
 [[bin]]
 name = "sing-box"

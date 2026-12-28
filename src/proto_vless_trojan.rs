@@ -1,5 +1,5 @@
 //! VLESS / Trojan / AnyTLS / Naive clients + VLESS/Trojan/AnyTLS inbounds,
-//! from public protocol specs. No Concord code used.
+//! from public protocol specs.
 //!
 //! Implemented:
 //! - VLESS TCP (`cmd = 1`): UUID auth, protobuf addons encode/decode (field 1
@@ -3429,12 +3429,363 @@ impl Outbound for AnyTlsOutbound {
 
 // ---------------- Naive (HTTPS h2 CONNECT client) ----------------
 
+pub(crate) struct ParsedNaive {
+    pub(crate) username: String,
+    pub(crate) password: String,
+    pub(crate) extra_headers: Vec<(String, String)>,
+}
+
+/// Validate a `naive` outbound configuration with upstream parity plus explicit
+/// errors for unsupported features so no parameter is silently ignored.
+pub(crate) fn validate_naive_outbound(v: &Value) -> Result<ParsedNaive> {
+    if let Some(m) = v.get("multiplex") {
+        if !m.is_null() {
+            let Some(m_obj) = m.as_object() else {
+                return Err(anyhow!("naive: multiplex must be an object"));
+            };
+            if let Some(en) = m_obj.get("enabled") {
+                if !en.is_null() && !en.is_boolean() {
+                    return Err(anyhow!("naive: multiplex.enabled must be a bool"));
+                }
+            }
+        }
+    }
+    validate_no_multiplex(v, "naive")?;
+
+    let Some(tls) = v.get("tls").filter(|t| !t.is_null()) else {
+        return Err(anyhow!("naive outbound requires tls.enabled = true"));
+    };
+    let Some(tls_obj) = tls.as_object() else {
+        return Err(anyhow!("naive outbound: tls must be an object"));
+    };
+    match tls_obj.get("enabled") {
+        Some(Value::Bool(true)) => {}
+        None | Some(Value::Null) | Some(Value::Bool(false)) => {
+            return Err(anyhow!("naive outbound requires tls.enabled = true"));
+        }
+        Some(_) => return Err(anyhow!("naive outbound: tls.enabled must be a bool")),
+    }
+
+    if let Some(ech) = tls_obj.get("ech") {
+        if !ech.is_null() {
+            let Some(ech_obj) = ech.as_object() else {
+                return Err(anyhow!("naive outbound: tls.ech must be an object"));
+            };
+            match ech_obj.get("enabled") {
+                None | Some(Value::Null) | Some(Value::Bool(false)) => {}
+                Some(Value::Bool(true)) => {
+                    return Err(anyhow!(
+                        "ECH unsupported in this kernel build (tls.ech.enabled)"
+                    ));
+                }
+                Some(_) => return Err(anyhow!("naive outbound: tls.ech.enabled must be a bool")),
+            }
+        }
+    }
+
+    crate::tls_util::validate_utls(tls)?;
+    if crate::tls_util::utls_enabled(tls) {
+        return Err(anyhow!("utls.enabled is not supported on naive outbound"));
+    }
+
+    if let Some(r) = tls_obj.get("reality") {
+        if !r.is_null() {
+            let Some(r_obj) = r.as_object() else {
+                return Err(anyhow!("naive outbound: tls.reality must be an object"));
+            };
+            match r_obj.get("enabled") {
+                None | Some(Value::Null) | Some(Value::Bool(false)) => {}
+                Some(Value::Bool(true)) => {
+                    return Err(anyhow!(
+                        "reality.enabled is not supported on naive outbound"
+                    ));
+                }
+                Some(_) => {
+                    return Err(anyhow!(
+                        "naive outbound: tls.reality.enabled must be a bool"
+                    ))
+                }
+            }
+        }
+    }
+
+    for field in [
+        "disable_sni",
+        "insecure",
+        "fragment",
+        "record_fragment",
+        "kernel_tx",
+        "kernel_rx",
+    ] {
+        match tls_obj.get(field) {
+            None | Some(Value::Null) | Some(Value::Bool(false)) => {}
+            Some(Value::Bool(true)) => {
+                return Err(anyhow!("{field} is not supported on naive outbound"));
+            }
+            Some(_) => {
+                return Err(anyhow!(
+                    "{field} is not supported on naive outbound (expected bool)"
+                ));
+            }
+        }
+    }
+
+    for field in [
+        "min_version",
+        "max_version",
+        "client_certificate_path",
+        "client_key_path",
+    ] {
+        match tls_obj.get(field) {
+            None | Some(Value::Null) => {}
+            Some(Value::String(sv)) if sv.is_empty() => {}
+            Some(Value::String(_)) => {
+                return Err(anyhow!("{field} is not supported on naive outbound"));
+            }
+            Some(_) => {
+                return Err(anyhow!(
+                    "{field} is not supported on naive outbound (expected string)"
+                ));
+            }
+        }
+    }
+
+    for field in [
+        "alpn",
+        "cipher_suites",
+        "curve_preferences",
+        "client_certificate",
+        "client_key",
+    ] {
+        match tls_obj.get(field) {
+            None | Some(Value::Null) => {}
+            Some(Value::Array(a)) if a.is_empty() => {}
+            Some(Value::String(sv)) if sv.is_empty() => {}
+            Some(Value::Array(_)) | Some(Value::String(_)) => {
+                return Err(anyhow!("{field} is not supported on naive outbound"));
+            }
+            Some(_) => {
+                return Err(anyhow!("{field} is not supported on naive outbound"));
+            }
+        }
+    }
+
+    if let Some(sn) = tls_obj.get("server_name") {
+        if !sn.is_null() && !sn.is_string() {
+            return Err(anyhow!("naive outbound: tls.server_name must be a string"));
+        }
+    }
+    if let Some(cp) = tls_obj.get("certificate_path") {
+        if !cp.is_null() && !cp.is_string() {
+            return Err(anyhow!(
+                "naive outbound: tls.certificate_path must be a string"
+            ));
+        }
+    }
+    if let Some(cert) = tls_obj.get("certificate") {
+        match cert {
+            Value::Null | Value::String(_) => {}
+            Value::Array(a) if a.iter().all(|x| x.is_string()) => {}
+            _ => {
+                return Err(anyhow!(
+                    "naive outbound: tls.certificate must be a string or array of strings"
+                ));
+            }
+        }
+    }
+
+    match v.get("quic") {
+        None | Some(Value::Null) | Some(Value::Bool(false)) => {}
+        Some(Value::Bool(true)) => {
+            return Err(anyhow!("naive QUIC/H3 unsupported (HTTPS/H2 only)"));
+        }
+        Some(_) => return Err(anyhow!("naive: quic must be a bool")),
+    }
+
+    match v.get("quic_congestion_control") {
+        None | Some(Value::Null) => {}
+        Some(Value::String(cc)) => match cc.as_str() {
+            "" | "bbr" | "bbr2" | "cubic" | "reno" => {}
+            other => {
+                return Err(anyhow!(
+                    "unknown quic congestion control: {other} (allowed: bbr, bbr2, cubic, reno)"
+                ));
+            }
+        },
+        Some(_) => {
+            return Err(anyhow!(
+                "naive: quic_congestion_control must be a string"
+            ));
+        }
+    }
+
+    match v.get("insecure_concurrency") {
+        None | Some(Value::Null) => {}
+        Some(Value::Number(n)) => {
+            if let Some(i) = n.as_i64() {
+                if i < 0 {
+                    return Err(anyhow!(
+                        "naive: insecure_concurrency must be non-negative, got {i}"
+                    ));
+                }
+                if i > 1 {
+                    return Err(anyhow!(
+                        "naive: insecure_concurrency {i} unsupported (single-connection kernel supports 0 or 1)"
+                    ));
+                }
+            } else if let Some(u) = n.as_u64() {
+                if u > 1 {
+                    return Err(anyhow!(
+                        "naive: insecure_concurrency {u} unsupported (single-connection kernel supports 0 or 1)"
+                    ));
+                }
+            } else {
+                return Err(anyhow!("naive: insecure_concurrency must be an integer"));
+            }
+        }
+        Some(_) => return Err(anyhow!("naive: insecure_concurrency must be an integer")),
+    }
+
+    match v.get("udp_over_tcp") {
+        None | Some(Value::Null) | Some(Value::Bool(false)) => {}
+        Some(Value::Bool(true)) => {
+            return Err(anyhow!(
+                "naive: udp_over_tcp is unsupported (UoT not implemented)"
+            ));
+        }
+        Some(Value::Object(obj)) => {
+            let enabled = match obj.get("enabled") {
+                None | Some(Value::Null) => false,
+                Some(Value::Bool(en)) => *en,
+                Some(_) => return Err(anyhow!("naive: udp_over_tcp.enabled must be a bool")),
+            };
+            if let Some(ver) = obj.get("version") {
+                if !ver.is_null() {
+                    match ver.as_i64() {
+                        Some(1) | Some(2) => {}
+                        _ => {
+                            return Err(anyhow!(
+                                "naive: udp_over_tcp.version must be 1 or 2"
+                            ));
+                        }
+                    }
+                }
+            }
+            if enabled {
+                return Err(anyhow!(
+                    "naive: udp_over_tcp is unsupported (UoT not implemented)"
+                ));
+            }
+        }
+        Some(_) => {
+            return Err(anyhow!("naive: udp_over_tcp must be a bool or object"));
+        }
+    }
+
+    for field in [
+        "stream_receive_window",
+        "connection_receive_window",
+        "quic_session_receive_window",
+        "connection_rotation_interval",
+    ] {
+        match v.get(field) {
+            None | Some(Value::Null) => {}
+            Some(Value::String(sv)) => {
+                if !sv.is_empty() {
+                    return Err(anyhow!("naive: {field} is unsupported in this kernel"));
+                }
+            }
+            Some(Value::Number(n)) => {
+                if n.as_u64() == Some(0) || n.as_i64() == Some(0) {
+                    // 0 means unset/default: allowed.
+                } else if !n.is_i64() && !n.is_u64() {
+                    return Err(anyhow!("naive: {field} must be an integer or string"));
+                } else if n.as_i64().map(|i| i < 0).unwrap_or(false) {
+                    return Err(anyhow!("naive: {field} must be non-negative"));
+                } else {
+                    return Err(anyhow!("naive: {field} is unsupported in this kernel"));
+                }
+            }
+            Some(_) => {
+                return Err(anyhow!(
+                    "naive: {field} has invalid type (expected string or integer)"
+                ));
+            }
+        }
+    }
+
+    let mut extra_headers = Vec::new();
+    match v.get("extra_headers") {
+        None | Some(Value::Null) => {}
+        Some(Value::Object(map)) => {
+            for (k, val) in map {
+                if k.is_empty()
+                    || k.chars()
+                        .any(|c| c.is_whitespace() || c == ':' || c.is_control())
+                {
+                    return Err(anyhow!("naive: invalid extra_headers header name {k:?}"));
+                }
+                let lower_name = k.to_lowercase();
+                let check_val = |sv: &str| -> Result<()> {
+                    if sv.chars().any(|c| c == '\r' || c == '\n' || c.is_control()) {
+                        return Err(anyhow!(
+                            "naive: invalid control/CR/LF character in extra_headers[{k:?}]"
+                        ));
+                    }
+                    Ok(())
+                };
+                match val {
+                    Value::String(sv) => {
+                        check_val(sv)?;
+                        extra_headers.push((lower_name, sv.clone()));
+                    }
+                    Value::Array(items) => {
+                        for item in items {
+                            let Some(sv) = item.as_str() else {
+                                return Err(anyhow!(
+                                    "naive: extra_headers[{k:?}] array elements must be strings"
+                                ));
+                            };
+                            check_val(sv)?;
+                            extra_headers.push((lower_name.clone(), sv.to_string()));
+                        }
+                    }
+                    _ => {
+                        return Err(anyhow!(
+                            "naive: extra_headers[{k:?}] must be a string or array of strings"
+                        ));
+                    }
+                }
+            }
+        }
+        Some(_) => return Err(anyhow!("naive: extra_headers must be an object")),
+    }
+
+    let username = match v.get("username") {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(sv)) => sv.clone(),
+        Some(_) => return Err(anyhow!("naive: username must be a string")),
+    };
+    let password = match v.get("password") {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(sv)) => sv.clone(),
+        Some(_) => return Err(anyhow!("naive: password must be a string")),
+    };
+
+    Ok(ParsedNaive {
+        username,
+        password,
+        extra_headers,
+    })
+}
+
 struct NaiveOutbound {
     tag: String,
     cfg: Value,
     server: Addr,
     username: String,
     password: String,
+    extra_headers: Vec<(String, String)>,
 }
 #[async_trait]
 impl Outbound for NaiveOutbound {
@@ -3448,15 +3799,14 @@ impl Outbound for NaiveOutbound {
         if b(&self.cfg, "quic") {
             return Err(anyhow!("naive QUIC/H3 unsupported (HTTPS/H2 only)"));
         }
+        let mut tls = tls_cfg(&self.cfg);
+        if !tls_enabled(&tls) {
+            return Err(anyhow!("naive outbound requires tls.enabled = true"));
+        }
         let addr = self.server.resolve().await?;
         let raw = Box::pin(connect_tcp(addr).await?) as BoxStream;
-        // force ALPN h2
-        let mut tls = tls_cfg(&self.cfg);
-        if tls.is_null() {
-            tls = serde_json::json!({"enabled": true});
-        }
+        // Inject internal ALPN h2 (user-configured tls.alpn is rejected at validation).
         if let Some(obj) = tls.as_object_mut() {
-            obj.insert("enabled".into(), Value::Bool(true));
             obj.insert(
                 "alpn".into(),
                 Value::Array(vec![Value::String("h2".into())]),
@@ -3476,12 +3826,8 @@ impl Outbound for NaiveOutbound {
         let mut pad = vec![0u8; 32];
         rand::thread_rng().fill_bytes(&mut pad);
         hp.extend(hpack_literal("padding", &hex::encode(&pad)));
-        if let Some(h) = self.cfg.get("extra_headers").and_then(|x| x.as_object()) {
-            for (k, v) in h {
-                if let Some(vs) = v.as_str() {
-                    hp.extend(hpack_literal(&k.to_lowercase(), vs));
-                }
-            }
+        for (k, v) in &self.extra_headers {
+            hp.extend(hpack_literal(k, v));
         }
         wire.write_all(&h2_frame(1, 0x4, 1, &hp)).await?;
         // read frames until HEADERS with :status 200 (indexed 0x88 or literal)
@@ -3578,7 +3924,10 @@ impl Outbound for NaiveOutbound {
 // ---------------- build_outbound ----------------
 
 pub fn build_outbound(v: &Value) -> Result<Option<OutboundRef>> {
-    if matches!(kind_of(v).as_str(), "vless" | "trojan" | "anytls" | "naive") {
+    if matches!(kind_of(v).as_str(), "vless" | "trojan" | "anytls") {
+        if let Some(tls) = v.get("tls") {
+            crate::tls_util::validate_utls(tls)?;
+        }
         crate::reality::validate_outbound(v)?;
     }
     match kind_of(v).as_str() {
@@ -3635,13 +3984,17 @@ pub fn build_outbound(v: &Value) -> Result<Option<OutboundRef>> {
                 .ok_or_else(|| anyhow!("anytls: missing password"))?
                 .to_string(),
         }))),
-        "naive" => Ok(Some(Arc::new(NaiveOutbound {
-            tag: tag_of(v),
-            cfg: v.clone(),
-            server: server_addr(v)?,
-            username: s(v, "username").unwrap_or("").to_string(),
-            password: s(v, "password").unwrap_or("").to_string(),
-        }))),
+        "naive" => {
+            let parsed = validate_naive_outbound(v)?;
+            Ok(Some(Arc::new(NaiveOutbound {
+                tag: tag_of(v),
+                cfg: v.clone(),
+                server: server_addr(v)?,
+                username: parsed.username,
+                password: parsed.password,
+                extra_headers: parsed.extra_headers,
+            })))
+        }
         _ => Ok(None),
     }
 }
@@ -6749,5 +7102,262 @@ mod tests {
             .unwrap();
         assert!(got.is_err(), "pool deadline must error, got {got:?}");
         heartbeats.abort();
+    }
+
+    #[test]
+    fn naive_outbound_validation_accepts_valid_configs() {
+        let minimal = json!({
+            "type": "naive",
+            "tag": "naive-out",
+            "server": "example.com",
+            "server_port": 443,
+            "tls": {"enabled": true}
+        });
+        assert!(build_outbound(&minimal).unwrap().is_some());
+
+        for cc in ["", "bbr", "bbr2", "cubic", "reno"] {
+            let cfg = json!({
+                "type": "naive",
+                "tag": "naive-out",
+                "server": "example.com",
+                "server_port": 443,
+                "username": "alice",
+                "password": "secret",
+                "quic": false,
+                "quic_congestion_control": cc,
+                "insecure_concurrency": 1,
+                "udp_over_tcp": false,
+                "stream_receive_window": 0,
+                "connection_receive_window": "",
+                "quic_session_receive_window": 0,
+                "connection_rotation_interval": "",
+                "extra_headers": {
+                    "User-Agent": "Mozilla/5.0",
+                    "X-Multi": ["one", "two"]
+                },
+                "tls": {
+                    "enabled": true,
+                    "server_name": "cdn.example.com",
+                    "certificate": ["-----BEGIN CERTIFICATE-----\n-----END CERTIFICATE-----"]
+                }
+            });
+            let parsed = validate_naive_outbound(&cfg)
+                .unwrap_or_else(|e| panic!("expected valid config for cc={cc:?}: {e}"));
+            assert_eq!(parsed.username, "alice");
+            assert_eq!(parsed.password, "secret");
+            assert!(parsed
+                .extra_headers
+                .contains(&("user-agent".to_string(), "Mozilla/5.0".to_string())));
+            assert!(parsed
+                .extra_headers
+                .contains(&("x-multi".to_string(), "one".to_string())));
+            assert!(parsed
+                .extra_headers
+                .contains(&("x-multi".to_string(), "two".to_string())));
+            assert_eq!(parsed.extra_headers.len(), 3);
+            assert!(build_outbound(&cfg).unwrap().is_some());
+        }
+
+        for uot in [
+            json!(false),
+            json!({"enabled": false}),
+            json!({"enabled": false, "version": 1}),
+            json!({"enabled": false, "version": 2}),
+        ] {
+            let cfg = json!({
+                "type": "naive",
+                "tag": "naive-out",
+                "server": "example.com",
+                "server_port": 443,
+                "insecure_concurrency": 0,
+                "udp_over_tcp": uot,
+                "tls": {"enabled": true}
+            });
+            assert!(validate_naive_outbound(&cfg).is_ok());
+        }
+    }
+
+    #[test]
+    fn naive_outbound_validation_rejects_invalid_and_unsupported_params() {
+        let base = || {
+            json!({
+                "type": "naive",
+                "tag": "naive-out",
+                "server": "example.com",
+                "server_port": 443,
+                "tls": {"enabled": true}
+            })
+        };
+
+        // Missing or disabled TLS
+        let mut no_tls = base();
+        no_tls.as_object_mut().unwrap().remove("tls");
+        assert!(build_outbound(&no_tls).is_err());
+
+        let mut disabled_tls = base();
+        disabled_tls["tls"] = json!({"enabled": false});
+        assert!(build_outbound(&disabled_tls).is_err());
+
+        // quic: true & malformed quic
+        let mut quic_true = base();
+        quic_true["quic"] = json!(true);
+        let err = match build_outbound(&quic_true) {
+            Ok(_) => panic!("quic: true must error"),
+            Err(e) => e,
+        };
+        assert_eq!(
+            err.to_string(),
+            "naive QUIC/H3 unsupported (HTTPS/H2 only)"
+        );
+        let mut quic_bad = base();
+        quic_bad["quic"] = json!("true");
+        assert!(validate_naive_outbound(&quic_bad).is_err());
+
+        // bogus quic_congestion_control
+        let mut bad_cc = base();
+        bad_cc["quic_congestion_control"] = json!("bogus");
+        let err = validate_naive_outbound(&bad_cc).err().unwrap().to_string();
+        assert!(err.contains("unknown quic congestion control: bogus"), "{err}");
+
+        // insecure_concurrency: 99, -1, "x"
+        for bad_ic in [json!(99), json!(-1), json!("x"), json!(1.5)] {
+            let mut cfg = base();
+            cfg["insecure_concurrency"] = bad_ic.clone();
+            assert!(
+                validate_naive_outbound(&cfg).is_err(),
+                "expected error for insecure_concurrency={bad_ic}"
+            );
+        }
+
+        // udp_over_tcp: true, {enabled:true,version:2}, {version:3}, "yes"
+        for bad_uot in [
+            json!(true),
+            json!({"enabled": true, "version": 2}),
+            json!({"version": 3}),
+            json!("yes"),
+        ] {
+            let mut cfg = base();
+            cfg["udp_over_tcp"] = bad_uot.clone();
+            assert!(
+                validate_naive_outbound(&cfg).is_err(),
+                "expected error for udp_over_tcp={bad_uot}"
+            );
+        }
+
+        // Forbidden TLS fields
+        let forbidden_tls_cases: Vec<(&str, Value)> = vec![
+            ("disable_sni", json!({"enabled": true, "disable_sni": true})),
+            ("insecure", json!({"enabled": true, "insecure": true})),
+            ("alpn", json!({"enabled": true, "alpn": ["h2"]})),
+            ("min_version", json!({"enabled": true, "min_version": "1.2"})),
+            ("max_version", json!({"enabled": true, "max_version": "1.3"})),
+            (
+                "cipher_suites",
+                json!({"enabled": true, "cipher_suites": ["TLS_AES_128_GCM_SHA256"]}),
+            ),
+            (
+                "curve_preferences",
+                json!({"enabled": true, "curve_preferences": ["X25519"]}),
+            ),
+            (
+                "client_certificate",
+                json!({"enabled": true, "client_certificate": ["PEM"]}),
+            ),
+            (
+                "client_certificate_path",
+                json!({"enabled": true, "client_certificate_path": "/tmp/c.pem"}),
+            ),
+            ("client_key", json!({"enabled": true, "client_key": ["KEY"]})),
+            (
+                "client_key_path",
+                json!({"enabled": true, "client_key_path": "/tmp/k.pem"}),
+            ),
+            ("fragment", json!({"enabled": true, "fragment": true})),
+            (
+                "record_fragment",
+                json!({"enabled": true, "record_fragment": true}),
+            ),
+            ("kernel_tx", json!({"enabled": true, "kernel_tx": true})),
+            ("kernel_rx", json!({"enabled": true, "kernel_rx": true})),
+            (
+                "utls.enabled",
+                json!({"enabled": true, "utls": {"enabled": true, "fingerprint": "chrome"}}),
+            ),
+            (
+                "reality.enabled",
+                json!({"enabled": true, "reality": {"enabled": true}}),
+            ),
+        ];
+        for (expected_field, tls_val) in forbidden_tls_cases {
+            let mut cfg = base();
+            cfg["tls"] = tls_val;
+            let err = validate_naive_outbound(&cfg)
+                .err()
+                .unwrap_or_else(|| panic!("expected error for forbidden tls field {expected_field}"))
+                .to_string();
+            assert!(
+                err.contains(expected_field) && err.contains("is not supported on naive outbound"),
+                "unexpected error for {expected_field}: {err}"
+            );
+        }
+
+        // ECH enabled
+        let mut ech_cfg = base();
+        ech_cfg["tls"] = json!({"enabled": true, "ech": {"enabled": true}});
+        let err = validate_naive_outbound(&ech_cfg).err().unwrap().to_string();
+        assert!(err.contains("ECH"), "{err}");
+
+        // Receive windows & rotation interval
+        for field in [
+            "stream_receive_window",
+            "connection_receive_window",
+            "quic_session_receive_window",
+            "connection_rotation_interval",
+        ] {
+            let mut cfg = base();
+            cfg[field] = json!("6 MB");
+            let err = validate_naive_outbound(&cfg).err().unwrap().to_string();
+            assert!(err.contains(field), "{err}");
+
+            let mut cfg_num = base();
+            cfg_num[field] = json!(6291456);
+            assert!(validate_naive_outbound(&cfg_num).is_err());
+
+            let mut cfg_type = base();
+            cfg_type[field] = json!(true);
+            assert!(validate_naive_outbound(&cfg_type).is_err());
+        }
+
+        // extra_headers: numeric value, CRLF value, bad header name, bad array element, non-object
+        for bad_headers in [
+            json!({"X-Num": 123}),
+            json!({"X-Crlf": "val\r\nInjected: 1"}),
+            json!({"X-Lf": "val\n2"}),
+            json!({"Bad Name": "v"}),
+            json!({":pseudo": "v"}),
+            json!({"": "v"}),
+            json!({"X-Arr": ["ok", 42]}),
+            json!(["not-an-object"]),
+        ] {
+            let mut cfg = base();
+            cfg["extra_headers"] = bad_headers.clone();
+            assert!(
+                validate_naive_outbound(&cfg).is_err(),
+                "expected error for extra_headers={bad_headers}"
+            );
+        }
+
+        // username/password non-string & multiplex enabled
+        let mut bad_user = base();
+        bad_user["username"] = json!(123);
+        assert!(validate_naive_outbound(&bad_user).is_err());
+
+        let mut bad_pw = base();
+        bad_pw["password"] = json!(false);
+        assert!(validate_naive_outbound(&bad_pw).is_err());
+
+        let mut mux_cfg = base();
+        mux_cfg["multiplex"] = json!({"enabled": true});
+        assert!(validate_naive_outbound(&mux_cfg).is_err());
     }
 }

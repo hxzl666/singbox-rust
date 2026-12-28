@@ -30,8 +30,9 @@
 //! clients' browser profiles do not offer ed25519 in signature_algorithms,
 //! but REALITY servers always sign CertificateVerify with Ed25519).
 //!
-//! Honest limits: no uTLS fingerprint shaping (rustls-shaped hello,
-//! `tls.utls.fingerprint` ignored), no dest ServerHello/record-length
+//! Honest limits: REALITY keeps its fixed two-pass stock-rustls ClientHello
+//! (`tls.utls` is validated and warns once when enabled, without reshaping the
+//! REALITY hello), no dest ServerHello/record-length
 //! mimicry, no spider, no ML-DSA-65 (config requiring it is rejected),
 //! Vision `CommandPaddingDirect (0x02)` receive-side unwrap over REALITY
 //! is implemented via the record-gated `client_vision` / `server_vision`

@@ -1,4 +1,4 @@
-//! QUIC 系协议：Hysteria2 / TUIC v5 / MASQUE，按公开协议规范原生实现（不依赖 Concord）。
+//! QUIC 系协议：Hysteria2 / TUIC v5 / MASQUE，按公开协议规范原生实现。
 //!
 //! 入站转发经 crate::route::Router::route(inbound_tag, dest) 选 outbound 后 dial。
 //! 完成度说明：

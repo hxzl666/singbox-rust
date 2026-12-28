@@ -38,7 +38,7 @@ async fn main() -> Result<()> {
     }
     match cmd {
         "version" | "--version" | "-v" => {
-            println!("sing-box native {} (pure Rust, no Concord)", env!("CARGO_PKG_VERSION"));
+            println!("sing-box native {} (pure Rust)", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
         "check" => {
