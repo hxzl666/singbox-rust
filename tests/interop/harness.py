@@ -264,6 +264,7 @@ def main():
         ("M rust-out H2 detour(socks) -> upstream-in", UPSTREAM, "tcp", RUST, naive_outbound(extra={"detour": "detour-socks"}), False, False),
         ("N rust-out UoT v2 -> rust-in (self logic test, NOT interop)", RUST, "tcp", RUST, naive_outbound(uot=True), True, False),
         ("O rust-out UoT v1 -> rust-in (self logic test, NOT interop)", RUST, "tcp", RUST, naive_outbound(uot={"enabled": True, "version": 1}), True, False),
+        ("P upstream-out H3 -> upstream-in (control)", UPSTREAM, "udp", UPSTREAM, naive_outbound(quic=True), False, False),
     ]
     results = {}
     for label, sb, net, cb, ob, udp, ef in combos:
