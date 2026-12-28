@@ -1,6 +1,5 @@
 //! ShadowTLS v1 / v2 / v3 inbound and outbound transport wrapper, implemented
 //! from public sing-box config semantics and the ShadowTLS wire protocol.
-//! No Concord code used.
 //!
 //! Implemented scope:
 //! - Outbound (`type: "shadowtls"`): versions 1, 2, and 3 (default 3); `detour`
@@ -30,7 +29,9 @@
 //!   + chained 4-byte HMAC-SHA1 framing specified for this kernel.
 //! - v3 client supports TLS 1.3 + X25519 only (no TLS 1.2 fallback, no
 //!   HelloRetryRequest, no PSK resumption, no post-quantum key shares).
-//! - `tls.utls` fingerprint mimicry is ignored; `tls.reality` and `tls.ech`
+//! - `tls.utls` is validated at config check time, though ShadowTLS uses its
+//!   own handshake client rather than uTLS fingerprint mimicry; `tls.reality`
+//!   and `tls.ech`
 //!   return explicit unsupported errors.
 //! - `strict_mode: true` is rejected on v1/v2 inbounds.
 //! - Handshake phases enforce a 15-second timeout; TLS records are capped at
@@ -526,7 +527,7 @@ fn parse_client_tls(v: &Value, default_sni: &str) -> Result<ClientTlsCfg> {
                     ));
                 }
             }
-            // tls.utls is intentionally ignored per contract.
+            // tls.utls is validated by Engine::new; ShadowTLS uses its own TLS handshake wire.
             let server_name = s(tls, "server_name")
                 .filter(|x| !x.is_empty())
                 .unwrap_or(default_sni)

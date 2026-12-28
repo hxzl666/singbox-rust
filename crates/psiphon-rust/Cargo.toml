@@ -8,9 +8,9 @@ description = "Unified Psiphon OSSH client spike crate (ServerEntry, config, Ins
 [dependencies]
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "net", "time", "sync", "io-util"] }
 # russh 0.66.2 with the `ring` crypto backend instead of the default
-# `aws-lc-rs`/`aws-lc-sys` C/CMake dependency (Concord musl static linking).
+# `aws-lc-rs`/`aws-lc-sys` C/CMake dependency (for musl static linking).
 # NOTE: `ring` is NOT pure Rust; it compiles C and assembly sources via `cc`.
-# It is lighter/simpler to cross-compile than aws-lc-sys, but the Concord musl
+# It is lighter/simpler to cross-compile than aws-lc-sys, but the musl
 # toolchain must still provide a working C compiler for the target.
 russh = { version = "0.66.2", default-features = false, features = [
     "flate2",

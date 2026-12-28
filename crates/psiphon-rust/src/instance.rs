@@ -33,8 +33,8 @@
 //!
 //! Dialing is routed through the injectable [`TcpDialer`] trait returning an
 //! abstract [`BoxStream`] (`AsyncRead + AsyncWrite + Send + Unpin + 'static`),
-//! not a concrete `TcpStream`, so the Concord layer can plug in `Egress::dial`
-//! / `SocketFactory` / detour streams (SPIKE_OUTBOUND §1.1, §1.3, §4.3).
+//! not a concrete `TcpStream`, so the host egress layer can plug in custom
+//! dialers / detour streams (SPIKE_OUTBOUND §1.1, §1.3, §4.3).
 //!
 //! Full session flow ([`Instance::connect_session`]):
 //! `validate_ossh` + host-key precheck -> TCP dial -> OSSH preamble/key stream
@@ -87,7 +87,7 @@ pub trait AsyncStream: AsyncRead + AsyncWrite + Send + Unpin + 'static {}
 
 impl<T> AsyncStream for T where T: AsyncRead + AsyncWrite + Send + Unpin + 'static {}
 
-/// Type-erased stream matching Concord's `BoxStream` contract
+/// Type-erased stream matching the host `BoxStream` contract
 /// (`AsyncRead + AsyncWrite + Send + Unpin + 'static`).
 pub type BoxStream = Box<dyn AsyncStream>;
 
@@ -101,7 +101,7 @@ impl std::fmt::Debug for dyn AsyncStream {
 pub type TcpDialFuture<'a> = Pin<Box<dyn Future<Output = io::Result<BoxStream>> + Send + 'a>>;
 
 /// Injectable TCP dialer. Implementations must route the connection through
-/// the host's egress layer (Concord `Egress` / `SocketFactory`) in production.
+/// the host's egress layer in production.
 pub trait TcpDialer: Send + Sync {
     /// Dial `dst` and return a connected abstract stream.
     fn dial_tcp<'a>(&'a self, dst: SocketAddr) -> TcpDialFuture<'a>;

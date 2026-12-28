@@ -1,5 +1,5 @@
 //! VMess AEAD client + server (alter_id=0), from public V2Ray VMess AEAD
-//! spec. No Concord code used.
+//! spec.
 //!
 //! Implemented:
 //! - AuthID (AES-128-ECB, hand-written AES), header AEAD with HMAC-SHA256 KDF

@@ -1,5 +1,4 @@
 //! Shadowsocks AEAD client + server inbound, from public SIP004/SIP022/SIP003 specs.
-//! No Concord code used.
 //!
 //! Implemented:
 //! - Classic AEAD: `aes-128-gcm` / `aes-256-gcm` / `chacha20-poly1305`

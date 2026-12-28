@@ -15,6 +15,28 @@ const GROUP_KINDS: &[&str] = &["selector", "urltest"];
 /// Outbound types that honour the sing-box `detour` dial field in this
 /// kernel. `detour` on any other type is an explicit error, never ignored.
 const DETOUR_KINDS: &[&str] = &["shadowsocks", "shadowtls", "snell", "mieru", "naive"];
+/// Inbound types handled by [`serve_inbound`]. Validated eagerly in
+/// [`Engine::new`] so `check` and `run` reject unknown inbound types
+/// identically.
+const KNOWN_INBOUND_KINDS: &[&str] = &[
+    "socks",
+    "http",
+    "mixed",
+    "shadowsocks",
+    "shadowtls",
+    "snell",
+    "mieru",
+    "vmess",
+    "tun",
+    "tproxy",
+    "redirect",
+    "hysteria2",
+    "tuic",
+    "vless",
+    "trojan",
+    "anytls",
+    "naive",
+];
 
 impl Engine {
     pub fn new(cfg: &Value) -> Result<Self> {
@@ -23,12 +45,29 @@ impl Engine {
         let endpoints = arr(cfg, "endpoints");
         let mut all: Vec<&Value> = outbounds.clone();
         all.extend(endpoints.iter().copied());
-        // REALITY config is validated eagerly so `run` fails fast too, not
-        // only `check` (unsupported kinds/transports are explicit errors).
+        // Validate uTLS and REALITY eagerly so `check` and `run` agree.
         for v in &all {
-            crate::reality::validate_outbound(v)?;
+            if let Some(tls) = v.get("tls") {
+                crate::tls_util::validate_utls(tls)?;
+            }
+            if kind_of(v) != "naive" {
+                crate::reality::validate_outbound(v)?;
+            }
         }
         for v in arr(cfg, "inbounds") {
+            let kind = kind_of(v);
+            if !KNOWN_INBOUND_KINDS.contains(&kind.as_str()) {
+                return Err(anyhow!("unsupported inbound type: {kind}"));
+            }
+            if let Some(tls) = v.get("tls") {
+                crate::tls_util::validate_utls(tls)?;
+                if crate::tls_util::utls_enabled(tls) {
+                    return Err(anyhow!(
+                        "inbound {} ({kind}): tls.utls is client-only and not supported on inbounds",
+                        tag_of(v)
+                    ));
+                }
+            }
             crate::reality::validate_inbound(v)?;
         }
         if all.is_empty() {
@@ -78,6 +117,14 @@ impl Engine {
                 ));
             }
             pending = next;
+        }
+        // Surface the one-time best-effort uTLS warning during config check as
+        // well as run/dial (only after outbound build succeeds so protocols
+        // like naive that forbid uTLS error out without emitting a shaping warn).
+        for v in &all {
+            if let Some(tls) = v.get("tls") {
+                crate::tls_util::warn_utls_if_enabled(tls);
+            }
         }
         let router = Arc::new(Router::new(cfg, reg.clone())?);
         let inbounds = arr(cfg, "inbounds").into_iter().cloned().collect();
@@ -270,4 +317,157 @@ pub fn check(cfg: &Value) -> Result<Vec<String>> {
         lines.push(format!("inbound {} ({})", tag_of(v), kind_of(v)));
     }
     Ok(lines)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+    use serde_json::json;
+    use x25519_dalek::{x25519, X25519_BASEPOINT_BYTES};
+
+    #[test]
+    fn check_naive_outbound_valid_and_bogus_congestion() {
+        let valid = json!({
+            "inbounds": [
+                {"type": "mixed", "tag": "in", "listen": "127.0.0.1", "listen_port": 1080}
+            ],
+            "outbounds": [
+                {
+                    "type": "naive",
+                    "tag": "naive-out",
+                    "server": "example.com",
+                    "server_port": 443,
+                    "quic_congestion_control": "bbr",
+                    "tls": {"enabled": true}
+                }
+            ]
+        });
+        assert!(check(&valid).is_ok());
+
+        let bogus = json!({
+            "inbounds": [
+                {"type": "mixed", "tag": "in", "listen": "127.0.0.1", "listen_port": 1080}
+            ],
+            "outbounds": [
+                {
+                    "type": "naive",
+                    "tag": "naive-out",
+                    "server": "example.com",
+                    "server_port": 443,
+                    "quic_congestion_control": "bogus",
+                    "tls": {"enabled": true}
+                }
+            ]
+        });
+        let err = check(&bogus).unwrap_err().to_string();
+        assert!(err.contains("unknown quic congestion control: bogus"), "{err}");
+    }
+
+    #[test]
+    fn check_utls_unknown_fingerprint_and_reality_compat() {
+        for kind in ["trojan", "vless"] {
+            let mut ob = json!({
+                "type": kind,
+                "tag": "out",
+                "server": "example.com",
+                "server_port": 443,
+                "tls": {
+                    "enabled": true,
+                    "utls": {"enabled": true, "fingerprint": "bogus-fp"}
+                }
+            });
+            if kind == "trojan" {
+                ob["password"] = json!("pw");
+            } else {
+                ob["uuid"] = json!("00000000-0000-0000-0000-000000000001");
+            }
+            let err = check(&json!({"outbounds": [ob]})).unwrap_err().to_string();
+            assert_eq!(err, "unknown uTLS fingerprint: bogus-fp");
+        }
+
+        // Disabled uTLS with non-empty unknown fingerprint also fails check.
+        let disabled_unknown = json!({
+            "outbounds": [{
+                "type": "trojan",
+                "tag": "out",
+                "server": "example.com",
+                "server_port": 443,
+                "password": "pw",
+                "tls": {
+                    "enabled": true,
+                    "utls": {"enabled": false, "fingerprint": "unknown-disabled"}
+                }
+            }]
+        });
+        let err = check(&disabled_unknown).unwrap_err().to_string();
+        assert_eq!(err, "unknown uTLS fingerprint: unknown-disabled");
+
+        // Inbound with tls.utls.enabled = true fails check (client-only).
+        let inbound_utls = json!({
+            "inbounds": [{
+                "type": "trojan",
+                "tag": "in",
+                "listen": "127.0.0.1",
+                "listen_port": 8443,
+                "users": [{"password": "pw"}],
+                "tls": {
+                    "enabled": true,
+                    "utls": {"enabled": true, "fingerprint": "chrome"}
+                }
+            }]
+        });
+        assert!(check(&inbound_utls).is_err());
+
+        // VLESS + REALITY + valid uTLS (chrome) passes check.
+        let pub_key = x25519([9u8; 32], X25519_BASEPOINT_BYTES);
+        let reality_vless = json!({
+            "inbounds": [
+                {"type": "socks", "tag": "in", "listen": "127.0.0.1", "listen_port": 1080}
+            ],
+            "outbounds": [{
+                "type": "vless",
+                "tag": "vless-reality",
+                "server": "example.com",
+                "server_port": 443,
+                "uuid": "00000000-0000-0000-0000-000000000001",
+                "flow": "xtls-rprx-vision",
+                "tls": {
+                    "enabled": true,
+                    "server_name": "example.com",
+                    "utls": {"enabled": true, "fingerprint": "chrome"},
+                    "reality": {
+                        "enabled": true,
+                        "public_key": URL_SAFE_NO_PAD.encode(pub_key),
+                        "short_id": "0123456789abcdef"
+                    }
+                }
+            }]
+        });
+        assert!(check(&reality_vless).is_ok());
+    }
+
+    #[test]
+    fn check_rejects_unknown_inbound_types_and_accepts_naive() {
+        let naive_in = json!({
+            "inbounds": [{
+                "type": "naive",
+                "tag": "naive-in",
+                "listen": "127.0.0.1",
+                "listen_port": 8443
+            }]
+        });
+        assert!(check(&naive_in).is_ok(), "naive inbound must be accepted");
+
+        let unknown_in = json!({
+            "inbounds": [{
+                "type": "nonexistent-proto",
+                "tag": "bad-in",
+                "listen": "127.0.0.1",
+                "listen_port": 8443
+            }]
+        });
+        let err = check(&unknown_in).unwrap_err().to_string();
+        assert_eq!(err, "unsupported inbound type: nonexistent-proto");
+    }
 }

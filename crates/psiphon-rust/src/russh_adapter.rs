@@ -446,7 +446,7 @@ pub struct PsiphonSshSession {
 }
 
 impl PsiphonSshSession {
-    /// Connect SSH over an arbitrary custom stream (e.g., `ObfuscatedSshStream<S>`, Concord
+    /// Connect SSH over an arbitrary custom stream (e.g., `ObfuscatedSshStream<S>`, host
     /// `BoxStream`, or `tokio::io::DuplexStream`) and authenticate with Psiphon's JSON password
     /// payload.
     ///
@@ -558,7 +558,7 @@ impl PsiphonSshSession {
     }
 
     /// Open a `direct-tcpip` channel and convert it directly into an `AsyncRead + AsyncWrite`
-    /// [`ChannelStream`] (ready to wrap into Concord's `BoxStream`).
+    /// [`ChannelStream`] (ready to wrap into a host `BoxStream`).
     pub async fn open_direct_tcpip(
         &self,
         host: &str,
