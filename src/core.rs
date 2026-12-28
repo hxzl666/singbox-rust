@@ -115,6 +115,20 @@ pub trait Outbound: Send + Sync {
     async fn dial_udp(&self, _dest: &Addr) -> Result<Box<dyn UdpSession>> {
         Err(anyhow!("udp not supported by outbound {}", self.tag()))
     }
+    /// Endpoint-style outbounds (WireGuard) that also accept inbound
+    /// traffic get the router attached after engine construction so
+    /// peer-initiated packets can be routed like an inbound.
+    fn attach_router(&self, _router: std::sync::Arc<crate::route::Router>) {}
+    /// Start listening eagerly (endpoint with listen_port) even if no
+    /// dial has happened yet.
+    async fn start(&self) -> Result<()> {
+        Ok(())
+    }
+    /// True for endpoint servers that serve without any inbound
+    /// (WireGuard endpoint with listen_port / endpoint-less peer).
+    fn is_endpoint_server(&self) -> bool {
+        false
+    }
 }
 
 #[async_trait]
@@ -149,6 +163,55 @@ impl Registry {
 }
 
 // config helpers
+/// Checked seconds -> Duration (negative/NaN/inf are config errors,
+/// never panics).
+pub fn duration_from_secs_f64(secs: f64) -> Result<std::time::Duration> {
+    std::time::Duration::try_from_secs_f64(secs)
+        .map_err(|_| anyhow!("bad duration seconds {secs}"))
+}
+
+/// Parse a Go-style duration ("300ms", "5s", "1m30s", "2h45m") or a
+/// plain number of seconds. Negative/non-finite values error.
+pub fn parse_go_duration(s: &str) -> Result<std::time::Duration> {
+    let s = s.trim();
+    if s.is_empty() {
+        return Err(anyhow!("empty duration"));
+    }
+    if let Ok(n) = s.parse::<f64>() {
+        return duration_from_secs_f64(n);
+    }
+    let mut total = 0f64;
+    let mut rest = s;
+    while !rest.is_empty() {
+        let num_len = rest
+            .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+            .ok_or_else(|| anyhow!("bad duration '{s}'"))?;
+        if num_len == 0 {
+            return Err(anyhow!("bad duration '{s}'"));
+        }
+        let (num, tail) = rest.split_at(num_len);
+        let (mult, consumed) = if let Some(t) = tail.strip_prefix("ms") {
+            (0.001, tail.len() - t.len())
+        } else if let Some(t) = tail.strip_prefix("us") {
+            (0.000001, tail.len() - t.len())
+        } else if let Some(t) = tail.strip_prefix('s') {
+            (1.0, tail.len() - t.len())
+        } else if let Some(t) = tail.strip_prefix('m') {
+            (60.0, tail.len() - t.len())
+        } else if let Some(t) = tail.strip_prefix('h') {
+            (3600.0, tail.len() - t.len())
+        } else {
+            return Err(anyhow!("bad duration '{s}'"));
+        };
+        total += num
+            .parse::<f64>()
+            .map_err(|_| anyhow!("bad duration '{s}'"))?
+            * mult;
+        rest = &tail[consumed..];
+    }
+    duration_from_secs_f64(total)
+}
+
 pub fn s<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
     v.get(k).and_then(|x| x.as_str())
 }
@@ -225,6 +288,15 @@ impl Outbound for TimedOutbound {
     }
     async fn dial_udp(&self, dest: &Addr) -> Result<Box<dyn UdpSession>> {
         dial_udp_timed(&self.0, dest).await
+    }
+    fn attach_router(&self, router: std::sync::Arc<crate::route::Router>) {
+        self.0.attach_router(router)
+    }
+    async fn start(&self) -> Result<()> {
+        self.0.start().await
+    }
+    fn is_endpoint_server(&self) -> bool {
+        self.0.is_endpoint_server()
     }
 }
 

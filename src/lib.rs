@@ -17,4 +17,5 @@ pub mod route;
 pub mod tls_util;
 pub mod transport;
 pub mod tun_in;
+pub mod uot;
 pub mod vpn;

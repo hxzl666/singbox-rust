@@ -3,10 +3,19 @@
 //! 入站转发经 crate::route::Router::route(inbound_tag, dest)（TUN UDP 路径经
 //! route_decision 支持 hijack-dns 与 dns outbound，直接走 DnsClient::exchange 回包）。
 //! 完成度说明：
-//! - tun：/dev/net/tun ioctl 建设备，auto_route 尽力执行 ip 命令（需 root，失败只 warn）。
+//! - tun：/dev/net/tun ioctl 建设备（Linux only；Windows/macOS/Android
+//!   平台差异如实报错，不假装支持）。auto_route 用主路由表 split-default
+//!   / route_address / route_exclude_address 真接线；strict_route 与
+//!   iproute2 策略路由（table/rule/fwmark）未实现，配置即明确报错；
+//!   地址/MTU/路由命令失败即报错
+//!   （不再只 warn）。udp_timeout、endpoint_independent_nat、dns_mode/
+//!   dns_address hijack 真接线；stack=gvisor/mixed、auto_redirect、
+//!   platform、include/exclude uid/interface、route_*_set、netns、
+//!   multi_queue、loopback_address、exclude_mptcp 等未实现项配置即
+//!   明确报错，绝不吞参。gso 为上游已弃用字段：false 接受、true 报错。
 //!   UDP 按流转发；TCP 为最小用户态代理状态机（SYN/SYN-ACK/数据/FIN/RST，窗口固定，
 //!   无拥塞控制，丢包重传仅靠对端重传触发重发未确认数据——尽力而为）；ICMP echo 直接合成回复。
-//!   未在真实 tun 设备上验证（需 root + 路由），包解析/合成/状态机有内存单测。
+//!   IPv6 扩展头（hop-by-hop/routing/dest-opts）跳过解析，分片包丢弃。
 //! - tproxy：TCP IP_TRANSPARENT + SO_ORIGINAL_DST；UDP IP_RECVORIGDSTADDR cmsg 取原目标，
 //!   回包用 IP_TRANSPARENT socket 伪造源地址（尽力，需策略路由配合，未真机验证）。
 //! - redirect：TCP SO_ORIGINAL_DST（配合 iptables REDIRECT）；UDP 不支持（redirect 仅 TCP）。
@@ -70,12 +79,46 @@ pub(crate) fn parse_ip(buf: &[u8]) -> Option<IpPacket> {
             let mut dst = [0u8; 16];
             src.copy_from_slice(&buf[8..24]);
             dst.copy_from_slice(&buf[24..40]);
-            // 注意：未处理 IPv6 扩展头（next header 直接当上层协议）
+            // Walk IPv6 extension headers: hop-by-hop(0), routing(43),
+            // destination-options(60) are (next, len8) TLVs; fragment(44)
+            // is dropped (no reassembly); AH(51) length is in 4B units-2.
+            let mut proto = buf[6];
+            let mut off = 40usize;
+            loop {
+                match proto {
+                    0 | 43 | 60 => {
+                        if off + 2 > end {
+                            return None;
+                        }
+                        let next = buf[off];
+                        let hdr_len = (buf[off + 1] as usize + 1) * 8;
+                        if off + hdr_len > end {
+                            return None;
+                        }
+                        proto = next;
+                        off += hdr_len;
+                    }
+                    51 => {
+                        if off + 2 > end {
+                            return None;
+                        }
+                        let next = buf[off];
+                        let hdr_len = (buf[off + 1] as usize + 2) * 4;
+                        if off + hdr_len > end {
+                            return None;
+                        }
+                        proto = next;
+                        off += hdr_len;
+                    }
+                    44 => return None, // fragment: no reassembly
+                    _ => break,
+                }
+            }
             Some(IpPacket {
                 src: IpAddr::V6(Ipv6Addr::from(src)),
                 dst: IpAddr::V6(Ipv6Addr::from(dst)),
-                proto: buf[6],
-                payload: buf[40..end].to_vec(),
+                proto,
+                payload: buf[off..end].to_vec(),
             })
         }
         _ => None,
@@ -406,8 +449,24 @@ impl TcpFlow {
     }
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct TunOptions {
+    pub udp_timeout: std::time::Duration,
+    pub endpoint_independent_nat: bool,
+    pub dns_hijack_addrs: Vec<IpAddr>,
+}
+impl Default for TunOptions {
+    fn default() -> Self {
+        Self {
+            udp_timeout: TUN_UDP_IDLE,
+            endpoint_independent_nat: false,
+            dns_hijack_addrs: Vec::new(),
+        }
+    }
+}
+
 struct TunUdpSession {
-    send_tx: mpsc::Sender<Vec<u8>>,
+    send_tx: mpsc::Sender<(SocketAddr, Vec<u8>)>,
     last_active: tokio::time::Instant,
     generation: u64,
     recv_task: tokio::task::JoinHandle<()>,
@@ -483,17 +542,27 @@ const TUN_UDP_PENDING_QUEUE: usize = 16;
 /// go through per-session queues, and writes to the tun use
 /// try_send (drop = TCP retransmit / UDP loss semantics). One
 /// slow dial or a full output channel cannot stall every flow.
-async fn tun_packet_loop(
+pub(crate) async fn tun_packet_loop(
+    in_rx: mpsc::Receiver<Vec<u8>>,
+    out_tx: mpsc::Sender<Vec<u8>>,
+    router: Arc<crate::route::Router>,
+    tag: String,
+) {
+    tun_packet_loop_opts(in_rx, out_tx, router, tag, TunOptions::default()).await
+}
+
+pub(crate) async fn tun_packet_loop_opts(
     mut in_rx: mpsc::Receiver<Vec<u8>>,
     out_tx: mpsc::Sender<Vec<u8>>,
     router: Arc<crate::route::Router>,
     tag: String,
+    opts: TunOptions,
 ) {
     let (ev_tx, mut ev_rx) = mpsc::channel::<TunEvent>(256);
     let mut engine = TunTcpEngine::new();
     let mut udp_sessions: HashMap<FlowKey, TunUdpSession> = HashMap::new();
     let mut tcp_pending: HashMap<FlowKey, (u64, tokio::time::Instant)> = HashMap::new();
-    let mut udp_pending: HashMap<FlowKey, (u64, tokio::time::Instant, Vec<Vec<u8>>)> =
+    let mut udp_pending: HashMap<FlowKey, (u64, tokio::time::Instant, Vec<(SocketAddr, Vec<u8>)>)> =
         HashMap::new();
     let mut next_generation: u64 = 1;
     macro_rules! next_gen {
@@ -554,7 +623,7 @@ async fn tun_packet_loop(
                 // aborting the tasks drops the session/socket
                 // instead of pinning it in the table forever.
                 let stale_udp: Vec<FlowKey> = udp_sessions.iter()
-                    .filter(|(_, s)| now.duration_since(s.last_active) >= TUN_UDP_IDLE)
+                    .filter(|(_, s)| now.duration_since(s.last_active) >= opts.udp_timeout)
                     .map(|(k, _)| *k)
                     .collect();
                 for key in stale_udp {
@@ -581,24 +650,54 @@ async fn tun_packet_loop(
                         let client = SocketAddr::new(ip.src, src_port);
                         let server = SocketAddr::new(ip.dst, dst_port);
                         let data = ip.payload[8..].to_vec();
-                        let key = (client, server);
+                        // dns_address hijack: port-53 traffic to a
+                        // configured DNS address goes to the DNS
+                        // client directly (hijack-dns semantics).
+                        if dst_port == 53 && opts.dns_hijack_addrs.contains(&ip.dst) {
+                            let Some(_dns_permit) = crate::relay::try_acquire_udp_session()
+                            else {
+                                continue;
+                            };
+                            let dns = router.dns_client();
+                            let out_tx2 = out_tx.clone();
+                            tokio::spawn(async move {
+                                let _dns_permit = _dns_permit;
+                                if let Ok(resp) = dns.exchange(&data).await {
+                                    let _ = out_tx2.try_send(build_udp(server, client, &resp));
+                                }
+                            });
+                            continue;
+                        }
+                        // Endpoint-independent NAT: one upstream
+                        // session per client endpoint, destinations
+                        // vary per datagram. Otherwise per-flow.
+                        let key = if opts.endpoint_independent_nat {
+                            let unspec: SocketAddr = if client.is_ipv6() {
+                                "[::]:0".parse().unwrap()
+                            } else {
+                                "0.0.0.0:0".parse().unwrap()
+                            };
+                            (client, unspec)
+                        } else {
+                            (client, server)
+                        };
                         if let Some(entry) = udp_sessions.get_mut(&key) {
                             // Per-session send queue: a stalled
                             // session drops datagrams instead of
                             // blocking the packet loop. Only an
                             // accepted datagram counts as activity.
-                            if entry.send_tx.try_send(data).is_ok() {
+                            if entry.send_tx.try_send((server, data)).is_ok() {
                                 entry.last_active = tokio::time::Instant::now();
                             }
                             continue;
                         }
                         if let Some((_, _, queued)) = udp_pending.get_mut(&key) {
                             let queued_bytes: usize =
-                                queued.iter().map(|q| q.len()).sum();
+                                queued.iter().map(|q| q.1.len()).sum();
                             if queued.len() < TUN_UDP_PENDING_QUEUE
                                 && queued_bytes + data.len() <= 64 * 1024
                             {
-                                queued.push(data);
+                                queued.push((server, data));
                             }
                             continue;
                         }
@@ -612,7 +711,11 @@ async fn tun_packet_loop(
                         let generation = next_gen!();
                         udp_pending.insert(
                             key,
-                            (generation, tokio::time::Instant::now(), vec![data.clone()]),
+                            (
+                                generation,
+                                tokio::time::Instant::now(),
+                                vec![(server, data.clone())],
+                            ),
                         );
                         let router = router.clone();
                         let tag = tag.clone();
@@ -748,8 +851,48 @@ async fn tun_packet_loop(
                             let tag = tag.clone();
                             let ev_tx = ev_tx.clone();
                             let client_seq = seg.seq;
+                            let dns_hijack = server.port() == 53
+                                && opts.dns_hijack_addrs.contains(&server.ip());
                             tokio::spawn(async move {
                                 let dest = Addr::Socket(server);
+                                if dns_hijack {
+                                    // TCP DNS hijack: length-prefixed
+                                    // queries answered by the DNS
+                                    // client, never dialed to the
+                                    // fake hijack address.
+                                    let (near, mut far) = tokio::io::duplex(65536);
+                                    let dns = router.dns_client();
+                                    tokio::spawn(async move {
+                                        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                                        loop {
+                                            let Ok(len) = far.read_u16().await else { break };
+                                            let mut q = vec![0u8; len as usize];
+                                            if far.read_exact(&mut q).await.is_err() {
+                                                break;
+                                            }
+                                            let Ok(resp) = dns.exchange(&q).await else {
+                                                break;
+                                            };
+                                            if far.write_u16(resp.len() as u16).await.is_err()
+                                                || far.write_all(&resp).await.is_err()
+                                                || far.flush().await.is_err()
+                                            {
+                                                break;
+                                            }
+                                        }
+                                    });
+                                    let _ = ev_tx
+                                        .send(TunEvent::TcpDialed {
+                                            key,
+                                            generation,
+                                            client_seq,
+                                            permit,
+                                            result: Ok(Box::pin(near)
+                                                as crate::core::BoxStream),
+                                        })
+                                        .await;
+                                    return;
+                                }
                                 let result = tokio::time::timeout(
                                     std::time::Duration::from_secs(70),
                                     async {
@@ -1037,13 +1180,21 @@ async fn tun_packet_loop(
                             continue;
                         };
                         let Some(sess) = sess else { continue };
-                        let (send_tx, mut send_rx) = mpsc::channel::<Vec<u8>>(16);
+                        let (send_tx, mut send_rx) =
+                            mpsc::channel::<(SocketAddr, Vec<u8>)>(16);
+                        // Last real destination (EINAT key server is
+                        // unspecified): domain-source replies use it.
+                        let last_dest = Arc::new(std::sync::Mutex::new(
+                            queued.first().map(|q| q.0).unwrap_or(server),
+                        ));
                         let send_task = {
                             let sess = sess.clone();
                             let ev_tx = ev_tx.clone();
+                            let last_dest = last_dest.clone();
                             tokio::spawn(async move {
-                                while let Some(data) = send_rx.recv().await {
-                                    if sess.send(&Addr::Socket(server), &data).await.is_err() {
+                                while let Some((dest_sa, data)) = send_rx.recv().await {
+                                    *last_dest.lock().unwrap() = dest_sa;
+                                    if sess.send(&Addr::Socket(dest_sa), &data).await.is_err() {
                                         let _ = ev_tx
                                             .send(TunEvent::UdpClosed { key, generation })
                                             .await;
@@ -1055,15 +1206,17 @@ async fn tun_packet_loop(
                         let recv_task = {
                             let ev_tx = ev_tx.clone();
                             let recv_sess = sess.clone();
+                            let last_dest = last_dest.clone();
                             tokio::spawn(async move {
                                 loop {
                                     match recv_sess.recv().await {
                                         Ok((src, data)) => {
                                             let src_sa = match src {
                                                 Addr::Socket(s) => s,
-                                                Addr::Domain(_, p) => {
-                                                    SocketAddr::new(server.ip(), p)
-                                                }
+                                                Addr::Domain(_, p) => SocketAddr::new(
+                                                    last_dest.lock().unwrap().ip(),
+                                                    p,
+                                                ),
                                             };
                                             if ev_tx
                                                 .try_send(TunEvent::UdpReply {
@@ -1088,8 +1241,8 @@ async fn tun_packet_loop(
                                 }
                             })
                         };
-                        for data in queued {
-                            let _ = send_tx.try_send(data);
+                        for item in queued {
+                            let _ = send_tx.try_send(item);
                         }
                         udp_sessions.insert(key, TunUdpSession {
                             send_tx,
@@ -1192,6 +1345,349 @@ async fn tun_packet_loop(
     }
 }
 
+
+// ================= TUN config (upstream field alignment) =================
+
+#[derive(Clone, Debug)]
+pub(crate) struct TunConfig {
+    pub name: String,
+    pub mtu: u32,
+    pub addresses: Vec<String>,
+    pub auto_route: bool,
+    pub strict_route: bool,
+    pub route_address: Vec<String>,
+    pub route_exclude_address: Vec<String>,
+    pub opts: TunOptions,
+}
+
+fn tun_str_list(v: &Value, key: &str) -> Result<Vec<String>> {
+    let mut out = Vec::new();
+    match v.get(key) {
+        None | Some(Value::Null) => {}
+        Some(Value::String(s)) => out.push(s.clone()),
+        Some(Value::Array(a)) => {
+            for item in a {
+                out.push(
+                    item.as_str()
+                        .ok_or_else(|| anyhow!("tun {key} entries must be strings"))?
+                        .to_string(),
+                );
+            }
+        }
+        Some(other) => return Err(anyhow!("tun {key} must be string or array, got {other}")),
+    }
+    Ok(out)
+}
+
+fn parse_duration_value(v: &Value, key: &str) -> Result<Option<std::time::Duration>> {
+    match v.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(n)) => n
+            .as_f64()
+            .map(|s| crate::core::duration_from_secs_f64(s).map(Some))
+            .ok_or_else(|| anyhow!("tun {key}: bad duration"))?,
+        Some(Value::String(s)) => crate::core::parse_go_duration(s)
+            .map(Some)
+            .map_err(|e| anyhow!("tun {key}: {e}")),
+        Some(other) => Err(anyhow!("tun {key} must be duration, got {other}")),
+    }
+}
+
+pub(crate) fn parse_tun_config(v: &Value) -> Result<TunConfig> {
+    // Fields that exist upstream but are not implemented here:
+    // explicit error when set, never swallowed.
+    let unsupported_bool = [
+        "auto_redirect",
+        "multi_queue",
+        "exclude_mptcp",
+        "gso",
+    ];
+    for key in unsupported_bool {
+        if core::b(v, key) {
+            return Err(anyhow!(
+                "tun {key}=true unsupported in this kernel (Linux userspace stack)"
+            ));
+        }
+    }
+    for key in [
+        "auto_redirect_input_mark",
+        "auto_redirect_output_mark",
+        "auto_redirect_reset_mark",
+        "auto_redirect_nfqueue",
+        "auto_redirect_iproute2_fallback_rule_index",
+        "udp_mapping",
+        "udp_filtering",
+    ] {
+        if v.get(key).is_some_and(|x| !x.is_null()) {
+            return Err(anyhow!("tun {key} unsupported in this kernel"));
+        }
+    }
+    if core::u(v, "udp_nat_max").unwrap_or(0) != 0 {
+        return Err(anyhow!("tun udp_nat_max unsupported in this kernel"));
+    }
+    for key in [
+        "route_address_set",
+        "route_exclude_address_set",
+        "include_interface",
+        "exclude_interface",
+        "include_uid",
+        "exclude_uid",
+        "include_uid_range",
+        "exclude_uid_range",
+        "include_android_user",
+        "include_android_package",
+        "exclude_android_package",
+        "include_package",
+        "exclude_package",
+        "loopback_address",
+    ] {
+        if !tun_str_list(v, key)?.is_empty()
+            || v.get(key).is_some_and(|x| x.as_array().is_some_and(|a| !a.is_empty()))
+        {
+            return Err(anyhow!("tun {key} unsupported in this kernel"));
+        }
+    }
+    if core::s(v, "netns").is_some_and(|s| !s.is_empty()) {
+        return Err(anyhow!("tun netns unsupported in this kernel"));
+    }
+    if v.get("platform")
+        .is_some_and(|x| x.as_object().is_some_and(|o| !o.is_empty()))
+    {
+        return Err(anyhow!(
+            "tun platform options unsupported in this kernel (no platform http_proxy)"
+        ));
+    }
+    if core::u(v, "listen_port").is_some() {
+        return Err(anyhow!("tun listen_port is not a tun field"));
+    }
+    match core::s(v, "stack").unwrap_or("") {
+        "" | "system" => {}
+        "gvisor" | "mixed" => {
+            return Err(anyhow!(
+                "tun stack gvisor/mixed unsupported in this kernel (custom userspace stack only)"
+            ))
+        }
+        other => return Err(anyhow!("tun stack '{other}' invalid")),
+    }
+    // iproute2 policy routing is not wired (no fwmark exemption on
+    // outbound sockets): explicit indices loud-fail, never swallowed.
+    for key in ["iproute2_table_index", "iproute2_rule_index"] {
+        if v.get(key).is_some_and(|x| !x.is_null()) {
+            return Err(anyhow!(
+                "tun {key} unsupported in this kernel (policy routing not implemented)"
+            ));
+        }
+    }
+    let name = core::s(v, "interface_name")
+        .filter(|s| !s.is_empty())
+        .unwrap_or("tun0")
+        .to_string();
+    if name.len() > 15 || name.contains(|c: char| c.is_whitespace() || c == '/') {
+        return Err(anyhow!("tun interface_name '{name}' invalid"));
+    }
+    let mtu = core::u(v, "mtu").unwrap_or(9000) as u32;
+    if !(576..=65535).contains(&mtu) {
+        return Err(anyhow!("tun mtu {mtu} out of range"));
+    }
+    let mut addresses = Vec::new();
+    for key in ["address", "inet4_address", "inet6_address"] {
+        addresses.extend(tun_str_list(v, key)?);
+    }
+    if addresses.is_empty() {
+        return Err(anyhow!("tun address is required"));
+    }
+    for a in &addresses {
+        if crate::vpn::parse_cidr(a).is_none() {
+            return Err(anyhow!("tun address '{a}' invalid prefix"));
+        }
+    }
+    let auto_route = core::b(v, "auto_route");
+    let strict_route = core::b(v, "strict_route");
+    let mut route_address = tun_str_list(v, "route_address")?;
+    route_address.extend(tun_str_list(v, "inet4_route_address")?);
+    route_address.extend(tun_str_list(v, "inet6_route_address")?);
+    let mut route_exclude_address = tun_str_list(v, "route_exclude_address")?;
+    route_exclude_address.extend(tun_str_list(v, "inet4_route_exclude_address")?);
+    route_exclude_address.extend(tun_str_list(v, "inet6_route_exclude_address")?);
+    for a in route_address.iter().chain(route_exclude_address.iter()) {
+        if crate::vpn::parse_cidr(a).is_none() {
+            return Err(anyhow!("tun route address '{a}' invalid prefix"));
+        }
+    }
+    if !auto_route && (!route_address.is_empty() || !route_exclude_address.is_empty()) {
+        return Err(anyhow!(
+            "tun route_address/route_exclude_address require auto_route=true"
+        ));
+    }
+    if strict_route {
+        // Upstream strict_route installs policy routing + fwmark
+        // exemption; only adding unreachable defaults would still
+        // leak LAN/more-specific routes, so loud-fail instead of
+        // approximating.
+        return Err(anyhow!(
+            "tun strict_route unsupported in this kernel (policy routing/fwmark not implemented)"
+        ));
+    }
+    // DNS hijack wiring.
+    let dns_mode = core::s(v, "dns_mode").unwrap_or("");
+    if !matches!(dns_mode, "" | "hijack" | "disabled" | "native") {
+        return Err(anyhow!("tun dns_mode '{dns_mode}' invalid"));
+    }
+    if dns_mode == "native" {
+        return Err(anyhow!(
+            "tun dns_mode=native unsupported in this kernel (no systemd-resolved wiring); use hijack"
+        ));
+    }
+    let dns_address = tun_str_list(v, "dns_address")?;
+    let mut dns_hijack_addrs: Vec<IpAddr> = Vec::new();
+    for a in &dns_address {
+        dns_hijack_addrs.push(
+            a.parse()
+                .map_err(|_| anyhow!("tun dns_address '{a}' invalid IP"))?,
+        );
+    }
+    let hijack_default = dns_mode == "hijack" || (dns_mode.is_empty() && auto_route);
+    if dns_hijack_addrs.is_empty() && hijack_default {
+        // Upstream: next address after the first v4 and first v6 entry.
+        let mut seen4 = false;
+        let mut seen6 = false;
+        for a in &addresses {
+            if let Some((ip, _)) = crate::vpn::parse_cidr(a) {
+                match ip {
+                    IpAddr::V4(v4) if !seen4 => {
+                        seen4 = true;
+                        dns_hijack_addrs.push(IpAddr::V4(Ipv4Addr::from(
+                            u32::from(v4).wrapping_add(1),
+                        )));
+                    }
+                    IpAddr::V6(v6) if !seen6 => {
+                        seen6 = true;
+                        dns_hijack_addrs.push(IpAddr::V6(Ipv6Addr::from(
+                            u128::from(v6).wrapping_add(1),
+                        )));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    if dns_mode == "disabled" && dns_address.is_empty() {
+        dns_hijack_addrs.clear();
+    }
+    let udp_timeout = parse_duration_value(v, "udp_timeout")?
+        .unwrap_or(std::time::Duration::from_secs(300));
+    Ok(TunConfig {
+        name,
+        mtu,
+        addresses,
+        auto_route,
+        strict_route,
+        route_address,
+        route_exclude_address,
+        opts: TunOptions {
+            udp_timeout,
+            endpoint_independent_nat: core::b(v, "endpoint_independent_nat"),
+            dns_hijack_addrs,
+        },
+    })
+}
+
+pub fn validate_tun_inbound(v: &Value) -> Result<()> {
+    parse_tun_config(v)?;
+    Ok(())
+}
+
+/// Pure construction of the `ip` commands for a TUN config.
+/// `default_gw`/`default_gw6`: (gateway, device) discovered before
+/// TUN routes are installed, required for route_exclude_address.
+pub(crate) fn tun_ip_commands(
+    cfg: &TunConfig,
+    default_gw: Option<&(String, String)>,
+    default_gw6: Option<&(String, String)>,
+) -> Result<Vec<Vec<String>>> {
+    let mut cmds: Vec<Vec<String>> = Vec::new();
+    let mut cmd = |parts: &[&str]| {
+        cmds.push(parts.iter().map(|s| s.to_string()).collect());
+    };
+    cmd(&[
+        "link",
+        "set",
+        &cfg.name,
+        "mtu",
+        &cfg.mtu.to_string(),
+        "up",
+    ]);
+    for addr in &cfg.addresses {
+        cmd(&["addr", "replace", addr, "dev", &cfg.name]);
+    }
+    if cfg.auto_route {
+        let has_v6 = cfg
+            .addresses
+            .iter()
+            .any(|a| crate::vpn::parse_cidr(a).is_some_and(|(ip, _)| ip.is_ipv6()));
+        let routes: Vec<String> = if cfg.route_address.is_empty() {
+            // Split-default: preserves the original default route so
+            // exclude routes and gateway discovery keep working.
+            let mut r = vec!["0.0.0.0/1".to_string(), "128.0.0.0/1".to_string()];
+            if has_v6 {
+                r.push("::/1".to_string());
+                r.push("8000::/1".to_string());
+            }
+            r
+        } else {
+            cfg.route_address.clone()
+        };
+        for route in &routes {
+            if route.contains(':') {
+                cmd(&["-6", "route", "replace", route, "dev", &cfg.name]);
+            } else {
+                cmd(&["route", "replace", route, "dev", &cfg.name]);
+            }
+        }
+        for excl in &cfg.route_exclude_address {
+            if excl.contains(':') {
+                let (gw, dev) = default_gw6.ok_or_else(|| {
+                    anyhow!("tun route_exclude_address {excl}: no IPv6 default gateway discovered")
+                })?;
+                cmd(&["-6", "route", "replace", excl, "via", gw, "dev", dev]);
+            } else {
+                let (gw, dev) = default_gw.ok_or_else(|| {
+                    anyhow!("tun route_exclude_address {excl}: no IPv4 default gateway discovered")
+                })?;
+                cmd(&["route", "replace", excl, "via", gw, "dev", dev]);
+            }
+        }
+    }
+    Ok(cmds)
+}
+
+fn discover_default_gw(v6: bool) -> Option<(String, String)> {
+    let mut args = Vec::new();
+    if v6 {
+        args.push("-6");
+    }
+    args.extend(["route", "show", "default"]);
+    let out = std::process::Command::new("ip").args(&args).output().ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    for line in text.lines() {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        let mut gw = None;
+        let mut dev = None;
+        for w in parts.windows(2) {
+            if w[0] == "via" {
+                gw = Some(w[1].to_string());
+            }
+            if w[0] == "dev" {
+                dev = Some(w[1].to_string());
+            }
+        }
+        if let (Some(gw), Some(dev)) = (gw, dev) {
+            return Some((gw, dev));
+        }
+    }
+    None
+}
+
 // ================= Linux tun 设备 =================
 
 #[cfg(target_os = "linux")]
@@ -1231,39 +1727,40 @@ fn create_tun(name: &str, mtu: u32) -> Result<std::os::unix::io::RawFd> {
 #[cfg(target_os = "linux")]
 async fn serve_tun(v: Value, router: Arc<crate::route::Router>) -> Result<()> {
     let tag = core::tag_of(&v);
-    let name = core::s(&v, "interface_name").unwrap_or("tun0").to_string();
-    let mtu = core::u(&v, "mtu").unwrap_or(1500) as u32;
-    let fd = create_tun(&name, mtu)?;
-    // auto_route / 地址配置尽力执行 ip 命令
-    let mut addrs: Vec<String> = Vec::new();
-    for key in ["address", "inet4_address", "inet6_address"] {
-        for a in core::arr(&v, key) {
-            if let Some(s) = a.as_str() {
-                addrs.push(s.to_string());
-            }
-        }
-        if let Some(s) = core::s(&v, key) {
-            addrs.push(s.to_string());
-        }
-    }
-    let run_ip = |args: &[&str]| match std::process::Command::new("ip").args(args).output() {
-        Ok(out) if out.status.success() => {}
-        Ok(out) => tracing::warn!(
-            "ip {:?}: {}",
-            args,
-            String::from_utf8_lossy(&out.stderr).trim()
-        ),
-        Err(e) => tracing::warn!("ip {:?}: {e}", args),
+    let cfg = parse_tun_config(&v)?;
+    // Discover gateways before installing TUN routes (exclude routes
+    // bypass the TUN via the original default gateway).
+    let gw = if cfg.route_exclude_address.iter().any(|a| !a.contains(':')) {
+        discover_default_gw(false)
+    } else {
+        None
     };
-    run_ip(&["link", "set", &name, "mtu", &mtu.to_string(), "up"]);
-    for addr in &addrs {
-        run_ip(&["addr", "add", addr, "dev", &name]);
+    let gw6 = if cfg.route_exclude_address.iter().any(|a| a.contains(':')) {
+        discover_default_gw(true)
+    } else {
+        None
+    };
+    let commands = tun_ip_commands(&cfg, gw.as_ref(), gw6.as_ref())?;
+    let fd = create_tun(&cfg.name, cfg.mtu)?;
+    // Address/MTU/route setup failures are fatal: silently running
+    // without the requested routes would leak traffic outside TUN.
+    // Note: no fwmark exemption for our own outbound sockets yet, so
+    // auto_route users must exclude proxy server addresses via
+    // route_exclude_address / route rules (documented limitation).
+    for args in &commands {
+        let out = std::process::Command::new("ip")
+            .args(args)
+            .output()
+            .map_err(|e| anyhow!("ip {args:?}: {e}"))?;
+        if !out.status.success() {
+            unsafe { libc::close(fd) };
+            bail!(
+                "ip {args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
     }
-    if core::b(&v, "auto_route") {
-        // 尽力：默认路由经 tun（未做 fwmark/策略路由防环，需配合 route 配置，注释标明）
-        run_ip(&["route", "add", "default", "dev", &name]);
-        run_ip(&["-6", "route", "add", "default", "dev", &name]);
-    }
+    let opts = cfg.opts.clone();
     let file = unsafe { std::fs::File::from_raw_fd(fd) };
     // SAFETY: fd was opened O_NONBLOCK by create_tun and is owned
     // exclusively by `file` for the AsyncFd's lifetime.
@@ -1271,7 +1768,7 @@ async fn serve_tun(v: Value, router: Arc<crate::route::Router>) -> Result<()> {
     let async_fd = Arc::new(async_fd);
     let (in_tx, in_rx) = mpsc::channel::<Vec<u8>>(256);
     let (out_tx, mut out_rx) = mpsc::channel::<Vec<u8>>(256);
-    tokio::spawn(tun_packet_loop(in_rx, out_tx, router, tag));
+    tokio::spawn(tun_packet_loop_opts(in_rx, out_tx, router, tag, opts));
     // 读 tun
     {
         let async_fd = async_fd.clone();
@@ -2587,5 +3084,72 @@ mod tests {
         .await
         .expect("stalled pump not killed at timeout");
         assert!(dead);
+    }
+
+    #[test]
+    fn tun_config_validation_and_route_commands() {
+        use serde_json::json;
+        let cfg = parse_tun_config(&json!({
+            "type": "tun", "tag": "tun-in", "interface_name": "tun9",
+            "address": ["172.18.0.1/30", "fdfe:dcba:9876::1/126"],
+            "mtu": 1400, "auto_route": true,
+            "route_exclude_address": ["192.168.0.0/16"],
+            "endpoint_independent_nat": true, "udp_timeout": "60s"
+        })).unwrap();
+        assert_eq!(cfg.mtu, 1400);
+        assert!(cfg.opts.endpoint_independent_nat);
+        assert_eq!(cfg.opts.udp_timeout, std::time::Duration::from_secs(60));
+        // dns hijack default with auto_route: next addr after first v4/v6
+        assert!(cfg.opts.dns_hijack_addrs.contains(&"172.18.0.2".parse::<IpAddr>().unwrap()));
+        let gw = ("192.168.1.1".to_string(), "eth0".to_string());
+        let cmds = tun_ip_commands(&cfg, Some(&gw), None).unwrap();
+        let flat: Vec<String> = cmds.iter().map(|c| c.join(" ")).collect();
+        assert!(flat.iter().any(|c| c == "route replace 0.0.0.0/1 dev tun9"), "{flat:?}");
+        assert!(flat.iter().any(|c| c == "route replace 192.168.0.0/16 via 192.168.1.1 dev eth0"), "{flat:?}");
+        assert!(flat.iter().any(|c| c.contains("addr replace 172.18.0.1/30")), "{flat:?}");
+        // exclude without gateway errors
+        assert!(tun_ip_commands(&cfg, None, None).is_err());
+        // custom route_address
+        let cfg2 = parse_tun_config(&json!({
+            "type": "tun", "address": ["172.18.0.1/30"], "auto_route": true,
+            "route_address": ["10.0.0.0/8"], "dns_mode": "disabled"
+        })).unwrap();
+        assert!(cfg2.opts.dns_hijack_addrs.is_empty());
+        let cmds2 = tun_ip_commands(&cfg2, None, None).unwrap();
+        assert!(cmds2.iter().any(|c| c.join(" ") == "route replace 10.0.0.0/8 dev tun0"));
+        // unsupported params explicit errors, never swallowed
+        for bad in [
+            json!({"type":"tun","address":["172.18.0.1/30"],"stack":"gvisor"}),
+            json!({"type":"tun","address":["172.18.0.1/30"],"auto_redirect":true}),
+            json!({"type":"tun","address":["172.18.0.1/30"],"include_uid":[1000]}),
+            json!({"type":"tun","address":["172.18.0.1/30"],"platform":{"http_proxy":{"enabled":true}}}),
+            json!({"type":"tun","address":["172.18.0.1/30"],"route_address":["10.0.0.0/8"]}),
+            json!({"type":"tun","address":["172.18.0.1/30"],"dns_mode":"native"}),
+            json!({"type":"tun","mtu":1400}),
+            json!({"type":"tun","address":["bogus"]}),
+            json!({"type":"tun","address":["172.18.0.1/30"],"auto_route":true,"strict_route":true}),
+            json!({"type":"tun","address":["172.18.0.1/30"],"iproute2_table_index":2022}),
+            json!({"type":"tun","address":["172.18.0.1/30"],"include_package":["com.example"]}),
+            json!({"type":"tun","address":[123]}),
+        ] {
+            assert!(parse_tun_config(&bad).is_err(), "should reject {bad}");
+        }
+    }
+
+    #[test]
+    fn ipv6_extension_headers_parsed_fragment_dropped() {
+        // IPv6 + hop-by-hop (next=17) + UDP payload
+        let mut pkt = vec![0x60, 0, 0, 0, 0, 16, 0, 64];
+        pkt.extend_from_slice(&[0u8; 15]); pkt.push(1);
+        pkt.extend_from_slice(&[0u8; 15]); pkt.push(2);
+        pkt.extend_from_slice(&[17, 0, 0, 0, 0, 0, 0, 0]); // hbh, len 8
+        pkt.extend_from_slice(&[0x04, 0xd2, 0x00, 0x35, 0, 8, 0, 0]); // udp hdr
+        let parsed = parse_ip(&pkt).unwrap();
+        assert_eq!(parsed.proto, 17);
+        assert_eq!(parsed.payload.len(), 8);
+        // fragment header -> dropped
+        let mut frag = pkt.clone();
+        frag[6] = 44;
+        assert!(parse_ip(&frag).is_none());
     }
 }
