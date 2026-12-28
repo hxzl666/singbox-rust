@@ -6645,4 +6645,3 @@ mod tests {
         assert!(build(&cfg).is_err());
     }
 }
-}

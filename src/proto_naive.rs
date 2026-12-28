@@ -5161,6 +5161,9 @@ mod tests {
             .await
             .expect("H3ClientConn drop should close QUIC connection promptly")
             .unwrap();
+        srv.abort();
+    }
+
     fn build_naive_outbound_concrete(cfg: &Value) -> NaiveOutbound {
         let reg = Registry::default();
         // Reuse build_outbound validation/config by constructing directly via same helper.
@@ -5172,7 +5175,7 @@ mod tests {
         } else {
             server.host()
         };
-        let quic = b(cfg, "quic");
+        let quic = crate::core::b(cfg, "quic");
         let mut tls_h2_obj = serde_json::Map::new();
         tls_h2_obj.insert("enabled".into(), Value::Bool(true));
         tls_h2_obj.insert("server_name".into(), Value::String(sni.clone()));
@@ -5493,11 +5496,156 @@ mod tests {
             .expect("run_bound_inbound must exit and abort TCP sibling when UDP loop exits")
             .unwrap()
             .unwrap();
+    }
+
+    #[tokio::test]
     async fn test_naive_h3_pool_preserves_healthy_conn_on_rejection_and_retries_once_on_dead_conn() {
         let (cert_pem, key_pem) = gen_test_cert();
         let in_cfg = parse_inbound_config(&json!({
             "type": "naive",
             "tag": "pool-h3-in",
+            "listen": "127.0.0.1",
+            "listen_port": 0,
+            "network": "udp",
+            "users": [{"username": "u", "password": "p"}],
+            "tls": {
+                "enabled": true,
+                "certificate": cert_pem,
+                "key": key_pem
+            }
+        }))
+        .unwrap();
+        let sc = build_h3_server_config(&in_cfg, &cert_pem, &key_pem).unwrap();
+        let ep = make_quic_endpoint("127.0.0.1:0".parse().unwrap(), Some(sc)).unwrap();
+        let srv_addr = ep.local_addr().unwrap();
+        let conn_count = Arc::new(AtomicUsize::new(0));
+        let conn_count_srv = conn_count.clone();
+
+        let srv = tokio::spawn(async move {
+            while let Some(incoming) = ep.accept().await {
+                let conn_count_srv = conn_count_srv.clone();
+                tokio::spawn(async move {
+                    let Ok(conn) = incoming.await else {
+                        return;
+                    };
+                    let conn_id = conn_count_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                    let _crit = open_h3_critical_streams(&conn).await;
+                    spawn_h3_uni_drainer(conn.clone());
+                    while let Ok((mut send, mut recv)) = conn.accept_bi().await {
+                        let conn_c = conn.clone();
+                        tokio::spawn(async move {
+                            let Ok(hdrs) = h3_read_headers(&mut recv).await else {
+                                return;
+                            };
+                            let auth = header_get(&hdrs, ":authority").unwrap_or("");
+                            if auth == "reject-407.test:443" {
+                                let frame =
+                                    h3_frame(0x01, &qpack_encode(&[(":status".into(), "407".into())]));
+                                let _ = send.write_all(&frame).await;
+                                let _ = send.finish();
+                            } else if auth == "kill-conn.test:443" && conn_id == 1 {
+                                conn_c.close(0u32.into(), b"server restart");
+                            } else {
+                                let frame = h3_frame(
+                                    0x01,
+                                    &qpack_encode(&[
+                                        (":status".into(), "200".into()),
+                                        ("padding".into(), generate_padding_header()),
+                                    ]),
+                                );
+                                if send.write_all(&frame).await.is_err() {
+                                    return;
+                                }
+                                let mut s = PaddingStream::new(H3DataStream::new(send, recv, None));
+                                let mut buf = [0u8; 64];
+                                while let Ok(n) = s.read(&mut buf).await {
+                                    if n == 0 {
+                                        break;
+                                    }
+                                    if s.write_all(&buf[..n]).await.is_err() {
+                                        break;
+                                    }
+                                }
+                                let _ = s.shutdown().await;
+                            }
+                        });
+                    }
+                });
+            }
+        });
+
+        let ob = build_naive_outbound_concrete(&json!({
+            "type": "naive",
+            "tag": "pool-h3",
+            "server": "127.0.0.1",
+            "server_port": srv_addr.port(),
+            "username": "u",
+            "password": "p",
+            "quic": true,
+            "tls": {
+                "enabled": true,
+                "server_name": "localhost",
+                "certificate": cert_pem
+            }
+        }));
+
+        // 1. Initial dial warms slot 0.
+        let mut s1 = ob
+            .dial_tcp(&Addr::Domain("ok.test".into(), 443))
+            .await
+            .unwrap();
+        s1.write_all(b"h3-one").await.unwrap();
+        s1.shutdown().await.unwrap();
+        let mut buf = Vec::new();
+        s1.read_to_end(&mut buf).await.unwrap();
+        assert_eq!(buf, b"h3-one");
+        let conn1 = match &ob.pool {
+            NaivePool::H3(slots) => slots[0].lock().await.as_ref().unwrap().clone(),
+            _ => unreachable!(),
+        };
+        assert_eq!(conn_count.load(Ordering::SeqCst), 1);
+
+        // 2. Per-stream 407 rejection must NOT evict the healthy pooled H3 conn.
+        let err = ob
+            .dial_tcp(&Addr::Domain("reject-407.test".into(), 443))
+            .await
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(err.contains("407"), "expected 407, got {err}");
+        let conn_after_407 = match &ob.pool {
+            NaivePool::H3(slots) => slots[0].lock().await.as_ref().unwrap().clone(),
+            _ => unreachable!(),
+        };
+        assert!(
+            Arc::ptr_eq(&conn1, &conn_after_407),
+            "per-stream 407 must not evict healthy pooled H3 conn"
+        );
+        assert_eq!(conn_count.load(Ordering::SeqCst), 1);
+
+        // 3. Dead pooled H3 conn must evict and retry ONCE on conn #2.
+        let mut s2 = ob
+            .dial_tcp(&Addr::Domain("kill-conn.test".into(), 443))
+            .await
+            .expect("dead pooled H3 conn should retry once and succeed");
+        s2.write_all(b"h3-retried").await.unwrap();
+        s2.shutdown().await.unwrap();
+        let mut buf2 = Vec::new();
+        s2.read_to_end(&mut buf2).await.unwrap();
+        assert_eq!(buf2, b"h3-retried");
+        let conn2 = match &ob.pool {
+            NaivePool::H3(slots) => slots[0].lock().await.as_ref().unwrap().clone(),
+            _ => unreachable!(),
+        };
+        assert!(
+            !Arc::ptr_eq(&conn1, &conn2),
+            "dead H3 conn must have been replaced in pool"
+        );
+        assert_eq!(conn_count.load(Ordering::SeqCst), 2);
+
+        srv.abort();
+    }
+
     #[test]
     fn test_parse_uot_config_strict() {
         // Non-bool enabled must error, not silently default to false.
