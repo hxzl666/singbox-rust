@@ -760,9 +760,7 @@ fn h3_stream_error_code(err: &anyhow::Error) -> u32 {
     let msg = err.to_string();
     if msg.contains("qpack decode") || msg.contains("qpack blocked") {
         QPACK_DECOMPRESSION_FAILED
-    } else if msg.contains("frame unexpected") {
-        H3_FRAME_UNEXPECTED
-    } else if msg.contains("DATA frame before HEADERS") {
+    } else if msg.contains("frame unexpected") || msg.contains("DATA frame before HEADERS") {
         H3_FRAME_UNEXPECTED
     } else {
         H3_MESSAGE_ERROR
@@ -1242,13 +1240,9 @@ fn spawn_h3_uni_drainer(
                     // bound idle drainers with a read timeout.
                     tasks.spawn(async move {
                         let mut buf = [0u8; 4096];
-                        loop {
-                            match tokio::time::timeout(Duration::from_secs(900), uni.read(&mut buf))
-                                .await
-                            {
-                                Ok(Ok(Some(_))) => continue,
-                                _ => break,
-                            }
+                        while let Ok(Ok(Some(_))) =
+                            tokio::time::timeout(Duration::from_secs(900), uni.read(&mut buf)).await
+                        {
                         }
                     });
                 }
@@ -7204,11 +7198,7 @@ mod tests {
     }
 
     fn futures_noop_waker() -> std::task::Waker {
-        struct Noop;
-        impl std::task::Wake for Noop {
-            fn wake(self: Arc<Self>) {}
-        }
-        std::task::Waker::from(Arc::new(Noop))
+        std::task::Waker::noop().clone()
     }
 
     #[tokio::test]
