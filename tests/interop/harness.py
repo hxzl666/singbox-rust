@@ -121,7 +121,7 @@ def start(binary, cfg, name):
     path = os.path.join(BASE, f"{name}.json")
     with open(path, "w") as f: json.dump(cfg, f)
     log = open(os.path.join(BASE, f"{name}.log"), "w")
-    proc = subprocess.Popen([binary, "run", "-c", path], stdout=log, stderr=subprocess.STDOUT)
+    proc = subprocess.Popen([binary, "run", "-c", path], stdout=log, stderr=subprocess.STDOUT, env={**os.environ, "RUST_LOG": "debug"})
     time.sleep(1.2)
     if proc.poll() is not None:
         raise RuntimeError(f"{name} exited early rc={proc.returncode}; see {name}.log")
