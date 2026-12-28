@@ -79,7 +79,7 @@ def echo_udp_server():
         libc.connect(srv.fileno(), ctypes.byref(unspec), ctypes.sizeof(unspec))
 
 def naive_inbound(network):
-    cfg = {"type": "naive", "tag": "naive-in", "listen": "127.0.0.1",
+    cfg = {"type": "naive", "tag": "naive-in", "listen": "::",
             "listen_port": NAIVE_PORT,
             "users": [{"username": "sekai", "password": "password"}],
             "tls": {"enabled": True, "server_name": "localhost",
