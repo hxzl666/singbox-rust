@@ -2806,16 +2806,24 @@ async fn serve_h3_loop(
         let cfg = cfg.clone();
         let router = router.clone();
         tokio::spawn(async move {
+            let remote = incoming.remote_address();
             let connecting = match incoming.accept() {
                 Ok(c) => c,
-                Err(_) => return,
+                Err(e) => {
+                    tracing::debug!("naive h3 incoming accept from {remote} failed: {e}");
+                    return;
+                }
             };
+            tracing::debug!("naive h3 incoming from {remote}");
             let conn = match connecting.into_0rtt() {
                 Ok((conn, _zero_rtt)) => conn,
                 Err(connecting) => {
                     match tokio::time::timeout(HEAD_READ_TIMEOUT, connecting).await {
                         Ok(Ok(c)) => c,
-                        _ => return,
+                        other => {
+                            tracing::debug!("naive h3 handshake from {remote} failed: {other:?}");
+                            return;
+                        }
                     }
                 }
             };
