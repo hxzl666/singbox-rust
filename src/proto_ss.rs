@@ -4413,11 +4413,12 @@ mod tests {
                     )
                     .unwrap();
                     server_pid += 1;
-                    // connected reply socket (sandbox sendto EPERM)
-                    if let Ok(s) = UdpSocket::bind("127.0.0.1:0").await {
-                        if s.connect(src).await.is_ok() {
-                            let _ = s.send(&pkt).await;
-                        }
+                    // Reply on the same socket via connect+send:
+                    // sandbox blocks unconnected sendto, and the
+                    // relay upstream is connected to this address so
+                    // the reply source must match it.
+                    if final_udp.connect(src).await.is_ok() {
+                        let _ = final_udp.send(&pkt).await;
                     }
                 }
             });
