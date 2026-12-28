@@ -18,6 +18,7 @@ const DETOUR_KINDS: &[&str] = &["shadowsocks", "shadowtls", "snell", "mieru"];
 
 impl Engine {
     pub fn new(cfg: &Value) -> Result<Self> {
+        crate::validate::validate_config(cfg)?;
         let mut reg = Registry::default();
         let outbounds = arr(cfg, "outbounds");
         let endpoints = arr(cfg, "endpoints");

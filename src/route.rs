@@ -8,7 +8,7 @@
 //!   `Router::dns_client()`, and backward-compatible `Router::route()` (returns explicit
 //!   error on `HijackDns` rather than faking).
 //! - Actions: `route` (default), `reject`, `sniff` (`sniffer`, `override_destination`),
-//!   `resolve` (`server`, `strategy`, `disable_cache`), `hijack-dns`, unknown -> warn+skip.
+//!   `resolve` (`server`, `strategy`, `disable_cache`), `hijack-dns`, unknown -> explicit error.
 //! - Protocol sniffers: TLS ClientHello SNI, HTTP request Host header, DNS query
 //!   qname + qtype, QUIC Initial long-header recognition (`protocol="quic"` only).
 //! - Matchers: `inbound`, `protocol`, `domain`, `domain_suffix`, `domain_keyword`,
@@ -36,7 +36,8 @@
 //!   on-disk cache file is not implemented.
 //! - OS/device metadata matchers (`process_name`, `process_path`, `process_path_regex`,
 //!   `package_name`, `wifi_ssid`, `wifi_bssid`, `network_type`, `network_is_expensive`,
-//!   `network_is_constrained`, `default_interface_address`, etc.) never match.
+//!   `network_is_constrained`, `default_interface_address`, `clash_mode`, `auth_user`,
+//!   `source_mac_address`, `source_hostname`, `preferred_by`, etc.) return explicit errors.
 
 use crate::core::*;
 use crate::dns::DnsClient;
@@ -144,8 +145,6 @@ enum RuleAction {
         #[allow(dead_code)]
         disable_cache: bool,
     },
-    /// Unknown actions are skipped with a warning at evaluation time.
-    SkipWarn(String),
 }
 
 // ============================================================================
@@ -435,22 +434,14 @@ impl DefaultRuleMatcher {
         let query_type = parse_query_type_list(v, "query_type")?;
         let rule_set = str_list(v, "rule_set");
 
-        let has_unmatchable_filter = has_nonempty_field(v, "process_name")
-            || has_nonempty_field(v, "process_path")
-            || has_nonempty_field(v, "process_path_regex")
-            || has_nonempty_field(v, "package_name")
-            || has_nonempty_field(v, "wifi_ssid")
-            || has_nonempty_field(v, "wifi_bssid")
-            || has_nonempty_field(v, "network_type")
-            || b(v, "network_is_expensive")
-            || b(v, "network_is_constrained")
-            || has_nonempty_field(v, "default_interface_address")
-            || has_nonempty_field(v, "network_interface_address")
-            || has_nonempty_field(v, "user")
-            || has_nonempty_field(v, "user_id")
-            || has_nonempty_field(v, "clash_mode")
-            || has_nonempty_field(v, "client")
-            || has_nonempty_field(v, "auth_user");
+        for field in crate::validate::ROUTE_UNSUPPORTED_METADATA_MATCHERS {
+            if has_nonempty_field(v, field) {
+                return Err(anyhow!(
+                    "route rule: unsupported metadata matcher '{field}' is not implemented"
+                ));
+            }
+        }
+        let has_unmatchable_filter = false;
 
         let invert = b(v, "invert");
 
@@ -679,7 +670,7 @@ impl Router {
         let dns = Arc::new(DnsClient::new(cfg)?);
         let bg_stop = Arc::new((Mutex::new(false), Condvar::new()));
 
-        let Some(route_cfg) = cfg.get("route") else {
+        let Some(route_cfg) = cfg.get("route").filter(|v| !v.is_null()) else {
             return Ok(Self {
                 reg,
                 dns,
@@ -690,9 +681,16 @@ impl Router {
             });
         };
 
+        crate::validate::validate_route_section(route_cfg)?;
+
         let final_tag = s(route_cfg, "final")
             .filter(|t| !t.is_empty())
             .map(str::to_string);
+        if let Some(ref ft) = final_tag {
+            if !reg.outbounds.contains_key(ft) {
+                return Err(anyhow!("route.final: outbound not found: '{ft}'"));
+            }
+        }
 
         // Load rule_sets first so rules can validate references.
         let mut initial_sets: HashMap<String, Vec<HeadlessRule>> = HashMap::new();
@@ -774,7 +772,9 @@ impl Router {
                         disable_cache,
                     }
                 }
-                other => RuleAction::SkipWarn(other.to_string()),
+                other => {
+                    return Err(anyhow!("route rule: unsupported action '{other}'"));
+                }
             };
             rules.push(Rule { matcher, action });
         }
@@ -920,10 +920,6 @@ impl Router {
                             }
                         }
                     }
-                    continue;
-                }
-                RuleAction::SkipWarn(act) => {
-                    tracing::warn!(action = %act, "unsupported route rule action, skipping");
                     continue;
                 }
             }
@@ -2774,7 +2770,6 @@ mod tests {
                     { "inbound": "special-in", "port": 443, "outbound": "block" },
                     { "ip_cidr": ["10.0.0.0/8", "fc00::/7"], "outbound": "block" },
                     { "port_range": "8000:8100", "outbound": "block" },
-                    { "process_name": "curl", "outbound": "block" },
                     { "action": "sniff" }
                 ]
             }

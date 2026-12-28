@@ -1,0 +1,680 @@
+use serde_json::{json, Value};
+use singbox_native::engine::{check, Engine};
+
+fn assert_reject(cfg: &Value, expected_substr: &str) {
+    let err = check(cfg).expect_err(&format!(
+        "expected check() to reject config containing '{expected_substr}', but it succeeded"
+    ));
+    let msg = err.to_string();
+    assert!(
+        msg.to_ascii_lowercase()
+            .contains(&expected_substr.to_ascii_lowercase()),
+        "expected error mentioning '{expected_substr}', got: {msg}"
+    );
+    // Engine::new must also reject identically (run enforces same validation).
+    assert!(
+        Engine::new(cfg).is_err(),
+        "expected Engine::new() to reject config as well"
+    );
+}
+
+#[test]
+fn reject_01_unknown_top_level_key() {
+    let cfg = json!({
+        "bogus_top_section": {},
+        "outbounds": [{ "type": "direct", "tag": "direct" }]
+    });
+    assert_reject(&cfg, "bogus_top_section");
+}
+
+#[test]
+fn reject_02_log_unknown_field() {
+    let cfg = json!({
+        "log": { "level": "info", "bogus_log_opt": true },
+        "outbounds": [{ "type": "direct", "tag": "direct" }]
+    });
+    assert_reject(&cfg, "bogus_log_opt");
+}
+
+#[test]
+fn reject_03_log_invalid_level() {
+    let cfg = json!({
+        "log": { "level": "verbose" },
+        "outbounds": [{ "type": "direct", "tag": "direct" }]
+    });
+    assert_reject(&cfg, "verbose");
+}
+
+#[test]
+fn reject_04_ntp_enabled_true() {
+    let cfg = json!({
+        "ntp": { "enabled": true, "server": "time.apple.com", "server_port": 123 },
+        "outbounds": [{ "type": "direct", "tag": "direct" }]
+    });
+    assert_reject(&cfg, "ntp not implemented");
+}
+
+#[test]
+fn reject_05_ntp_enabled_omitted() {
+    let cfg = json!({
+        "ntp": { "server": "time.apple.com" },
+        "outbounds": [{ "type": "direct", "tag": "direct" }]
+    });
+    assert_reject(&cfg, "ntp not implemented");
+}
+
+#[test]
+fn reject_06_ntp_unknown_field_when_disabled() {
+    let cfg = json!({
+        "ntp": { "enabled": false, "unknown_ntp_param": 42 },
+        "outbounds": [{ "type": "direct", "tag": "direct" }]
+    });
+    assert_reject(&cfg, "unknown_ntp_param");
+}
+
+#[test]
+fn reject_07_certificate_non_empty() {
+    let cfg = json!({
+        "certificate": { "store": "mozilla" },
+        "outbounds": [{ "type": "direct", "tag": "direct" }]
+    });
+    assert_reject(&cfg, "certificate");
+}
+
+#[test]
+fn reject_08_certificate_providers_non_empty() {
+    let cfg = json!({
+        "certificate_providers": [{ "type": "acme", "tag": "cp1" }],
+        "outbounds": [{ "type": "direct", "tag": "direct" }]
+    });
+    assert_reject(&cfg, "certificate_providers");
+}
+
+#[test]
+fn reject_09_tls_acme_on_inbound() {
+    let cfg = json!({
+        "inbounds": [{
+            "type": "vless",
+            "tag": "vless-in",
+            "listen": "127.0.0.1",
+            "listen_port": 1443,
+            "users": [{ "uuid": "11111111-1111-1111-1111-111111111111" }],
+            "tls": {
+                "enabled": true,
+                "acme": { "domain": ["example.com"] }
+            }
+        }],
+        "outbounds": [{ "type": "direct", "tag": "direct" }]
+    });
+    assert_reject(&cfg, "tls.acme not implemented (use certificate_path/key_path)");
+}
+
+#[test]
+fn reject_10_tls_acme_enabled_true_on_outbound() {
+    let cfg = json!({
+        "outbounds": [{
+            "type": "trojan",
+            "tag": "tr-out",
+            "server": "127.0.0.1",
+            "server_port": 443,
+            "password": "secret",
+            "tls": {
+                "enabled": true,
+                "server_name": "example.com",
+                "acme": { "enabled": true }
+            }
+        }]
+    });
+    assert_reject(&cfg, "tls.acme not implemented (use certificate_path/key_path)");
+}
+
+#[test]
+fn reject_11_tls_certificate_provider() {
+    let cfg = json!({
+        "inbounds": [{
+            "type": "trojan",
+            "tag": "tr-in",
+            "listen": "127.0.0.1",
+            "listen_port": 2443,
+            "users": [{ "password": "secret" }],
+            "tls": {
+                "enabled": true,
+                "certificate_provider": "acme-provider"
+            }
+        }],
+        "outbounds": [{ "type": "direct", "tag": "direct" }]
+    });
+    assert_reject(&cfg, "tls.certificate_provider");
+}
+
+#[test]
+fn reject_12_experimental_unknown_key() {
+    let cfg = json!({
+        "experimental": { "mystery_feature": true },
+        "outbounds": [{ "type": "direct", "tag": "direct" }]
+    });
+    assert_reject(&cfg, "mystery_feature");
+}
+
+#[test]
+fn reject_13_experimental_v2ray_api_listen() {
+    let cfg = json!({
+        "experimental": {
+            "v2ray_api": { "listen": "127.0.0.1:8080" }
+        },
+        "outbounds": [{ "type": "direct", "tag": "direct" }]
+    });
+    assert_reject(&cfg, "v2ray_api");
+}
+
+#[test]
+fn reject_14_experimental_cache_file_enabled() {
+    let cfg = json!({
+        "experimental": {
+            "cache_file": { "enabled": true, "path": "cache.db" }
+        },
+        "outbounds": [{ "type": "direct", "tag": "direct" }]
+    });
+    assert_reject(&cfg, "cache_file");
+}
+
+#[test]
+fn reject_15_experimental_debug_known_subfield_set() {
+    let cfg = json!({
+        "experimental": {
+            "debug": { "listen": "127.0.0.1:6060" }
+        },
+        "outbounds": [{ "type": "direct", "tag": "direct" }]
+    });
+    assert_reject(&cfg, "debug.listen");
+}
+
+#[test]
+fn reject_16_experimental_debug_unknown_subfield() {
+    let cfg = json!({
+        "experimental": {
+            "debug": { "pprof_magic": true }
+        },
+        "outbounds": [{ "type": "direct", "tag": "direct" }]
+    });
+    assert_reject(&cfg, "pprof_magic");
+}
+
+#[test]
+fn reject_17_endpoint_tailscale() {
+    let cfg = json!({
+        "endpoints": [{
+            "type": "tailscale",
+            "tag": "ts-ep"
+        }],
+        "outbounds": [{ "type": "direct", "tag": "direct" }]
+    });
+    assert_reject(&cfg, "tailscale endpoint not implemented");
+}
+
+#[test]
+fn reject_18_endpoint_wireguard_system_true() {
+    let cfg = json!({
+        "endpoints": [{
+            "type": "wireguard",
+            "tag": "wg-ep",
+            "system": true,
+            "private_key": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=",
+            "peers": [{
+                "public_key": "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=",
+                "address": "1.2.3.4",
+                "port": 51820
+            }]
+        }],
+        "outbounds": [{ "type": "direct", "tag": "direct" }]
+    });
+    assert_reject(&cfg, "system");
+}
+
+#[test]
+fn reject_19_endpoint_unknown_type() {
+    let cfg = json!({
+        "endpoints": [{
+            "type": "zerotier",
+            "tag": "zt-ep"
+        }],
+        "outbounds": [{ "type": "direct", "tag": "direct" }]
+    });
+    assert_reject(&cfg, "zerotier");
+}
+
+#[test]
+fn reject_20_endpoint_wireguard_unknown_field() {
+    let cfg = json!({
+        "endpoints": [{
+            "type": "wireguard",
+            "tag": "wg-ep",
+            "private_key": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=",
+            "bogus_wg_field": 123,
+            "peers": [{
+                "public_key": "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=",
+                "address": "1.2.3.4",
+                "port": 51820
+            }]
+        }],
+        "outbounds": [{ "type": "direct", "tag": "direct" }]
+    });
+    assert_reject(&cfg, "bogus_wg_field");
+}
+
+#[test]
+fn reject_21_check_unknown_inbound_type() {
+    let cfg = json!({
+        "inbounds": [{
+            "type": "direct",
+            "tag": "bad-in",
+            "listen": "127.0.0.1",
+            "listen_port": 1080
+        }],
+        "outbounds": [{ "type": "direct", "tag": "direct" }]
+    });
+    assert_reject(&cfg, "unsupported inbound type");
+}
+
+#[test]
+fn reject_22_route_unknown_action() {
+    let cfg = json!({
+        "outbounds": [{ "type": "direct", "tag": "direct" }],
+        "route": {
+            "final": "direct",
+            "rules": [
+                { "domain": "example.com", "action": "teleport" }
+            ]
+        }
+    });
+    assert_reject(&cfg, "teleport");
+}
+
+#[test]
+fn reject_23_route_metadata_matchers_never_match_error() {
+    let cases: &[(&str, Value)] = &[
+        ("process_name", json!("curl")),
+        ("process_path", json!("/usr/bin/curl")),
+        ("process_path_regex", json!("^/usr/bin/.*")),
+        ("package_name", json!("com.example.app")),
+        ("wifi_ssid", json!("CorpWiFi")),
+        ("wifi_bssid", json!("00:11:22:33:44:55")),
+        ("network_type", json!("wifi")),
+        ("network_is_expensive", json!(true)),
+        ("network_is_constrained", json!(true)),
+        ("default_interface_address", json!(["192.168.1.0/24"])),
+        ("clash_mode", json!("global")),
+        ("auth_user", json!("alice")),
+        ("source_mac_address", json!("aa:bb:cc:dd:ee:ff")),
+        ("source_hostname", json!("laptop.local")),
+        ("preferred_by", json!(["direct"])),
+    ];
+    for (field, val) in cases {
+        let mut rule = serde_json::Map::new();
+        rule.insert((*field).to_string(), val.clone());
+        rule.insert("outbound".to_string(), json!("direct"));
+        let cfg = json!({
+            "outbounds": [{ "type": "direct", "tag": "direct" }],
+            "route": {
+                "final": "direct",
+                "rules": [Value::Object(rule)]
+            }
+        });
+        assert_reject(&cfg, field);
+    }
+}
+
+#[test]
+fn reject_24_route_unknown_rule_field() {
+    let cfg = json!({
+        "outbounds": [{ "type": "direct", "tag": "direct" }],
+        "route": {
+            "final": "direct",
+            "rules": [
+                { "domain": "example.com", "bogus_matcher": "abc", "outbound": "direct" }
+            ]
+        }
+    });
+    assert_reject(&cfg, "bogus_matcher");
+}
+
+#[test]
+fn reject_25_route_unknown_top_field() {
+    let cfg = json!({
+        "outbounds": [{ "type": "direct", "tag": "direct" }],
+        "route": {
+            "final": "direct",
+            "bogus_route_key": true
+        }
+    });
+    assert_reject(&cfg, "bogus_route_key");
+}
+
+#[test]
+fn reject_26_route_final_nonexistent_outbound() {
+    let cfg = json!({
+        "outbounds": [{ "type": "direct", "tag": "direct" }],
+        "route": {
+            "final": "does-not-exist"
+        }
+    });
+    assert_reject(&cfg, "does-not-exist");
+}
+
+#[test]
+fn reject_27_route_rule_set_unknown_field() {
+    let cfg = json!({
+        "outbounds": [{ "type": "direct", "tag": "direct" }],
+        "route": {
+            "final": "direct",
+            "rule_set": [{
+                "tag": "rs1",
+                "type": "inline",
+                "rules": [{ "domain": "example.com" }],
+                "bogus_rs_key": 1
+            }]
+        }
+    });
+    assert_reject(&cfg, "bogus_rs_key");
+}
+
+#[test]
+fn reject_28_inbound_unknown_field() {
+    let cfg = json!({
+        "inbounds": [{
+            "type": "mixed",
+            "tag": "mixed-in",
+            "listen": "127.0.0.1",
+            "listen_port": 2080,
+            "nonexistent_in_field": 99
+        }],
+        "outbounds": [{ "type": "direct", "tag": "direct" }]
+    });
+    assert_reject(&cfg, "nonexistent_in_field");
+}
+
+#[test]
+fn reject_29_outbound_unknown_field() {
+    let cfg = json!({
+        "outbounds": [{
+            "type": "socks",
+            "tag": "socks-out",
+            "server": "127.0.0.1",
+            "server_port": 1080,
+            "nonexistent_out_field": "abc"
+        }]
+    });
+    assert_reject(&cfg, "nonexistent_out_field");
+}
+
+#[test]
+fn reject_30_inbound_unwired_listen_field_non_default() {
+    let cfg = json!({
+        "inbounds": [{
+            "type": "socks",
+            "tag": "socks-in",
+            "listen": "127.0.0.1",
+            "listen_port": 1080,
+            "tcp_fast_open": true
+        }],
+        "outbounds": [{ "type": "direct", "tag": "direct" }]
+    });
+    assert_reject(&cfg, "tcp_fast_open");
+}
+
+#[test]
+fn reject_31_outbound_unwired_dial_field_non_default() {
+    let cfg = json!({
+        "outbounds": [{
+            "type": "direct",
+            "tag": "direct",
+            "bind_interface": "eth0"
+        }]
+    });
+    assert_reject(&cfg, "bind_interface");
+}
+
+#[test]
+fn reject_32_transport_unknown_field() {
+    let cfg = json!({
+        "outbounds": [{
+            "type": "vless",
+            "tag": "vl-out",
+            "server": "127.0.0.1",
+            "server_port": 443,
+            "uuid": "11111111-1111-1111-1111-111111111111",
+            "transport": {
+                "type": "ws",
+                "path": "/ws",
+                "bogus_ws_opt": true
+            }
+        }]
+    });
+    assert_reject(&cfg, "bogus_ws_opt");
+}
+
+#[test]
+fn reject_33_tls_unknown_field() {
+    let cfg = json!({
+        "outbounds": [{
+            "type": "trojan",
+            "tag": "tr-out",
+            "server": "127.0.0.1",
+            "server_port": 443,
+            "password": "secret",
+            "tls": {
+                "enabled": true,
+                "server_name": "example.com",
+                "bogus_tls_field": 1
+            }
+        }]
+    });
+    assert_reject(&cfg, "bogus_tls_field");
+}
+
+#[test]
+fn reject_34_tls_unwired_fields_ech_client_cert_utls() {
+    // ECH
+    let cfg_ech = json!({
+        "outbounds": [{
+            "type": "trojan",
+            "tag": "tr-out",
+            "server": "127.0.0.1",
+            "server_port": 443,
+            "password": "secret",
+            "tls": {
+                "enabled": true,
+                "server_name": "example.com",
+                "ech": { "enabled": true }
+            }
+        }]
+    });
+    assert_reject(&cfg_ech, "ech");
+
+    // client_certificate
+    let cfg_cc = json!({
+        "outbounds": [{
+            "type": "trojan",
+            "tag": "tr-out",
+            "server": "127.0.0.1",
+            "server_port": 443,
+            "password": "secret",
+            "tls": {
+                "enabled": true,
+                "server_name": "example.com",
+                "client_certificate": ["-----BEGIN CERTIFICATE-----"]
+            }
+        }]
+    });
+    assert_reject(&cfg_cc, "client_certificate");
+
+    // utls
+    let cfg_utls = json!({
+        "outbounds": [{
+            "type": "trojan",
+            "tag": "tr-out",
+            "server": "127.0.0.1",
+            "server_port": 443,
+            "password": "secret",
+            "tls": {
+                "enabled": true,
+                "server_name": "example.com",
+                "utls": { "enabled": true, "fingerprint": "chrome" }
+            }
+        }]
+    });
+    assert_reject(&cfg_utls, "utls");
+}
+
+#[test]
+fn reject_35_multiplex_unknown_field_and_enabled() {
+    let cfg_unk = json!({
+        "outbounds": [{
+            "type": "vmess",
+            "tag": "vm-out",
+            "server": "127.0.0.1",
+            "server_port": 443,
+            "uuid": "11111111-1111-1111-1111-111111111111",
+            "multiplex": {
+                "enabled": false,
+                "bogus_mux_opt": 1
+            }
+        }]
+    });
+    assert_reject(&cfg_unk, "bogus_mux_opt");
+
+    let cfg_on = json!({
+        "inbounds": [{
+            "type": "vless",
+            "tag": "vl-in",
+            "listen": "127.0.0.1",
+            "listen_port": 8443,
+            "users": [{ "uuid": "11111111-1111-1111-1111-111111111111" }],
+            "multiplex": { "enabled": true, "protocol": "h2mux" }
+        }],
+        "outbounds": [{ "type": "direct", "tag": "direct" }]
+    });
+    assert_reject(&cfg_on, "multiplex");
+}
+
+#[test]
+fn valid_examples_minimal_passes() {
+    let text = std::fs::read_to_string("examples/minimal.json").expect("read examples/minimal.json");
+    let cfg: Value = serde_json::from_str(&text).expect("parse minimal.json");
+    let lines = check(&cfg).expect("minimal.json must pass check()");
+    assert!(!lines.is_empty());
+}
+
+#[test]
+fn valid_comprehensive_config_passes() {
+    let cfg = json!({
+        "log": {
+            "disabled": false,
+            "level": "debug",
+            "output": "stderr",
+            "timestamp": false
+        },
+        "ntp": {
+            "enabled": false,
+            "server": "time.apple.com",
+            "server_port": 123,
+            "interval": "30m"
+        },
+        "certificate": {},
+        "certificate_providers": [],
+        "experimental": {
+            "clash_api": {
+                "external_controller": "127.0.0.1:9090"
+            },
+            "v2ray_api": {
+                "listen": ""
+            },
+            "cache_file": {
+                "enabled": false,
+                "path": "cache.db"
+            },
+            "debug": {}
+        },
+        "endpoints": [{
+            "type": "wireguard",
+            "tag": "wg-ep",
+            "system": false,
+            "name": "wg0",
+            "mtu": 1280,
+            "address": ["10.0.0.2/32"],
+            "private_key": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=",
+            "listen_port": 0,
+            "udp_timeout": "5m",
+            "workers": 2,
+            "peers": [{
+                "public_key": "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=",
+                "address": "1.2.3.4",
+                "port": 51820,
+                "allowed_ips": ["0.0.0.0/0"]
+            }]
+        }],
+        "inbounds": [
+            {
+                "type": "mixed",
+                "tag": "mixed-in",
+                "listen": "127.0.0.1",
+                "listen_port": 2080,
+                "tcp_fast_open": false,
+                "sniff": false
+            },
+            {
+                "type": "vless",
+                "tag": "vl-in",
+                "listen": "127.0.0.1",
+                "listen_port": 8443,
+                "users": [{ "name": "u1", "uuid": "11111111-1111-1111-1111-111111111111" }],
+                "tls": {
+                    "enabled": true,
+                    "server_name": "example.com",
+                    "acme": { "enabled": false },
+                    "ech": { "enabled": false },
+                    "utls": { "enabled": false }
+                },
+                "transport": {
+                    "type": "ws",
+                    "path": "/ws",
+                    "max_early_data": 2048
+                },
+                "multiplex": {
+                    "enabled": false
+                }
+            }
+        ],
+        "outbounds": [
+            { "type": "direct", "tag": "direct", "tcp_fast_open": false, "bind_interface": "" },
+            { "type": "block", "tag": "block" },
+            {
+                "type": "trojan",
+                "tag": "tr-out",
+                "server": "127.0.0.1",
+                "server_port": 443,
+                "password": "secret",
+                "tls": { "enabled": true, "server_name": "example.com", "insecure": true },
+                "transport": { "type": "grpc", "service_name": "GunService" }
+            }
+        ],
+        "route": {
+            "final": "direct",
+            "auto_detect_interface": false,
+            "rule_set": [{
+                "tag": "ads",
+                "type": "inline",
+                "rules": [{ "domain_suffix": ["ads.example.com"] }]
+            }],
+            "rules": [
+                { "action": "sniff" },
+                { "rule_set": ["ads"], "action": "reject" },
+                { "domain_suffix": "example.org", "outbound": "tr-out" },
+                { "ip_cidr": "10.0.0.0/8", "outbound": "wg-ep" }
+            ]
+        }
+    });
+    let lines = check(&cfg).expect("comprehensive valid config must pass check()");
+    assert!(lines.iter().any(|l| l.contains("wg-ep")));
+    assert!(lines.iter().any(|l| l.contains("vl-in")));
+}
