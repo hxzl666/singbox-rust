@@ -10,7 +10,9 @@
 //!   clients pick randomly). `alter_id = 0` never reaches this module
 //!   (AEAD path in proto_vmess.rs is untouched).
 //! - Auth (16B): `HMAC-MD5(key = chosen alter ID, msg = timestamp BE64)`.
-//!   Server window ±120s.
+//!   Server window ±120s. Server-side auths are single-use: the
+//!   precomputed window table entry is consumed on first match, so a
+//!   replayed auth block is rejected (see `LegacyAuthValidator`).
 //! - Header: same plain layout as AEAD VMess, encrypted AES-128-CFB with
 //!   key `MD5(primary_uuid || "c48619fe-8f02-49e0-b9e9-edf763e17e21")`
 //!   (primary UUID, not the chosen alter ID) and IV
@@ -39,10 +41,11 @@ use crate::proto_vmess::aes128_encrypt_block;
 use crate::transport::bridged;
 use aes_gcm::aead::{Aead as _, KeyInit as _};
 use anyhow::{anyhow, Result};
-use rand::Rng as _;
 use async_trait::async_trait;
+use rand::Rng as _;
+use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 pub const SEC_AES128CFB: u8 = 1;
@@ -119,26 +122,205 @@ fn legacy_auth(id: &[u8; 16], ts: u64) -> [u8; 16] {
     hmac_md5(id, &ts.to_be_bytes())
 }
 
-/// Identify which user a legacy auth block belongs to. Returns the
-/// *primary* UUID (header key derives from it) and the auth timestamp.
-/// None when not a legacy auth (caller falls back to AEAD / rejects).
-pub fn identify_auth(users: &[([u8; 16], u32)], auth: &[u8; 16]) -> Option<([u8; 16], u64)> {
-    let now = now_secs();
-    for (uuid, alter_id) in users {
-        if *alter_id == 0 {
-            continue;
+/// Number of timestamps in the ±120s acceptance window.
+const AUTH_WINDOW_TS_COUNT: u64 = 2 * AUTH_WINDOW_SECS + 1;
+/// Hard cap on precomputed auth-table entries per inbound user set.
+/// Bounds memory (~tens of MB worst case) and total generation work;
+/// a user set needing more (e.g. >4 users at alter_id=1024, or >64
+/// users at alter_id=64) fails closed with a warning instead of
+/// falling back to per-connection scanning.
+const MAX_LEGACY_AUTH_ENTRIES: usize = 1_048_576;
+/// Distinct legacy user sets (inbounds) whose validators are cached.
+/// Evicting a validator drops its consumed-entry state, so a replay
+/// within the window could succeed after eviction or process restart;
+/// in practice the inbound count is far below this cap.
+const MAX_CACHED_VALIDATORS: usize = 4;
+
+/// Precomputed legacy-auth validator for one inbound user set.
+///
+/// Fixes VMESS-01 (replay) and VMESS-02 (CPU amplification):
+/// - The auth table for the whole ±120s window (every alter ID x
+///   every timestamp) is generated once and then extended
+///   incrementally as wall time advances, so generation cost is
+///   bounded by elapsed time (at most `total_ids` HMAC-MD5 per second
+///   after the initial build), never by connection count. An
+///   unauthenticated miss is a single hash lookup. The previous
+///   implementation recomputed up to ~(alter_id+1) x 242 HMACs for
+///   *every* connection (alter_id=1024: ~248k HMACs per connection).
+/// - A matching entry is consumed (removed) on first use, so the
+///   same auth block cannot be replayed; consumed entries are never
+///   regenerated because generation only adds timestamps beyond
+///   `covered_until`. Entries expire with the window (pruned once
+///   their timestamp leaves ±120s) and the table is capacity-capped
+///   (`MAX_LEGACY_AUTH_ENTRIES`, fail closed above it). This is the
+///   upstream single-use timed-validator semantics: a client whose
+///   handshake fails after auth must reconnect with a fresh
+///   timestamp (upstream clients randomise it within the window).
+/// - The table lock is held during generation, so concurrent
+///   connections cannot stampede duplicate builds, and concurrent
+///   submissions of the same auth block yield exactly one success.
+struct LegacyAuthValidator {
+    /// (primary UUID, alter chain incl. primary) per legacy user,
+    /// computed once at construction.
+    chains: Vec<([u8; 16], Vec<[u8; 16]>)>,
+    total_ids: usize,
+    max_entries: usize,
+    inner: Mutex<LegacyAuthInner>,
+}
+
+#[derive(Default)]
+struct LegacyAuthInner {
+    /// auth block -> (primary UUID, auth timestamp)
+    table: HashMap<[u8; 16], ([u8; 16], u64)>,
+    /// Highest timestamp generated into `table` so far.
+    covered_until: Option<u64>,
+    last_prune_now: u64,
+    /// Total HMAC-MD5 computations spent generating the table.
+    hmac_computed: u64,
+    warned_over_capacity: bool,
+}
+
+impl LegacyAuthValidator {
+    fn new(users: &[([u8; 16], u32)], max_entries: usize) -> Self {
+        let chains: Vec<_> = users
+            .iter()
+            .filter(|(_, alter_id)| *alter_id > 0)
+            .map(|(uuid, alter_id)| (*uuid, alter_chain(uuid, *alter_id)))
+            .collect();
+        let total_ids = chains.iter().map(|(_, chain)| chain.len()).sum();
+        Self {
+            chains,
+            total_ids,
+            max_entries,
+            inner: Mutex::new(LegacyAuthInner::default()),
         }
-        for id in alter_chain(uuid, *alter_id) {
-            for delta in 0..=AUTH_WINDOW_SECS {
-                for ts in [now.wrapping_sub(delta), now.wrapping_add(delta)] {
-                    if &legacy_auth(&id, ts) == auth {
-                        return Some((*uuid, ts));
-                    }
+    }
+
+    fn over_capacity(&self) -> bool {
+        (self.total_ids as u64)
+            .checked_mul(AUTH_WINDOW_TS_COUNT)
+            .is_none_or(|needed| needed > self.max_entries as u64)
+    }
+
+    /// Generate table entries for timestamps `start..=end`.
+    fn generate(&self, inner: &mut LegacyAuthInner, start: u64, end: u64) {
+        for ts in start..=end {
+            for (primary, chain) in &self.chains {
+                for id in chain {
+                    inner
+                        .table
+                        .entry(legacy_auth(id, ts))
+                        .or_insert((*primary, ts));
+                    inner.hmac_computed += 1;
                 }
             }
         }
     }
-    None
+
+    fn identify_at(&self, auth: &[u8; 16], now: u64) -> Option<([u8; 16], u64)> {
+        if self.chains.is_empty() {
+            return None;
+        }
+        let mut inner = self.inner.lock().unwrap();
+        if self.over_capacity() {
+            if !inner.warned_over_capacity {
+                inner.warned_over_capacity = true;
+                tracing::warn!(
+                    total_ids = self.total_ids,
+                    max_entries = self.max_entries,
+                    "vmess legacy: auth table would exceed capacity cap, rejecting legacy auth (reduce users/alter_id)"
+                );
+            }
+            return None;
+        }
+        let window_start = now.saturating_sub(AUTH_WINDOW_SECS);
+        let window_end = now.saturating_add(AUTH_WINDOW_SECS);
+        // Expire out-of-window entries at most once per second, so a
+        // connection flood within one second never rescans the table.
+        if now > inner.last_prune_now {
+            inner.last_prune_now = now;
+            inner.table.retain(|_, (_, ts)| *ts >= window_start);
+        }
+        match inner.covered_until {
+            // First use, or idle so long the whole covered range has
+            // expired: build exactly the current window (bounded,
+            // independent of how long the idle gap was).
+            None => {
+                self.generate(&mut inner, window_start, window_end);
+                inner.covered_until = Some(window_end);
+            }
+            Some(covered) if covered < window_start => {
+                inner.table.clear();
+                self.generate(&mut inner, window_start, window_end);
+                inner.covered_until = Some(window_end);
+            }
+            // Incremental extension: one timestamp slice per second
+            // of elapsed wall time, regardless of connection count.
+            Some(covered) if covered < window_end => {
+                self.generate(&mut inner, covered + 1, window_end);
+                inner.covered_until = Some(window_end);
+            }
+            Some(_) => {}
+        }
+        debug_assert!(inner.table.len() <= self.max_entries);
+        let (primary, ts) = *inner.table.get(auth)?;
+        if ts < window_start {
+            // Expired (clock moved past it): drop and reject.
+            inner.table.remove(auth);
+            return None;
+        }
+        if ts > window_end {
+            // Clock stepped backwards after generation: not yet
+            // valid, keep the entry for when it enters the window.
+            return None;
+        }
+        // Consume: single-use, replay of this auth block now fails.
+        inner.table.remove(auth);
+        Some((primary, ts))
+    }
+
+    #[cfg(test)]
+    fn hmac_computed(&self) -> u64 {
+        self.inner.lock().unwrap().hmac_computed
+    }
+
+    #[cfg(test)]
+    fn table_len(&self) -> usize {
+        self.inner.lock().unwrap().table.len()
+    }
+}
+
+/// Validators cached per exact legacy user set, LRU-evicted.
+type ValidatorCache = Mutex<Vec<(Vec<([u8; 16], u32)>, Arc<LegacyAuthValidator>)>>;
+
+fn validator_for(users: &[([u8; 16], u32)]) -> Arc<LegacyAuthValidator> {
+    static CACHE: OnceLock<ValidatorCache> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(Vec::new()));
+    let mut cache = cache.lock().unwrap();
+    if let Some(pos) = cache.iter().position(|(key, _)| key.as_slice() == users) {
+        let entry = cache.remove(pos);
+        let validator = entry.1.clone();
+        cache.push(entry);
+        return validator;
+    }
+    let validator = Arc::new(LegacyAuthValidator::new(users, MAX_LEGACY_AUTH_ENTRIES));
+    cache.push((users.to_vec(), validator.clone()));
+    if cache.len() > MAX_CACHED_VALIDATORS {
+        cache.remove(0);
+    }
+    validator
+}
+
+/// Identify which user a legacy auth block belongs to. Returns the
+/// *primary* UUID (header key derives from it) and the auth timestamp.
+/// None when not a legacy auth (caller falls back to AEAD / rejects).
+/// A successful match consumes the auth block: resubmitting it
+/// (replay) returns None.
+pub fn identify_auth(users: &[([u8; 16], u32)], auth: &[u8; 16]) -> Option<([u8; 16], u64)> {
+    if users.iter().all(|(_, alter_id)| *alter_id == 0) {
+        return None;
+    }
+    validator_for(users).identify_at(auth, now_secs())
 }
 
 /// AES-128-CFB128 stream.
@@ -206,12 +388,30 @@ pub struct Shake128 {
 }
 
 const KECCAK_RC: [u64; 24] = [
-    0x0000000000000001, 0x0000000000008082, 0x800000000000808a, 0x8000000080008000,
-    0x000000000000808b, 0x0000000080000001, 0x8000000080008081, 0x8000000000008009,
-    0x000000000000008a, 0x0000000000000088, 0x0000000080008009, 0x000000008000000a,
-    0x000000008000808b, 0x800000000000008b, 0x8000000000008089, 0x8000000000008003,
-    0x8000000000008002, 0x8000000000000080, 0x000000000000800a, 0x800000008000000a,
-    0x8000000080008081, 0x8000000000008080, 0x0000000080000001, 0x8000000080008008,
+    0x0000000000000001,
+    0x0000000000008082,
+    0x800000000000808a,
+    0x8000000080008000,
+    0x000000000000808b,
+    0x0000000080000001,
+    0x8000000080008081,
+    0x8000000000008009,
+    0x000000000000008a,
+    0x0000000000000088,
+    0x0000000080008009,
+    0x000000008000000a,
+    0x000000008000808b,
+    0x800000000000008b,
+    0x8000000000008089,
+    0x8000000000008003,
+    0x8000000000008002,
+    0x8000000000000080,
+    0x000000000000800a,
+    0x800000008000000a,
+    0x8000000080008081,
+    0x8000000000008080,
+    0x0000000080000001,
+    0x8000000080008008,
 ];
 const KECCAK_RHO: [u32; 25] = [
     0, 1, 62, 28, 27, 36, 44, 6, 55, 20, 3, 10, 43, 25, 39, 41, 45, 15, 21, 8, 18, 2, 61, 56, 14,
@@ -273,8 +473,7 @@ impl Shake128 {
         for byte in out.iter_mut() {
             if self.block_pos >= 168 {
                 for i in 0..21 {
-                    self.block[i * 8..i * 8 + 8]
-                        .copy_from_slice(&self.state[i].to_le_bytes());
+                    self.block[i * 8..i * 8 + 8].copy_from_slice(&self.state[i].to_le_bytes());
                 }
                 self.block_pos = 0;
             }
@@ -610,8 +809,7 @@ fn legacy_bridge(
                             Ok(f) => f,
                             Err(_) => break,
                         };
-                        if wire_w.write_all(&frame).await.is_err()
-                            || wire_w.flush().await.is_err()
+                        if wire_w.write_all(&frame).await.is_err() || wire_w.flush().await.is_err()
                         {
                             break;
                         }
@@ -945,6 +1143,114 @@ mod tests {
     }
 
     #[test]
+    fn legacy_auth_replay_rejected() {
+        let uuid = [21u8; 16];
+        let v = LegacyAuthValidator::new(&[(uuid, 4)], MAX_LEGACY_AUTH_ENTRIES);
+        let now = 1_800_000_000u64;
+        let auth = legacy_auth(&alter_chain(&uuid, 4)[1], now);
+        assert_eq!(v.identify_at(&auth, now), Some((uuid, now)));
+        // Immediate replay fails.
+        assert_eq!(v.identify_at(&auth, now), None);
+        // Replay after incremental window extension still fails:
+        // consumed entries are never regenerated.
+        assert_eq!(v.identify_at(&auth, now + 60), None);
+        // A fresh auth at the advanced time still succeeds.
+        let fresh = legacy_auth(&alter_chain(&uuid, 4)[1], now + 60);
+        assert_eq!(v.identify_at(&fresh, now + 60), Some((uuid, now + 60)));
+    }
+
+    #[test]
+    fn legacy_auth_concurrent_replay_single_success() {
+        let uuid = [22u8; 16];
+        let v = Arc::new(LegacyAuthValidator::new(
+            &[(uuid, 4)],
+            MAX_LEGACY_AUTH_ENTRIES,
+        ));
+        let now = 1_800_000_000u64;
+        let auth = legacy_auth(&alter_chain(&uuid, 4)[2], now);
+        let barrier = Arc::new(std::sync::Barrier::new(16));
+        let handles: Vec<_> = (0..16)
+            .map(|_| {
+                let v = v.clone();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    v.identify_at(&auth, now)
+                })
+            })
+            .collect();
+        let successes = handles
+            .into_iter()
+            .filter_map(|h| h.join().unwrap())
+            .count();
+        assert_eq!(successes, 1);
+    }
+
+    #[test]
+    fn legacy_auth_window_expiry() {
+        let uuid = [23u8; 16];
+        let v = LegacyAuthValidator::new(&[(uuid, 4)], MAX_LEGACY_AUTH_ENTRIES);
+        let now = 1_800_000_000u64;
+        let id = alter_chain(&uuid, 4)[1];
+        assert_eq!(
+            v.identify_at(&legacy_auth(&id, now - AUTH_WINDOW_SECS), now),
+            Some((uuid, now - AUTH_WINDOW_SECS))
+        );
+        assert_eq!(
+            v.identify_at(&legacy_auth(&id, now + AUTH_WINDOW_SECS), now),
+            Some((uuid, now + AUTH_WINDOW_SECS))
+        );
+        assert_eq!(
+            v.identify_at(&legacy_auth(&id, now - AUTH_WINDOW_SECS - 1), now),
+            None
+        );
+        assert_eq!(
+            v.identify_at(&legacy_auth(&id, now + AUTH_WINDOW_SECS + 1), now),
+            None
+        );
+    }
+
+    #[test]
+    fn legacy_auth_capacity_cap_fail_closed() {
+        let uuid = [24u8; 16];
+        // 5 ids x 241 timestamps = 1205 entries needed > cap of 100.
+        let v = LegacyAuthValidator::new(&[(uuid, 4)], 100);
+        let now = 1_800_000_000u64;
+        let auth = legacy_auth(&alter_chain(&uuid, 4)[1], now);
+        assert_eq!(v.identify_at(&auth, now), None);
+        assert!(v.table_len() <= 100);
+        assert_eq!(v.hmac_computed(), 0);
+    }
+
+    #[test]
+    fn legacy_auth_miss_cost_bounded_alter1024() {
+        let uuid = [42u8; 16];
+        let v = LegacyAuthValidator::new(&[(uuid, 1024)], MAX_LEGACY_AUTH_ENTRIES);
+        let now = 1_800_000_000u64;
+        let miss = [0xabu8; 16];
+        // Initial build: 1025 ids x 241 timestamps, once.
+        assert_eq!(v.identify_at(&miss, now), None);
+        assert_eq!(v.hmac_computed(), 1025 * 241);
+        assert_eq!(v.hmac_computed(), 247_025);
+        // Connection flood at the same instant: zero extra HMACs.
+        for _ in 0..1000 {
+            assert_eq!(v.identify_at(&miss, now), None);
+        }
+        assert_eq!(v.hmac_computed(), 247_025);
+        // One second later: exactly one timestamp slice (1025 HMACs),
+        // regardless of how many connections arrived meanwhile.
+        assert_eq!(v.identify_at(&miss, now + 1), None);
+        assert_eq!(v.hmac_computed(), 247_025 + 1025);
+        // Ten more seconds: exactly ten slices.
+        assert_eq!(v.identify_at(&miss, now + 11), None);
+        assert_eq!(v.hmac_computed(), 247_025 + 11 * 1025);
+        // Deepest alter ID still authenticates, then cannot replay.
+        let auth = legacy_auth(&alter_chain(&uuid, 1024)[1024], now + 11);
+        assert_eq!(v.identify_at(&auth, now + 11), Some((uuid, now + 11)));
+        assert_eq!(v.identify_at(&auth, now + 11), None);
+    }
+
+    #[test]
     fn shake128_mask_vector() {
         // Capture-verified: shake128(data_iv) mask for the 2026-12-28
         // sing-box 1.14.11 VMess legacy aes-128-gcm capture.
@@ -976,10 +1282,17 @@ mod tests {
 
     #[tokio::test]
     async fn legacy_tcp_loopback() {
-        for security in [SEC_AES128CFB, SEC_NONE, SEC_AES128GCM, SEC_CHACHA] {
+        for (idx, security) in [SEC_AES128CFB, SEC_NONE, SEC_AES128GCM, SEC_CHACHA]
+            .into_iter()
+            .enumerate()
+        {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
-            let uuid = [11u8; 16];
+            // Distinct UUID per iteration: auth blocks are single-use
+            // and validators are cached globally per user set, so a
+            // repeated (id, ts) pair across iterations would be
+            // rejected as a replay.
+            let uuid = [11 + idx as u8; 16];
             tokio::spawn(async move {
                 let (mut stream, _) = listener.accept().await.unwrap();
                 let mut auth = [0u8; 16];
@@ -1004,13 +1317,10 @@ mod tests {
             c.write_all(b"hello").await.unwrap();
             c.flush().await.unwrap();
             let mut buf = [0u8; 6];
-            tokio::time::timeout(
-                std::time::Duration::from_secs(5),
-                c.read_exact(&mut buf),
-            )
-            .await
-            .unwrap()
-            .unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(5), c.read_exact(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
             assert_eq!(&buf, b"world!", "security {security}");
         }
     }
