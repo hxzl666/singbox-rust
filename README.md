@@ -57,15 +57,15 @@ The configuration structure follows sing-box JSON: `inbounds` / `outbounds` / `e
 
 ### Inbounds
 
-socks, http, mixed, shadowsocks (AEAD + 2022, TCP+UDP, plugins), vmess (AEAD, TCP+UDP), vless (TCP+UDP, xtls-rprx-vision, mlkem768x25519plus encryption), trojan (TCP+UDP), anytls, hysteria2, tuic, shadowtls (v1/v2/v3, detour), snell (v1–v5), mieru (TCP+UDP), tun, tproxy, redirect (the last three are Linux-only).
+socks, http, mixed, shadowsocks (AEAD + 2022, TCP+UDP, plugins), vmess (AEAD, TCP+UDP), vless (TCP+UDP, xtls-rprx-vision, mlkem768x25519plus encryption), trojan (TCP+UDP), anytls, naive (H1/H2/H3, padding, UoT v1/v2), hysteria2, tuic, shadowtls (v1/v2/v3, detour), snell (v1–v5), mieru (TCP+UDP), tun, tproxy, redirect (the last three are Linux-only).
 
 ### Outbounds
 
-direct, block, dns, selector, urltest, socks, http, shadowsocks (AEAD + 2022 TCP+UDP, simple-obfs / v2ray-plugin), vmess (AEAD, TCP+UDP), vless (TCP+UDP, vision, encryption), trojan (TCP+UDP), anytls, naive (H2), hysteria2, tuic, shadowtls (v1/v2/v3), snell (v1–v5), mieru (TCP+UDP), masque (CONNECT-UDP / CONNECT-TCP / CONNECT-IP), wireguard, openvpn, psiphon.
+direct, block, dns, selector, urltest, socks, http, shadowsocks (AEAD + 2022 TCP+UDP, simple-obfs / v2ray-plugin), vmess (AEAD, TCP+UDP), vless (TCP+UDP, vision, encryption), trojan (TCP+UDP), anytls, naive (H2/H3, padding, UoT v1/v2), hysteria2, tuic, shadowtls (v1/v2/v3), snell (v1–v5), mieru (TCP+UDP), masque (CONNECT-UDP / CONNECT-TCP / CONNECT-IP), wireguard, openvpn, psiphon.
 
 - **openvpn**: UDP/TCP transport, client certificates, AES-CBC+HMAC-SHA1 and AES-GCM data channels, TAP mode (DHCP/ARP); field-tested against SoftEther/VPN Gate TCP nodes. Long-lived sessions may expire and require restarting the process to recover; automatic keepalive/reconnection is not yet implemented.
 - **psiphon**: official server list, egress region `egress_region`, parallel multi-instance support (independent instances per tag, capable of connecting to different countries simultaneously); protocols OSSH / TLS-OSSH / unfronted meek / meek-HTTPS, UDP via udpgw. fronted meek / inproxy are not integrated.
-- Outbound `detour` is only supported for shadowsocks / shadowtls / snell / mieru; specifying it on other types returns an error.
+- Outbound `detour` is only supported for shadowsocks / shadowtls / snell / mieru / naive (TCP/H2 only; QUIC+detour returns an error); specifying it on other types returns an error.
 - tailscale endpoint is not implemented.
 
 ### Transports & TLS
@@ -84,7 +84,7 @@ direct, block, dns, selector, urltest, socks, http, shadowsocks (AEAD + 2022 TCP
 Principle: unsupported features return explicit errors rather than being silently ignored or producing faked results.
 
 - **Not interoperability-tested against upstream**: shadowtls / snell / mieru against official binaries, masque against real servers, `.srs` against officially generated files, `generate ech-keypair` serialization, psiphon udpgw against official servers, and openvpn against standard OpenVPN servers (including tls-crypt).
-- **Protocol gaps**: snell v6, mieru traffic_pattern, vless XUDP / multiplex, shadowsocks 2022 multi-user, v2ray-plugin mux/quic, anytls UDP and multi-stream per session, naive server, wireguard multiple peers in parallel.
+- **Protocol gaps**: snell v6, mieru traffic_pattern, vless XUDP / multiplex, shadowsocks 2022 multi-user, v2ray-plugin mux/quic, anytls UDP and multi-stream per session, wireguard multiple peers in parallel.
 - **Vision 0x02 direct**: implemented bidirectionally for plain TLS and REALITY over raw TCP; stays at 0x01 when using vless encryption or non-TCP transports, and explicitly errors if 0x02 is received.
 - **ECH is not supported**; no uTLS fingerprint spoofing (ClientHello uses rustls shape, `tls.utls.fingerprint` is ignored); REALITY does not mimic dest ServerHello/packet lengths, does not spider on authentication failure, and has no ML-DSA-65.
 - **Routing/DNS**: matchers without metadata sources such as process/wifi/network_type do not match; no `dns.rules`, no DNS cache; remote rule sets have no `download_detour`; no Clash API / experimental control interface, so selector cannot be dynamically switched via API.

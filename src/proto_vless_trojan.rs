@@ -1,4 +1,4 @@
-//! VLESS / Trojan / AnyTLS / Naive clients + VLESS/Trojan/AnyTLS inbounds,
+//! VLESS / Trojan / AnyTLS clients + VLESS/Trojan/AnyTLS inbounds,
 //! from public protocol specs. No Concord code used.
 //!
 //! Implemented:
@@ -73,7 +73,7 @@
 //!   CRLF framing, per-packet `SOCKS5 addr + u16 BE len + CRLF + payload`,
 //!   >65535-byte packets rejected.
 //! - AnyTLS (SHA-256 auth + padding, frame codec cmd/sid/len, one stream per
-//!   session), Naive client (HTTPS HTTP/2 CONNECT with Basic auth).
+//!   session).
 //! - Helper `generate_vless_mlkem_keypair(mode)` produces Xray `xray vlessenc`
 //!   compatible pure ML-KEM-768 `decryption`/`encryption` config strings (64B
 //!   seed / 1184B encapsulation key, `native`/`xorpub`/`random`).
@@ -85,7 +85,6 @@
 //! - VLESS XUDP (`cmd = 3` / `packet_encoding: "xudp"` / `"packetaddr"`),
 //!   `multiplex`, Trojan flows, VLESS flows other than `xtls-rprx-vision`,
 //!   AnyTLS UDP and multi-stream session reuse.
-//! - Naive server.
 //! - Interop verified 2026-12-23 against Xray 26.12.22 (VLESS encryption
 //!   native/xorpub/random x X25519/ML-KEM-768 keys x 1rtt/0rtt, both
 //!   directions, 24/24) and sing-box 1.14.11 (Vision over TLS both
@@ -99,7 +98,7 @@ use crate::tls_util::{
     tls_accept, tls_accept_vision, tls_client, tls_client_vision, tls_enabled, TlsAccept,
     TlsAcceptVision, VisionWire,
 };
-use crate::transport::{bridged, h2_frame, h2_read_frame, hpack_literal, wrap_client, wrap_server};
+use crate::transport::{bridged, wrap_client, wrap_server};
 use aes::cipher::{KeyIvInit, StreamCipher};
 use aes_gcm::{
     aead::{Aead, KeyInit as AeadKeyInit, Payload as AeadPayload},
@@ -107,10 +106,7 @@ use aes_gcm::{
 };
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
-use base64::{
-    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
-    Engine,
-};
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use chacha20poly1305::{ChaCha20Poly1305, Nonce as ChaChaNonce};
 use ml_kem::{
     kem::{Decapsulate, Encapsulate, Kem, KeyExport},
@@ -3427,158 +3423,10 @@ impl Outbound for AnyTlsOutbound {
     }
 }
 
-// ---------------- Naive (HTTPS h2 CONNECT client) ----------------
-
-struct NaiveOutbound {
-    tag: String,
-    cfg: Value,
-    server: Addr,
-    username: String,
-    password: String,
-}
-#[async_trait]
-impl Outbound for NaiveOutbound {
-    fn tag(&self) -> &str {
-        &self.tag
-    }
-    fn kind(&self) -> &str {
-        "naive"
-    }
-    async fn dial_tcp(&self, dest: &Addr) -> Result<BoxStream> {
-        if b(&self.cfg, "quic") {
-            return Err(anyhow!("naive QUIC/H3 unsupported (HTTPS/H2 only)"));
-        }
-        let addr = self.server.resolve().await?;
-        let raw = Box::pin(connect_tcp(addr).await?) as BoxStream;
-        // force ALPN h2
-        let mut tls = tls_cfg(&self.cfg);
-        if tls.is_null() {
-            tls = serde_json::json!({"enabled": true});
-        }
-        if let Some(obj) = tls.as_object_mut() {
-            obj.insert("enabled".into(), Value::Bool(true));
-            obj.insert(
-                "alpn".into(),
-                Value::Array(vec![Value::String("h2".into())]),
-            );
-        }
-        let mut wire = tls_client(raw, &tls, &self.server.host()).await?;
-        wire.write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n").await?;
-        wire.write_all(&h2_frame(4, 0, 0, &[])).await?;
-        let authority = dest.to_string();
-        let mut hp = Vec::new();
-        hp.extend(hpack_literal(":method", "CONNECT"));
-        hp.extend(hpack_literal(":authority", &authority));
-        if !self.username.is_empty() || !self.password.is_empty() {
-            let cred = STANDARD.encode(format!("{}:{}", self.username, self.password));
-            hp.extend(hpack_literal("authorization", &format!("Basic {cred}")));
-        }
-        let mut pad = vec![0u8; 32];
-        rand::thread_rng().fill_bytes(&mut pad);
-        hp.extend(hpack_literal("padding", &hex::encode(&pad)));
-        if let Some(h) = self.cfg.get("extra_headers").and_then(|x| x.as_object()) {
-            for (k, v) in h {
-                if let Some(vs) = v.as_str() {
-                    hp.extend(hpack_literal(&k.to_lowercase(), vs));
-                }
-            }
-        }
-        wire.write_all(&h2_frame(1, 0x4, 1, &hp)).await?;
-        // read frames until HEADERS with :status 200 (indexed 0x88 or literal)
-        let mut leftover: Vec<u8> = Vec::new();
-        loop {
-            let (typ, flags, sid, payload, _res) = h2_read_frame(&mut wire)
-                .await?
-                .ok_or_else(|| anyhow!("naive: eof before CONNECT response"))?;
-            match typ {
-                1 => {
-                    if payload.contains(&0x88) || String::from_utf8_lossy(&payload).contains("200")
-                    {
-                        break;
-                    }
-                    return Err(anyhow!("naive CONNECT rejected (non-200 HEADERS)"));
-                }
-                0 => leftover.extend_from_slice(&payload),
-                4 if flags & 0x1 == 0 => {
-                    wire.write_all(&h2_frame(4, 0x1, 0, &[])).await?;
-                }
-                6 if flags & 0x1 == 0 => {
-                    wire.write_all(&h2_frame(6, 0x1, 0, &payload)).await?;
-                }
-                7 => return Err(anyhow!("naive: GOAWAY before CONNECT response")),
-                _ => {
-                    let _ = sid;
-                }
-            }
-        }
-        Ok(bridged(move |far| async move {
-            let (mut far_r, mut far_w) = tokio::io::split(far);
-            let (mut wire_r, wire_w) = tokio::io::split(wire);
-            let wire_w = Arc::new(tokio::sync::Mutex::new(wire_w));
-            if !leftover.is_empty() {
-                let _ = far_w.write_all(&leftover).await;
-            }
-            let ww = wire_w.clone();
-            let up = tokio::spawn(async move {
-                let mut buf = vec![0u8; 16384];
-                loop {
-                    match far_r.read(&mut buf).await {
-                        Ok(0) | Err(_) => {
-                            let mut w = ww.lock().await;
-                            let _ = w.write_all(&h2_frame(0, 0x1, 1, &[])).await;
-                            break;
-                        }
-                        Ok(n) => {
-                            let mut w = ww.lock().await;
-                            if w.write_all(&h2_frame(0, 0, 1, &buf[..n])).await.is_err() {
-                                break;
-                            }
-                        }
-                    }
-                }
-            });
-            // Guarded: pump abort (near drop) must not detach this sub-pump.
-            let _up = crate::transport::AbortOnDrop(up);
-            loop {
-                match h2_read_frame(&mut wire_r).await {
-                    Ok(Some((typ, flags, sid, payload, _res))) => match typ {
-                        0 => {
-                            if far_w.write_all(&payload).await.is_err() {
-                                break;
-                            }
-                            let mut w = wire_w.lock().await;
-                            let inc = (payload.len() as u32).max(1).to_be_bytes();
-                            let _ = w.write_all(&h2_frame(8, 0, 0, &inc)).await;
-                            if sid != 0 {
-                                let _ = w.write_all(&h2_frame(8, 0, sid, &inc)).await;
-                            }
-                            if flags & 0x1 != 0 {
-                                break;
-                            }
-                        }
-                        4 if flags & 0x1 == 0 => {
-                            let mut w = wire_w.lock().await;
-                            let _ = w.write_all(&h2_frame(4, 0x1, 0, &[])).await;
-                        }
-                        6 if flags & 0x1 == 0 => {
-                            let mut w = wire_w.lock().await;
-                            let _ = w.write_all(&h2_frame(6, 0x1, 0, &payload)).await;
-                        }
-                        7 => break,
-                        _ => {}
-                    },
-                    _ => break,
-                }
-            }
-            let _ = far_w.shutdown().await;
-        }))
-    }
-}
-
 // ---------------- build_outbound ----------------
 
 pub fn build_outbound(v: &Value) -> Result<Option<OutboundRef>> {
-    if matches!(kind_of(v).as_str(), "vless" | "trojan" | "anytls" | "naive") {
+    if matches!(kind_of(v).as_str(), "vless" | "trojan" | "anytls") {
         crate::reality::validate_outbound(v)?;
     }
     match kind_of(v).as_str() {
@@ -3634,13 +3482,6 @@ pub fn build_outbound(v: &Value) -> Result<Option<OutboundRef>> {
             password: s(v, "password")
                 .ok_or_else(|| anyhow!("anytls: missing password"))?
                 .to_string(),
-        }))),
-        "naive" => Ok(Some(Arc::new(NaiveOutbound {
-            tag: tag_of(v),
-            cfg: v.clone(),
-            server: server_addr(v)?,
-            username: s(v, "username").unwrap_or("").to_string(),
-            password: s(v, "password").unwrap_or("").to_string(),
         }))),
         _ => Ok(None),
     }
