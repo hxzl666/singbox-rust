@@ -2283,11 +2283,6 @@ fn parse_inbound_config(v: &Value) -> Result<NaiveInboundConfig> {
     }
 
     let (enable_tcp, enable_udp) = parse_inbound_network(v)?;
-    if !enable_udp
-        && matches!(v.get("quic_congestion_control"), Some(Value::String(s)) if !s.is_empty())
-    {
-        bail!("quic_congestion_control requires udp (H3) on naive inbound");
-    }
 
     let quic_cc = match v.get("quic_congestion_control") {
         None | Some(Value::Null) => CongestionControl::Bbr,
@@ -3271,14 +3266,9 @@ pub fn build_outbound(v: &Value, reg: &Registry) -> Result<Option<OutboundRef>> 
         Some(other) => bail!("unknown quic congestion control: {other}"),
     };
 
-    if !quic {
-        if matches!(v.get("quic_congestion_control"), Some(Value::String(s)) if !s.is_empty()) {
-            bail!("quic_congestion_control requires quic=true on naive outbound");
-        }
-        if v.get("quic_session_receive_window").is_some_and(|x| !x.is_null()) {
-            bail!("quic_session_receive_window requires quic=true on naive outbound");
-        }
-    }
+    // quic_congestion_control / quic_session_receive_window are parsed and
+    // validated even when quic=false (upstream accepts them); they take
+    // effect only on the QUIC path, matching sing-box field semantics.
     let stream_receive_window = parse_memory_bytes(v, "stream_receive_window")?;
     let mut connection_receive_window = parse_memory_bytes(v, "connection_receive_window")?;
     let legacy_quic_window = parse_memory_bytes(v, "quic_session_receive_window")?;
