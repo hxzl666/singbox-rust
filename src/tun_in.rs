@@ -1991,6 +1991,12 @@ async fn serve_tun(v: Value, router: Arc<crate::route::Router>) -> Result<()> {
             let _ = unsafe { libc::write(fd, pkt.as_ptr() as *const libc::c_void, pkt.len()) };
         }
     });
+    // Keep the inbound alive: returning here would let Engine::run
+    // finish (tun-only config) and the process exit, destroying the
+    // device and its routes. The SIGTERM/SIGINT cleanup handler
+    // exits the process after removing routes.
+    std::future::pending::<()>().await;
+    #[allow(unreachable_code)]
     Ok(())
 }
 #[cfg(target_os = "linux")]
