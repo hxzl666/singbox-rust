@@ -93,7 +93,7 @@ def naive_outbound(quic=False, password="password", uot=None, extra=None):
           "server_port": NAIVE_PORT, "username": "sekai", "password": password,
           "quic": quic,
           "tls": {"enabled": True, "server_name": "localhost",
-                  "certificate_path": CA}}
+                  "certificate": open(CA).read()}}
     if uot is not None:
         ob["udp_over_tcp"] = uot
     if extra:
