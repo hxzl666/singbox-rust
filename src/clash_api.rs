@@ -299,6 +299,19 @@ pub fn parse_and_validate(v: &Value) -> Result<ClashApiConfig> {
         if !CLASH_API_KEYS.contains(&ks) {
             return Err(anyhow!("experimental.clash_api: unknown field '{k}'"));
         }
+        // Declared-type check first: default-like wrong-typed values
+        // (external_ui_download_url: false, store_mode: 0) must not
+        // slip past the gates below as "unset".
+        let ty = match ks {
+            "access_control_allow_private_network"
+            | "store_mode"
+            | "store_selected"
+            | "store_fakeip" => crate::validate::FieldType::Bool,
+            "access_control_allow_origin" => crate::validate::FieldType::StrOrList,
+            "external_ui_http_client" => crate::validate::FieldType::StrOrObject,
+            _ => crate::validate::FieldType::Str,
+        };
+        crate::validate::check_field_type("experimental.clash_api", ks, val, ty)?;
         // external_ui static serving and cache persistence are wired;
         // only UI auto-download remains unimplemented (loud, not faked).
         if matches!(

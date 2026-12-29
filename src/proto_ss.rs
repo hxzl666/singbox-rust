@@ -287,13 +287,13 @@ fn validate_no_crlf(name: &str, val: &str) -> Result<()> {
 }
 
 fn parse_plugin(v: &Value) -> Result<SsPlugin> {
-    let plugin = match v.get("plugin") {
-        None | Some(Value::Null) => return Ok(SsPlugin::None),
-        Some(Value::String(x)) if x.trim().is_empty() => return Ok(SsPlugin::None),
-        Some(Value::String(x)) => x.trim(),
-        Some(other) => return Err(anyhow!("shadowsocks plugin must be string, got {other}")),
+    let opts_str = s_strict(v, "plugin_opts", "shadowsocks")?.unwrap_or("");
+    let Some(plugin) = s_strict(v, "plugin", "shadowsocks")?
+        .map(str::trim)
+        .filter(|x| !x.is_empty())
+    else {
+        return Ok(SsPlugin::None);
     };
-    let opts_str = s(v, "plugin_opts").unwrap_or("");
     let opts = parse_plugin_opts(opts_str);
     match plugin {
         "obfs-local" | "obfs-server" | "simple-obfs" => {
@@ -2005,37 +2005,39 @@ pub fn parse_socks_addr_bytes(cur: &mut std::io::Cursor<Vec<u8>>) -> Result<Addr
     }
 }
 
-fn user_values_is_empty(v: &Value) -> bool {
-    arr(v, "users").is_empty()
+fn config_from_value(v: &Value, need_server: bool) -> Result<SsConfig> {
+    config_from_value_inner(v, need_server, false)
 }
 
-fn config_from_value(v: &Value, need_server: bool) -> Result<SsConfig> {
-    let method = s(v, "method").ok_or_else(|| anyhow!("shadowsocks: missing method"))?;
+fn config_from_value_inner(
+    v: &Value,
+    need_server: bool,
+    allow_omitted_server: bool,
+) -> Result<SsConfig> {
+    if !v.is_object() {
+        return Err(anyhow!("shadowsocks config must be an object, got {v}"));
+    }
+    let tag = s_strict(v, "tag", "shadowsocks")?.unwrap_or("").to_string();
+    let method = s_strict(v, "method", "shadowsocks")?
+        .ok_or_else(|| anyhow!("shadowsocks: missing method"))?;
     let (cipher, is2022) = parse_method(method)?;
     if b_strict(v, "managed", "shadowsocks")? {
         return Err(anyhow!(
             "shadowsocks managed (SSM API dynamic users) unsupported in this kernel"
         ));
     }
-    for key in ["users", "destinations"] {
-        if let Some(x) = v.get(key) {
-            if !x.is_null() && !x.is_array() {
-                return Err(anyhow!("shadowsocks {key} must be an array"));
-            }
-        }
-    }
-    let dest_values = arr(v, "destinations");
+    let dest_values = arr_strict(v, "destinations", "shadowsocks")?;
+    let user_values = arr_strict(v, "users", "shadowsocks")?;
     if need_server && !dest_values.is_empty() {
         return Err(anyhow!(
             "shadowsocks outbound `destinations` is not a sing-box outbound field (destinations is an inbound relay field)"
         ));
     }
-    if !user_values_is_empty(v) && !dest_values.is_empty() {
+    if !user_values.is_empty() && !dest_values.is_empty() {
         return Err(anyhow!(
             "shadowsocks users and destinations options must not be combined"
         ));
     }
-    let user_values = arr(v, "users");
     if need_server && !user_values.is_empty() {
         return Err(anyhow!(
             "shadowsocks outbound `users` is not a sing-box outbound field"
@@ -2057,12 +2059,8 @@ fn config_from_value(v: &Value, need_server: bool) -> Result<SsConfig> {
                     return Err(anyhow!("shadowsocks udp_over_tcp unknown field '{key}'"));
                 }
             }
-            let version = u_strict(uot, "version", "shadowsocks udp_over_tcp")?.unwrap_or(2);
-            if version != 1 && version != 2 {
-                return Err(anyhow!(
-                    "shadowsocks udp_over_tcp version {version} unsupported (1 or 2)"
-                ));
-            }
+            let version =
+                u_strict_range(uot, "version", "shadowsocks udp_over_tcp", 1, 2)?.unwrap_or(2);
             if b_strict(uot, "enabled", "shadowsocks udp_over_tcp")? {
                 if !need_server {
                     return Err(anyhow!(
@@ -2210,7 +2208,7 @@ fn config_from_value(v: &Value, need_server: bool) -> Result<SsConfig> {
             }
         }
     };
-    let password = s(v, "password");
+    let password = s_strict(v, "password", "shadowsocks")?;
     let plugin = parse_plugin(v)?;
     let decode_psk = |pw: &str, what: &str| -> Result<Vec<u8>> {
         let psk = STANDARD
@@ -2260,12 +2258,23 @@ fn config_from_value(v: &Value, need_server: bool) -> Result<SsConfig> {
                     ));
                 }
                 let mut seen_hashes: Vec<[u8; 16]> = Vec::new();
-                for d in &dest_values {
-                    let name = s(d, "name").unwrap_or("").to_string();
+                for (idx, d) in dest_values.iter().enumerate() {
+                    if !d.is_object() {
+                        return Err(anyhow!(
+                            "shadowsocks destinations[{idx}] must be an object, got {d}"
+                        ));
+                    }
+                    let d_ctx = format!("shadowsocks destinations[{idx}]");
+                    let name = s_strict(d, "name", &d_ctx)?.unwrap_or("").to_string();
                     let server = server_addr(d).map_err(|e| {
                         anyhow!("shadowsocks destination {name}: missing/invalid server/server_port: {e}")
                     })?;
-                    let dpw = s(d, "password").ok_or_else(|| {
+                    if server.port() == 0 {
+                        return Err(anyhow!(
+                            "{d_ctx} ({name}) server_port must be in 1..=65535, got 0"
+                        ));
+                    }
+                    let dpw = s_strict(d, "password", &d_ctx)?.ok_or_else(|| {
                         anyhow!("shadowsocks destination {name}: missing password")
                     })?;
                     if dpw.contains(':') {
@@ -2284,9 +2293,15 @@ fn config_from_value(v: &Value, need_server: bool) -> Result<SsConfig> {
                     destinations.push(SsDestination { name, server, psk });
                 }
             }
-            for u in &user_values {
-                let name = s(u, "name").unwrap_or("").to_string();
-                let upw = s(u, "password")
+            for (idx, u) in user_values.iter().enumerate() {
+                if !u.is_object() {
+                    return Err(anyhow!(
+                        "shadowsocks users[{idx}] must be an object, got {u}"
+                    ));
+                }
+                let u_ctx = format!("shadowsocks users[{idx}]");
+                let name = s_strict(u, "name", &u_ctx)?.unwrap_or("").to_string();
+                let upw = s_strict(u, "password", &u_ctx)?
                     .ok_or_else(|| anyhow!("shadowsocks user {name}: missing password"))?;
                 if upw.contains(':') {
                     return Err(anyhow!(
@@ -2306,9 +2321,15 @@ fn config_from_value(v: &Value, need_server: bool) -> Result<SsConfig> {
                 "shadowsocks destinations only supported for 2022-blake3-aes-128-gcm/2022-blake3-aes-256-gcm (classic methods have no relay destinations)"
             ));
         }
-        for u in &user_values {
-            let name = s(u, "name").unwrap_or("").to_string();
-            let upw = s(u, "password")
+        for (idx, u) in user_values.iter().enumerate() {
+            if !u.is_object() {
+                return Err(anyhow!(
+                    "shadowsocks users[{idx}] must be an object, got {u}"
+                ));
+            }
+            let u_ctx = format!("shadowsocks users[{idx}]");
+            let name = s_strict(u, "name", &u_ctx)?.unwrap_or("").to_string();
+            let upw = s_strict(u, "password", &u_ctx)?
                 .ok_or_else(|| anyhow!("shadowsocks user {name}: missing password"))?;
             users.push(SsUser {
                 name,
@@ -2322,12 +2343,22 @@ fn config_from_value(v: &Value, need_server: bool) -> Result<SsConfig> {
         }
     };
     let server = if need_server {
-        server_addr(v)?
+        if allow_omitted_server {
+            Addr::Socket(SocketAddr::from(([0, 0, 0, 0], 0)))
+        } else {
+            let s = server_addr(v)?;
+            if s.port() == 0 {
+                return Err(anyhow!(
+                    "shadowsocks outbound server_port must be in 1..=65535, got 0"
+                ));
+            }
+            s
+        }
     } else {
         Addr::Domain(String::new(), 0)
     };
     Ok(SsConfig {
-        tag: tag_of(v),
+        tag,
         server,
         cipher,
         is2022,
@@ -2344,6 +2375,8 @@ fn config_from_value(v: &Value, need_server: bool) -> Result<SsConfig> {
 
 pub fn validate_inbound(v: &Value) -> Result<()> {
     config_from_value(v, false)?;
+    let _ = s_strict(v, "listen", "shadowsocks inbound")?;
+    let _ = u16_strict(v, "listen_port", "shadowsocks inbound")?;
     Ok(())
 }
 
@@ -2351,25 +2384,22 @@ pub fn build_outbound(v: &Value, reg: &Registry) -> Result<Option<OutboundRef>> 
     if kind_of(v) != "shadowsocks" {
         return Ok(None);
     }
-    let detour = match s(v, "detour").filter(|x| !x.is_empty()) {
-        Some(tag) => Some(reg.get(tag).map_err(|_| {
-            anyhow!(
-                "shadowsocks outbound {}: detour outbound not found: {tag}",
-                tag_of(v)
-            )
+    if !v.is_object() {
+        return Err(anyhow!("shadowsocks outbound must be an object, got {v}"));
+    }
+    let tag = s_strict(v, "tag", "shadowsocks outbound")?.unwrap_or("");
+    let detour = match s_strict(v, "detour", "shadowsocks outbound")?.filter(|x| !x.is_empty()) {
+        Some(detour_tag) => Some(reg.get(detour_tag).map_err(|_| {
+            anyhow!("shadowsocks outbound {tag}: detour outbound not found: {detour_tag}")
         })?),
         None => None,
     };
     // With detour, sing-box allows omitting server/server_port (the detour
-    // outbound dials its own server); use a placeholder destination then.
-    let cfg = if detour.is_some() && s(v, "server").is_none() {
-        let mut v2 = v.clone();
-        v2["server"] = Value::String("0.0.0.0".into());
-        v2["server_port"] = Value::from(0);
-        config_from_value(&v2, true)?
-    } else {
-        config_from_value(v, true)?
-    };
+    // outbound dials its own server); still strict-validate them if present.
+    let raw_server = s_strict(v, "server", "shadowsocks outbound")?;
+    let _ = u16_strict(v, "server_port", "shadowsocks outbound")?;
+    let allow_omitted_server = detour.is_some() && raw_server.is_none();
+    let cfg = config_from_value_inner(v, true, allow_omitted_server)?;
     Ok(Some(Arc::new(SsOutbound { cfg, detour })))
 }
 
@@ -2381,7 +2411,10 @@ pub async fn handle_stream(
     router: Arc<crate::route::Router>,
 ) -> Result<()> {
     let cfg = config_from_value(v, false)?;
-    handle_tcp_conn(stream, cfg, router, tag_of(v)).await
+    let _ = s_strict(v, "listen", "shadowsocks inbound")?;
+    let _ = u16_strict(v, "listen_port", "shadowsocks inbound")?;
+    let inbound_tag = cfg.tag.clone();
+    handle_tcp_conn(stream, cfg, router, inbound_tag).await
 }
 
 fn ss2022_parse_dest(b: &[u8]) -> Result<(Addr, &[u8])> {
@@ -3101,12 +3134,12 @@ async fn udp_relay(sock: UdpSocket, cfg: SsConfig) {
 
 pub async fn serve_inbound(v: Value, router: Arc<crate::route::Router>) -> Result<()> {
     let cfg = config_from_value(&v, false)?;
-    let listen = s(&v, "listen").unwrap_or("0.0.0.0");
-    let port = u(&v, "listen_port")
-        .ok_or_else(|| anyhow!("shadowsocks inbound: missing listen_port"))? as u16;
+    let listen = s_strict(&v, "listen", "shadowsocks inbound")?.unwrap_or("0.0.0.0");
+    let port = u16_strict(&v, "listen_port", "shadowsocks inbound")?
+        .ok_or_else(|| anyhow!("shadowsocks inbound: missing listen_port"))?;
     let bind: SocketAddr = format!("{listen}:{port}").parse()?;
-    let inbound_tag = tag_of(&v);
-    let network = s(&v, "network").unwrap_or("");
+    let inbound_tag = cfg.tag.clone();
+    let network = cfg.network.clone().unwrap_or_default();
     if network == "udp" {
         // UDP-only inbound: no TCP listener (upstream network field).
         let udp = UdpSocket::bind(bind).await?;
@@ -4879,5 +4912,167 @@ mod tests {
             "same user+sid+pid replay must be dropped"
         );
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn ss_strict_config_type_and_range_validation() {
+        let mut reg = Registry::default();
+        let d = crate::outbound_basic::build(&json!({"type": "direct", "tag": "det"}), &reg)
+            .unwrap()
+            .unwrap();
+        reg.order.push("det".into());
+        reg.outbounds.insert("det".into(), d);
+        let psk16 = STANDARD.encode([1u8; 16]);
+        let psk16_b = STANDARD.encode([2u8; 16]);
+
+        // Outbound: wrong types (incl. default-like), wraps, detour+wrong-type server
+        let bad_outbounds: Vec<(&str, Value)> = vec![
+            (
+                "plugin_opts",
+                json!({"type": "shadowsocks", "tag": "ss", "server": "127.0.0.1", "server_port": 8388, "method": "aes-128-gcm", "password": "pw", "plugin": "obfs-local", "plugin_opts": false}),
+            ),
+            (
+                "plugin_opts",
+                json!({"type": "shadowsocks", "tag": "ss", "server": "127.0.0.1", "server_port": 8388, "method": "aes-128-gcm", "password": "pw", "plugin_opts": 123}),
+            ),
+            (
+                "plugin",
+                json!({"type": "shadowsocks", "tag": "ss", "server": "127.0.0.1", "server_port": 8388, "method": "aes-128-gcm", "password": "pw", "plugin": false}),
+            ),
+            (
+                "method",
+                json!({"type": "shadowsocks", "tag": "ss", "server": "127.0.0.1", "server_port": 8388, "method": 123, "password": "pw"}),
+            ),
+            (
+                "password",
+                json!({"type": "shadowsocks", "tag": "ss", "server": "127.0.0.1", "server_port": 8388, "method": "aes-128-gcm", "password": 123}),
+            ),
+            (
+                "detour",
+                json!({"type": "shadowsocks", "tag": "ss", "server": "127.0.0.1", "server_port": 8388, "method": "aes-128-gcm", "password": "pw", "detour": false}),
+            ),
+            (
+                "server",
+                json!({"type": "shadowsocks", "tag": "ss", "detour": "det", "server": 123, "method": "aes-128-gcm", "password": "pw"}),
+            ),
+            (
+                "server_port",
+                json!({"type": "shadowsocks", "tag": "ss", "detour": "det", "server_port": 65537, "method": "aes-128-gcm", "password": "pw"}),
+            ),
+            (
+                "server_port",
+                json!({"type": "shadowsocks", "tag": "ss", "server": "127.0.0.1", "server_port": 65537, "method": "aes-128-gcm", "password": "pw"}),
+            ),
+            (
+                "server_port",
+                json!({"type": "shadowsocks", "tag": "ss", "server": "127.0.0.1", "server_port": 0, "method": "aes-128-gcm", "password": "pw"}),
+            ),
+            (
+                "version",
+                json!({"type": "shadowsocks", "tag": "ss", "server": "127.0.0.1", "server_port": 8388, "method": "aes-128-gcm", "password": "pw", "udp_over_tcp": {"enabled": true, "version": 257}}),
+            ),
+            (
+                "multiplex",
+                json!({"type": "shadowsocks", "tag": "ss", "server": "127.0.0.1", "server_port": 8388, "method": "aes-128-gcm", "password": "pw", "multiplex": []}),
+            ),
+            (
+                "managed",
+                json!({"type": "shadowsocks", "tag": "ss", "server": "127.0.0.1", "server_port": 8388, "method": "aes-128-gcm", "password": "pw", "managed": 0}),
+            ),
+        ];
+        for (field, cfg) in bad_outbounds {
+            let err = build_outbound(&cfg, &reg)
+                .err()
+                .unwrap_or_else(|| panic!("expected outbound error for {field}: {cfg}"));
+            assert!(
+                err.to_string().contains(field),
+                "expected outbound error mentioning {field}, got: {err}"
+            );
+        }
+
+        // Valid detour-without-server still succeeds
+        assert!(build_outbound(
+            &json!({"type": "shadowsocks", "tag": "ss", "detour": "det", "method": "aes-128-gcm", "password": "pw"}),
+            &reg
+        )
+        .is_ok());
+
+        // Inbound: users[], destinations[], listen/listen_port wrap, wrong types
+        let bad_inbounds: Vec<(&str, Value)> = vec![
+            (
+                "destinations[0]",
+                json!({"type": "shadowsocks", "tag": "ssi", "listen_port": 8388, "method": "2022-blake3-aes-128-gcm", "password": psk16, "destinations": ["not-obj"]}),
+            ),
+            (
+                "name",
+                json!({"type": "shadowsocks", "tag": "ssi", "listen_port": 8388, "method": "2022-blake3-aes-128-gcm", "password": psk16, "destinations": [{"name": 123, "server": "127.0.0.1", "server_port": 8389, "password": psk16_b}]}),
+            ),
+            (
+                "password",
+                json!({"type": "shadowsocks", "tag": "ssi", "listen_port": 8388, "method": "2022-blake3-aes-128-gcm", "password": psk16, "destinations": [{"name": "d", "server": "127.0.0.1", "server_port": 8389, "password": false}]}),
+            ),
+            (
+                "server_port",
+                json!({"type": "shadowsocks", "tag": "ssi", "listen_port": 8388, "method": "2022-blake3-aes-128-gcm", "password": psk16, "destinations": [{"name": "d", "server": "127.0.0.1", "server_port": 65537, "password": psk16_b}]}),
+            ),
+            (
+                "users[0]",
+                json!({"type": "shadowsocks", "tag": "ssi", "listen_port": 8388, "method": "2022-blake3-aes-128-gcm", "password": psk16, "users": [null]}),
+            ),
+            (
+                "name",
+                json!({"type": "shadowsocks", "tag": "ssi", "listen_port": 8388, "method": "2022-blake3-aes-128-gcm", "password": psk16, "users": [{"name": false, "password": psk16_b}]}),
+            ),
+            (
+                "password",
+                json!({"type": "shadowsocks", "tag": "ssi", "listen_port": 8388, "method": "2022-blake3-aes-128-gcm", "password": psk16, "users": [{"name": "u", "password": 123}]}),
+            ),
+            (
+                "users[0]",
+                json!({"type": "shadowsocks", "tag": "ssi", "listen_port": 8388, "method": "aes-128-gcm", "password": "pw", "users": ["not-obj"]}),
+            ),
+            (
+                "name",
+                json!({"type": "shadowsocks", "tag": "ssi", "listen_port": 8388, "method": "aes-128-gcm", "password": "pw", "users": [{"name": 42, "password": "p1"}]}),
+            ),
+            (
+                "password",
+                json!({"type": "shadowsocks", "tag": "ssi", "listen_port": 8388, "method": "aes-128-gcm", "password": "pw", "users": [{"name": "u", "password": false}]}),
+            ),
+            (
+                "listen",
+                json!({"type": "shadowsocks", "tag": "ssi", "listen": 123, "listen_port": 8388, "method": "aes-128-gcm", "password": "pw"}),
+            ),
+            (
+                "listen_port",
+                json!({"type": "shadowsocks", "tag": "ssi", "listen": "127.0.0.1", "listen_port": 65537, "method": "aes-128-gcm", "password": "pw"}),
+            ),
+            (
+                "listen_port",
+                json!({"type": "shadowsocks", "tag": "ssi", "listen": "127.0.0.1", "listen_port": "", "method": "aes-128-gcm", "password": "pw"}),
+            ),
+            (
+                "network",
+                json!({"type": "shadowsocks", "tag": "ssi", "listen": "127.0.0.1", "listen_port": 8388, "method": "aes-128-gcm", "password": "pw", "network": false}),
+            ),
+        ];
+        let router = direct_router();
+        for (field, cfg) in bad_inbounds {
+            let err = validate_inbound(&cfg)
+                .err()
+                .unwrap_or_else(|| panic!("expected validate_inbound error for {field}: {cfg}"));
+            assert!(
+                err.to_string().contains(field),
+                "validate_inbound error should mention {field}, got: {err}"
+            );
+            let err_srv = serve_inbound(cfg.clone(), router.clone())
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("expected serve_inbound error for {field}: {cfg}"));
+            assert!(
+                err_srv.to_string().contains(field),
+                "serve_inbound error should mention {field}, got: {err_srv}"
+            );
+        }
     }
 }

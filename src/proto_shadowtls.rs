@@ -443,37 +443,65 @@ struct ClientTlsCfg {
     custom_ca_ders: Vec<Vec<u8>>,
 }
 
-fn parse_alpn(cfg: &Value) -> Vec<Vec<u8>> {
+fn parse_alpn(cfg: &Value) -> Result<Vec<Vec<u8>>> {
     match cfg.get("alpn") {
-        Some(Value::Array(a)) => a
-            .iter()
-            .filter_map(|x| x.as_str())
-            .map(|x| x.as_bytes().to_vec())
-            .collect(),
-        Some(Value::String(x)) => vec![x.as_bytes().to_vec()],
-        _ => Vec::new(),
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::String(x)) => Ok(vec![x.as_bytes().to_vec()]),
+        Some(Value::Array(a)) => {
+            let mut out = Vec::with_capacity(a.len());
+            for (idx, item) in a.iter().enumerate() {
+                let s = item.as_str().ok_or_else(|| {
+                    anyhow!("shadowtls tls alpn[{idx}] must be a string, got {item}")
+                })?;
+                out.push(s.as_bytes().to_vec());
+            }
+            Ok(out)
+        }
+        Some(other) => Err(anyhow!(
+            "shadowtls tls alpn must be a string or array of strings, got {other}"
+        )),
     }
 }
 
 fn load_ca_ders(cfg: &Value) -> Result<Vec<Vec<u8>>> {
-    let mut pem_text = None;
-    if let Some(path) = s(cfg, "certificate_path").filter(|x| !x.is_empty()) {
-        pem_text = Some(
+    let cert_path = s_strict(cfg, "certificate_path", "shadowtls tls")?;
+    let cert_inline = match cfg.get("certificate") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(x)) => {
+            if x.is_empty() {
+                None
+            } else {
+                Some(x.clone())
+            }
+        }
+        Some(Value::Array(a)) => {
+            let mut parts = Vec::with_capacity(a.len());
+            for (idx, item) in a.iter().enumerate() {
+                let s = item.as_str().ok_or_else(|| {
+                    anyhow!("shadowtls tls certificate[{idx}] must be a string, got {item}")
+                })?;
+                parts.push(s);
+            }
+            if parts.is_empty() {
+                None
+            } else {
+                Some(parts.join("\n"))
+            }
+        }
+        Some(other) => {
+            return Err(anyhow!(
+                "shadowtls tls certificate must be a string or array of strings, got {other}"
+            ));
+        }
+    };
+    let pem_text = if let Some(path) = cert_path.filter(|x| !x.is_empty()) {
+        Some(
             std::fs::read_to_string(path)
                 .map_err(|e| anyhow!("shadowtls tls.certificate_path '{path}': {e}"))?,
-        );
-    } else if let Some(val) = cfg.get("certificate") {
-        match val {
-            Value::String(x) if !x.is_empty() => pem_text = Some(x.clone()),
-            Value::Array(a) => {
-                let parts: Vec<&str> = a.iter().filter_map(|x| x.as_str()).collect();
-                if !parts.is_empty() {
-                    pem_text = Some(parts.join("\n"));
-                }
-            }
-            _ => {}
-        }
-    }
+        )
+    } else {
+        cert_inline
+    };
     let mut ders = Vec::new();
     if let Some(pem) = pem_text {
         for (label, der) in parse_pem(&pem) {
@@ -506,10 +534,12 @@ fn parse_client_tls(v: &Value, default_sni: &str) -> Result<ClientTlsCfg> {
         }
         Some(tls) => {
             if !tls.is_object() {
-                return Err(anyhow!("shadowtls outbound: tls must be an object"));
+                return Err(anyhow!(
+                    "shadowtls outbound: tls must be an object, got {tls}"
+                ));
             }
             b_strict(tls, "enabled", "shadowtls tls")?;
-            if tls.get("enabled").and_then(|x| x.as_bool()) == Some(false) {
+            if matches!(tls.get("enabled"), Some(Value::Bool(false))) {
                 return Err(anyhow!(
                     "shadowtls outbound: tls.enabled=false unsupported (shadowtls requires TLS camouflage)"
                 ));
@@ -528,8 +558,8 @@ fn parse_client_tls(v: &Value, default_sni: &str) -> Result<ClientTlsCfg> {
                     ));
                 }
             }
-            // tls.utls is validated by Engine::new; ShadowTLS uses its own TLS handshake wire.
-            let server_name = s(tls, "server_name")
+            crate::tls_util::validate_utls(tls)?;
+            let server_name = s_strict(tls, "server_name", "shadowtls tls")?
                 .filter(|x| !x.is_empty())
                 .unwrap_or(default_sni)
                 .to_string();
@@ -538,8 +568,8 @@ fn parse_client_tls(v: &Value, default_sni: &str) -> Result<ClientTlsCfg> {
                     "shadowtls outbound: tls.server_name missing and server host empty"
                 ));
             }
-            let insecure = b(tls, "insecure");
-            let alpn = parse_alpn(tls);
+            let insecure = b_strict(tls, "insecure", "shadowtls tls")?;
+            let alpn = parse_alpn(tls)?;
             let custom_ca_ders = load_ca_ders(tls)?;
             Ok(ClientTlsCfg {
                 server_name,
@@ -567,22 +597,26 @@ pub fn build_outbound(v: &Value, reg: &Registry) -> Result<Option<OutboundRef>> 
     if kind_of(v) != "shadowtls" {
         return Ok(None);
     }
-    let tag = tag_of(v);
+    let tag = s_strict(v, "tag", "shadowtls outbound")?
+        .unwrap_or("")
+        .to_string();
     let server = server_addr(v).map_err(|e| anyhow!("shadowtls outbound '{tag}': {e}"))?;
-    let version = u(v, "version").unwrap_or(3);
-    if !(1..=3).contains(&version) {
+    if server.port() == 0 {
         return Err(anyhow!(
-            "shadowtls outbound '{tag}': unsupported version {version} (expected 1, 2, or 3)"
+            "shadowtls outbound '{tag}': server_port must be in 1..=65535, got 0"
         ));
     }
-    let password = s(v, "password").unwrap_or("").to_string();
+    let version = u_strict_range(v, "version", "shadowtls outbound", 1, 3)?.unwrap_or(3);
+    let password = s_strict(v, "password", "shadowtls outbound")?
+        .unwrap_or("")
+        .to_string();
     if version >= 2 && password.is_empty() {
         return Err(anyhow!(
             "shadowtls outbound '{tag}': password is required for version {version}"
         ));
     }
     let tls = parse_client_tls(v, &server.host())?;
-    let detour = match s(v, "detour").filter(|x| !x.is_empty()) {
+    let detour = match s_strict(v, "detour", "shadowtls outbound")?.filter(|x| !x.is_empty()) {
         Some(d) => Some(reg.get(d)?),
         None => None,
     };
@@ -662,67 +696,101 @@ impl ShadowTlsInboundCfg {
 }
 
 fn parse_inbound_cfg(v: &Value) -> Result<ShadowTlsInboundCfg> {
+    if !v.is_object() {
+        return Err(anyhow!("shadowtls inbound must be an object, got {v}"));
+    }
     if kind_of(v) != "shadowtls" {
         return Err(anyhow!(
             "shadowtls inbound: expected type 'shadowtls', got '{}'",
             kind_of(v)
         ));
     }
-    let tag = tag_of(v);
-    let listen = s(v, "listen")
+    let tag = s_strict(v, "tag", "shadowtls inbound")?
+        .unwrap_or("")
+        .to_string();
+    let listen = s_strict(v, "listen", "shadowtls inbound")?
         .filter(|x| !x.is_empty())
         .unwrap_or("0.0.0.0")
         .to_string();
-    let listen_port = u(v, "listen_port")
+    let listen_port = u16_strict(v, "listen_port", "shadowtls inbound")?
         .ok_or_else(|| anyhow!("shadowtls inbound '{tag}': missing listen_port"))?;
-    let listen_port = u16::try_from(listen_port)
-        .map_err(|_| anyhow!("shadowtls inbound '{tag}': invalid listen_port {listen_port}"))?;
 
-    let version = u(v, "version").unwrap_or(3);
-    if !(1..=3).contains(&version) {
-        return Err(anyhow!(
-            "shadowtls inbound '{tag}': unsupported version {version} (expected 1, 2, or 3)"
-        ));
-    }
+    let version = u_strict_range(v, "version", "shadowtls inbound", 1, 3)?.unwrap_or(3);
 
-    let strict_mode = b(v, "strict_mode");
+    let strict_mode = b_strict(v, "strict_mode", "shadowtls inbound")?;
     if strict_mode && version != 3 {
         return Err(anyhow!(
             "shadowtls inbound '{tag}': strict_mode is only supported for version 3 (got version {version})"
         ));
     }
 
-    let detour = s(v, "detour")
+    let detour = s_strict(v, "detour", "shadowtls inbound")?
         .filter(|x| !x.is_empty())
         .ok_or_else(|| anyhow!("shadowtls inbound '{tag}': missing detour"))?
         .to_string();
 
-    let hs_val = v
-        .get("handshake")
-        .filter(|x| x.is_object())
-        .ok_or_else(|| anyhow!("shadowtls inbound '{tag}': missing handshake object"))?;
+    let hs_val = match v.get("handshake") {
+        None | Some(Value::Null) => {
+            return Err(anyhow!(
+                "shadowtls inbound '{tag}': missing handshake object"
+            ));
+        }
+        Some(o) if o.is_object() => o,
+        Some(other) => {
+            return Err(anyhow!(
+                "shadowtls inbound '{tag}': handshake must be an object, got {other}"
+            ));
+        }
+    };
     let handshake =
         server_addr(hs_val).map_err(|e| anyhow!("shadowtls inbound '{tag}': handshake {e}"))?;
+    if handshake.port() == 0 {
+        return Err(anyhow!(
+            "shadowtls inbound '{tag}': handshake server_port must be in 1..=65535, got 0"
+        ));
+    }
 
     let mut handshake_for_sni = HashMap::new();
-    if let Some(map) = v.get("handshake_for_server_name") {
+    if let Some(map) = v.get("handshake_for_server_name").filter(|x| !x.is_null()) {
         let obj = map.as_object().ok_or_else(|| {
-            anyhow!("shadowtls inbound '{tag}': handshake_for_server_name must be an object")
+            anyhow!(
+                "shadowtls inbound '{tag}': handshake_for_server_name must be an object, got {map}"
+            )
         })?;
         for (k, hs) in obj {
+            if !hs.is_object() {
+                return Err(anyhow!(
+                    "shadowtls inbound '{tag}': handshake_for_server_name['{k}'] must be an object, got {hs}"
+                ));
+            }
             let addr = server_addr(hs).map_err(|e| {
                 anyhow!("shadowtls inbound '{tag}': handshake_for_server_name['{k}'] {e}")
             })?;
+            if addr.port() == 0 {
+                return Err(anyhow!(
+                    "shadowtls inbound '{tag}': handshake_for_server_name['{k}'] server_port must be in 1..=65535, got 0"
+                ));
+            }
             handshake_for_sni.insert(k.to_ascii_lowercase(), addr);
         }
     }
 
     let mut passwords = Vec::new();
-    if let Some(pwd) = s(v, "password").filter(|x| !x.is_empty()) {
+    if let Some(pwd) = s_strict(v, "password", "shadowtls inbound")?.filter(|x| !x.is_empty()) {
         passwords.push(pwd.to_string());
     }
-    for u_val in arr(v, "users") {
-        if let Some(pwd) = s(u_val, "password").filter(|x| !x.is_empty()) {
+    for (idx, u_val) in arr_strict(v, "users", "shadowtls inbound")?
+        .into_iter()
+        .enumerate()
+    {
+        if !u_val.is_object() {
+            return Err(anyhow!(
+                "shadowtls inbound users[{idx}] must be an object, got {u_val}"
+            ));
+        }
+        let user_ctx = format!("shadowtls inbound users[{idx}]");
+        let _ = s_strict(u_val, "name", &user_ctx)?;
+        if let Some(pwd) = s_strict(u_val, "password", &user_ctx)?.filter(|x| !x.is_empty()) {
             if !passwords.iter().any(|p| p == pwd) {
                 passwords.push(pwd.to_string());
             }
@@ -3236,5 +3304,148 @@ mod tests {
     #[tokio::test]
     async fn test_v3_authenticated_conn_survives_pending_deadline() {
         authenticated_conn_survives_pending_deadline(3).await;
+    }
+
+    #[test]
+    fn test_shadowtls_strict_config_type_and_range_validation() {
+        let reg = Registry::default();
+
+        // Outbound: wrong types (incl. default-like), nested objects, listables, wraps
+        let bad_outbounds: Vec<(&str, Value)> = vec![
+            (
+                "version",
+                json!({"type": "shadowtls", "tag": "st", "server": "127.0.0.1", "server_port": 443, "version": "3", "password": "pw"}),
+            ),
+            (
+                "version",
+                json!({"type": "shadowtls", "tag": "st", "server": "127.0.0.1", "server_port": 443, "version": "", "password": "pw"}),
+            ),
+            (
+                "version",
+                json!({"type": "shadowtls", "tag": "st", "server": "127.0.0.1", "server_port": 443, "version": 259, "password": "pw"}),
+            ),
+            (
+                "password",
+                json!({"type": "shadowtls", "tag": "st", "server": "127.0.0.1", "server_port": 443, "version": 3, "password": 1234}),
+            ),
+            (
+                "detour",
+                json!({"type": "shadowtls", "tag": "st", "server": "127.0.0.1", "server_port": 443, "version": 3, "password": "pw", "detour": false}),
+            ),
+            (
+                "server_port",
+                json!({"type": "shadowtls", "tag": "st", "server": "127.0.0.1", "server_port": 65537, "version": 3, "password": "pw"}),
+            ),
+            (
+                "server_port",
+                json!({"type": "shadowtls", "tag": "st", "server": "127.0.0.1", "server_port": 0, "version": 3, "password": "pw"}),
+            ),
+            (
+                "tls",
+                json!({"type": "shadowtls", "tag": "st", "server": "127.0.0.1", "server_port": 443, "version": 3, "password": "pw", "tls": []}),
+            ),
+            (
+                "insecure",
+                json!({"type": "shadowtls", "tag": "st", "server": "127.0.0.1", "server_port": 443, "version": 3, "password": "pw", "tls": {"insecure": 0}}),
+            ),
+            (
+                "server_name",
+                json!({"type": "shadowtls", "tag": "st", "server": "127.0.0.1", "server_port": 443, "version": 3, "password": "pw", "tls": {"server_name": false}}),
+            ),
+            (
+                "certificate_path",
+                json!({"type": "shadowtls", "tag": "st", "server": "127.0.0.1", "server_port": 443, "version": 3, "password": "pw", "tls": {"certificate_path": 123}}),
+            ),
+            (
+                "certificate",
+                json!({"type": "shadowtls", "tag": "st", "server": "127.0.0.1", "server_port": 443, "version": 3, "password": "pw", "tls": {"certificate": [123]}}),
+            ),
+            (
+                "alpn",
+                json!({"type": "shadowtls", "tag": "st", "server": "127.0.0.1", "server_port": 443, "version": 3, "password": "pw", "tls": {"alpn": false}}),
+            ),
+            (
+                "alpn",
+                json!({"type": "shadowtls", "tag": "st", "server": "127.0.0.1", "server_port": 443, "version": 3, "password": "pw", "tls": {"alpn": ["h2", 42]}}),
+            ),
+            (
+                "reality",
+                json!({"type": "shadowtls", "tag": "st", "server": "127.0.0.1", "server_port": 443, "version": 3, "password": "pw", "tls": {"reality": []}}),
+            ),
+            (
+                "ech",
+                json!({"type": "shadowtls", "tag": "st", "server": "127.0.0.1", "server_port": 443, "version": 3, "password": "pw", "tls": {"ech": []}}),
+            ),
+        ];
+        for (field, cfg) in bad_outbounds {
+            let err = build_outbound(&cfg, &reg)
+                .err()
+                .unwrap_or_else(|| panic!("expected outbound error for {field}: {cfg}"));
+            assert!(
+                err.to_string().contains(field),
+                "expected outbound error mentioning {field}, got: {err}"
+            );
+        }
+
+        // Inbound: wrong types, non-object users[], handshake/listen_port wraps
+        let bad_inbounds: Vec<(&str, Value)> = vec![
+            (
+                "version",
+                json!({"type": "shadowtls", "tag": "sti", "listen": "127.0.0.1", "listen_port": 8443, "version": "3", "password": "pw", "handshake": {"server": "127.0.0.1", "server_port": 443}, "detour": "inner"}),
+            ),
+            (
+                "version",
+                json!({"type": "shadowtls", "tag": "sti", "listen": "127.0.0.1", "listen_port": 8443, "version": 259, "password": "pw", "handshake": {"server": "127.0.0.1", "server_port": 443}, "detour": "inner"}),
+            ),
+            (
+                "strict_mode",
+                json!({"type": "shadowtls", "tag": "sti", "listen": "127.0.0.1", "listen_port": 8443, "version": 3, "strict_mode": 0, "password": "pw", "handshake": {"server": "127.0.0.1", "server_port": 443}, "detour": "inner"}),
+            ),
+            (
+                "listen",
+                json!({"type": "shadowtls", "tag": "sti", "listen": false, "listen_port": 8443, "version": 3, "password": "pw", "handshake": {"server": "127.0.0.1", "server_port": 443}, "detour": "inner"}),
+            ),
+            (
+                "listen_port",
+                json!({"type": "shadowtls", "tag": "sti", "listen": "127.0.0.1", "listen_port": 65537, "version": 3, "password": "pw", "handshake": {"server": "127.0.0.1", "server_port": 443}, "detour": "inner"}),
+            ),
+            (
+                "detour",
+                json!({"type": "shadowtls", "tag": "sti", "listen": "127.0.0.1", "listen_port": 8443, "version": 3, "password": "pw", "handshake": {"server": "127.0.0.1", "server_port": 443}, "detour": 123}),
+            ),
+            (
+                "password",
+                json!({"type": "shadowtls", "tag": "sti", "listen": "127.0.0.1", "listen_port": 8443, "version": 3, "password": false, "handshake": {"server": "127.0.0.1", "server_port": 443}, "detour": "inner"}),
+            ),
+            (
+                "users",
+                json!({"type": "shadowtls", "tag": "sti", "listen": "127.0.0.1", "listen_port": 8443, "version": 3, "users": {}, "handshake": {"server": "127.0.0.1", "server_port": 443}, "detour": "inner"}),
+            ),
+            (
+                "users[0]",
+                json!({"type": "shadowtls", "tag": "sti", "listen": "127.0.0.1", "listen_port": 8443, "version": 3, "users": ["pw"], "handshake": {"server": "127.0.0.1", "server_port": 443}, "detour": "inner"}),
+            ),
+            (
+                "password",
+                json!({"type": "shadowtls", "tag": "sti", "listen": "127.0.0.1", "listen_port": 8443, "version": 3, "users": [{"password": "ok"}, {"password": 99}], "handshake": {"server": "127.0.0.1", "server_port": 443}, "detour": "inner"}),
+            ),
+            (
+                "handshake",
+                json!({"type": "shadowtls", "tag": "sti", "listen": "127.0.0.1", "listen_port": 8443, "version": 3, "password": "pw", "handshake": [], "detour": "inner"}),
+            ),
+            (
+                "handshake_for_server_name",
+                json!({"type": "shadowtls", "tag": "sti", "listen": "127.0.0.1", "listen_port": 8443, "version": 3, "password": "pw", "handshake": {"server": "127.0.0.1", "server_port": 443}, "handshake_for_server_name": {"a.com": []}, "detour": "inner"}),
+            ),
+        ];
+        for (field, cfg) in bad_inbounds {
+            let err = validate_inbound(&cfg)
+                .err()
+                .unwrap_or_else(|| panic!("expected inbound error for {field}: {cfg}"));
+            assert!(
+                err.to_string().contains(field),
+                "expected inbound error mentioning {field}, got: {err}"
+            );
+        }
     }
 }

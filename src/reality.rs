@@ -41,7 +41,7 @@
 //! approximate, not browser-fingerprint equivalent; loud-fail / uTLS
 //! backend is tracked on the merge branch, do not claim L4 here.
 
-use crate::core::{b, kind_of, s, u, Addr, BoxStream};
+use crate::core::{b, b_strict, kind_of, s_strict, u_strict_range, Addr, BoxStream};
 use crate::tls_util::{RecordGatedStream, VisionWire};
 use anyhow::{anyhow, Result};
 use base64::{
@@ -93,13 +93,33 @@ pub fn reality_enabled(tls_cfg: &Value) -> bool {
         .unwrap_or(false)
 }
 
+pub fn reality_enabled_strict(tls_cfg: &Value) -> Result<bool> {
+    if tls_cfg.is_null() {
+        return Ok(false);
+    }
+    if !tls_cfg.is_object() {
+        return Err(anyhow!("tls must be an object, got {tls_cfg}"));
+    }
+    match tls_cfg.get("reality") {
+        None | Some(Value::Null) => Ok(false),
+        Some(r) => {
+            if !r.is_object() {
+                return Err(anyhow!("tls.reality must be an object, got {r}"));
+            }
+            b_strict(r, "enabled", "tls.reality")
+        }
+    }
+}
+
 fn reality_cfg(tls_cfg: &Value) -> Result<&Value> {
-    if !b(tls_cfg, "enabled") {
+    if !b_strict(tls_cfg, "enabled", "tls")? {
         return Err(anyhow!("tls.reality.enabled requires tls.enabled = true"));
+    }
+    if !reality_enabled_strict(tls_cfg)? {
+        return Err(anyhow!("tls.reality is not enabled"));
     }
     let r = tls_cfg
         .get("reality")
-        .filter(|r| b(r, "enabled"))
         .ok_or_else(|| anyhow!("tls.reality is not enabled"))?;
     for k in [
         "mldsa65_verify",
@@ -198,7 +218,11 @@ pub fn parse_duration(value: &str) -> Result<Option<Duration>> {
                 "tls.reality.max_time_difference: bad duration '{v}'"
             ));
         };
-        total += Duration::from_secs_f64(n * unit_secs);
+        let part = crate::core::duration_from_secs_f64(n * unit_secs)
+            .map_err(|_| anyhow!("tls.reality.max_time_difference: bad duration '{v}'"))?;
+        total = total
+            .checked_add(part)
+            .ok_or_else(|| anyhow!("tls.reality.max_time_difference: duration overflow '{v}'"))?;
         rest = &after[unit_len..];
     }
     if total.is_zero() {
@@ -217,9 +241,11 @@ pub struct ClientCfg {
 }
 
 pub fn parse_client_cfg(tls_cfg: &Value) -> Result<ClientCfg> {
+    crate::tls_util::validate_tls_fields(tls_cfg)?;
     let r = reality_cfg(tls_cfg)?;
     let public_key = decode_key32(
-        s(r, "public_key").ok_or_else(|| anyhow!("tls.reality.public_key: missing"))?,
+        s_strict(r, "public_key", "tls.reality")?
+            .ok_or_else(|| anyhow!("tls.reality.public_key: missing"))?,
         "public_key",
     )?;
     let short_id = match r.get("short_id") {
@@ -231,11 +257,11 @@ pub fn parse_client_cfg(tls_cfg: &Value) -> Result<ClientCfg> {
             ))
         }
     };
-    let alpn = crate::tls_util::alpn_list(tls_cfg);
+    let alpn = crate::tls_util::alpn_list_strict(tls_cfg)?;
     Ok(ClientCfg {
         public_key,
         short_id,
-        server_name: s(tls_cfg, "server_name")
+        server_name: s_strict(tls_cfg, "server_name", "tls")?
             .filter(|x| !x.is_empty())
             .map(|x| x.to_string()),
         alpn: if alpn.is_empty() {
@@ -257,25 +283,46 @@ pub struct ServerCfg {
 }
 
 pub fn parse_server_cfg(tls_cfg: &Value) -> Result<ServerCfg> {
+    crate::tls_util::validate_tls_fields(tls_cfg)?;
     let r = reality_cfg(tls_cfg)?;
-    for k in ["certificate", "certificate_path", "key", "key_path"] {
-        if s(tls_cfg, k).map(|x| !x.trim().is_empty()).unwrap_or(false) {
+    for k in ["certificate_path", "key_path"] {
+        if s_strict(tls_cfg, k, "tls")?
+            .map(|x| !x.trim().is_empty())
+            .unwrap_or(false)
+        {
             return Err(anyhow!(
                 "tls.{k} must not be combined with tls.reality (server)"
             ));
         }
     }
-    if tls_cfg
-        .get("acme")
-        .map(|a| b(a, "enabled"))
-        .unwrap_or(false)
-    {
-        return Err(anyhow!(
-            "tls.acme must not be combined with tls.reality (server)"
-        ));
+    for k in ["certificate", "key"] {
+        let non_empty = match tls_cfg.get(k) {
+            None | Some(Value::Null) => false,
+            Some(Value::String(x)) => !x.trim().is_empty(),
+            Some(Value::Array(a)) => a
+                .iter()
+                .any(|item| item.as_str().map(|x| !x.trim().is_empty()).unwrap_or(false)),
+            Some(_) => false, // already rejected by validate_tls_fields
+        };
+        if non_empty {
+            return Err(anyhow!(
+                "tls.{k} must not be combined with tls.reality (server)"
+            ));
+        }
+    }
+    if let Some(a) = tls_cfg.get("acme").filter(|v| !v.is_null()) {
+        if !a.is_object() {
+            return Err(anyhow!("tls.acme must be an object, got {a}"));
+        }
+        if b_strict(a, "enabled", "tls.acme")? {
+            return Err(anyhow!(
+                "tls.acme must not be combined with tls.reality (server)"
+            ));
+        }
     }
     let private_key = decode_key32(
-        s(r, "private_key").ok_or_else(|| anyhow!("tls.reality.private_key: missing"))?,
+        s_strict(r, "private_key", "tls.reality")?
+            .ok_or_else(|| anyhow!("tls.reality.private_key: missing"))?,
         "private_key",
     )?;
     let short_ids = match r.get("short_id") {
@@ -297,24 +344,34 @@ pub fn parse_server_cfg(tls_cfg: &Value) -> Result<ServerCfg> {
             ))
         }
     };
-    let handshake = r
-        .get("handshake")
-        .ok_or_else(|| anyhow!("tls.reality.handshake: missing (dest server/server_port)"))?;
-    let dest_host = s(handshake, "server")
+    let handshake = match r.get("handshake") {
+        None | Some(Value::Null) => {
+            return Err(anyhow!(
+                "tls.reality.handshake: missing (dest server/server_port)"
+            ))
+        }
+        Some(h) if h.is_object() => h,
+        Some(other) => {
+            return Err(anyhow!(
+                "tls.reality.handshake must be an object, got {other}"
+            ))
+        }
+    };
+    let dest_host = s_strict(handshake, "server", "tls.reality.handshake")?
         .filter(|x| !x.trim().is_empty())
         .ok_or_else(|| anyhow!("tls.reality.handshake.server: missing"))?
         .trim()
         .to_string();
-    let dest_port = match u(handshake, "server_port") {
-        None => 443,
-        Some(p) if (1..=65535).contains(&p) => p as u16,
-        Some(p) => {
-            return Err(anyhow!(
-                "tls.reality.handshake.server_port: invalid port {p}"
-            ))
-        }
-    };
-    let server_name = s(tls_cfg, "server_name")
+    let dest_port = u_strict_range(
+        handshake,
+        "server_port",
+        "tls.reality.handshake",
+        1,
+        u16::MAX as u64,
+    )?
+    .map(|p| p as u16)
+    .unwrap_or(443);
+    let server_name = s_strict(tls_cfg, "server_name", "tls")?
         .filter(|x| !x.trim().is_empty())
         .ok_or_else(|| anyhow!("tls.server_name: required for REALITY server (accepted SNI)"))?
         .trim()
@@ -340,8 +397,14 @@ pub fn parse_server_cfg(tls_cfg: &Value) -> Result<ServerCfg> {
 
 fn validate_no_transport(v: &Value) -> Result<()> {
     // Xray: REALITY only supports RAW, XHTTP and gRPC.
-    if let Some(tr) = v.get("transport") {
-        let t = s(tr, "type").unwrap_or("").trim().to_lowercase();
+    if let Some(tr) = v.get("transport").filter(|x| !x.is_null()) {
+        if !tr.is_object() {
+            return Err(anyhow!("transport must be an object, got {tr}"));
+        }
+        let t = s_strict(tr, "type", "transport")?
+            .unwrap_or("")
+            .trim()
+            .to_lowercase();
         if !t.is_empty() && !matches!(t.as_str(), "tcp" | "raw" | "xhttp" | "splithttp" | "grpc") {
             return Err(anyhow!(
                 "tls.reality with transport '{t}' is unsupported (REALITY only supports raw TCP, xhttp and grpc)"
@@ -355,7 +418,7 @@ fn validate_no_transport(v: &Value) -> Result<()> {
 /// outbound kinds that would otherwise silently ignore it.
 pub fn validate_outbound(v: &Value) -> Result<()> {
     let tls = v.get("tls").cloned().unwrap_or(Value::Null);
-    if !reality_enabled(&tls) {
+    if !reality_enabled_strict(&tls)? {
         return Ok(());
     }
     match kind_of(v).as_str() {
@@ -376,7 +439,7 @@ pub fn validate_outbound(v: &Value) -> Result<()> {
 /// inbound kinds that would otherwise silently ignore it.
 pub fn validate_inbound(v: &Value) -> Result<()> {
     let tls = v.get("tls").cloned().unwrap_or(Value::Null);
-    if !reality_enabled(&tls) {
+    if !reality_enabled_strict(&tls)? {
         return Ok(());
     }
     match kind_of(v).as_str() {
@@ -2232,5 +2295,150 @@ mod tests {
         assert_eq!(&buf, b"ok");
         drop(tls);
         server.await.unwrap();
+    }
+
+    #[test]
+    fn reality_strict_rejects_wrong_types_non_objects_and_port_wrap() {
+        use serde_json::json;
+        let (priv_key, pub_key) = test_keypair();
+        let priv_b64 = URL_SAFE_NO_PAD.encode(priv_key);
+        let pub_b64 = URL_SAFE_NO_PAD.encode(pub_key);
+
+        // Non-object tls / reality / wrong-typed enabled at validate_outbound/inbound
+        for (bad, expect) in [
+            (json!({"type": "vless", "tls": true}), "tls"),
+            (json!({"type": "vless", "tls": []}), "tls"),
+            (
+                json!({"type": "vless", "tls": {"reality": true}}),
+                "reality",
+            ),
+            (json!({"type": "vless", "tls": {"reality": []}}), "reality"),
+            (
+                json!({"type": "vless", "tls": {"reality": {"enabled": "true"}}}),
+                "enabled",
+            ),
+            (
+                json!({"type": "vless", "tls": {"reality": {"enabled": 0}}}),
+                "enabled",
+            ),
+        ] {
+            let err = validate_outbound(&bad).unwrap_err();
+            assert!(err.to_string().contains(expect), "outbound {bad}: {err}");
+            let err = validate_inbound(&bad).unwrap_err();
+            assert!(err.to_string().contains(expect), "inbound {bad}: {err}");
+        }
+
+        // Client wrong-typed fields
+        for (bad, expect) in [
+            (
+                json!({"enabled": "true", "reality": {"enabled": true, "public_key": pub_b64}}),
+                "enabled",
+            ),
+            (
+                json!({"enabled": true, "reality": {"enabled": true, "public_key": false}}),
+                "public_key",
+            ),
+            (
+                json!({"enabled": true, "reality": {"enabled": true, "public_key": 123}}),
+                "public_key",
+            ),
+            (
+                json!({"enabled": true, "server_name": false, "reality": {"enabled": true, "public_key": pub_b64}}),
+                "server_name",
+            ),
+            (
+                json!({"enabled": true, "alpn": 123, "reality": {"enabled": true, "public_key": pub_b64}}),
+                "alpn",
+            ),
+            (
+                json!({"enabled": true, "reality": {"enabled": true, "public_key": pub_b64, "short_id": 123}}),
+                "short_id",
+            ),
+        ] {
+            let err = parse_client_cfg(&bad).unwrap_err();
+            assert!(err.to_string().contains(expect), "client {bad}: {err}");
+        }
+
+        // Server wrong-typed fields, non-object handshake/acme, and port wrap/overflow
+        for (bad, expect) in [
+            (
+                json!({"enabled": true, "server_name": "example.com", "acme": true,
+                       "reality": {"enabled": true, "private_key": priv_b64, "handshake": {"server": "example.com"}}}),
+                "acme",
+            ),
+            (
+                json!({"enabled": true, "server_name": "example.com", "acme": {"enabled": "true"},
+                       "reality": {"enabled": true, "private_key": priv_b64, "handshake": {"server": "example.com"}}}),
+                "enabled",
+            ),
+            (
+                json!({"enabled": true, "server_name": "example.com",
+                       "reality": {"enabled": true, "private_key": false, "handshake": {"server": "example.com"}}}),
+                "private_key",
+            ),
+            (
+                json!({"enabled": true, "server_name": "example.com",
+                       "reality": {"enabled": true, "private_key": priv_b64, "handshake": "example.com:443"}}),
+                "handshake",
+            ),
+            (
+                json!({"enabled": true, "server_name": "example.com",
+                       "reality": {"enabled": true, "private_key": priv_b64, "handshake": []}}),
+                "handshake",
+            ),
+            (
+                json!({"enabled": true, "server_name": "example.com",
+                       "reality": {"enabled": true, "private_key": priv_b64, "handshake": {"server": 123}}}),
+                "server",
+            ),
+            (
+                json!({"enabled": true, "server_name": "example.com",
+                       "reality": {"enabled": true, "private_key": priv_b64, "handshake": {"server": "example.com", "server_port": "443"}}}),
+                "server_port",
+            ),
+            (
+                json!({"enabled": true, "server_name": "example.com",
+                       "reality": {"enabled": true, "private_key": priv_b64, "handshake": {"server": "example.com", "server_port": false}}}),
+                "server_port",
+            ),
+            (
+                json!({"enabled": true, "server_name": "example.com",
+                       "reality": {"enabled": true, "private_key": priv_b64, "handshake": {"server": "example.com", "server_port": 0}}}),
+                "server_port",
+            ),
+            (
+                json!({"enabled": true, "server_name": "example.com",
+                       "reality": {"enabled": true, "private_key": priv_b64, "handshake": {"server": "example.com", "server_port": 65537}}}),
+                "server_port",
+            ),
+            (
+                json!({"enabled": true, "server_name": false,
+                       "reality": {"enabled": true, "private_key": priv_b64, "handshake": {"server": "example.com"}}}),
+                "server_name",
+            ),
+        ] {
+            let err = parse_server_cfg(&bad).unwrap_err();
+            assert!(err.to_string().contains(expect), "server {bad}: {err}");
+        }
+
+        // Transport non-object or wrong-typed `type` under REALITY
+        let bad_tr_non_obj = json!({
+            "type": "vless",
+            "transport": "ws",
+            "tls": {"enabled": true, "reality": {"enabled": true, "public_key": pub_b64}}
+        });
+        assert!(validate_outbound(&bad_tr_non_obj)
+            .unwrap_err()
+            .to_string()
+            .contains("transport"));
+        let bad_tr_type = json!({
+            "type": "vless",
+            "transport": {"type": false},
+            "tls": {"enabled": true, "reality": {"enabled": true, "public_key": pub_b64}}
+        });
+        assert!(validate_outbound(&bad_tr_type)
+            .unwrap_err()
+            .to_string()
+            .contains("type"));
     }
 }

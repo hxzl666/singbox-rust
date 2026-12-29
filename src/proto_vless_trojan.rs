@@ -148,6 +148,26 @@ fn transport_cfg(v: &Value) -> Value {
     v.get("transport").cloned().unwrap_or(Value::Null)
 }
 
+fn validate_tls_and_transport_objects(v: &Value, ctx: &str) -> Result<()> {
+    if !v.is_object() {
+        return Err(anyhow!("{ctx} must be an object, got {v}"));
+    }
+    if let Some(tls) = v.get("tls").filter(|x| !x.is_null()) {
+        if !tls.is_object() {
+            return Err(anyhow!("{ctx} tls must be an object, got {tls}"));
+        }
+        let _ = b_strict(tls, "enabled", &format!("{ctx} tls"))?;
+        crate::tls_util::validate_utls(tls)?;
+    }
+    if let Some(tr) = v.get("transport").filter(|x| !x.is_null()) {
+        if !tr.is_object() {
+            return Err(anyhow!("{ctx} transport must be an object, got {tr}"));
+        }
+        let _ = s_strict(tr, "type", &format!("{ctx} transport"))?;
+    }
+    Ok(())
+}
+
 async fn dial_wire(v: &Value, server: &Addr) -> Result<BoxStream> {
     crate::reality::validate_outbound(v)?;
     if crate::xhttp::is_xhttp_transport(&transport_cfg(v)) {
@@ -205,7 +225,9 @@ async fn dial_wire_vision(v: &Value, server: &Addr) -> Result<VisionWire> {
     let tr = transport_cfg(v);
     let tls = crate::transport::client_tls_for_transport(&tls_cfg(v), &tr);
     let wire = tls_client_vision(stream, &tls, &server.host()).await?;
-    let tr_type = s(&tr, "type").unwrap_or("").trim();
+    let tr_type = s_strict(&tr, "type", "vless transport")?
+        .unwrap_or("")
+        .trim();
     if tr_type.is_empty() || tr_type == "tcp" {
         Ok(wire)
     } else {
@@ -223,7 +245,9 @@ async fn accept_wire_vision(stream: BoxStream, v: &Value) -> Result<Option<Visio
         TlsAcceptVision::Stream(wire) => {
             let wire = *wire;
             let tr = transport_cfg(v);
-            let tr_type = s(&tr, "type").unwrap_or("").trim();
+            let tr_type = s_strict(&tr, "type", "vless transport")?
+                .unwrap_or("")
+                .trim();
             if tr_type.is_empty() || tr_type == "tcp" {
                 Ok(Some(wire))
             } else {
@@ -261,7 +285,9 @@ fn validate_vision_transport(v: &Value, has_vision: bool, has_encryption: bool) 
     }
     let tr = transport_cfg(v);
     if !tr.is_null() {
-        let tr_type = s(&tr, "type").unwrap_or("").trim();
+        let tr_type = s_strict(&tr, "type", "vless transport")?
+            .unwrap_or("")
+            .trim();
         if !tr_type.is_empty() && tr_type != "tcp" {
             return Err(anyhow!(
                 "vless flow '{FLOW_VISION}' requires raw TCP + TLS/encryption (transport '{tr_type}' is unsupported with vision)"
@@ -3319,12 +3345,7 @@ const ANYTLS_UPDATE_PADDING_SCHEME: u8 = 6;
 /// `N=min-max[,c,min-max...]`). Returns the joined scheme to push to
 /// the client, or None when unset/empty (padding disabled upstream).
 fn anytls_padding_scheme(v: &Value) -> Result<Option<String>> {
-    let Some(raw) = v.get("padding_scheme") else {
-        return Ok(None);
-    };
-    let lines = raw
-        .as_array()
-        .ok_or_else(|| anyhow!("anytls padding_scheme must be an array of strings"))?;
+    let lines = arr_strict(v, "padding_scheme", "anytls")?;
     if lines.is_empty() {
         return Ok(None);
     }
@@ -3369,7 +3390,13 @@ fn anytls_padding_scheme(v: &Value) -> Result<Option<String>> {
 fn parse_duration_secs(v: &Value, key: &str) -> Result<Option<f64>> {
     match v.get(key) {
         None | Some(Value::Null) => Ok(None),
-        Some(Value::Number(n)) => Ok(n.as_f64()),
+        Some(Value::Number(n)) => {
+            let secs = n
+                .as_f64()
+                .filter(|f| f.is_finite() && *f >= 0.0)
+                .ok_or_else(|| anyhow!("anytls {key}: bad duration {n}"))?;
+            Ok(Some(secs))
+        }
         Some(Value::String(s)) => {
             let s = s.trim();
             let (num, mult) = if let Some(x) = s.strip_suffix("ms") {
@@ -3383,9 +3410,14 @@ fn parse_duration_secs(v: &Value, key: &str) -> Result<Option<f64>> {
             } else {
                 (s, 1.0)
             };
-            num.parse::<f64>()
-                .map(|n| Some(n * mult))
-                .map_err(|_| anyhow!("anytls {key}: bad duration '{s}'"))
+            let secs = num
+                .parse::<f64>()
+                .map(|n| n * mult)
+                .map_err(|_| anyhow!("anytls {key}: bad duration '{s}'"))?;
+            if !secs.is_finite() || secs < 0.0 {
+                return Err(anyhow!("anytls {key}: bad duration '{s}'"));
+            }
+            Ok(Some(secs))
         }
         Some(other) => Err(anyhow!("anytls {key} must be duration, got {other}")),
     }
@@ -3409,7 +3441,7 @@ fn validate_anytls_outbound(v: &Value) -> Result<()> {
             ));
         }
     }
-    if let Some(n) = u(v, "min_idle_session") {
+    if let Some(n) = u_strict_range(v, "min_idle_session", "anytls outbound", 0, i32::MAX as u64)? {
         if n != 0 {
             return Err(anyhow!(
                 "anytls min_idle_session unsupported (no session pool in this kernel)"
@@ -3420,8 +3452,13 @@ fn validate_anytls_outbound(v: &Value) -> Result<()> {
 }
 
 pub fn validate_anytls_inbound(v: &Value) -> Result<()> {
+    validate_tls_and_transport_objects(v, "anytls inbound")?;
+    let _ = s_strict(v, "tag", "anytls inbound")?;
+    let _ = s_strict(v, "listen", "anytls inbound")?;
+    let _ = u16_strict(v, "listen_port", "anytls inbound")?;
+    crate::reality::validate_inbound(v)?;
     anytls_padding_scheme(v)?;
-    if user_passwords(v).is_empty() {
+    if user_passwords(v, "anytls inbound")?.is_empty() {
         return Err(anyhow!("anytls inbound: no users configured"));
     }
     Ok(())
@@ -3628,38 +3665,49 @@ impl Outbound for AnyTlsOutbound {
 // ---------------- build_outbound ----------------
 
 pub fn build_outbound(v: &Value) -> Result<Option<OutboundRef>> {
-    if matches!(kind_of(v).as_str(), "vless" | "trojan" | "anytls") {
-        if let Some(tls) = v.get("tls") {
-            crate::tls_util::validate_utls(tls)?;
-        }
+    let kind = kind_of(v);
+    if matches!(kind.as_str(), "vless" | "trojan" | "anytls") {
+        let ctx = format!("{kind} outbound");
+        validate_tls_and_transport_objects(v, &ctx)?;
+        let _ = s_strict(v, "tag", &ctx)?;
         crate::reality::validate_outbound(v)?;
     }
-    match kind_of(v).as_str() {
+    match kind.as_str() {
         "vless" => {
             validate_no_multiplex(v, "vless")?;
-            let flow = validate_flow(s_strict(v, "flow", "vless")?.unwrap_or(""))?;
-            let encryption =
-                VlessEncClient::from_config(s_strict(v, "encryption", "vless")?.unwrap_or(""))?;
+            let flow = validate_flow(s_strict(v, "flow", "vless outbound")?.unwrap_or(""))?;
+            let encryption = VlessEncClient::from_config(
+                s_strict(v, "encryption", "vless outbound")?.unwrap_or(""),
+            )?;
             validate_vision_transport(v, flow == FLOW_VISION, encryption.is_some())?;
-            if let Some(ec) = s_strict(v, "encryption_cipher", "vless")? {
+            if let Some(ec) = s_strict(v, "encryption_cipher", "vless outbound")? {
                 if !ec.trim().is_empty() {
                     return Err(anyhow!(
                         "vless encryption_cipher '{ec}' is not a standard Xray VLESS encryption field"
                     ));
                 }
             }
-            if let Some(pe) = s_strict(v, "packet_encoding", "vless")? {
+            if let Some(pe) = s_strict(v, "packet_encoding", "vless outbound")? {
                 if !pe.trim().is_empty() {
                     return Err(anyhow!(
                         "vless packet_encoding '{pe}' unsupported (XUDP/PacketAddr not implemented; omit packet_encoding for cmd=2 UDP)"
                     ));
                 }
             }
-            let uuid = parse_uuid(s(v, "uuid").ok_or_else(|| anyhow!("vless: missing uuid"))?)?;
+            let uuid = parse_uuid(
+                s_strict(v, "uuid", "vless outbound")?
+                    .ok_or_else(|| anyhow!("vless outbound: missing uuid"))?,
+            )?;
+            let server = server_addr(v)?;
+            if server.port() == 0 {
+                return Err(anyhow!(
+                    "vless outbound server_port must be in 1..=65535, got 0"
+                ));
+            }
             Ok(Some(Arc::new(VlessOutbound {
                 tag: tag_of(v),
                 cfg: v.clone(),
-                server: server_addr(v)?,
+                server,
                 uuid,
                 flow,
                 encryption,
@@ -3667,29 +3715,43 @@ pub fn build_outbound(v: &Value) -> Result<Option<OutboundRef>> {
         }
         "trojan" => {
             validate_no_multiplex(v, "trojan")?;
-            if let Some(fl) = s_strict(v, "flow", "trojan")? {
+            if let Some(fl) = s_strict(v, "flow", "trojan outbound")? {
                 if !fl.trim().is_empty() {
                     return Err(anyhow!("trojan flow '{fl}' unsupported"));
                 }
             }
+            let server = server_addr(v)?;
+            if server.port() == 0 {
+                return Err(anyhow!(
+                    "trojan outbound server_port must be in 1..=65535, got 0"
+                ));
+            }
+            let password = s_strict(v, "password", "trojan outbound")?
+                .ok_or_else(|| anyhow!("trojan outbound: missing password"))?
+                .to_string();
             Ok(Some(Arc::new(TrojanOutbound {
                 tag: tag_of(v),
                 cfg: v.clone(),
-                server: server_addr(v)?,
-                password: s(v, "password")
-                    .ok_or_else(|| anyhow!("trojan: missing password"))?
-                    .to_string(),
+                server,
+                password,
             })))
         }
         "anytls" => {
             validate_anytls_outbound(v)?;
+            let server = server_addr(v)?;
+            if server.port() == 0 {
+                return Err(anyhow!(
+                    "anytls outbound server_port must be in 1..=65535, got 0"
+                ));
+            }
+            let password = s_strict(v, "password", "anytls outbound")?
+                .ok_or_else(|| anyhow!("anytls outbound: missing password"))?
+                .to_string();
             Ok(Some(Arc::new(AnyTlsOutbound {
                 tag: tag_of(v),
                 cfg: v.clone(),
-                server: server_addr(v)?,
-                password: s(v, "password")
-                    .ok_or_else(|| anyhow!("anytls: missing password"))?
-                    .to_string(),
+                server,
+                password,
             })))
         }
         _ => Ok(None),
@@ -3699,24 +3761,29 @@ pub fn build_outbound(v: &Value) -> Result<Option<OutboundRef>> {
 // ---------------- inbounds ----------------
 
 fn listen_addr(v: &Value) -> Result<SocketAddr> {
-    let listen = s(v, "listen").unwrap_or("0.0.0.0");
-    let port = u(v, "listen_port")
-        .ok_or_else(|| anyhow!("inbound {}: missing listen_port", kind_of(v)))?
-        as u16;
+    let ctx = format!("{} inbound", kind_of(v));
+    let listen = s_strict(v, "listen", &ctx)?.unwrap_or("0.0.0.0");
+    let port =
+        u16_strict(v, "listen_port", &ctx)?.ok_or_else(|| anyhow!("{ctx}: missing listen_port"))?;
     Ok(format!("{listen}:{port}").parse()?)
 }
 
-fn user_passwords(v: &Value) -> Vec<String> {
+fn user_passwords(v: &Value, ctx: &str) -> Result<Vec<String>> {
     let mut out = Vec::new();
-    if let Some(p) = s(v, "password") {
+    if let Some(p) = s_strict(v, "password", ctx)? {
         out.push(p.to_string());
     }
-    for user in arr(v, "users") {
-        if let Some(p) = s(user, "password") {
-            out.push(p.to_string());
+    for (idx, user) in arr_strict(v, "users", ctx)?.into_iter().enumerate() {
+        if !user.is_object() {
+            return Err(anyhow!("{ctx} users[{idx}] must be an object, got {user}"));
         }
+        let user_ctx = format!("{ctx} users[{idx}]");
+        let _ = s_strict(user, "name", &user_ctx)?;
+        let p = s_strict(user, "password", &user_ctx)?
+            .ok_or_else(|| anyhow!("{user_ctx}: missing password"))?;
+        out.push(p.to_string());
     }
-    out
+    Ok(out)
 }
 
 #[derive(Clone)]
@@ -3727,21 +3794,31 @@ struct VlessUser {
 
 fn vless_users(v: &Value) -> Result<Vec<VlessUser>> {
     let mut out = Vec::new();
-    if let Some(x) = s(v, "uuid") {
-        let flow = validate_flow(s(v, "flow").unwrap_or(""))?;
+    let root_flow = validate_flow(s_strict(v, "flow", "vless inbound")?.unwrap_or(""))?;
+    if let Some(x) = s_strict(v, "uuid", "vless inbound")? {
+        out.push(VlessUser {
+            uuid: parse_uuid(x)?,
+            flow: root_flow,
+        });
+    }
+    for (idx, user) in arr_strict(v, "users", "vless inbound")?
+        .into_iter()
+        .enumerate()
+    {
+        if !user.is_object() {
+            return Err(anyhow!(
+                "vless inbound users[{idx}] must be an object, got {user}"
+            ));
+        }
+        let user_ctx = format!("vless inbound users[{idx}]");
+        let _ = s_strict(user, "name", &user_ctx)?;
+        let flow = validate_flow(s_strict(user, "flow", &user_ctx)?.unwrap_or(""))?;
+        let x = s_strict(user, "uuid", &user_ctx)?
+            .ok_or_else(|| anyhow!("{user_ctx}: missing uuid"))?;
         out.push(VlessUser {
             uuid: parse_uuid(x)?,
             flow,
         });
-    }
-    for user in arr(v, "users") {
-        let flow = validate_flow(s(user, "flow").unwrap_or(""))?;
-        if let Some(x) = s(user, "uuid") {
-            out.push(VlessUser {
-                uuid: parse_uuid(x)?,
-                flow,
-            });
-        }
     }
     Ok(out)
 }
@@ -4233,46 +4310,79 @@ async fn handle_anytls_with_pool_deadline(
     }
 }
 
+fn validate_vless_inbound(v: &Value) -> Result<(Vec<VlessUser>, Option<Arc<VlessEncServer>>)> {
+    validate_tls_and_transport_objects(v, "vless inbound")?;
+    let _ = s_strict(v, "tag", "vless inbound")?;
+    let _ = s_strict(v, "listen", "vless inbound")?;
+    let _ = u16_strict(v, "listen_port", "vless inbound")?;
+    crate::reality::validate_inbound(v)?;
+    validate_no_multiplex(v, "vless")?;
+    let dec =
+        VlessEncServer::from_config(s_strict(v, "decryption", "vless inbound")?.unwrap_or(""))?;
+    let users = vless_users(v)?;
+    if users.is_empty() {
+        return Err(anyhow!("vless inbound: no users configured"));
+    }
+    let has_vision = users.iter().any(|u| u.flow == FLOW_VISION);
+    validate_vision_transport(v, has_vision, dec.is_some())?;
+    Ok((users, dec))
+}
+
+fn validate_trojan_inbound(v: &Value) -> Result<Vec<String>> {
+    validate_tls_and_transport_objects(v, "trojan inbound")?;
+    let _ = s_strict(v, "tag", "trojan inbound")?;
+    let _ = s_strict(v, "listen", "trojan inbound")?;
+    let _ = u16_strict(v, "listen_port", "trojan inbound")?;
+    crate::reality::validate_inbound(v)?;
+    validate_no_multiplex(v, "trojan")?;
+    if let Some(fl) = s_strict(v, "flow", "trojan inbound")? {
+        if !fl.trim().is_empty() {
+            return Err(anyhow!("trojan inbound flow '{fl}' unsupported"));
+        }
+    }
+    for (idx, user) in arr_strict(v, "users", "trojan inbound")?
+        .into_iter()
+        .enumerate()
+    {
+        if !user.is_object() {
+            return Err(anyhow!(
+                "trojan inbound users[{idx}] must be an object, got {user}"
+            ));
+        }
+        let user_ctx = format!("trojan inbound users[{idx}]");
+        if let Some(fl) = s_strict(user, "flow", &user_ctx)? {
+            if !fl.trim().is_empty() {
+                return Err(anyhow!("trojan inbound user flow '{fl}' unsupported"));
+            }
+        }
+    }
+    let passwords = user_passwords(v, "trojan inbound")?;
+    if passwords.is_empty() {
+        return Err(anyhow!("trojan inbound: no users configured"));
+    }
+    Ok(passwords)
+}
+
 pub async fn serve_inbound(v: Value, router: Arc<crate::route::Router>) -> Result<Option<()>> {
     let kind = kind_of(&v);
     match kind.as_str() {
         "vless" | "trojan" | "anytls" => {}
         _ => return Ok(None),
     }
-    crate::reality::validate_inbound(&v)?;
-    // Validate inbound config eagerly at startup so bad flow/decryption/users fail fast
-    let (vless_users_cfg, vless_dec_cfg) = if kind == "vless" {
-        validate_no_multiplex(&v, "vless")?;
-        let dec = VlessEncServer::from_config(s(&v, "decryption").unwrap_or(""))?;
-        let users = vless_users(&v)?;
-        if users.is_empty() {
-            return Err(anyhow!("vless inbound: no users configured"));
-        }
-        let has_vision = users.iter().any(|u| u.flow == FLOW_VISION);
-        validate_vision_transport(&v, has_vision, dec.is_some())?;
-        (Some(users), dec)
+    // Validate inbound config eagerly at startup so bad flow/decryption/users/types fail fast
+    let (vless_users_cfg, vless_dec_cfg, passwords_cfg, anytls_pad_cfg) = if kind == "vless" {
+        let (users, dec) = validate_vless_inbound(&v)?;
+        (Some(users), dec, None, None)
     } else if kind == "trojan" {
-        validate_no_multiplex(&v, "trojan")?;
-        if let Some(fl) = s(&v, "flow") {
-            if !fl.trim().is_empty() {
-                return Err(anyhow!("trojan inbound flow '{fl}' unsupported"));
-            }
-        }
-        for user in arr(&v, "users") {
-            if let Some(fl) = s(user, "flow") {
-                if !fl.trim().is_empty() {
-                    return Err(anyhow!("trojan inbound user flow '{fl}' unsupported"));
-                }
-            }
-        }
-        if user_passwords(&v).is_empty() {
-            return Err(anyhow!("trojan inbound: no users configured"));
-        }
-        (None, None)
+        let passwords = validate_trojan_inbound(&v)?;
+        (None, None, Some(passwords), None)
     } else {
         validate_anytls_inbound(&v)?;
-        (None, None)
+        let passwords = user_passwords(&v, "anytls inbound")?;
+        let pad = anytls_padding_scheme(&v)?;
+        (None, None, Some(passwords), pad)
     };
+    let bind_addr = listen_addr(&v)?;
 
     if crate::xhttp::is_xhttp_transport(&transport_cfg(&v)) {
         // xhttp listener: TCP H1/H2 or UDP H3, one callback per
@@ -4285,7 +4395,8 @@ pub async fn serve_inbound(v: Value, router: Arc<crate::route::Router>) -> Resul
             let kind = kind.clone();
             let vless_users_cfg = vless_users_cfg.clone();
             let vless_dec_cfg = vless_dec_cfg.clone();
-            let v = v.clone();
+            let passwords_cfg = passwords_cfg.clone();
+            let anytls_pad_cfg = anytls_pad_cfg.clone();
             std::sync::Arc::new(move |stream: BoxStream| {
                 let Some(pending) = crate::relay::try_acquire_pending() else {
                     return;
@@ -4294,7 +4405,8 @@ pub async fn serve_inbound(v: Value, router: Arc<crate::route::Router>) -> Resul
                 let kind = kind.clone();
                 let vless_users_cfg = vless_users_cfg.clone();
                 let vless_dec_cfg = vless_dec_cfg.clone();
-                let v = v.clone();
+                let passwords_cfg = passwords_cfg.clone();
+                let anytls_pad_cfg = anytls_pad_cfg.clone();
                 let inbound_tag = inbound_tag.clone();
                 tokio::spawn(crate::relay::with_pending(pending, async move {
                     let result: Result<()> = async {
@@ -4308,16 +4420,16 @@ pub async fn serve_inbound(v: Value, router: Arc<crate::route::Router>) -> Resul
                                 handle_vless(wire, &inbound_tag, users, router).await
                             }
                             "trojan" => {
-                                handle_trojan(stream, &inbound_tag, user_passwords(&v), router)
+                                handle_trojan(stream, &inbound_tag, passwords_cfg.unwrap(), router)
                                     .await
                             }
                             _ => {
                                 handle_anytls(
                                     stream,
                                     &inbound_tag,
-                                    user_passwords(&v),
+                                    passwords_cfg.unwrap(),
                                     router,
-                                    anytls_padding_scheme(&v)?,
+                                    anytls_pad_cfg,
                                 )
                                 .await
                             }
@@ -4334,7 +4446,7 @@ pub async fn serve_inbound(v: Value, router: Arc<crate::route::Router>) -> Resul
         return Ok(Some(()));
     }
 
-    let listener = TcpListener::bind(listen_addr(&v)?).await?;
+    let listener = TcpListener::bind(bind_addr).await?;
     loop {
         let (tcp, _peer) = listener.accept().await?;
         let Some(pending) = crate::relay::try_acquire_pending() else {
@@ -4346,6 +4458,8 @@ pub async fn serve_inbound(v: Value, router: Arc<crate::route::Router>) -> Resul
         let kind = kind.clone();
         let vless_users_cfg = vless_users_cfg.clone();
         let vless_dec_cfg = vless_dec_cfg.clone();
+        let passwords_cfg = passwords_cfg.clone();
+        let anytls_pad_cfg = anytls_pad_cfg.clone();
         tokio::spawn(crate::relay::with_pending(pending, async move {
             let result: Result<()> = async {
                 match kind.as_str() {
@@ -4373,7 +4487,7 @@ pub async fn serve_inbound(v: Value, router: Arc<crate::route::Router>) -> Resul
                             Some(s) => s,
                             None => return Ok(()),
                         };
-                        handle_trojan(stream, &tag_of(&v), user_passwords(&v), router).await
+                        handle_trojan(stream, &tag_of(&v), passwords_cfg.unwrap(), router).await
                     }
                     _ => {
                         let stream = match accept_wire(Box::pin(tcp) as BoxStream, &v).await? {
@@ -4383,9 +4497,9 @@ pub async fn serve_inbound(v: Value, router: Arc<crate::route::Router>) -> Resul
                         handle_anytls(
                             stream,
                             &tag_of(&v),
-                            user_passwords(&v),
+                            passwords_cfg.unwrap(),
                             router,
-                            anytls_padding_scheme(&v)?,
+                            anytls_pad_cfg,
                         )
                         .await
                     }
@@ -4411,14 +4525,8 @@ pub async fn handle_stream(
     let kind = kind_of(v);
     match kind.as_str() {
         "vless" => {
-            validate_no_multiplex(v, "vless")?;
-            let dec = VlessEncServer::from_config(s(v, "decryption").unwrap_or(""))?;
-            let users = vless_users(v)?;
-            if users.is_empty() {
-                return Err(anyhow!("vless inbound: no users configured"));
-            }
+            let (users, dec) = validate_vless_inbound(v)?;
             let has_vision = users.iter().any(|u| u.flow == FLOW_VISION);
-            validate_vision_transport(v, has_vision, dec.is_some())?;
             let mut wire = if has_vision {
                 match accept_wire_vision(stream, v).await? {
                     Some(w) => w,
@@ -4436,23 +4544,7 @@ pub async fn handle_stream(
             handle_vless(wire, &tag_of(v), users, router).await
         }
         "trojan" => {
-            validate_no_multiplex(v, "trojan")?;
-            if let Some(fl) = s_strict(v, "flow", "trojan")? {
-                if !fl.trim().is_empty() {
-                    return Err(anyhow!("trojan inbound flow '{fl}' unsupported"));
-                }
-            }
-            for user in arr(v, "users") {
-                if let Some(fl) = s_strict(user, "flow", "trojan user")? {
-                    if !fl.trim().is_empty() {
-                        return Err(anyhow!("trojan inbound user flow '{fl}' unsupported"));
-                    }
-                }
-            }
-            let passwords = user_passwords(v);
-            if passwords.is_empty() {
-                return Err(anyhow!("trojan inbound: no users configured"));
-            }
+            let passwords = validate_trojan_inbound(v)?;
             let stream = match accept_wire(stream, v).await? {
                 Some(s) => s,
                 None => return Ok(()),
@@ -4460,22 +4552,14 @@ pub async fn handle_stream(
             handle_trojan(stream, &tag_of(v), passwords, router).await
         }
         "anytls" => {
-            let passwords = user_passwords(v);
-            if passwords.is_empty() {
-                return Err(anyhow!("anytls inbound: no users configured"));
-            }
+            validate_anytls_inbound(v)?;
+            let passwords = user_passwords(v, "anytls inbound")?;
+            let padding = anytls_padding_scheme(v)?;
             let stream = match accept_wire(stream, v).await? {
                 Some(s) => s,
                 None => return Ok(()),
             };
-            handle_anytls(
-                stream,
-                &tag_of(v),
-                passwords,
-                router,
-                anytls_padding_scheme(v)?,
-            )
-            .await
+            handle_anytls(stream, &tag_of(v), passwords, router, padding).await
         }
         other => Err(anyhow!("handle_stream unsupported inbound type: {other}")),
     }
@@ -7000,5 +7084,207 @@ mod tests {
         assert_eq!(from2, dest2);
         assert_eq!(got2, b"anytls-udp-2");
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn vless_trojan_anytls_strict_config_type_and_range_validation() {
+        let uuid = "11111111-2222-3333-4444-555555555555";
+
+        // Outbounds: wrong types (incl. default-like), wraps, nested objects
+        let bad_outbounds: Vec<(&str, Value)> = vec![
+            (
+                "uuid",
+                json!({"type": "vless", "tag": "vl", "server": "127.0.0.1", "server_port": 443, "uuid": 12345}),
+            ),
+            (
+                "flow",
+                json!({"type": "vless", "tag": "vl", "server": "127.0.0.1", "server_port": 443, "uuid": uuid, "flow": false}),
+            ),
+            (
+                "packet_encoding",
+                json!({"type": "vless", "tag": "vl", "server": "127.0.0.1", "server_port": 443, "uuid": uuid, "packet_encoding": 0}),
+            ),
+            (
+                "server_port",
+                json!({"type": "vless", "tag": "vl", "server": "127.0.0.1", "server_port": 65537, "uuid": uuid}),
+            ),
+            (
+                "server_port",
+                json!({"type": "vless", "tag": "vl", "server": "127.0.0.1", "server_port": 0, "uuid": uuid}),
+            ),
+            (
+                "tls",
+                json!({"type": "vless", "tag": "vl", "server": "127.0.0.1", "server_port": 443, "uuid": uuid, "tls": []}),
+            ),
+            (
+                "enabled",
+                json!({"type": "vless", "tag": "vl", "server": "127.0.0.1", "server_port": 443, "uuid": uuid, "tls": {"enabled": 0}}),
+            ),
+            (
+                "transport",
+                json!({"type": "vless", "tag": "vl", "server": "127.0.0.1", "server_port": 443, "uuid": uuid, "transport": false}),
+            ),
+            (
+                "type",
+                json!({"type": "vless", "tag": "vl", "server": "127.0.0.1", "server_port": 443, "uuid": uuid, "transport": {"type": 123}}),
+            ),
+            (
+                "multiplex",
+                json!({"type": "vless", "tag": "vl", "server": "127.0.0.1", "server_port": 443, "uuid": uuid, "multiplex": []}),
+            ),
+            (
+                "password",
+                json!({"type": "trojan", "tag": "tr", "server": "127.0.0.1", "server_port": 443, "password": 123}),
+            ),
+            (
+                "flow",
+                json!({"type": "trojan", "tag": "tr", "server": "127.0.0.1", "server_port": 443, "password": "pw", "flow": false}),
+            ),
+            (
+                "server_port",
+                json!({"type": "trojan", "tag": "tr", "server": "127.0.0.1", "server_port": 65537, "password": "pw"}),
+            ),
+            (
+                "password",
+                json!({"type": "anytls", "tag": "at", "server": "127.0.0.1", "server_port": 443, "password": false}),
+            ),
+            (
+                "min_idle_session",
+                json!({"type": "anytls", "tag": "at", "server": "127.0.0.1", "server_port": 443, "password": "pw", "min_idle_session": "5"}),
+            ),
+            (
+                "min_idle_session",
+                json!({"type": "anytls", "tag": "at", "server": "127.0.0.1", "server_port": 443, "password": "pw", "min_idle_session": ""}),
+            ),
+            (
+                "min_idle_session",
+                json!({"type": "anytls", "tag": "at", "server": "127.0.0.1", "server_port": 443, "password": "pw", "min_idle_session": 4294967296u64}),
+            ),
+            (
+                "idle_session_timeout",
+                json!({"type": "anytls", "tag": "at", "server": "127.0.0.1", "server_port": 443, "password": "pw", "idle_session_timeout": "NaN"}),
+            ),
+        ];
+        for (field, cfg) in bad_outbounds {
+            let err = build_outbound(&cfg)
+                .err()
+                .unwrap_or_else(|| panic!("expected outbound error for {field}: {cfg}"));
+            assert!(
+                err.to_string().contains(field),
+                "expected outbound error mentioning {field}, got: {err}"
+            );
+        }
+
+        // Inbounds (VLESS, Trojan, AnyTLS): both serve_inbound startup AND direct handle_stream
+        let router = direct_router();
+        let bad_inbounds: Vec<(&str, Value)> = vec![
+            // VLESS-TYPE-01 exact cases
+            (
+                "flow",
+                json!({"type": "vless", "tag": "vli", "listen": "127.0.0.1", "listen_port": 10443, "uuid": uuid, "flow": false}),
+            ),
+            (
+                "flow",
+                json!({"type": "vless", "tag": "vli", "listen": "127.0.0.1", "listen_port": 10443, "users": [{"uuid": uuid, "flow": false}]}),
+            ),
+            (
+                "decryption",
+                json!({"type": "vless", "tag": "vli", "listen": "127.0.0.1", "listen_port": 10443, "users": [{"uuid": uuid}], "decryption": false}),
+            ),
+            (
+                "users",
+                json!({"type": "vless", "tag": "vli", "listen": "127.0.0.1", "listen_port": 10443, "users": {}}),
+            ),
+            (
+                "users[0]",
+                json!({"type": "vless", "tag": "vli", "listen": "127.0.0.1", "listen_port": 10443, "users": ["not-an-object"]}),
+            ),
+            (
+                "uuid",
+                json!({"type": "vless", "tag": "vli", "listen": "127.0.0.1", "listen_port": 10443, "users": [{"uuid": uuid}, {"uuid": 123}]}),
+            ),
+            (
+                "listen_port",
+                json!({"type": "vless", "tag": "vli", "listen": "127.0.0.1", "listen_port": 65537, "users": [{"uuid": uuid}]}),
+            ),
+            (
+                "listen",
+                json!({"type": "vless", "tag": "vli", "listen": 123, "listen_port": 10443, "users": [{"uuid": uuid}]}),
+            ),
+            (
+                "tls",
+                json!({"type": "vless", "tag": "vli", "listen": "127.0.0.1", "listen_port": 10443, "users": [{"uuid": uuid}], "tls": []}),
+            ),
+            (
+                "type",
+                json!({"type": "vless", "tag": "vli", "listen": "127.0.0.1", "listen_port": 10443, "users": [{"uuid": uuid}], "transport": {"type": false}}),
+            ),
+            // Trojan inbound
+            (
+                "flow",
+                json!({"type": "trojan", "tag": "tri", "listen": "127.0.0.1", "listen_port": 10443, "password": "pw", "flow": false}),
+            ),
+            (
+                "flow",
+                json!({"type": "trojan", "tag": "tri", "listen": "127.0.0.1", "listen_port": 10443, "users": [{"password": "pw", "flow": 123}]}),
+            ),
+            (
+                "users[0]",
+                json!({"type": "trojan", "tag": "tri", "listen": "127.0.0.1", "listen_port": 10443, "users": [null]}),
+            ),
+            (
+                "password",
+                json!({"type": "trojan", "tag": "tri", "listen": "127.0.0.1", "listen_port": 10443, "users": [{"password": "ok"}, {"password": 123}]}),
+            ),
+            (
+                "listen_port",
+                json!({"type": "trojan", "tag": "tri", "listen": "127.0.0.1", "listen_port": 65537, "password": "pw"}),
+            ),
+            // AnyTLS inbound
+            (
+                "users[0]",
+                json!({"type": "anytls", "tag": "ati", "listen": "127.0.0.1", "listen_port": 10443, "users": ["pw"]}),
+            ),
+            (
+                "password",
+                json!({"type": "anytls", "tag": "ati", "listen": "127.0.0.1", "listen_port": 10443, "users": [{"password": false}]}),
+            ),
+            (
+                "padding_scheme",
+                json!({"type": "anytls", "tag": "ati", "listen": "127.0.0.1", "listen_port": 10443, "password": "pw", "padding_scheme": false}),
+            ),
+            (
+                "listen_port",
+                json!({"type": "anytls", "tag": "ati", "listen": "127.0.0.1", "listen_port": 65537, "password": "pw"}),
+            ),
+        ];
+        for (field, cfg) in bad_inbounds {
+            let err = serve_inbound(cfg.clone(), router.clone())
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("expected serve_inbound error for {field}: {cfg}"));
+            assert!(
+                err.to_string().contains(field),
+                "serve_inbound error should mention {field}, got: {err}"
+            );
+            let (a, _b) = tokio::io::duplex(64);
+            let err_hs = handle_stream(&cfg, Box::pin(a), router.clone())
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("expected handle_stream error for {field}: {cfg}"));
+            assert!(
+                err_hs.to_string().contains(field),
+                "handle_stream error should mention {field}, got: {err_hs}"
+            );
+            if cfg["type"] == "anytls" {
+                let err_v = validate_anytls_inbound(&cfg).err().unwrap_or_else(|| {
+                    panic!("expected validate_anytls_inbound error for {field}: {cfg}")
+                });
+                assert!(
+                    err_v.to_string().contains(field),
+                    "validate_anytls_inbound error should mention {field}, got: {err_v}"
+                );
+            }
+        }
     }
 }

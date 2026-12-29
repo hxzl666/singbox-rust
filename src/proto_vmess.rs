@@ -429,8 +429,19 @@ fn parse_uuid(sv: &str) -> Result<[u8; 16]> {
         .map_err(|_| anyhow!("bad uuid: {sv}"))?
         .as_bytes())
 }
-fn security_of(v: &Value) -> Result<u8> {
-    match s(v, "security").unwrap_or("auto") {
+fn obj_strict<'a>(v: &'a Value, k: &str, ctx: &str) -> Result<Option<&'a Value>> {
+    if !v.is_object() && !v.is_null() {
+        return Err(anyhow!("{ctx} must be an object, got {v}"));
+    }
+    match v.get(k) {
+        None | Some(Value::Null) => Ok(None),
+        Some(o) if o.is_object() => Ok(Some(o)),
+        Some(other) => Err(anyhow!("{ctx} {k} must be an object, got {other}")),
+    }
+}
+
+fn security_of_str(sec: &str) -> Result<u8> {
+    match sec {
         "auto" | "aes-128-gcm" => Ok(SEC_AES128GCM),
         "chacha20-poly1305" => Ok(SEC_CHACHA),
         other => Err(anyhow!(
@@ -439,8 +450,17 @@ fn security_of(v: &Value) -> Result<u8> {
     }
 }
 
+fn security_of(v: &Value) -> Result<u8> {
+    security_of_str(s_strict(v, "security", "vmess outbound")?.unwrap_or("auto"))
+}
+
 fn validate_vmess_common_cfg(v: &Value) -> Result<()> {
-    if let Some(m) = v.get("multiplex").filter(|x| !x.is_null()) {
+    if !v.is_object() {
+        return Err(anyhow!("vmess config must be an object, got {v}"));
+    }
+    let _ = obj_strict(v, "tls", "vmess")?;
+    let _ = obj_strict(v, "transport", "vmess")?;
+    if let Some(m) = obj_strict(v, "multiplex", "vmess")? {
         if b_strict(m, "enabled", "vmess multiplex")? {
             return Err(anyhow!("vmess multiplex is unsupported in this kernel"));
         }
@@ -739,21 +759,29 @@ pub fn build_outbound(v: &Value) -> Result<Option<OutboundRef>> {
         return Ok(None);
     }
     validate_vmess_common_cfg(v)?;
+    let _ = s_strict(v, "tag", "vmess outbound")?;
     crate::reality::validate_outbound(v)?;
-    let alter_id = u(v, "alter_id").unwrap_or(0);
-    if alter_id > 1024 {
-        return Err(anyhow!("vmess alter_id {alter_id} too large (max 1024)"));
-    }
+    let alter_id = u_strict_range(v, "alter_id", "vmess outbound", 0, 1024)?.unwrap_or(0);
     let security = if alter_id > 0 {
-        crate::proto_vmess_legacy::security_of_legacy(s(v, "security").unwrap_or("auto"))?
+        crate::proto_vmess_legacy::security_of_legacy(
+            s_strict(v, "security", "vmess outbound")?.unwrap_or("auto"),
+        )?
     } else {
         security_of(v)?
     };
+    let server = server_addr(v)?;
+    if server.port() == 0 {
+        return Err(anyhow!(
+            "vmess outbound server_port must be in 1..=65535, got 0"
+        ));
+    }
+    let uuid_str = s_strict(v, "uuid", "vmess outbound")?
+        .ok_or_else(|| anyhow!("vmess outbound: missing uuid"))?;
     Ok(Some(Arc::new(VmessOutbound {
         tag: tag_of(v),
         cfg: v.clone(),
-        server: server_addr(v)?,
-        uuid: parse_uuid(s(v, "uuid").ok_or_else(|| anyhow!("vmess: missing uuid"))?)?,
+        server,
+        uuid: parse_uuid(uuid_str)?,
         security,
         alter_id: alter_id as u32,
     })))
@@ -1042,52 +1070,66 @@ async fn handle_vmess_udp(
     Ok(())
 }
 
-pub async fn serve_inbound(v: Value, router: Arc<crate::route::Router>) -> Result<Option<()>> {
-    if kind_of(&v) != "vmess" {
-        return Ok(None);
-    }
-    validate_vmess_common_cfg(&v)?;
-    crate::reality::validate_inbound(&v)?;
+type VmessInboundCfg = (Vec<[u8; 16]>, Vec<([u8; 16], u32)>);
+
+fn parse_vmess_inbound_cfg(v: &Value) -> Result<VmessInboundCfg> {
+    validate_vmess_common_cfg(v)?;
+    let _ = s_strict(v, "tag", "vmess inbound")?;
+    let _ = s_strict(v, "security", "vmess inbound")?;
+    crate::reality::validate_inbound(v)?;
     let mut uuids = Vec::new();
     let mut legacy_users: Vec<([u8; 16], u32)> = Vec::new();
-    if let Some(x) = s(&v, "uuid") {
+    let root_alter_snake = u_strict_range(v, "alter_id", "vmess inbound", 0, 1024)?;
+    let root_alter_camel = u_strict_range(v, "alterId", "vmess inbound", 0, 1024)?;
+    let root_alter = root_alter_snake.or(root_alter_camel).unwrap_or(0);
+    if let Some(x) = s_strict(v, "uuid", "vmess inbound")? {
         let uuid = parse_uuid(x)?;
         uuids.push(uuid);
-        let alter = u(&v, "alter_id").or_else(|| u(&v, "alterId")).unwrap_or(0);
-        if alter > 1024 {
-            return Err(anyhow!(
-                "vmess inbound alter_id {alter} too large (max 1024)"
-            ));
-        }
-        if alter > 0 {
-            legacy_users.push((uuid, alter as u32));
+        if root_alter > 0 {
+            legacy_users.push((uuid, root_alter as u32));
         }
     }
-    for user in arr(&v, "users") {
-        if let Some(x) = s(user, "uuid") {
-            let uuid = parse_uuid(x)?;
-            uuids.push(uuid);
-            let alter = u(user, "alter_id")
-                .or_else(|| u(user, "alterId"))
-                .unwrap_or(0);
-            if alter > 1024 {
-                return Err(anyhow!(
-                    "vmess inbound alter_id {alter} too large (max 1024)"
-                ));
-            }
-            if alter > 0 {
-                legacy_users.push((uuid, alter as u32));
-            }
+    for (idx, user) in arr_strict(v, "users", "vmess inbound")?
+        .into_iter()
+        .enumerate()
+    {
+        if !user.is_object() {
+            return Err(anyhow!(
+                "vmess inbound users[{idx}] must be an object, got {user}"
+            ));
+        }
+        let user_ctx = format!("vmess inbound users[{idx}]");
+        let _ = s_strict(user, "name", &user_ctx)?;
+        let _ = s_strict(user, "security", &user_ctx)?;
+        let alter_snake = u_strict_range(user, "alter_id", &user_ctx, 0, 1024)?;
+        let alter_camel = u_strict_range(user, "alterId", &user_ctx, 0, 1024)?;
+        let alter = alter_snake.or(alter_camel).unwrap_or(0);
+        let x = s_strict(user, "uuid", &user_ctx)?
+            .ok_or_else(|| anyhow!("{user_ctx}: missing uuid"))?;
+        let uuid = parse_uuid(x)?;
+        uuids.push(uuid);
+        if alter > 0 {
+            legacy_users.push((uuid, alter as u32));
         }
     }
     if uuids.is_empty() {
         return Err(anyhow!("vmess inbound: no users"));
     }
-    if crate::xhttp::is_xhttp_transport(&v.get("transport").cloned().unwrap_or(Value::Null)) {
-        crate::xhttp::validate(
-            &v.get("transport").cloned().unwrap_or(Value::Null),
-            &v.get("tls").cloned().unwrap_or(Value::Null),
-        )?;
+    Ok((uuids, legacy_users))
+}
+
+pub async fn serve_inbound(v: Value, router: Arc<crate::route::Router>) -> Result<Option<()>> {
+    if kind_of(&v) != "vmess" {
+        return Ok(None);
+    }
+    let (uuids, legacy_users) = parse_vmess_inbound_cfg(&v)?;
+    let listen = s_strict(&v, "listen", "vmess inbound")?.unwrap_or("0.0.0.0");
+    let port = u16_strict(&v, "listen_port", "vmess inbound")?
+        .ok_or_else(|| anyhow!("vmess inbound: missing listen_port"))?;
+    let transport = v.get("transport").cloned().unwrap_or(Value::Null);
+    let tls = v.get("tls").cloned().unwrap_or(Value::Null);
+    if crate::xhttp::is_xhttp_transport(&transport) {
+        crate::xhttp::validate(&transport, &tls)?;
         let inbound_tag = tag_of(&v);
         let scope = format!("inbound:{inbound_tag}");
         let on_session: crate::xhttp::SessionCallback = {
@@ -1113,9 +1155,6 @@ pub async fn serve_inbound(v: Value, router: Arc<crate::route::Router>) -> Resul
         crate::xhttp::serve_inbound(&v, scope, on_session).await?;
         return Ok(Some(()));
     }
-    let listen = s(&v, "listen").unwrap_or("0.0.0.0");
-    let port =
-        u(&v, "listen_port").ok_or_else(|| anyhow!("vmess inbound: missing listen_port"))? as u16;
     let listener = TcpListener::bind(format!("{listen}:{port}").parse::<SocketAddr>()?).await?;
     loop {
         let (tcp, _peer) = listener.accept().await?;
@@ -1158,42 +1197,9 @@ pub async fn handle_stream(
     stream: BoxStream,
     router: Arc<crate::route::Router>,
 ) -> Result<()> {
-    let mut uuids = Vec::new();
-    let mut legacy_users: Vec<([u8; 16], u32)> = Vec::new();
-    if let Some(x) = s(v, "uuid") {
-        let uuid = parse_uuid(x)?;
-        uuids.push(uuid);
-        let alter = u(v, "alter_id").or_else(|| u(v, "alterId")).unwrap_or(0);
-        if alter > 1024 {
-            return Err(anyhow!(
-                "vmess inbound alter_id {alter} too large (max 1024)"
-            ));
-        }
-        if alter > 0 {
-            legacy_users.push((uuid, alter as u32));
-        }
-    }
-    for user in arr(v, "users") {
-        if let Some(x) = s(user, "uuid") {
-            let uuid = parse_uuid(x)?;
-            uuids.push(uuid);
-            let alter = u(user, "alter_id")
-                .or_else(|| u(user, "alterId"))
-                .unwrap_or(0);
-            if alter > 1024 {
-                return Err(anyhow!(
-                    "vmess inbound alter_id {alter} too large (max 1024)"
-                ));
-            }
-            if alter > 0 {
-                legacy_users.push((uuid, alter as u32));
-            }
-        }
-    }
-    if uuids.is_empty() {
-        return Err(anyhow!("vmess inbound: no users"));
-    }
-    crate::reality::validate_inbound(v)?;
+    let (uuids, legacy_users) = parse_vmess_inbound_cfg(v)?;
+    let _ = s_strict(v, "listen", "vmess inbound")?;
+    let _ = u16_strict(v, "listen_port", "vmess inbound")?;
     let transport = v.get("transport").cloned().unwrap_or(Value::Null);
     let tls = if crate::xhttp::is_xhttp_transport(&transport) {
         crate::xhttp::server_tls_for_xhttp(&v.get("tls").cloned().unwrap_or(Value::Null))
@@ -1707,5 +1713,139 @@ mod tests {
             saw_nonzero_padding,
             "expected at least one non-zero random padding_len across {total} dials"
         );
+    }
+
+    #[tokio::test]
+    async fn vmess_strict_config_type_and_range_validation() {
+        let uuid = "b831381d-6324-4d53-ad4f-8cda48b30811";
+
+        // Outbound: wrong types (incl. default-like) and narrowing wraps
+        let bad_outbounds: Vec<(&str, Value)> = vec![
+            (
+                "alter_id",
+                json!({"type": "vmess", "tag": "v", "server": "127.0.0.1", "server_port": 443, "uuid": uuid, "alter_id": "5"}),
+            ),
+            (
+                "alter_id",
+                json!({"type": "vmess", "tag": "v", "server": "127.0.0.1", "server_port": 443, "uuid": uuid, "alter_id": ""}),
+            ),
+            (
+                "alter_id",
+                json!({"type": "vmess", "tag": "v", "server": "127.0.0.1", "server_port": 443, "uuid": uuid, "alter_id": 4294967297u64}),
+            ),
+            (
+                "security",
+                json!({"type": "vmess", "tag": "v", "server": "127.0.0.1", "server_port": 443, "uuid": uuid, "security": false}),
+            ),
+            (
+                "security",
+                json!({"type": "vmess", "tag": "v", "server": "127.0.0.1", "server_port": 443, "uuid": uuid, "alter_id": 4, "security": 123}),
+            ),
+            (
+                "uuid",
+                json!({"type": "vmess", "tag": "v", "server": "127.0.0.1", "server_port": 443, "uuid": 12345}),
+            ),
+            (
+                "server_port",
+                json!({"type": "vmess", "tag": "v", "server": "127.0.0.1", "server_port": 65537, "uuid": uuid}),
+            ),
+            (
+                "server_port",
+                json!({"type": "vmess", "tag": "v", "server": "127.0.0.1", "server_port": 0, "uuid": uuid}),
+            ),
+            (
+                "tls",
+                json!({"type": "vmess", "tag": "v", "server": "127.0.0.1", "server_port": 443, "uuid": uuid, "tls": []}),
+            ),
+            (
+                "transport",
+                json!({"type": "vmess", "tag": "v", "server": "127.0.0.1", "server_port": 443, "uuid": uuid, "transport": false}),
+            ),
+            (
+                "multiplex",
+                json!({"type": "vmess", "tag": "v", "server": "127.0.0.1", "server_port": 443, "uuid": uuid, "multiplex": []}),
+            ),
+            (
+                "global_padding",
+                json!({"type": "vmess", "tag": "v", "server": "127.0.0.1", "server_port": 443, "uuid": uuid, "global_padding": 0}),
+            ),
+        ];
+        for (field, cfg) in bad_outbounds {
+            let err = build_outbound(&cfg)
+                .err()
+                .unwrap_or_else(|| panic!("expected outbound error for {field}: {cfg}"));
+            assert!(
+                err.to_string().contains(field),
+                "expected error to mention {field}, got: {err}"
+            );
+        }
+
+        // Inbound: wrong types, non-object users[], listen_port wrap, both serve_inbound & handle_stream
+        let router = test_udp_router();
+        let bad_inbounds: Vec<(&str, Value)> = vec![
+            (
+                "alter_id",
+                json!({"type": "vmess", "tag": "vi", "listen": "127.0.0.1", "listen_port": 10001, "uuid": uuid, "alter_id": "5"}),
+            ),
+            (
+                "alterId",
+                json!({"type": "vmess", "tag": "vi", "listen": "127.0.0.1", "listen_port": 10001, "uuid": uuid, "alterId": 4294967297u64}),
+            ),
+            (
+                "uuid",
+                json!({"type": "vmess", "tag": "vi", "listen": "127.0.0.1", "listen_port": 10001, "uuid": false}),
+            ),
+            (
+                "users",
+                json!({"type": "vmess", "tag": "vi", "listen": "127.0.0.1", "listen_port": 10001, "users": {}}),
+            ),
+            (
+                "users[0]",
+                json!({"type": "vmess", "tag": "vi", "listen": "127.0.0.1", "listen_port": 10001, "users": ["not-an-object"]}),
+            ),
+            (
+                "uuid",
+                json!({"type": "vmess", "tag": "vi", "listen": "127.0.0.1", "listen_port": 10001, "users": [{"uuid": uuid}, {"uuid": 123}]}),
+            ),
+            (
+                "alter_id",
+                json!({"type": "vmess", "tag": "vi", "listen": "127.0.0.1", "listen_port": 10001, "users": [{"uuid": uuid, "alter_id": "5"}]}),
+            ),
+            (
+                "security",
+                json!({"type": "vmess", "tag": "vi", "listen": "127.0.0.1", "listen_port": 10001, "users": [{"uuid": uuid, "security": false}]}),
+            ),
+            (
+                "listen",
+                json!({"type": "vmess", "tag": "vi", "listen": 123, "listen_port": 10001, "uuid": uuid}),
+            ),
+            (
+                "listen_port",
+                json!({"type": "vmess", "tag": "vi", "listen": "127.0.0.1", "listen_port": 65537, "uuid": uuid}),
+            ),
+            (
+                "tls",
+                json!({"type": "vmess", "tag": "vi", "listen": "127.0.0.1", "listen_port": 10001, "uuid": uuid, "tls": []}),
+            ),
+        ];
+        for (field, cfg) in bad_inbounds {
+            let err = serve_inbound(cfg.clone(), router.clone())
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("expected serve_inbound error for {field}: {cfg}"));
+            assert!(
+                err.to_string().contains(field),
+                "serve_inbound error should mention {field}, got: {err}"
+            );
+            let (a, _b) = tokio::io::duplex(64);
+            let err_hs = handle_stream(&cfg, Box::pin(a), router.clone())
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("expected handle_stream error for {field}: {cfg}"));
+            assert!(
+                err_hs.to_string().contains(field),
+                "handle_stream error should mention {field}, got: {err_hs}"
+            );
+        }
     }
 }

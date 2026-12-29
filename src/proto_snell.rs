@@ -171,6 +171,9 @@ struct SnellInboundCfg {
 }
 
 fn reject_v6_fields(v: &Value) -> Result<()> {
+    if !v.is_object() {
+        return Err(anyhow!("snell config must be an object, got {v}"));
+    }
     if v.get("userkey").filter(|x| !x.is_null()).is_some() {
         return Err(anyhow!(
             "snell field 'userkey' (v6) unsupported in this kernel"
@@ -185,12 +188,7 @@ fn reject_v6_fields(v: &Value) -> Result<()> {
 }
 
 fn parse_version(v: &Value) -> Result<u8> {
-    let ver = match v.get("version") {
-        None | Some(Value::Null) => 4,
-        Some(x) => x
-            .as_u64()
-            .ok_or_else(|| anyhow!("snell: invalid 'version' value: {x}"))?,
-    };
+    let ver = u_strict(v, "version", "snell")?.unwrap_or(4);
     if ver == 6 {
         return Err(anyhow!(
             "snell version 6 unsupported in this kernel (traffic shaping not implemented)"
@@ -205,12 +203,7 @@ fn parse_version(v: &Value) -> Result<u8> {
 }
 
 fn parse_obfs(v: &Value, version: u8) -> Result<(ObfsMode, String)> {
-    let mode_str = match v.get("obfs_mode") {
-        None | Some(Value::Null) => "",
-        Some(x) => x
-            .as_str()
-            .ok_or_else(|| anyhow!("snell: invalid 'obfs_mode' value: {x}"))?,
-    };
+    let mode_str = s_strict(v, "obfs_mode", "snell")?.unwrap_or("");
     let mode = match mode_str {
         "" | "none" => ObfsMode::None,
         "http" => ObfsMode::Http,
@@ -228,7 +221,7 @@ fn parse_obfs(v: &Value, version: u8) -> Result<(ObfsMode, String)> {
             ))
         }
     };
-    let host = s(v, "obfs_host")
+    let host = s_strict(v, "obfs_host", "snell")?
         .filter(|x| !x.is_empty())
         .unwrap_or("bing.com")
         .to_string();
@@ -239,36 +232,44 @@ fn parse_obfs(v: &Value, version: u8) -> Result<(ObfsMode, String)> {
 }
 
 fn parse_network(v: &Value) -> Result<NetworkMode> {
-    match v.get("network") {
-        None | Some(Value::Null) => Ok(NetworkMode::Both),
-        Some(x) => match x.as_str() {
-            Some("") => Ok(NetworkMode::Both),
-            Some("tcp") => Ok(NetworkMode::Tcp),
-            Some("udp") => Ok(NetworkMode::Udp),
-            _ => Err(anyhow!(
-                "snell: unsupported 'network' value {x} (expected \"\", \"tcp\", or \"udp\")"
-            )),
-        },
+    match s_strict(v, "network", "snell")?.unwrap_or("") {
+        "" => Ok(NetworkMode::Both),
+        "tcp" => Ok(NetworkMode::Tcp),
+        "udp" => Ok(NetworkMode::Udp),
+        other => Err(anyhow!(
+            "snell: unsupported 'network' value \"{other}\" (expected \"\", \"tcp\", or \"udp\")"
+        )),
     }
 }
 
 fn parse_outbound_cfg(v: &Value, has_detour: bool) -> Result<SnellOutboundCfg> {
     reject_v6_fields(v)?;
+    let tag = s_strict(v, "tag", "snell outbound")?
+        .unwrap_or("")
+        .to_string();
     let version = parse_version(v)?;
     let (obfs_mode, obfs_host) = parse_obfs(v, version)?;
     let network = parse_network(v)?;
-    let psk = s(v, "psk")
+    let psk = s_strict(v, "psk", "snell outbound")?
         .filter(|x| !x.is_empty())
         .ok_or_else(|| anyhow!("snell outbound: missing required field 'psk'"))?
         .to_string();
-    let server = if has_detour && s(v, "server").is_none() {
+    let server_opt = s_strict(v, "server", "snell outbound")?.filter(|x| !x.is_empty());
+    let server = if has_detour && server_opt.is_none() {
+        let _ = u_strict_range(v, "server_port", "snell outbound", 1, 65535)?;
         Addr::Socket(SocketAddr::from(([0, 0, 0, 0], 0)))
     } else {
-        server_addr(v)?
+        let addr = server_addr(v)?;
+        if addr.port() == 0 {
+            return Err(anyhow!(
+                "snell outbound server_port must be in 1..=65535, got 0"
+            ));
+        }
+        addr
     };
-    let reuse = b(v, "reuse");
+    let reuse = b_strict(v, "reuse", "snell outbound")?;
     Ok(SnellOutboundCfg {
-        tag: tag_of(v),
+        tag,
         server,
         psk,
         version,
@@ -281,41 +282,40 @@ fn parse_outbound_cfg(v: &Value, has_detour: bool) -> Result<SnellOutboundCfg> {
 
 fn parse_inbound_cfg(v: &Value) -> Result<SnellInboundCfg> {
     reject_v6_fields(v)?;
+    let tag = s_strict(v, "tag", "snell inbound")?
+        .unwrap_or("")
+        .to_string();
     let version = parse_version(v)?;
     let (obfs_mode, obfs_host) = parse_obfs(v, version)?;
     let network = parse_network(v)?;
 
-    if let Some(listen) = s(v, "listen").filter(|x| !x.is_empty()) {
+    if let Some(listen) = s_strict(v, "listen", "snell inbound")?.filter(|x| !x.is_empty()) {
         listen
             .parse::<IpAddr>()
             .map_err(|_| anyhow!("snell inbound: invalid 'listen' address \"{listen}\""))?;
     }
-    if let Some(port_val) = v.get("listen_port").filter(|x| !x.is_null()) {
-        let port = port_val
-            .as_u64()
-            .ok_or_else(|| anyhow!("snell inbound: invalid 'listen_port' {port_val}"))?;
-        if port == 0 || port > 65535 {
-            return Err(anyhow!(
-                "snell inbound: 'listen_port' {port} out of range 1..=65535"
-            ));
-        }
-    }
+    let _ = u_strict_range(v, "listen_port", "snell inbound", 1, 65535)?;
 
     let mut psks = Vec::new();
-    if let Some(p) = s(v, "psk").filter(|x| !x.is_empty()) {
+    if let Some(p) = s_strict(v, "psk", "snell inbound")?.filter(|x| !x.is_empty()) {
         psks.push(p.to_string());
     }
-    if let Some(users_val) = v.get("users").filter(|x| !x.is_null()) {
-        let list = users_val
-            .as_array()
-            .ok_or_else(|| anyhow!("snell inbound: 'users' must be an array"))?;
-        for (i, item) in list.iter().enumerate() {
-            let p = s(item, "psk")
-                .filter(|x| !x.is_empty())
-                .ok_or_else(|| anyhow!("snell inbound: users[{i}] missing required field 'psk'"))?;
-            if !psks.iter().any(|existing| existing == p) {
-                psks.push(p.to_string());
-            }
+    for (i, item) in arr_strict(v, "users", "snell inbound")?
+        .into_iter()
+        .enumerate()
+    {
+        if !item.is_object() {
+            return Err(anyhow!(
+                "snell inbound users[{i}] must be an object, got {item}"
+            ));
+        }
+        let uctx = format!("snell inbound users[{i}]");
+        let _ = s_strict(item, "name", &uctx)?;
+        let p = s_strict(item, "psk", &uctx)?
+            .filter(|x| !x.is_empty())
+            .ok_or_else(|| anyhow!("{uctx}: missing required field 'psk'"))?;
+        if !psks.iter().any(|existing| existing == p) {
+            psks.push(p.to_string());
         }
     }
     if psks.is_empty() {
@@ -325,7 +325,7 @@ fn parse_inbound_cfg(v: &Value) -> Result<SnellInboundCfg> {
     }
 
     Ok(SnellInboundCfg {
-        tag: tag_of(v),
+        tag,
         psks,
         version,
         obfs_mode,
@@ -1368,7 +1368,7 @@ pub fn build_outbound(v: &Value, reg: &Registry) -> Result<Option<OutboundRef>> 
     if kind_of(v) != "snell" {
         return Ok(None);
     }
-    let detour = match s(v, "detour").filter(|x| !x.is_empty()) {
+    let detour = match s_strict(v, "detour", "snell outbound")?.filter(|x| !x.is_empty()) {
         Some(tag) => Some(reg.get(tag).map_err(|_| {
             anyhow!(
                 "snell outbound {}: detour outbound not found: {tag}",
@@ -1392,13 +1392,15 @@ pub fn validate_inbound(v: &Value) -> Result<()> {
 
 pub async fn serve_inbound(v: Value, router: Arc<crate::route::Router>) -> Result<()> {
     let cfg = Arc::new(parse_inbound_cfg(&v)?);
-    let listen = s(&v, "listen")
+    let listen: IpAddr = s_strict(&v, "listen", "snell inbound")?
         .filter(|x| !x.is_empty())
-        .unwrap_or("0.0.0.0");
-    let port = u(&v, "listen_port")
+        .unwrap_or("0.0.0.0")
+        .parse()
+        .map_err(|e| anyhow!("snell inbound: invalid 'listen' address: {e}"))?;
+    let port = u_strict_range(&v, "listen_port", "snell inbound", 1, 65535)?
         .ok_or_else(|| anyhow!("snell inbound: missing required field 'listen_port'"))?
         as u16;
-    let bind: SocketAddr = format!("{listen}:{port}").parse()?;
+    let bind = SocketAddr::new(listen, port);
     let listener = TcpListener::bind(bind).await?;
     loop {
         let (tcp, _peer) = listener.accept().await?;
@@ -2290,6 +2292,114 @@ mod tests {
         assert!(build_outbound(&json!({"type":"direct","tag":"d"}), &reg)
             .unwrap()
             .is_none());
+    }
+
+    #[test]
+    fn config_strict_rejects_wrong_types_and_wraps() {
+        let mut reg = Registry::default();
+        let dummy = build_outbound(
+            &json!({"type":"snell","tag":"up","server":"127.0.0.1","server_port":443,"psk":"k"}),
+            &reg,
+        )
+        .unwrap()
+        .unwrap();
+        reg.outbounds.insert("up".into(), dummy);
+
+        // Outbound strict checks (including default-like wrong types and port wrap)
+        for (bad, expect) in [
+            (
+                json!({"type":"snell","server":"1.2.3.4","server_port":443,"psk":"k","obfs_host":false}),
+                "obfs_host",
+            ),
+            (
+                json!({"type":"snell","server":"1.2.3.4","server_port":443,"psk":"k","obfs_host":123}),
+                "obfs_host",
+            ),
+            (
+                json!({"type":"snell","server":"1.2.3.4","server_port":443,"psk":"k","obfs_mode":false}),
+                "obfs_mode",
+            ),
+            (
+                json!({"type":"snell","server":"1.2.3.4","server_port":443,"psk":"k","version":"4"}),
+                "version",
+            ),
+            (
+                json!({"type":"snell","server":"1.2.3.4","server_port":443,"psk":false}),
+                "psk",
+            ),
+            (
+                json!({"type":"snell","server":"1.2.3.4","server_port":443,"psk":"k","reuse":0}),
+                "reuse",
+            ),
+            (
+                json!({"type":"snell","server":"1.2.3.4","server_port":443,"psk":"k","reuse":"true"}),
+                "reuse",
+            ),
+            (
+                json!({"type":"snell","server":"1.2.3.4","server_port":443,"psk":"k","detour":false}),
+                "detour",
+            ),
+            (
+                json!({"type":"snell","detour":"up","server":123,"psk":"k"}),
+                "server",
+            ),
+            (
+                json!({"type":"snell","detour":"up","server_port":65537,"psk":"k"}),
+                "server_port",
+            ),
+            (
+                json!({"type":"snell","server":"1.2.3.4","server_port":65537,"psk":"k"}),
+                "server_port",
+            ),
+            (
+                json!({"type":"snell","server":"1.2.3.4","server_port":0,"psk":"k"}),
+                "server_port",
+            ),
+            (
+                json!({"type":"snell","server":"1.2.3.4","server_port":"","psk":"k"}),
+                "server_port",
+            ),
+        ] {
+            let err = build_outbound(&bad, &reg).err().unwrap_or_else(|| {
+                panic!("expected Err for outbound {bad}");
+            });
+            assert!(
+                err.to_string().contains(expect),
+                "expected '{expect}' in err for {bad}, got: {err}"
+            );
+        }
+
+        // Inbound strict checks (listen, listen_port wrap/wrong-type, psk, users[])
+        for (bad, expect) in [
+            (json!({"type":"snell","psk":"k","listen":false}), "listen"),
+            (
+                json!({"type":"snell","psk":"k","listen_port":65537}),
+                "listen_port",
+            ),
+            (
+                json!({"type":"snell","psk":"k","listen_port":""}),
+                "listen_port",
+            ),
+            (
+                json!({"type":"snell","psk":"k","listen_port":0}),
+                "listen_port",
+            ),
+            (json!({"type":"snell","psk":123}), "psk"),
+            (json!({"type":"snell","psk":"k","users":{}}), "users"),
+            (json!({"type":"snell","psk":"k","users":[123]}), "users[0]"),
+            (json!({"type":"snell","psk":"k","users":[null]}), "users[0]"),
+            (json!({"type":"snell","users":[{"psk":false}]}), "psk"),
+            (
+                json!({"type":"snell","users":[{"name":123,"psk":"k"}]}),
+                "name",
+            ),
+        ] {
+            let err = validate_inbound(&bad).expect_err(&format!("expected Err for inbound {bad}"));
+            assert!(
+                err.to_string().contains(expect),
+                "expected '{expect}' in err for {bad}, got: {err}"
+            );
+        }
     }
 
     #[test]

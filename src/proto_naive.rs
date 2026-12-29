@@ -24,7 +24,7 @@
 //! conservative h2/quinn defaults; user-supplied values are wired through directly.
 
 use crate::core::{
-    connect_tcp, kind_of, read_socks_addr, s, server_addr, tag_of, Addr, BoxStream, Outbound,
+    connect_tcp, kind_of, read_socks_addr, s_strict, server_addr, Addr, BoxStream, Outbound,
     OutboundRef, Registry, UdpSession,
 };
 use crate::route::Router;
@@ -2323,14 +2323,32 @@ impl CongestionControl {
     }
 }
 
-fn tls_alpn_strings(tls: &Value) -> Vec<String> {
+fn tls_alpn_strings(tls: &Value) -> Result<Vec<String>> {
+    if !tls.is_object() && !tls.is_null() {
+        bail!("naive tls must be an object, got {tls}");
+    }
     match tls.get("alpn") {
-        Some(Value::Array(a)) => a
-            .iter()
-            .filter_map(|x| x.as_str().filter(|s| !s.is_empty()).map(|s| s.to_string()))
-            .collect(),
-        Some(Value::String(x)) if !x.is_empty() => vec![x.clone()],
-        _ => Vec::new(),
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(a)) => {
+            let mut out = Vec::with_capacity(a.len());
+            for item in a {
+                let s_val = item
+                    .as_str()
+                    .ok_or_else(|| anyhow!("naive tls alpn items must be strings, got {item}"))?;
+                if !s_val.is_empty() {
+                    out.push(s_val.to_string());
+                }
+            }
+            Ok(out)
+        }
+        Some(Value::String(x)) => {
+            if x.is_empty() {
+                Ok(Vec::new())
+            } else {
+                Ok(vec![x.clone()])
+            }
+        }
+        Some(other) => bail!("naive tls alpn must be string or array of strings, got {other}"),
     }
 }
 
@@ -2793,7 +2811,12 @@ fn parse_inbound_network(v: &Value) -> Result<(bool, bool)> {
 }
 
 fn parse_inbound_config(v: &Value) -> Result<NaiveInboundConfig> {
-    let tag = tag_of(v);
+    if !v.is_object() {
+        bail!("naive inbound config must be an object, got {v}");
+    }
+    let tag = s_strict(v, "tag", "naive inbound")?
+        .unwrap_or("")
+        .to_string();
     let listen_ip_str = match v.get("listen") {
         None | Some(Value::Null) => "0.0.0.0",
         Some(Value::String(x)) if x.is_empty() => "0.0.0.0",
@@ -2872,13 +2895,17 @@ fn parse_inbound_config(v: &Value) -> Result<NaiveInboundConfig> {
         }
         Some(other) => bail!("naive inbound: tls must be an object, got {other}"),
     };
-    if is_tls_enabled {
+    if tls_raw.is_object() {
         if let Some(ech) = tls_raw.get("ech") {
             match ech {
                 Value::Null => {}
                 Value::Object(eobj) => match eobj.get("enabled") {
                     None | Some(Value::Null) | Some(Value::Bool(false)) => {}
-                    Some(Value::Bool(true)) => bail!("ECH unsupported in this kernel build"),
+                    Some(Value::Bool(true)) => {
+                        if is_tls_enabled {
+                            bail!("ECH unsupported in this kernel build");
+                        }
+                    }
                     Some(other) => {
                         bail!("naive inbound: tls.ech.enabled must be a boolean, got {other}")
                     }
@@ -2891,21 +2918,9 @@ fn parse_inbound_config(v: &Value) -> Result<NaiveInboundConfig> {
                 bail!("naive inbound: tls.server_name must be a string, got {sn}");
             }
         }
-        if let Some(alpn) = tls_raw.get("alpn") {
-            match alpn {
-                Value::Null | Value::String(_) => {}
-                Value::Array(a) => {
-                    for item in a {
-                        if !item.is_string() {
-                            bail!("naive inbound: tls.alpn elements must be strings");
-                        }
-                    }
-                }
-                other => {
-                    bail!("naive inbound: tls.alpn must be string or array of strings, got {other}")
-                }
-            }
-        }
+        let _ = tls_alpn_strings(&tls_raw)?;
+    }
+    if is_tls_enabled {
         // Validate inline/path PEM readability eagerly when supplied.
         let cert_pem = pem_from_tls_cfg(&tls_raw, "certificate", "certificate_path")?;
         let key_pem = pem_from_tls_cfg(&tls_raw, "key", "key_path")?;
@@ -2950,7 +2965,7 @@ fn resolve_inbound_tls_pems(tls_raw: &Value) -> Result<(String, String)> {
     match (cert_pem, key_pem) {
         (Some(c), Some(k)) => Ok((c, k)),
         _ => {
-            let sni = s(tls_raw, "server_name")
+            let sni = s_strict(tls_raw, "server_name", "naive inbound tls")?
                 .filter(|x| !x.is_empty())
                 .unwrap_or("localhost")
                 .to_string();
@@ -2961,13 +2976,15 @@ fn resolve_inbound_tls_pems(tls_raw: &Value) -> Result<(String, String)> {
     }
 }
 
-fn build_tcp_tls_cfg(tls_raw: &Value, cert_pem: &str, key_pem: &str) -> Value {
+fn build_tcp_tls_cfg(tls_raw: &Value, cert_pem: &str, key_pem: &str) -> Result<Value> {
     let mut cfg = if tls_raw.is_object() {
         tls_raw.clone()
-    } else {
+    } else if tls_raw.is_null() {
         serde_json::json!({"enabled": true})
+    } else {
+        bail!("naive inbound tls must be an object, got {tls_raw}");
     };
-    let mut alpn = tls_alpn_strings(tls_raw);
+    let mut alpn = tls_alpn_strings(tls_raw)?;
     if alpn.is_empty() {
         alpn = vec!["h2".to_string(), "http/1.1".to_string()];
     } else if !alpn.iter().any(|x| x == "h2") {
@@ -2984,7 +3001,7 @@ fn build_tcp_tls_cfg(tls_raw: &Value, cert_pem: &str, key_pem: &str) -> Value {
         obj.remove("certificate_path");
         obj.remove("key_path");
     }
-    cfg
+    Ok(cfg)
 }
 
 fn build_h3_server_config(
@@ -3000,7 +3017,7 @@ fn build_h3_server_config(
         .with_no_client_auth()
         .with_single_cert(certs, key)
         .map_err(|e| anyhow!("naive h3 server cert: {e}"))?;
-    let mut alpn: Vec<Vec<u8>> = tls_alpn_strings(&cfg.tls_raw)
+    let mut alpn: Vec<Vec<u8>> = tls_alpn_strings(&cfg.tls_raw)?
         .into_iter()
         .map(|x| x.into_bytes())
         .collect();
@@ -3032,7 +3049,7 @@ pub async fn serve_inbound(v: Value, router: Arc<Router>) -> Result<()> {
     let cfg = Arc::new(parse_inbound_config(&v)?);
     let (tcp_tls_cfg, h3_server_cfg) = if cfg.tls_enabled {
         let (cert_pem, key_pem) = resolve_inbound_tls_pems(&cfg.tls_raw)?;
-        let tcp_tls = Arc::new(build_tcp_tls_cfg(&cfg.tls_raw, &cert_pem, &key_pem));
+        let tcp_tls = Arc::new(build_tcp_tls_cfg(&cfg.tls_raw, &cert_pem, &key_pem)?);
         let h3_cfg = if cfg.enable_udp {
             Some(build_h3_server_config(&cfg, &cert_pem, &key_pem)?)
         } else {
@@ -3870,6 +3887,9 @@ pub fn build_outbound(v: &Value, reg: &Registry) -> Result<Option<OutboundRef>> 
     if kind_of(v) != "naive" {
         return Ok(None);
     }
+    let tag = s_strict(v, "tag", "naive outbound")?
+        .unwrap_or("")
+        .to_string();
 
     let server_port_u64 = match v.get("server_port") {
         None | Some(Value::Null) => bail!("naive outbound: missing server_port"),
@@ -4043,7 +4063,7 @@ pub fn build_outbound(v: &Value, reg: &Registry) -> Result<Option<OutboundRef>> 
     };
 
     Ok(Some(Arc::new(NaiveOutbound {
-        tag: tag_of(v),
+        tag,
         server,
         sni,
         username,
@@ -4678,7 +4698,7 @@ mod tests {
         let cfg = Arc::new(parse_inbound_config(&v).unwrap());
         let (tcp_tls_cfg, h3_server_cfg) = if cfg.tls_enabled {
             let (cert_pem, key_pem) = resolve_inbound_tls_pems(&cfg.tls_raw).unwrap();
-            let tcp_tls = Arc::new(build_tcp_tls_cfg(&cfg.tls_raw, &cert_pem, &key_pem));
+            let tcp_tls = Arc::new(build_tcp_tls_cfg(&cfg.tls_raw, &cert_pem, &key_pem).unwrap());
             let h3_cfg = if cfg.enable_udp {
                 Some(build_h3_server_config(&cfg, &cert_pem, &key_pem).unwrap())
             } else {
@@ -5999,7 +6019,7 @@ mod tests {
         } else {
             server.host()
         };
-        let quic = crate::core::b(cfg, "quic");
+        let quic = crate::core::b_strict(cfg, "quic", "naive outbound").unwrap();
         let mut tls_h2_obj = serde_json::Map::new();
         tls_h2_obj.insert("enabled".into(), Value::Bool(true));
         tls_h2_obj.insert("server_name".into(), Value::String(sni.clone()));
@@ -6011,11 +6031,20 @@ mod tests {
             tls_h2_obj.insert("certificate".into(), Value::String(ca.clone()));
         }
         NaiveOutbound {
-            tag: tag_of(cfg),
+            tag: s_strict(cfg, "tag", "naive outbound")
+                .unwrap()
+                .unwrap_or("")
+                .to_string(),
             server,
             sni,
-            username: s(cfg, "username").unwrap_or("").to_string(),
-            password: s(cfg, "password").unwrap_or("").to_string(),
+            username: s_strict(cfg, "username", "naive outbound")
+                .unwrap()
+                .unwrap_or("")
+                .to_string(),
+            password: s_strict(cfg, "password", "naive outbound")
+                .unwrap()
+                .unwrap_or("")
+                .to_string(),
             extra_headers: Vec::new(),
             tls_h2_cfg: Value::Object(tls_h2_obj),
             trusted_ca_pem,
@@ -6300,11 +6329,9 @@ mod tests {
             }))
             .unwrap(),
         );
-        let tcp_tls = Some(Arc::new(build_tcp_tls_cfg(
-            &cfg.tls_raw,
-            &cert_pem,
-            &key_pem,
-        )));
+        let tcp_tls = Some(Arc::new(
+            build_tcp_tls_cfg(&cfg.tls_raw, &cert_pem, &key_pem).unwrap(),
+        ));
         let sc = build_h3_server_config(&cfg, &cert_pem, &key_pem).unwrap();
         let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let ep = make_quic_endpoint("127.0.0.1:0".parse().unwrap(), Some(sc)).unwrap();
@@ -6806,7 +6833,13 @@ mod tests {
         assert!(build_outbound(&disabled_mux, &reg).is_ok());
 
         // server_port 0 or > 65535 -> error
-        for bad_port in [json!(0), json!(70000), json!("443")] {
+        for bad_port in [
+            json!(0),
+            json!(65537),
+            json!(70000),
+            json!("443"),
+            json!(""),
+        ] {
             let mut cfg = base();
             cfg["server_port"] = bad_port.clone();
             assert!(
@@ -6814,6 +6847,39 @@ mod tests {
                 "server_port={bad_port}"
             );
         }
+
+        // Default-like wrong types on resolve_inbound_tls_pems / tls_alpn_strings / inbound listen_port wrap
+        assert!(resolve_inbound_tls_pems(&json!({"server_name": false}))
+            .unwrap_err()
+            .to_string()
+            .contains("server_name"));
+        assert!(tls_alpn_strings(&json!({"alpn": false}))
+            .unwrap_err()
+            .to_string()
+            .contains("alpn"));
+        assert!(tls_alpn_strings(&json!({"alpn": [0]}))
+            .unwrap_err()
+            .to_string()
+            .contains("alpn"));
+        assert!(validate_inbound(&json!({
+            "type": "naive",
+            "listen": "127.0.0.1",
+            "listen_port": 65537,
+            "users": [{"username": "u", "password": "p"}]
+        }))
+        .unwrap_err()
+        .to_string()
+        .contains("listen_port"));
+        assert!(validate_inbound(&json!({
+            "type": "naive",
+            "listen": "127.0.0.1",
+            "listen_port": 443,
+            "users": [{"username": "u", "password": "p"}],
+            "tls": {"enabled": false, "server_name": false}
+        }))
+        .unwrap_err()
+        .to_string()
+        .contains("server_name"));
     }
 
     #[test]

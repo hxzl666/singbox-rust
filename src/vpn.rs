@@ -1312,26 +1312,30 @@ fn parse_reserved(v: &Value, key: &str) -> Result<Option<[u8; 3]>> {
 
 /// String-or-array config fields must not swallow wrong JSON types
 /// (e.g. `"address": 123` silently becoming "no addresses").
-fn check_str_or_array(v: &Value, key: &str, ctx: &str) -> Result<()> {
+fn wg_str_list<'a>(v: &'a Value, key: &str, ctx: &str) -> Result<Vec<&'a str>> {
     match v.get(key) {
-        None | Some(Value::Null) | Some(Value::String(_)) | Some(Value::Array(_)) => Ok(()),
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::String(s)) => Ok(vec![s.as_str()]),
+        Some(Value::Array(a)) => {
+            let mut out = Vec::with_capacity(a.len());
+            for (idx, item) in a.iter().enumerate() {
+                let s = item
+                    .as_str()
+                    .ok_or_else(|| anyhow!("{ctx} {key}[{idx}] must be a string, got {item}"))?;
+                out.push(s);
+            }
+            Ok(out)
+        }
         Some(other) => Err(anyhow!(
             "{ctx} {key} must be a string or array, got {other}"
         )),
     }
 }
 
-fn parse_allowed_ips(v: &Value) -> Result<Vec<(IpAddr, u8)>> {
-    check_str_or_array(v, "allowed_ips", "wireguard")?;
+fn parse_allowed_ips(v: &Value, ctx: &str) -> Result<Vec<(IpAddr, u8)>> {
     let mut out = Vec::new();
-    for a in core::arr(v, "allowed_ips") {
-        let s = a
-            .as_str()
-            .ok_or_else(|| anyhow!("wireguard allowed_ips entries must be strings"))?;
-        out.push(parse_cidr(s).ok_or_else(|| anyhow!("wireguard allowed_ips '{s}' invalid"))?);
-    }
-    if let Some(s) = core::s(v, "allowed_ips") {
-        out.push(parse_cidr(s).ok_or_else(|| anyhow!("wireguard allowed_ips '{s}' invalid"))?);
+    for s in wg_str_list(v, "allowed_ips", ctx)? {
+        out.push(parse_cidr(s).ok_or_else(|| anyhow!("{ctx} allowed_ips '{s}' invalid"))?);
     }
     Ok(out)
 }
@@ -1351,7 +1355,12 @@ fn parse_wg_duration(v: &Value, key: &str) -> Result<Option<Duration>> {
 }
 
 fn parse_wireguard(v: &Value) -> Result<OutboundRef> {
-    let tag = core::tag_of(v);
+    if !v.is_object() {
+        return Err(anyhow!("wireguard must be an object, got {v}"));
+    }
+    let tag = core::s_strict(v, "tag", "wireguard")?
+        .unwrap_or("")
+        .to_string();
     if core::b_strict(v, "system", "wireguard")? {
         return Err(anyhow!(
             "wireguard system=true unsupported in this kernel (userspace stack only)"
@@ -1375,28 +1384,15 @@ fn parse_wireguard(v: &Value) -> Result<OutboundRef> {
     if core::u_strict(v, "udp_nat_max", "wireguard")?.unwrap_or(0) != 0 {
         return Err(anyhow!("wireguard udp_nat_max unsupported in this kernel"));
     }
-    match v.get("peers") {
-        None | Some(Value::Null) | Some(Value::Array(_)) => {}
-        Some(other) => return Err(anyhow!("wireguard peers must be an array, got {other}")),
-    }
-    for key in ["local_address", "address"] {
-        check_str_or_array(v, key, "wireguard")?;
-    }
-    let endpoint_form =
-        !core::arr(v, "peers").is_empty() || v.get("address").is_some_and(|x| !x.is_null());
+    let peers_arr = core::arr_strict(v, "peers", "wireguard")?;
+    let endpoint_form = !peers_arr.is_empty() || v.get("address").is_some_and(|x| !x.is_null());
     let private_key = b64_key(
-        core::s(v, "private_key").ok_or_else(|| anyhow!("wireguard missing private_key"))?,
+        core::s_strict(v, "private_key", "wireguard")?
+            .ok_or_else(|| anyhow!("wireguard missing private_key"))?,
     )?;
     let mut local_addrs: Vec<IpAddr> = Vec::new();
     for key in ["local_address", "address"] {
-        for a in core::arr(v, key) {
-            let s = a
-                .as_str()
-                .ok_or_else(|| anyhow!("wireguard {key} entries must be strings"))?;
-            let (ip, _) = parse_cidr(s).ok_or_else(|| anyhow!("wireguard {key} '{s}' invalid"))?;
-            local_addrs.push(ip);
-        }
-        if let Some(s) = core::s(v, key) {
+        for s in wg_str_list(v, key, "wireguard")? {
             let (ip, _) = parse_cidr(s).ok_or_else(|| anyhow!("wireguard {key} '{s}' invalid"))?;
             local_addrs.push(ip);
         }
@@ -1409,16 +1405,24 @@ fn parse_wireguard(v: &Value) -> Result<OutboundRef> {
     }
     let top_reserved = parse_reserved(v, "reserved")?.unwrap_or([0; 3]);
     let mut peers = Vec::new();
-    for p in core::arr(v, "peers") {
-        if core::s_strict(p, "tag", "wireguard peer")?.is_some_and(|s| !s.is_empty()) {
+    for (idx, p) in peers_arr.into_iter().enumerate() {
+        let pctx = format!("wireguard peers[{idx}]");
+        if !p.is_object() {
+            return Err(anyhow!("{pctx} must be an object, got {p}"));
+        }
+        if core::s_strict(p, "tag", &pctx)?.is_some_and(|s| !s.is_empty()) {
             return Err(anyhow!(
                 "wireguard peers[].tag route selection unsupported in this kernel"
             ));
         }
         let public_key = b64_key(
-            core::s(p, "public_key").ok_or_else(|| anyhow!("wg peer missing public_key"))?,
+            core::s_strict(p, "public_key", &pctx)?
+                .ok_or_else(|| anyhow!("{pctx} missing public_key"))?,
         )?;
-        let endpoint = if let Some(ep) = core::s(p, "endpoint") {
+        let p_endpoint = core::s_strict(p, "endpoint", &pctx)?;
+        let p_address = core::s_strict(p, "address", &pctx)?;
+        let p_port = core::u16_strict(p, "port", &pctx)?;
+        let endpoint = if let Some(ep) = p_endpoint {
             // host:port, or [v6]:port. Unbracketed IPv6 is ambiguous
             // (would misparse the last group as the port): reject.
             let (h, port) = if let Some(rest) = ep.strip_prefix('[') {
@@ -1447,10 +1451,10 @@ fn parse_wireguard(v: &Value) -> Result<OutboundRef> {
                 Ok(ip) => Addr::Socket(SocketAddr::new(ip, port)),
                 Err(_) => Addr::Domain(h.to_string(), port),
             })
-        } else if let Some(host) = core::s(p, "address") {
-            let port = core::u_strict(p, "port", "wireguard peer")?.unwrap_or(0) as u16;
+        } else if let Some(host) = p_address {
+            let port = p_port.ok_or_else(|| anyhow!("{pctx} address set but port missing"))?;
             if port == 0 {
-                return Err(anyhow!("wg peer address set but port missing/0"));
+                return Err(anyhow!("{pctx} port must be in 1..=65535, got 0"));
             }
             Some(match host.parse::<IpAddr>() {
                 Ok(ip) => Addr::Socket(SocketAddr::new(ip, port)),
@@ -1459,19 +1463,15 @@ fn parse_wireguard(v: &Value) -> Result<OutboundRef> {
         } else {
             None // server-side peer, endpoint learned from handshake
         };
-        let keepalive = match core::u_strict(p, "persistent_keepalive_interval", "wireguard peer")?
-        {
-            Some(n) if n > u16::MAX as u64 => {
-                return Err(anyhow!("wireguard persistent_keepalive_interval too large"))
-            }
-            Some(0) | None => None,
-            Some(n) => Some(n as u16),
-        };
+        let keepalive =
+            core::u16_strict(p, "persistent_keepalive_interval", &pctx)?.filter(|&n| n != 0);
         peers.push(WgPeer {
             public_key,
             endpoint,
-            allowed_ips: parse_allowed_ips(p)?,
-            preshared_key: core::s(p, "pre_shared_key").map(b64_key).transpose()?,
+            allowed_ips: parse_allowed_ips(p, &pctx)?,
+            preshared_key: core::s_strict(p, "pre_shared_key", &pctx)?
+                .map(b64_key)
+                .transpose()?,
             keepalive,
             reserved: parse_reserved(p, "reserved")?.unwrap_or(top_reserved),
         });
@@ -1482,40 +1482,38 @@ fn parse_wireguard(v: &Value) -> Result<OutboundRef> {
         }
         // Legacy outbound form: peer_public_key + server/server_port.
         let public_key = b64_key(
-            core::s(v, "peer_public_key")
+            core::s_strict(v, "peer_public_key", "wireguard")?
                 .ok_or_else(|| anyhow!("wireguard missing peer_public_key/peers"))?,
         )?;
-        let keepalive = match core::u_strict(v, "persistent_keepalive_interval", "wireguard")? {
-            Some(n) if n > u16::MAX as u64 => {
-                return Err(anyhow!("wireguard persistent_keepalive_interval too large"))
-            }
-            Some(0) | None => None,
-            Some(n) => Some(n as u16),
-        };
+        let keepalive =
+            core::u16_strict(v, "persistent_keepalive_interval", "wireguard")?.filter(|&n| n != 0);
+        let srv = core::server_addr(v)?;
+        if srv.port() == 0 {
+            return Err(anyhow!("wireguard server_port must be in 1..=65535, got 0"));
+        }
         peers.push(WgPeer {
             public_key,
-            endpoint: Some(core::server_addr(v)?),
-            allowed_ips: parse_allowed_ips(v)?,
-            preshared_key: core::s(v, "pre_shared_key").map(b64_key).transpose()?,
+            endpoint: Some(srv),
+            allowed_ips: parse_allowed_ips(v, "wireguard")?,
+            preshared_key: core::s_strict(v, "pre_shared_key", "wireguard")?
+                .map(b64_key)
+                .transpose()?,
             keepalive,
             reserved: top_reserved,
         });
     }
-    let listen_port = core::u_strict(v, "listen_port", "wireguard")?.unwrap_or(0);
-    if listen_port > u16::MAX as u64 {
-        return Err(anyhow!("wireguard listen_port too large"));
-    }
+    // 0..=65535 allows ephemeral/omitted listen_port for client-side peers; server peers check != 0 below.
+    let listen_port = core::u16_strict(v, "listen_port", "wireguard")?.unwrap_or(0);
     if listen_port == 0 && peers.iter().any(|p| p.endpoint.is_none()) {
         return Err(anyhow!(
             "wireguard peer without address requires listen_port (server endpoint)"
         ));
     }
-    let mtu =
-        core::u_strict(v, "mtu", "wireguard")?.unwrap_or(if endpoint_form { 1408 } else { 1280 })
-            as usize;
-    if !(576..=65535).contains(&mtu) {
-        return Err(anyhow!("wireguard mtu {mtu} out of range"));
-    }
+    let mtu = core::u_strict_range(v, "mtu", "wireguard", 576, 65535)?.unwrap_or(if endpoint_form {
+        1408
+    } else {
+        1280
+    }) as usize;
     let udp_timeout = parse_wg_duration(v, "udp_timeout")?.unwrap_or(Duration::from_secs(300));
     let ob = Arc::new(WgOutbound {
         tag,
@@ -1523,7 +1521,7 @@ fn parse_wireguard(v: &Value) -> Result<OutboundRef> {
         peers,
         local_addrs,
         mtu,
-        listen_port: listen_port as u16,
+        listen_port,
         udp_timeout,
         endpoint_form,
         stack: Mutex::new(None),
@@ -2902,21 +2900,31 @@ impl Outbound for OvpnOutbound {
 }
 
 fn parse_openvpn(v: &Value) -> Result<OutboundRef> {
-    let key_direction = core::u_strict(v, "key_direction", "openvpn")?.unwrap_or(1) as u8;
-    let read_key = |path_key: &str, inline_key: &str| -> Result<Option<[u8; 256]>> {
-        if let Some(s) = core::s(v, inline_key) {
-            return Ok(Some(parse_static_key(s)?));
-        }
-        if let Some(p) = core::s(v, path_key) {
-            let text =
-                std::fs::read_to_string(p).map_err(|e| anyhow!("read {path_key} {p}: {e}"))?;
-            return Ok(Some(parse_static_key(&text)?));
-        }
-        Ok(None)
-    };
-    let wrap = if let Some(key) = read_key("tls_crypt_path", "tls_crypt")? {
+    if !v.is_object() {
+        return Err(anyhow!("openvpn must be an object, got {v}"));
+    }
+    // OvpnTlsWrap::Auth computes `1 - *direction`, so only 0 and 1 are valid (matching upstream).
+    let key_direction =
+        core::u_strict_range(v, "key_direction", "openvpn", 0, 1)?.unwrap_or(1) as u8;
+    let tls_crypt_inline = core::s_strict(v, "tls_crypt", "openvpn")?;
+    let tls_crypt_path = core::s_strict(v, "tls_crypt_path", "openvpn")?;
+    let tls_auth_inline = core::s_strict(v, "tls_auth", "openvpn")?;
+    let tls_auth_path = core::s_strict(v, "tls_auth_path", "openvpn")?;
+    let load_key =
+        |inline: Option<&str>, path: Option<&str>, path_key: &str| -> Result<Option<[u8; 256]>> {
+            if let Some(s) = inline {
+                return Ok(Some(parse_static_key(s)?));
+            }
+            if let Some(p) = path {
+                let text =
+                    std::fs::read_to_string(p).map_err(|e| anyhow!("read {path_key} {p}: {e}"))?;
+                return Ok(Some(parse_static_key(&text)?));
+            }
+            Ok(None)
+        };
+    let wrap = if let Some(key) = load_key(tls_crypt_inline, tls_crypt_path, "tls_crypt_path")? {
         OvpnTlsWrap::Crypt { key }
-    } else if let Some(key) = read_key("tls_auth_path", "tls_auth")? {
+    } else if let Some(key) = load_key(tls_auth_inline, tls_auth_path, "tls_auth_path")? {
         OvpnTlsWrap::Auth {
             key,
             direction: key_direction,
@@ -2924,21 +2932,24 @@ fn parse_openvpn(v: &Value) -> Result<OutboundRef> {
     } else {
         OvpnTlsWrap::None
     };
-    let read_pem = |keys: &[&str]| -> Option<String> {
+    let read_pem = |keys: &[&str]| -> Result<Option<String>> {
+        let mut chosen: Option<String> = None;
         for k in keys {
-            if let Some(val) = core::s(v, k) {
-                if k.ends_with("_path") {
-                    if let Ok(text) = std::fs::read_to_string(val) {
-                        return Some(text);
+            if let Some(val) = core::s_strict(v, k, "openvpn")? {
+                if chosen.is_none() {
+                    if k.ends_with("_path") {
+                        if let Ok(text) = std::fs::read_to_string(val) {
+                            chosen = Some(text);
+                        }
+                    } else {
+                        chosen = Some(val.to_string());
                     }
-                } else {
-                    return Some(val.to_string());
                 }
             }
         }
-        None
+        Ok(chosen)
     };
-    let ca_pem = read_pem(&["ca", "ca_path"]);
+    let ca_pem = read_pem(&["ca", "ca_path"])?;
     let cert_pem = read_pem(&[
         "cert",
         "certificate",
@@ -2946,7 +2957,7 @@ fn parse_openvpn(v: &Value) -> Result<OutboundRef> {
         "cert_path",
         "certificate_path",
         "client_cert_path",
-    ]);
+    ])?;
     let key_pem = read_pem(&[
         "key",
         "private_key",
@@ -2954,34 +2965,63 @@ fn parse_openvpn(v: &Value) -> Result<OutboundRef> {
         "key_path",
         "private_key_path",
         "client_key_path",
-    ]);
-    let proto = ["protocol", "proto", "network", "transport"]
-        .iter()
-        .find_map(|k| core::s(v, k))
-        .unwrap_or("udp")
-        .to_ascii_lowercase();
+    ])?;
+    let mut proto_val: Option<&str> = None;
+    for k in ["protocol", "proto", "network", "transport"] {
+        if let Some(val) = core::s_strict(v, k, "openvpn")? {
+            if proto_val.is_none() {
+                proto_val = Some(val);
+            }
+        }
+    }
+    let proto = proto_val.unwrap_or("udp").to_ascii_lowercase();
     let tcp = match proto.as_str() {
         "tcp" | "tcp-client" | "tcp4" | "tcp4-client" | "tcpv4" | "tcpv4-client" => true,
         "udp" | "udp4" | "udpv4" => false,
         other => bail!("openvpn protocol unsupported: {other}"),
     };
+    let tag = core::s_strict(v, "tag", "openvpn")?
+        .unwrap_or("")
+        .to_string();
+    let server = core::server_addr(v)?;
+    if server.port() == 0 {
+        return Err(anyhow!("openvpn server_port must be in 1..=65535, got 0"));
+    }
+    let username = core::s_strict(v, "username", "openvpn")?
+        .unwrap_or("")
+        .to_string();
+    let password = core::s_strict(v, "password", "openvpn")?
+        .unwrap_or("")
+        .to_string();
+    let cipher = core::s_strict(v, "cipher", "openvpn")?
+        .unwrap_or("AES-256-GCM")
+        .to_string();
+    let auth = core::s_strict(v, "auth", "openvpn")?
+        .unwrap_or("SHA256")
+        .to_string();
+    let mut server_name: Option<String> = None;
+    for k in ["server_name", "tls_server_name", "verify_x509_name"] {
+        if let Some(val) = core::s_strict(v, k, "openvpn")? {
+            if server_name.is_none() {
+                server_name = Some(val.to_string());
+            }
+        }
+    }
+    let mtu = core::u_strict_range(v, "mtu", "openvpn", 576, 65535)?.unwrap_or(1400) as usize;
     Ok(Arc::new(OvpnOutbound {
-        tag: core::tag_of(v),
-        server: core::server_addr(v)?,
-        username: core::s(v, "username").unwrap_or("").to_string(),
-        password: core::s(v, "password").unwrap_or("").to_string(),
+        tag,
+        server,
+        username,
+        password,
         wrap,
         ca_pem,
         cert_pem,
         key_pem,
-        cipher: core::s(v, "cipher").unwrap_or("AES-256-GCM").to_string(),
-        auth: core::s(v, "auth").unwrap_or("SHA256").to_string(),
-        server_name: ["server_name", "tls_server_name", "verify_x509_name"]
-            .iter()
-            .find_map(|k| core::s(v, k))
-            .map(|s| s.to_string()),
+        cipher,
+        auth,
+        server_name,
         tcp,
-        mtu: core::u_strict(v, "mtu", "openvpn")?.unwrap_or(1400) as usize,
+        mtu,
         stack: Mutex::new(None),
     }))
 }
@@ -3334,18 +3374,23 @@ impl Outbound for PsiphonOutbound {
 }
 
 fn parse_psiphon_outbound(v: &Value) -> Result<PsiphonOutbound> {
-    let tag = {
-        let t = core::tag_of(v);
-        if t.is_empty() {
-            "psiphon".to_string()
-        } else {
-            t
-        }
-    };
-    let protocols: Vec<String> = core::arr(v, "protocols")
-        .iter()
-        .filter_map(|p| p.as_str().map(|s| s.to_string()))
-        .collect();
+    if !v.is_object() {
+        return Err(anyhow!("psiphon must be an object, got {v}"));
+    }
+    let tag = core::s_strict(v, "tag", "psiphon")?
+        .filter(|t| !t.is_empty())
+        .unwrap_or("psiphon")
+        .to_string();
+    let mut protocols = Vec::new();
+    for (idx, p) in core::arr_strict(v, "protocols", "psiphon")?
+        .into_iter()
+        .enumerate()
+    {
+        let s = p
+            .as_str()
+            .ok_or_else(|| anyhow!("psiphon protocols[{idx}] must be a string, got {p}"))?;
+        protocols.push(s.to_string());
+    }
     let protocols = if protocols.is_empty() {
         PSI_DEFAULT_PROTOCOLS
             .iter()
@@ -3354,35 +3399,45 @@ fn parse_psiphon_outbound(v: &Value) -> Result<PsiphonOutbound> {
     } else {
         protocols
     };
+    let egress_region = core::s_strict(v, "egress_region", "psiphon")?;
+    let propagation_channel_id =
+        core::s_strict(v, "propagation_channel_id", "psiphon")?.unwrap_or(PSI_DEFAULT_PROPAGATION);
+    let sponsor_id = core::s_strict(v, "sponsor_id", "psiphon")?.unwrap_or(PSI_DEFAULT_SPONSOR);
     let cfg_json = serde_json::json!({
         "type": "psiphon",
         "tag": tag,
-        "egress_region": core::s(v, "egress_region"),
+        "egress_region": egress_region,
         "protocols": protocols,
-        "propagation_channel_id": core::s(v, "propagation_channel_id").unwrap_or(PSI_DEFAULT_PROPAGATION),
-        "sponsor_id": core::s(v, "sponsor_id").unwrap_or(PSI_DEFAULT_SPONSOR),
+        "propagation_channel_id": propagation_channel_id,
+        "sponsor_id": sponsor_id,
     });
     let config = PsiConfig::from_json_str(&cfg_json.to_string())
         .map_err(|e| anyhow!("psiphon config: {e}"))?;
     let mut manual_entries = Vec::new();
-    if let Some(entry) = core::s(v, "server_entry") {
+    if let Some(entry) = core::s_strict(v, "server_entry", "psiphon")? {
         manual_entries
             .push(PsiEntry::decode(entry).map_err(|e| anyhow!("psiphon server_entry: {e}"))?);
     }
-    for e in core::arr(v, "server_entries") {
-        if let Some(s) = e.as_str() {
-            manual_entries
-                .push(PsiEntry::decode(s).map_err(|e| anyhow!("psiphon server_entries: {e}"))?);
-        }
+    for (idx, e) in core::arr_strict(v, "server_entries", "psiphon")?
+        .into_iter()
+        .enumerate()
+    {
+        let s = e
+            .as_str()
+            .ok_or_else(|| anyhow!("psiphon server_entries[{idx}] must be a string, got {e}"))?;
+        manual_entries
+            .push(PsiEntry::decode(s).map_err(|e| anyhow!("psiphon server_entries: {e}"))?);
     }
+    let list_url = core::s_strict(v, "server_list_url", "psiphon")?
+        .unwrap_or(DEFAULT_SERVER_LIST_URL)
+        .to_string();
+    let list_file = core::s_strict(v, "server_list_file", "psiphon")?.map(|s| s.to_string());
     Ok(PsiphonOutbound {
         tag,
         config,
         manual_entries,
-        list_url: core::s(v, "server_list_url")
-            .unwrap_or(DEFAULT_SERVER_LIST_URL)
-            .to_string(),
-        list_file: core::s(v, "server_list_file").map(|s| s.to_string()),
+        list_url,
+        list_file,
         session: Mutex::new(None),
     })
 }
@@ -3394,7 +3449,7 @@ fn parse_psiphon(v: &Value) -> Result<OutboundRef> {
 // ================= 入口 =================
 
 pub fn build_outbound(v: &Value) -> Result<Option<OutboundRef>> {
-    match core::kind_of(v).as_str() {
+    match core::s_strict(v, "type", "outbound")?.unwrap_or("") {
         "wireguard" => Ok(Some(parse_wireguard(v)?)),
         "openvpn" => Ok(Some(parse_openvpn(v)?)),
         "psiphon" => Ok(Some(parse_psiphon(v)?)),
@@ -3788,14 +3843,59 @@ mod tests {
         }
         for (key, val) in [
             ("port", serde_json::json!("51820")),
+            ("port", serde_json::json!(65537)),
+            ("port", serde_json::json!(65536)),
+            ("port", serde_json::json!(0)),
+            ("port", serde_json::json!(false)),
+            ("endpoint", serde_json::json!(false)),
+            ("address", serde_json::json!(123)),
+            ("public_key", serde_json::json!(false)),
+            ("pre_shared_key", serde_json::json!(false)),
             ("persistent_keepalive_interval", serde_json::json!("25")),
+            ("persistent_keepalive_interval", serde_json::json!(65536)),
             ("allowed_ips", serde_json::json!(123)),
             ("tag", serde_json::json!(123)),
         ] {
             let mut v = base.clone();
             v["peers"][0][key] = val;
-            assert!(parse_wireguard(&v).is_err(), "peers.{key} must be rejected");
+            let err = parse_wireguard(&v)
+                .err()
+                .unwrap_or_else(|| panic!("peers.{key} must be rejected"))
+                .to_string();
+            assert!(err.contains(key), "peers.{key}: {err}");
         }
+        // Non-object peer entry & mtu wrap & private_key wrong type & legacy form
+        let mut v = base.clone();
+        v["peers"] = serde_json::json!(["not-an-object"]);
+        assert!(parse_wireguard(&v).is_err());
+
+        let mut v = base.clone();
+        v["mtu"] = serde_json::json!(4294968796u64);
+        assert!(parse_wireguard(&v)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("mtu"));
+
+        let mut v = base.clone();
+        v["private_key"] = serde_json::json!(false);
+        assert!(parse_wireguard(&v)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("private_key"));
+
+        let legacy_bad_port = serde_json::json!({
+            "type": "wireguard", "tag": "wg-leg",
+            "private_key": priv_b64, "peer_public_key": priv_b64,
+            "server": "127.0.0.1", "server_port": 0
+        });
+        assert!(parse_wireguard(&legacy_bad_port)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("server_port"));
+
         // Correct-typed defaults and implemented fields unaffected.
         let mut v = base.clone();
         v["system"] = serde_json::json!(false);
@@ -3803,6 +3903,103 @@ mod tests {
         v["udp_nat_max"] = serde_json::json!(0);
         v["mtu"] = serde_json::json!(1400);
         assert!(parse_wireguard(&v).is_ok());
+    }
+
+    #[test]
+    fn openvpn_and_psiphon_strict_config_validation() {
+        let ovpn_base = serde_json::json!({
+            "type": "openvpn",
+            "tag": "ovpn",
+            "server": "127.0.0.1",
+            "server_port": 1194
+        });
+        assert!(parse_openvpn(&ovpn_base).is_ok());
+
+        // OPENVPN-DIRECTION-01: key_direction narrowing wrap (257 -> 1) and out-of-range (2)
+        for bad_dir in [
+            serde_json::json!(257),
+            serde_json::json!(256),
+            serde_json::json!(2),
+            serde_json::json!(-1),
+            serde_json::json!("1"),
+            serde_json::json!(false),
+        ] {
+            let mut v = ovpn_base.clone();
+            v["key_direction"] = bad_dir;
+            let err = parse_openvpn(&v)
+                .err()
+                .expect("bad key_direction must fail")
+                .to_string();
+            assert!(err.contains("key_direction"), "got: {err}");
+        }
+        // Valid key_direction 0 and 1
+        for ok_dir in [0, 1] {
+            let mut v = ovpn_base.clone();
+            v["key_direction"] = serde_json::json!(ok_dir);
+            assert!(parse_openvpn(&v).is_ok());
+        }
+
+        // OPENVPN-TYPE-01: wrong types on all OpenVPN string/numeric fields
+        for (field, val) in [
+            ("username", serde_json::json!(123)),
+            ("username", serde_json::json!(false)),
+            ("password", serde_json::json!(false)),
+            ("protocol", serde_json::json!(123)),
+            ("proto", serde_json::json!(false)),
+            ("network", serde_json::json!([])),
+            ("transport", serde_json::json!({})),
+            ("cipher", serde_json::json!(0)),
+            ("auth", serde_json::json!(false)),
+            ("server_name", serde_json::json!(123)),
+            ("tls_server_name", serde_json::json!(false)),
+            ("verify_x509_name", serde_json::json!([])),
+            ("tls_crypt", serde_json::json!(false)),
+            ("tls_crypt_path", serde_json::json!(0)),
+            ("tls_auth", serde_json::json!(123)),
+            ("tls_auth_path", serde_json::json!(false)),
+            ("ca", serde_json::json!(123)),
+            ("ca_path", serde_json::json!(false)),
+            ("cert", serde_json::json!(123)),
+            ("key", serde_json::json!(false)),
+            ("mtu", serde_json::json!(4294968796u64)),
+            ("mtu", serde_json::json!("")),
+            ("server_port", serde_json::json!(0)),
+            ("server_port", serde_json::json!(65537)),
+        ] {
+            let mut v = ovpn_base.clone();
+            v[field] = val;
+            let err = parse_openvpn(&v)
+                .err()
+                .unwrap_or_else(|| panic!("openvpn {field} must fail"))
+                .to_string();
+            assert!(err.contains(field), "openvpn {field}: {err}");
+        }
+
+        // Psiphon strict fields: strings, arrays, array items
+        let psi_base = serde_json::json!({"type": "psiphon", "tag": "psi"});
+        assert!(parse_psiphon_outbound(&psi_base).is_ok());
+        for (field, val) in [
+            ("tag", serde_json::json!(123)),
+            ("egress_region", serde_json::json!(false)),
+            ("propagation_channel_id", serde_json::json!(0)),
+            ("sponsor_id", serde_json::json!([])),
+            ("server_entry", serde_json::json!(123)),
+            ("server_entries", serde_json::json!({})),
+            ("server_entries", serde_json::json!([123])),
+            ("server_list_url", serde_json::json!(false)),
+            ("server_list_file", serde_json::json!(0)),
+            ("protocols", serde_json::json!("OSSH")),
+            ("protocols", serde_json::json!({})),
+            ("protocols", serde_json::json!([123])),
+        ] {
+            let mut v = psi_base.clone();
+            v[field] = val;
+            let err = parse_psiphon_outbound(&v)
+                .err()
+                .unwrap_or_else(|| panic!("psiphon {field} must fail"))
+                .to_string();
+            assert!(err.contains(field), "psiphon {field}: {err}");
+        }
     }
 
     #[tokio::test]

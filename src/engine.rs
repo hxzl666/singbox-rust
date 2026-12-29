@@ -46,47 +46,76 @@ impl Engine {
         // (tailscale/gVisor/Chrome parrot/v2ray_api/...) so check==run.
         crate::compat::validate_unsupported(cfg)?;
         let mut reg = Registry::default();
-        let outbounds = arr(cfg, "outbounds");
-        let endpoints = arr(cfg, "endpoints");
+        let outbounds = arr_strict(cfg, "outbounds", "config")?;
+        let endpoints = arr_strict(cfg, "endpoints", "config")?;
+        let inbounds_arr = arr_strict(cfg, "inbounds", "config")?;
         let mut all: Vec<&Value> = outbounds.clone();
         all.extend(endpoints.iter().copied());
         // Validate uTLS and REALITY eagerly so `check` and `run` agree.
         for v in &all {
-            if let Some(tls) = v.get("tls") {
+            if !v.is_object() {
+                return Err(anyhow!("outbound must be an object, got {v}"));
+            }
+            let kind = s_strict(v, "type", "outbound")?.unwrap_or("");
+            let _tag = s_strict(v, "tag", "outbound")?;
+            let _detour = s_strict(v, "detour", "outbound")?;
+            if let Some(tls) = v.get("tls").filter(|x| !x.is_null()) {
+                if !tls.is_object() {
+                    return Err(anyhow!("outbound tls must be an object, got {tls}"));
+                }
                 crate::tls_util::validate_utls(tls)?;
             }
-            if kind_of(v) != "naive" {
+            if kind != "naive" {
                 crate::reality::validate_outbound(v)?;
             }
-            if crate::xhttp::is_xhttp_transport(&v.get("transport").cloned().unwrap_or(Value::Null))
-            {
-                crate::xhttp::validate(
-                    &v.get("transport").cloned().unwrap_or(Value::Null),
-                    &v.get("tls").cloned().unwrap_or(Value::Null),
-                )?;
+            if let Some(tr) = v.get("transport").filter(|x| !x.is_null()) {
+                if !tr.is_object() {
+                    return Err(anyhow!("outbound transport must be an object, got {tr}"));
+                }
+                if crate::xhttp::is_xhttp_transport(tr) {
+                    crate::xhttp::validate(tr, &v.get("tls").cloned().unwrap_or(Value::Null))?;
+                }
             }
         }
-        for v in arr(cfg, "inbounds") {
-            let kind = kind_of(v);
-            if !KNOWN_INBOUND_KINDS.contains(&kind.as_str()) {
+        for v in &inbounds_arr {
+            if !v.is_object() {
+                return Err(anyhow!("inbound must be an object, got {v}"));
+            }
+            let kind = s_strict(v, "type", "inbound")?.unwrap_or("");
+            let tag = s_strict(v, "tag", "inbound")?.unwrap_or("");
+            let _detour = s_strict(v, "detour", "inbound")?;
+            let _listen_port = u16_strict(v, "listen_port", "inbound")?;
+            if !KNOWN_INBOUND_KINDS.contains(&kind) {
                 return Err(anyhow!("unsupported inbound type: {kind}"));
             }
-            if let Some(tls) = v.get("tls") {
+            if let Some(tls) = v.get("tls").filter(|x| !x.is_null()) {
+                if !tls.is_object() {
+                    return Err(anyhow!("inbound tls must be an object, got {tls}"));
+                }
                 crate::tls_util::validate_utls(tls)?;
                 if crate::tls_util::utls_enabled(tls) {
                     return Err(anyhow!(
-                        "inbound {} ({kind}): tls.utls is client-only and not supported on inbounds",
-                        tag_of(v)
+                        "inbound {tag} ({kind}): tls.utls is client-only and not supported on inbounds"
                     ));
                 }
             }
             crate::reality::validate_inbound(v)?;
-            if crate::xhttp::is_xhttp_transport(&v.get("transport").cloned().unwrap_or(Value::Null))
-            {
-                crate::xhttp::validate(
-                    &v.get("transport").cloned().unwrap_or(Value::Null),
-                    &v.get("tls").cloned().unwrap_or(Value::Null),
-                )?;
+            if let Some(tr) = v.get("transport").filter(|x| !x.is_null()) {
+                if !tr.is_object() {
+                    return Err(anyhow!("inbound transport must be an object, got {tr}"));
+                }
+                if crate::xhttp::is_xhttp_transport(tr) {
+                    crate::xhttp::validate(tr, &v.get("tls").cloned().unwrap_or(Value::Null))?;
+                }
+            }
+            if matches!(kind, "socks" | "http" | "mixed") {
+                crate::inbound_local::validate_inbound(v)?;
+            } else if kind == "tproxy" {
+                crate::tun_in::validate_transparent_inbound(v, true)?;
+            } else if kind == "redirect" {
+                crate::tun_in::validate_transparent_inbound(v, false)?;
+            } else if matches!(kind, "hysteria2" | "tuic") {
+                crate::quic_proto::validate_inbound(v)?;
             }
         }
         if all.is_empty() {
@@ -100,7 +129,7 @@ impl Engine {
         {
             let mut seen = std::collections::HashSet::new();
             for v in &all {
-                let tag = tag_of(v);
+                let tag = s_strict(v, "tag", "outbound")?.unwrap_or("").to_string();
                 if tag.is_empty() {
                     return Err(anyhow!("outbound missing tag: {v}"));
                 }
@@ -118,8 +147,8 @@ impl Engine {
             let mut progressed = false;
             let mut next: Vec<&Value> = Vec::new();
             for v in pending {
-                let tag = tag_of(v);
-                let deps_ready = outbound_deps(v)
+                let tag = s_strict(v, "tag", "outbound")?.unwrap_or("").to_string();
+                let deps_ready = outbound_deps(v)?
                     .iter()
                     .all(|d| reg.outbounds.contains_key(d));
                 if !deps_ready {
@@ -135,7 +164,10 @@ impl Engine {
                 break;
             }
             if !progressed {
-                let tags: Vec<String> = next.iter().map(|v| tag_of(v)).collect();
+                let mut tags = Vec::with_capacity(next.len());
+                for v in &next {
+                    tags.push(s_strict(v, "tag", "outbound")?.unwrap_or("").to_string());
+                }
                 return Err(anyhow!(
                     "outbound dependency cycle or missing detour/group member: {}",
                     tags.join(", ")
@@ -147,8 +179,8 @@ impl Engine {
         // run/dial (only after outbound build succeeds so protocols like naive
         // that forbid uTLS error out without emitting a shaping warn).
         for v in &all {
-            if let Some(tls) = v.get("tls") {
-                match kind_of(v).as_str() {
+            if let Some(tls) = v.get("tls").filter(|x| !x.is_null()) {
+                match s_strict(v, "type", "outbound")?.unwrap_or("") {
                     "hysteria2" | "tuic" | "masque" => {
                         crate::tls_util::warn_utls_quic_if_enabled(tls);
                     }
@@ -167,7 +199,7 @@ impl Engine {
                 ob.attach_router(router.clone());
             }
         }
-        let inbounds = arr(cfg, "inbounds").into_iter().cloned().collect();
+        let inbounds = inbounds_arr.into_iter().cloned().collect();
         // Single Clash API: dns-branch server + vmess cache_file/
         // external_ui/providers/dns-query grafted in clash_api.rs.
         let clash_api =
@@ -211,18 +243,20 @@ impl Engine {
         // Inbounds that are only a shadowtls detour target and carry no
         // listen_port of their own are not spawned as listeners; the
         // shadowtls inbound injects extracted streams into them.
-        let detour_targets: Vec<String> = self
-            .inbounds
-            .iter()
-            .filter(|v| kind_of(v) == "shadowtls")
-            .filter_map(|v| s(v, "detour").map(|x| x.to_string()))
-            .collect();
-        let inbounds_by_tag: Arc<HashMap<String, Value>> = Arc::new(
-            self.inbounds
-                .iter()
-                .map(|v| (tag_of(v), v.clone()))
-                .collect(),
-        );
+        let mut detour_targets: Vec<String> = Vec::new();
+        for v in &self.inbounds {
+            if s_strict(v, "type", "inbound")?.unwrap_or("") == "shadowtls" {
+                if let Some(d) = s_strict(v, "detour", "shadowtls inbound")? {
+                    detour_targets.push(d.to_string());
+                }
+            }
+        }
+        let mut by_tag_map = HashMap::with_capacity(self.inbounds.len());
+        for v in &self.inbounds {
+            let tag = s_strict(v, "tag", "inbound")?.unwrap_or("").to_string();
+            by_tag_map.insert(tag, v.clone());
+        }
+        let inbounds_by_tag: Arc<HashMap<String, Value>> = Arc::new(by_tag_map);
         let mut handles = tokio::task::JoinSet::new();
         if let Some(api) = self.clash_api {
             if api.needs_serve() {
@@ -230,7 +264,9 @@ impl Engine {
             }
         }
         for v in self.inbounds.clone() {
-            if detour_targets.contains(&tag_of(&v)) && u(&v, "listen_port").is_none() {
+            let tag = s_strict(&v, "tag", "inbound")?.unwrap_or("");
+            let has_listen_port = u16_strict(&v, "listen_port", "inbound")?.is_some();
+            if detour_targets.iter().any(|t| t == tag) && !has_listen_port {
                 continue;
             }
             let router = self.router.clone();
@@ -255,24 +291,32 @@ impl Engine {
 
 /// Tags an outbound needs built before itself: its `detour` target and,
 /// for selector/urltest groups, its members.
-fn outbound_deps(v: &Value) -> Vec<String> {
+fn outbound_deps(v: &Value) -> Result<Vec<String>> {
     let mut deps = Vec::new();
-    if let Some(d) = s(v, "detour").filter(|x| !x.is_empty()) {
+    let kind = s_strict(v, "type", "outbound")?.unwrap_or("");
+    if let Some(d) = s_strict(v, "detour", "outbound")?.filter(|x| !x.is_empty()) {
         deps.push(d.to_string());
     }
-    if GROUP_KINDS.contains(&kind_of(v).as_str()) {
-        for m in arr(v, "outbounds") {
-            if let Some(t) = m.as_str() {
-                deps.push(t.to_string());
-            }
+    if GROUP_KINDS.contains(&kind) {
+        for (idx, m) in arr_strict(v, "outbounds", "outbound")?
+            .into_iter()
+            .enumerate()
+        {
+            let t = m
+                .as_str()
+                .ok_or_else(|| anyhow!("outbound outbounds[{idx}] must be a string, got {m}"))?;
+            deps.push(t.to_string());
         }
     }
-    deps
+    Ok(deps)
 }
 
 fn build_outbound(v: &Value, reg: &Registry) -> Result<OutboundRef> {
-    let kind = kind_of(v);
-    if s(v, "detour").filter(|x| !x.is_empty()).is_some() && !DETOUR_KINDS.contains(&kind.as_str())
+    let kind = s_strict(v, "type", "outbound")?.unwrap_or("");
+    if s_strict(v, "detour", "outbound")?
+        .filter(|x| !x.is_empty())
+        .is_some()
+        && !DETOUR_KINDS.contains(&kind)
     {
         return Err(anyhow!(
             "detour unsupported for outbound type {kind} in this kernel"
@@ -308,7 +352,7 @@ fn build_outbound(v: &Value, reg: &Registry) -> Result<OutboundRef> {
     if let Some(o) = crate::vpn::build_outbound(v)? {
         return Ok(o);
     }
-    Err(anyhow!("unsupported outbound type: {}", kind_of(v)))
+    Err(anyhow!("unsupported outbound type: {kind}"))
 }
 
 /// Inject an extracted stream into an inner inbound (shadowtls detour).
@@ -318,7 +362,7 @@ fn inject_stream(
     router: Arc<Router>,
 ) -> futures::future::BoxFuture<'static, Result<()>> {
     Box::pin(async move {
-        match kind_of(&v).as_str() {
+        match s_strict(&v, "type", "inbound")?.unwrap_or("") {
             "shadowsocks" => crate::proto_ss::handle_stream(&v, stream, router).await,
             "vmess" => crate::proto_vmess::handle_stream(&v, stream, router).await,
             "vless" | "trojan" | "anytls" => {
@@ -338,7 +382,8 @@ async fn serve_inbound(
     router: Arc<Router>,
     inbounds_by_tag: Arc<HashMap<String, Value>>,
 ) -> Result<()> {
-    match kind_of(&v).as_str() {
+    let kind = s_strict(&v, "type", "inbound")?.unwrap_or("");
+    match kind {
         "socks" | "http" | "mixed" => crate::inbound_local::serve(v, router).await,
         "shadowsocks" => crate::proto_ss::serve_inbound(v, router).await,
         "shadowtls" => {
@@ -363,7 +408,7 @@ async fn serve_inbound(
             {
                 Ok(())
             } else {
-                Err(anyhow!("unsupported inbound type: {}", kind_of(&v)))
+                Err(anyhow!("unsupported inbound type: {kind}"))
             }
         }
     }
@@ -376,23 +421,28 @@ pub fn check(cfg: &Value) -> Result<Vec<String>> {
         let ob = eng.registry.get(tag)?;
         lines.push(format!("outbound {} ({})", ob.tag(), ob.kind()));
     }
-    for v in arr(cfg, "outbounds")
+    for v in arr_strict(cfg, "outbounds", "config")?
         .into_iter()
-        .chain(arr(cfg, "endpoints"))
+        .chain(arr_strict(cfg, "endpoints", "config")?)
     {
         crate::reality::validate_outbound(v)?;
     }
-    let inbound_tags: Vec<String> = arr(cfg, "inbounds").iter().map(|v| tag_of(v)).collect();
-    for v in arr(cfg, "inbounds") {
+    let inbounds = arr_strict(cfg, "inbounds", "config")?;
+    let mut inbound_tags = Vec::with_capacity(inbounds.len());
+    for v in &inbounds {
+        inbound_tags.push(s_strict(v, "tag", "inbound")?.unwrap_or("").to_string());
+    }
+    for v in inbounds {
         crate::reality::validate_inbound(v)?;
-        match kind_of(v).as_str() {
+        let kind = s_strict(v, "type", "inbound")?.unwrap_or("");
+        let tag = s_strict(v, "tag", "inbound")?.unwrap_or("");
+        match kind {
             "shadowtls" => {
                 crate::proto_shadowtls::validate_inbound(v)?;
-                let detour = s(v, "detour").unwrap_or("");
+                let detour = s_strict(v, "detour", "shadowtls inbound")?.unwrap_or("");
                 if !inbound_tags.iter().any(|t| t == detour) {
                     return Err(anyhow!(
-                        "shadowtls inbound {}: detour inbound not found: {detour}",
-                        tag_of(v)
+                        "shadowtls inbound {tag}: detour inbound not found: {detour}"
                     ));
                 }
             }
@@ -402,11 +452,14 @@ pub fn check(cfg: &Value) -> Result<Vec<String>> {
             "shadowsocks" => crate::proto_ss::validate_inbound(v)?,
             "anytls" => crate::proto_vless_trojan::validate_anytls_inbound(v)?,
             "tun" => crate::tun_in::validate_tun_inbound(v)?,
-            "socks" | "http" | "mixed" | "vmess" | "vless" | "trojan" | "hysteria2" | "tuic"
-            | "tproxy" | "redirect" => {}
+            "socks" | "http" | "mixed" => crate::inbound_local::validate_inbound(v)?,
+            "tproxy" => crate::tun_in::validate_transparent_inbound(v, true)?,
+            "redirect" => crate::tun_in::validate_transparent_inbound(v, false)?,
+            "hysteria2" | "tuic" => crate::quic_proto::validate_inbound(v)?,
+            "vmess" | "vless" | "trojan" => {}
             other => return Err(anyhow!("unsupported inbound type: {other}")),
         }
-        lines.push(format!("inbound {} ({})", tag_of(v), kind_of(v)));
+        lines.push(format!("inbound {tag} ({kind})"));
     }
     if let Some(api) = crate::compat::parse_experimental(cfg)? {
         if !api.external_controller.is_empty() {
@@ -581,5 +634,76 @@ mod tests {
         });
         let err = check(&unknown_in).unwrap_err().to_string();
         assert_eq!(err, "unsupported inbound type: nonexistent-proto");
+    }
+
+    #[test]
+    fn engine_strict_detour_tag_type_and_listen_port() {
+        let reg = Registry::default();
+
+        // Direct build_outbound & outbound_deps reject wrong-typed detour (incl. false/0/[])
+        for bad_detour in [json!(false), json!(123), json!([]), json!({})] {
+            let ob = json!({"type": "direct", "tag": "d", "detour": bad_detour});
+            let err = outbound_deps(&ob).unwrap_err().to_string();
+            assert!(
+                err.contains("detour"),
+                "outbound_deps expected detour: {err}"
+            );
+            let err = build_outbound(&ob, &reg)
+                .err()
+                .expect("build_outbound must fail")
+                .to_string();
+            assert!(
+                err.contains("detour"),
+                "build_outbound expected detour: {err}"
+            );
+        }
+
+        // Wrong-typed detour on Engine::new / check (both outbound & inbound)
+        let err = check(&json!({
+            "outbounds": [{"type": "direct", "tag": "d", "detour": false}]
+        }))
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("detour"), "expected detour in: {err}");
+
+        let err = check(&json!({
+            "inbounds": [{
+                "type": "socks",
+                "tag": "s",
+                "listen": "127.0.0.1",
+                "listen_port": 65537
+            }],
+            "outbounds": [{"type": "direct", "tag": "d"}]
+        }))
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("listen_port"),
+            "expected listen_port in: {err}"
+        );
+
+        // Non-object tls / transport rejected
+        let err = Engine::new(&json!({
+            "outbounds": [{"type": "direct", "tag": "d", "tls": []}]
+        }))
+        .err()
+        .expect("must fail")
+        .to_string();
+        assert!(err.contains("tls"), "expected tls in: {err}");
+
+        // Wrong-typed type / tag
+        let err = build_outbound(&json!({"type": 123, "tag": "d"}), &reg)
+            .err()
+            .expect("must fail")
+            .to_string();
+        assert!(err.contains("type"), "expected type in: {err}");
+
+        let err = Engine::new(&json!({
+            "outbounds": [{"type": "direct", "tag": 123}]
+        }))
+        .err()
+        .expect("must fail")
+        .to_string();
+        assert!(err.contains("tag"), "expected tag in: {err}");
     }
 }

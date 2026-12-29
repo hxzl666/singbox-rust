@@ -442,6 +442,474 @@ fn validate_field_types(
     Ok(())
 }
 
+/// Declared JSON type of a config field. The generic unwired-field
+/// gates (dial/listen/tls/route/transport/specific) must check the
+/// declared type BEFORE `is_non_default`: otherwise a default-like
+/// wrong-typed value (`routing_mark: false`, `network: false`,
+/// `auto_detect_interface: 0`) reads as the field default and slips
+/// past the loud-fail that a correctly-typed non-default triggers.
+/// Upstream Go JSON decoding rejects the wrong type outright; so do
+/// we. `null`/absent stays accepted (Go zero value).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum FieldType {
+    Bool,
+    Uint,
+    Int,
+    Str,
+    /// sing-box Listable[string]: string or array of strings.
+    StrOrList,
+    /// uint or array of uints (e.g. reserved, include_uid).
+    UintOrList,
+    Object,
+    Array,
+    BoolOrObject,
+    StrOrObject,
+}
+
+pub(crate) fn check_field_type(ctx: &str, k: &str, val: &Value, ty: FieldType) -> Result<()> {
+    use FieldType::*;
+    let ok = match (ty, val) {
+        (_, Value::Null) => true,
+        (Bool, Value::Bool(_)) => true,
+        (Uint, Value::Number(n)) => n.as_u64().is_some(),
+        (Int, Value::Number(n)) => n.as_i64().is_some(),
+        (Str, Value::String(_)) => true,
+        (StrOrList, Value::String(_)) => true,
+        (StrOrList, Value::Array(a)) => a.iter().all(|x| x.is_string()),
+        (UintOrList, Value::Number(n)) => n.as_u64().is_some(),
+        (UintOrList, Value::Array(a)) => a.iter().all(|x| x.as_u64().is_some()),
+        (Object, Value::Object(_)) => true,
+        (Array, Value::Array(_)) => true,
+        (BoolOrObject, Value::Bool(_) | Value::Object(_)) => true,
+        (StrOrObject, Value::String(_) | Value::Object(_)) => true,
+        _ => false,
+    };
+    if ok {
+        Ok(())
+    } else {
+        Err(anyhow!(
+            "{ctx} {k} has wrong type: expected {}, got {val}",
+            match ty {
+                Bool => "a boolean",
+                Uint => "a non-negative integer",
+                Int => "an integer",
+                Str => "a string",
+                StrOrList => "a string or array of strings",
+                UintOrList => "a non-negative integer or array of non-negative integers",
+                Object => "an object",
+                Array => "an array",
+                BoolOrObject => "a boolean or object",
+                StrOrObject => "a string or object",
+            }
+        ))
+    }
+}
+
+/// Type-check first, then report whether an unwired field is set to a
+/// non-default value. A field with no declared type in the tables
+/// below is treated as set whenever present non-null: without a
+/// declared type we cannot tell a default from a wrong-typed value,
+/// and loud beats silent.
+pub(crate) fn typed_is_non_default(
+    ctx: &str,
+    k: &str,
+    val: &Value,
+    ty: Option<FieldType>,
+) -> Result<bool> {
+    match ty {
+        Some(ty) => {
+            check_field_type(ctx, k, val, ty)?;
+            Ok(is_non_default(val))
+        }
+        None => Ok(!val.is_null()),
+    }
+}
+
+/// Declared types for the generic unwired dial fields
+/// (`UNWIRED_DIAL_FIELDS` + `detour`).
+pub(crate) fn dial_field_type(k: &str) -> Option<FieldType> {
+    use FieldType::*;
+    Some(match k {
+        "detour"
+        | "bind_interface"
+        | "inet4_bind_address"
+        | "inet6_bind_address"
+        | "netns"
+        | "connect_timeout"
+        | "tcp_keep_alive"
+        | "tcp_keep_alive_interval"
+        | "domain_strategy"
+        | "fallback_delay"
+        | "network_strategy"
+        | "protect_path" => Str,
+        "routing_mark" => Uint,
+        "reuse_addr"
+        | "tcp_fast_open"
+        | "tcp_multi_path"
+        | "disable_tcp_keep_alive"
+        | "udp_fragment"
+        | "bind_address_no_port" => Bool,
+        "domain_resolver" => StrOrObject,
+        "network_type" | "fallback_network_type" => StrOrList,
+        _ => return None,
+    })
+}
+
+/// Declared types for the generic unwired listen fields
+/// (`UNWIRED_LISTEN_FIELDS` + `detour`).
+fn listen_field_type(k: &str) -> Option<FieldType> {
+    use FieldType::*;
+    Some(match k {
+        "detour"
+        | "bind_interface"
+        | "netns"
+        | "tcp_keep_alive"
+        | "tcp_keep_alive_interval"
+        | "udp_timeout"
+        | "sniff_timeout"
+        | "domain_strategy" => Str,
+        "routing_mark" => Uint,
+        "reuse_addr"
+        | "tcp_fast_open"
+        | "tcp_multi_path"
+        | "disable_tcp_keep_alive"
+        | "udp_fragment"
+        | "sniff"
+        | "sniff_override_destination"
+        | "udp_disable_domain_unmapping" => Bool,
+        _ => return None,
+    })
+}
+
+/// Declared types for unwired `tls.*` fields (`TLS_UNWIRED_KEYS`).
+fn tls_unwired_field_type(k: &str) -> Option<FieldType> {
+    use FieldType::*;
+    Some(match k {
+        "disable_sni" | "fragment" | "record_fragment" | "kernel_tx" | "kernel_rx" | "ktls" => Bool,
+        "min_version"
+        | "max_version"
+        | "client_authentication"
+        | "client_certificate_path"
+        | "client_key_path"
+        | "fragment_fallback_delay" => Str,
+        "cipher_suites"
+        | "curve_preferences"
+        | "client_certificate"
+        | "client_key"
+        | "certificate_public_key_sha256" => StrOrList,
+        _ => return None,
+    })
+}
+
+/// Declared types for wired `tls.*` fields (`TLS_WIRED_KEYS` plus the
+/// ech/utls/acme/certificate_provider sub-objects).
+fn tls_wired_field_type(k: &str) -> Option<FieldType> {
+    use FieldType::*;
+    Some(match k {
+        "enabled" | "insecure" => Bool,
+        "server_name" | "certificate_path" | "key_path" | "certificate_provider" => Str,
+        "alpn" | "certificate" | "key" => StrOrList,
+        "reality" | "ech" | "utls" | "acme" => Object,
+        _ => return None,
+    })
+}
+
+fn reality_field_type(k: &str) -> Option<FieldType> {
+    use FieldType::*;
+    Some(match k {
+        "enabled" => Bool,
+        "public_key"
+        | "private_key"
+        | "max_time_difference"
+        | "mldsa65_verify"
+        | "mldsa65_seed"
+        | "mldsa65Verify"
+        | "mldsa65Seed" => Str,
+        "short_id" => StrOrList,
+        "handshake" => Object,
+        _ => return None,
+    })
+}
+
+fn ech_field_type(k: &str) -> Option<FieldType> {
+    use FieldType::*;
+    Some(match k {
+        "enabled" | "pq_signature_schemes_enabled" | "dynamic_record_sizing_disabled" => Bool,
+        "config" | "key" => StrOrList,
+        "config_path" | "key_path" | "query_server_name" => Str,
+        _ => return None,
+    })
+}
+
+fn acme_field_type(k: &str) -> Option<FieldType> {
+    use FieldType::*;
+    Some(match k {
+        "enabled" | "disable_http_challenge" | "disable_tls_alpn_challenge" => Bool,
+        "domain" => StrOrList,
+        "data_directory" | "default_server_name" | "email" | "provider" => Str,
+        "alternative_http_port" | "alternative_tls_port" => Uint,
+        "external_account" | "dns01_challenge" => Object,
+        _ => return None,
+    })
+}
+
+/// Declared types for unwired route-level fields (`ROUTE_UNWIRED_KEYS`).
+fn route_unwired_field_type(k: &str) -> Option<FieldType> {
+    use FieldType::*;
+    Some(match k {
+        "auto_detect_interface" | "override_android_vpn" | "find_process" => Bool,
+        "default_interface"
+        | "default_network_strategy"
+        | "default_fallback_delay"
+        | "network_strategy" => Str,
+        "default_mark" => Uint,
+        "default_domain_resolver" => StrOrObject,
+        "default_network_type" | "default_fallback_network_type" => StrOrList,
+        "geoip" | "geosite" => Object,
+        _ => return None,
+    })
+}
+
+/// Declared types for unwired route-rule fields
+/// (`ROUTE_RULE_UNWIRED_KEYS`).
+fn route_rule_unwired_field_type(k: &str) -> Option<FieldType> {
+    use FieldType::*;
+    Some(match k {
+        "rule_set_ip_cidr_match_source"
+        | "rule_set_ip_cidr_accept_empty"
+        | "udp_disable_domain_unmapping"
+        | "udp_connect"
+        | "tls_fragment"
+        | "tls_record_fragment" => Bool,
+        "ip_version" | "rewrite_ttl" | "override_port" => Uint,
+        "timeout"
+        | "override_address"
+        | "network_strategy"
+        | "fallback_delay"
+        | "udp_timeout"
+        | "tls_fragment_fallback_delay" => Str,
+        "geoip" | "geosite" | "source_geoip" | "client_subnet" => StrOrList,
+        _ => return None,
+    })
+}
+
+/// Declared types for unsupported metadata matchers
+/// (`ROUTE_UNSUPPORTED_METADATA_MATCHERS`).
+pub(crate) fn metadata_matcher_type(k: &str) -> Option<FieldType> {
+    use FieldType::*;
+    Some(match k {
+        "network_is_expensive" | "network_is_constrained" => Bool,
+        "user_id" => UintOrList,
+        "process_name"
+        | "process_path"
+        | "process_path_regex"
+        | "package_name"
+        | "wifi_ssid"
+        | "wifi_bssid"
+        | "network_type"
+        | "default_interface_address"
+        | "auth_user"
+        | "source_mac_address"
+        | "source_hostname"
+        | "preferred_by"
+        | "network_interface_address"
+        | "user"
+        | "client" => StrOrList,
+        _ => return None,
+    })
+}
+
+/// Declared types for unwired transport fields.
+fn transport_unwired_field_type(k: &str) -> Option<FieldType> {
+    use FieldType::*;
+    Some(match k {
+        "early_data_header_name" | "idle_timeout" | "ping_timeout" => Str,
+        "permit_without_stream" => Bool,
+        _ => return None,
+    })
+}
+
+/// Declared types for per-kind unwired-specific inbound/outbound
+/// fields (including the TUN unwired list).
+fn specific_unwired_field_type(k: &str) -> Option<FieldType> {
+    use FieldType::*;
+    Some(match k {
+        "set_system_proxy"
+        | "managed"
+        | "wildcard_sni"
+        | "brutal_debug"
+        | "zero_rtt_handshake"
+        | "udp_over_stream"
+        | "interrupt_exist_connections"
+        | "gso"
+        | "strict_route"
+        | "auto_redirect"
+        | "exclude_mptcp"
+        | "endpoint_independent_nat" => Bool,
+        "override_port"
+        | "proxy_protocol"
+        | "min_idle_session"
+        | "auto_redirect_input_mark"
+        | "auto_redirect_output_mark"
+        | "auto_redirect_reset_mark"
+        | "auto_redirect_nfqueue"
+        | "auto_redirect_iproute2_fallback_rule_index"
+        | "iproute2_table_index"
+        | "iproute2_rule_index" => Uint,
+        "bbr_profile"
+        | "congestion_control"
+        | "auth_timeout"
+        | "heartbeat"
+        | "network"
+        | "override_address"
+        | "idle_timeout"
+        | "path"
+        | "hop_interval"
+        | "idle_session_check_interval"
+        | "idle_session_timeout"
+        | "stack" => Str,
+        "padding_scheme"
+        | "server_ports"
+        | "loopback_address"
+        | "route_address"
+        | "inet4_route_address"
+        | "inet6_route_address"
+        | "route_exclude_address"
+        | "inet4_route_exclude_address"
+        | "inet6_route_exclude_address"
+        | "route_address_set"
+        | "route_exclude_address_set"
+        | "include_interface"
+        | "exclude_interface"
+        | "include_uid_range"
+        | "exclude_uid_range"
+        | "include_package"
+        | "exclude_package" => StrOrList,
+        "include_uid" | "exclude_uid" | "include_android_user" => UintOrList,
+        "tls" | "fallback" | "fallback_for_alpn" | "headers" | "platform" => Object,
+        "masquerade" => StrOrObject,
+        _ => return None,
+    })
+}
+
+/// Declared types for wired inbound/outbound/endpoint fields, by
+/// field name with per-kind overrides for the names whose type
+/// differs between kinds (`version`, `transport`).
+fn wired_field_type(kind: &str, k: &str) -> Option<FieldType> {
+    use FieldType::*;
+    // Per-kind overrides first.
+    match (kind, k) {
+        ("socks", "version") => return Some(Str),
+        ("mieru", "transport") => return Some(Str),
+        _ => {}
+    }
+    Some(match k {
+        "auto_route"
+        | "global_padding"
+        | "authenticated_length"
+        | "strict_mode"
+        | "reuse"
+        | "quic"
+        | "ignore_client_bandwidth"
+        | "system" => Bool,
+        "listen_port"
+        | "server_port"
+        | "mtu"
+        | "alter_id"
+        | "version"
+        | "tolerance"
+        | "insecure_concurrency"
+        | "stream_receive_window"
+        | "connection_receive_window"
+        | "quic_session_receive_window"
+        | "up_mbps"
+        | "down_mbps"
+        | "key_direction"
+        | "workers"
+        | "persistent_keepalive_interval"
+        | "port" => Uint,
+        "type"
+        | "tag"
+        | "listen"
+        | "server"
+        | "username"
+        | "password"
+        | "uuid"
+        | "flow"
+        | "method"
+        | "network"
+        | "plugin"
+        | "plugin_opts"
+        | "detour"
+        | "obfs_mode"
+        | "obfs_host"
+        | "psk"
+        | "userkey"
+        | "mode"
+        | "traffic_pattern"
+        | "security"
+        | "packet_encoding"
+        | "decryption"
+        | "encryption"
+        | "encryption_cipher"
+        | "quic_congestion_control"
+        | "default"
+        | "url"
+        | "interval"
+        | "udp_relay_mode"
+        | "protocol"
+        | "proto"
+        | "path"
+        | "ip"
+        | "ipv6"
+        | "cipher"
+        | "auth"
+        | "server_name"
+        | "tls_server_name"
+        | "verify_x509_name"
+        | "ca_path"
+        | "cert_path"
+        | "certificate_path"
+        | "client_cert_path"
+        | "key_path"
+        | "private_key_path"
+        | "client_key_path"
+        | "tls_crypt_path"
+        | "tls_auth_path"
+        | "egress_region"
+        | "propagation_channel_id"
+        | "sponsor_id"
+        | "server_entry"
+        | "server_list_url"
+        | "server_list_file"
+        | "multiplexing"
+        | "handshake_mode"
+        | "interface_name"
+        | "name"
+        | "endpoint"
+        | "pre_shared_key"
+        | "peer_public_key"
+        | "public_key"
+        | "udp_timeout"
+        | "connection_rotation_interval" => Str,
+        "outbounds" | "protocols" | "server_entries" | "server_ports" | "listen_ports"
+        | "address" | "inet4_address" | "inet6_address" | "local_address" | "allowed_ips"
+        | "ca" | "cert" | "certificate" | "client_cert" | "key" | "private_key" | "client_key"
+        | "tls_crypt" | "tls_auth" => StrOrList,
+        "reserved" => UintOrList,
+        "users" | "peers" | "port_bindings" | "portBindings" => Array,
+        "tls"
+        | "transport"
+        | "multiplex"
+        | "obfs"
+        | "handshake"
+        | "handshake_for_server_name"
+        | "extra_headers" => Object,
+        "udp_over_tcp" => BoolOrObject,
+        _ => return None,
+    })
+}
+
 /// Top-level strict configuration validation. Called from `Engine::new` (enforced
 /// by both `check` and `run`).
 pub fn validate_config(cfg: &Value) -> Result<()> {
@@ -557,9 +1025,12 @@ fn check_tls_acme_and_provider(tls: &Value, ctx: &str) -> Result<()> {
                 "{ctx}: tls.acme not implemented (use certificate_path/key_path)"
             ));
         };
-        for k in acme_obj.keys() {
+        for (k, val) in acme_obj {
             if !TLS_ACME_KEYS.contains(&k.as_str()) {
                 return Err(anyhow!("{ctx}.acme: unknown field '{k}'"));
+            }
+            if let Some(ty) = acme_field_type(k) {
+                check_field_type(&format!("{ctx}.acme"), k, val, ty)?;
             }
         }
         if acme_obj.get("enabled") != Some(&Value::Bool(false)) {
@@ -569,6 +1040,7 @@ fn check_tls_acme_and_provider(tls: &Value, ctx: &str) -> Result<()> {
         }
     }
     if let Some(cp) = tls.get("certificate_provider").filter(|x| !x.is_null()) {
+        check_field_type(ctx, "certificate_provider", cp, FieldType::Str)?;
         let non_empty = match cp {
             Value::String(s) => !s.is_empty(),
             _ => true,
@@ -620,9 +1092,18 @@ fn validate_ntp(v: &Value) -> Result<()> {
     let obj = v
         .as_object()
         .ok_or_else(|| anyhow!("ntp must be a JSON object"))?;
-    for k in obj.keys() {
+    for (k, val) in obj {
         if !NTP_KEYS.contains(&k.as_str()) {
             return Err(anyhow!("ntp: unknown field '{k}'"));
+        }
+        let ty = match k.as_str() {
+            "enabled" | "write_to_system" => Some(FieldType::Bool),
+            "server" | "interval" => Some(FieldType::Str),
+            "server_port" => Some(FieldType::Uint),
+            other => dial_field_type(other),
+        };
+        if let Some(ty) = ty {
+            check_field_type("ntp", k, val, ty)?;
         }
     }
     if obj.get("enabled") != Some(&Value::Bool(false)) {
@@ -726,10 +1207,15 @@ fn validate_experimental(v: &Value) -> Result<()> {
                 let cf = val
                     .as_object()
                     .ok_or_else(|| anyhow!("experimental.cache_file must be a JSON object"))?;
-                for ck in cf.keys() {
-                    if !CACHE_FILE_KEYS.contains(&ck.as_str()) {
+                for (ck, cv) in cf {
+                    if !CACHE_FILE_KEYS.contains(&ck.as_str()) && ck != "store_dns" {
                         return Err(anyhow!("experimental.cache_file: unknown field '{ck}'"));
                     }
+                    let ty = match ck.as_str() {
+                        "enabled" | "store_fakeip" | "store_rdrc" | "store_dns" => FieldType::Bool,
+                        _ => FieldType::Str,
+                    };
+                    check_field_type("experimental.cache_file", ck, cv, ty)?;
                 }
                 // cache_file is implemented (clash_api::CacheStore);
                 // store_dns/store_rdrc remain loud errors via compat.
@@ -749,7 +1235,13 @@ fn validate_experimental(v: &Value) -> Result<()> {
                     if !DEBUG_KEYS.contains(&dk.as_str()) {
                         return Err(anyhow!("experimental.debug: unknown field '{dk}'"));
                     }
-                    if is_non_default(dv) {
+                    let ty = match dk.as_str() {
+                        "listen" | "trace_back" => Some(FieldType::Str),
+                        "panic_on_fault" | "oom_killer" => Some(FieldType::Bool),
+                        "gc_percent" => Some(FieldType::Int),
+                        _ => Some(FieldType::Uint),
+                    };
+                    if typed_is_non_default("experimental.debug", dk, dv, ty)? {
                         return Err(anyhow!("experimental.debug.{dk} not implemented"));
                     }
                 }
@@ -775,6 +1267,9 @@ fn validate_endpoints(v: &Value, seen_tags: &mut HashSet<String>) -> Result<()> 
             if !tag.is_empty() && !seen_tags.insert(tag.to_string()) {
                 return Err(anyhow!("duplicate outbound/endpoint tag '{tag}'"));
             }
+        }
+        if let Some(tv) = obj.get("type").filter(|x| !x.is_null()) {
+            check_field_type(&format!("endpoints[{idx}]"), "type", tv, FieldType::Str)?;
         }
         let kind = obj.get("type").and_then(|x| x.as_str()).unwrap_or("");
         match kind {
@@ -825,7 +1320,7 @@ fn validate_wireguard_endpoint(v: &Value, ctx: &str) -> Result<()> {
             continue;
         }
         if ks == "detour" || UNWIRED_DIAL_FIELDS.contains(&ks) {
-            if is_non_default(val) {
+            if typed_is_non_default(ctx, ks, val, dial_field_type(ks))? {
                 return Err(anyhow!(
                     "{ctx} (wireguard): dial field '{k}' is not implemented"
                 ));
@@ -833,14 +1328,30 @@ fn validate_wireguard_endpoint(v: &Value, ctx: &str) -> Result<()> {
             continue;
         }
         if matches!(ks, "gso" | "network" | "interface_name") {
-            if is_non_default(val) {
+            let ty = if ks == "gso" {
+                FieldType::Bool
+            } else {
+                FieldType::Str
+            };
+            if typed_is_non_default(ctx, ks, val, Some(ty))? {
                 return Err(anyhow!("{ctx} (wireguard): field '{k}' is not implemented"));
             }
             continue;
         }
         return Err(anyhow!("{ctx} (wireguard): unknown field '{k}'"));
     }
-    if let Some(peers) = obj.get("peers").and_then(|p| p.as_array()) {
+    for (k, val) in obj {
+        if let Some(ty) = wired_field_type("wireguard", k) {
+            check_field_type(ctx, k, val, ty)?;
+        }
+    }
+    crate::core::u16_strict(v, "listen_port", ctx)?;
+    crate::core::u16_strict(v, "server_port", ctx)?;
+    validate_numeric_ranges("wireguard", v, ctx)?;
+    if let Some(peers_val) = obj.get("peers").filter(|p| !p.is_null()) {
+        let peers = peers_val
+            .as_array()
+            .ok_or_else(|| anyhow!("{ctx}.peers must be a JSON array"))?;
         for (pi, peer) in peers.iter().enumerate() {
             let pobj = peer
                 .as_object()
@@ -856,6 +1367,18 @@ fn validate_wireguard_endpoint(v: &Value, ctx: &str) -> Result<()> {
                 &[],
                 &["port", "persistent_keepalive_interval"],
                 &["public_key", "endpoint", "address", "pre_shared_key"],
+            )?;
+            for (pk, pv) in pobj {
+                if let Some(ty) = wired_field_type("wireguard", pk) {
+                    check_field_type(&format!("{ctx}.peers[{pi}]"), pk, pv, ty)?;
+                }
+            }
+            crate::core::u_strict_range(
+                peer,
+                "port",
+                &format!("{ctx}.peers[{pi}]"),
+                1,
+                u16::MAX as u64,
             )?;
         }
     }
@@ -941,7 +1464,7 @@ pub fn validate_route_section(v: &Value) -> Result<()> {
             continue;
         }
         if ROUTE_UNWIRED_KEYS.contains(&ks) {
-            if is_non_default(val) {
+            if typed_is_non_default("route", ks, val, route_unwired_field_type(ks))? {
                 return Err(anyhow!("route: field '{k}' is not implemented"));
             }
             continue;
@@ -1081,7 +1604,7 @@ pub fn validate_route_rule(v: &Value, allow_action: bool, ctx: &str) -> Result<(
     for (k, val) in obj {
         let ks = k.as_str();
         if ROUTE_UNSUPPORTED_METADATA_MATCHERS.contains(&ks) {
-            if is_non_default(val) {
+            if typed_is_non_default(ctx, ks, val, metadata_matcher_type(ks))? {
                 return Err(anyhow!(
                     "{ctx}: unsupported metadata matcher '{k}' is not implemented"
                 ));
@@ -1223,7 +1746,7 @@ pub fn validate_route_rule(v: &Value, allow_action: bool, ctx: &str) -> Result<(
             continue;
         }
         if ROUTE_RULE_UNWIRED_KEYS.contains(&ks) {
-            if is_non_default(val) {
+            if typed_is_non_default(ctx, ks, val, route_rule_unwired_field_type(ks))? {
                 return Err(anyhow!("{ctx}: field '{k}' is not implemented"));
             }
             continue;
@@ -1256,6 +1779,9 @@ fn validate_tls(v: &Value, ctx: &str) -> Result<()> {
             continue;
         }
         if TLS_WIRED_KEYS.contains(&ks) {
+            if let Some(ty) = tls_wired_field_type(ks) {
+                check_field_type(ctx, ks, val, ty)?;
+            }
             continue;
         }
         if ks == "ech" {
@@ -1265,9 +1791,12 @@ fn validate_tls(v: &Value, ctx: &str) -> Result<()> {
             let Some(eobj) = val.as_object() else {
                 return Err(anyhow!("{ctx}.ech not implemented"));
             };
-            for ek in eobj.keys() {
+            for (ek, ev) in eobj {
                 if !TLS_ECH_KEYS.contains(&ek.as_str()) {
                     return Err(anyhow!("{ctx}.ech: unknown field '{ek}'"));
+                }
+                if let Some(ty) = ech_field_type(ek) {
+                    check_field_type(&format!("{ctx}.ech"), ek, ev, ty)?;
                 }
             }
             let disabled = eobj.get("enabled") == Some(&Value::Bool(false));
@@ -1290,10 +1819,16 @@ fn validate_tls(v: &Value, ctx: &str) -> Result<()> {
             let Some(uobj) = val.as_object() else {
                 return Err(anyhow!("{ctx}.utls must be a JSON object"));
             };
-            for uk in uobj.keys() {
+            for (uk, uv) in uobj {
                 if !TLS_UTLS_KEYS.contains(&uk.as_str()) {
                     return Err(anyhow!("{ctx}.utls: unknown field '{uk}'"));
                 }
+                let ty = if uk == "enabled" {
+                    FieldType::Bool
+                } else {
+                    FieldType::Str
+                };
+                check_field_type(&format!("{ctx}.utls"), uk, uv, ty)?;
             }
             // uTLS shaping is implemented (best-effort rustls shaping,
             // labelled approximate in README); validate the fingerprint
@@ -1303,6 +1838,9 @@ fn validate_tls(v: &Value, ctx: &str) -> Result<()> {
             continue;
         }
         if TLS_UNWIRED_KEYS.contains(&ks) {
+            if let Some(ty) = tls_unwired_field_type(ks) {
+                check_field_type(ctx, ks, val, ty)?;
+            }
             let set = if ks == "client_authentication" {
                 match val {
                     Value::Null => false,
@@ -1324,9 +1862,12 @@ fn validate_tls(v: &Value, ctx: &str) -> Result<()> {
         let robj = reality
             .as_object()
             .ok_or_else(|| anyhow!("{ctx}.reality must be a JSON object"))?;
-        for rk in robj.keys() {
+        for (rk, rv) in robj {
             if !TLS_REALITY_KEYS.contains(&rk.as_str()) {
                 return Err(anyhow!("{ctx}.reality: unknown field '{rk}'"));
+            }
+            if let Some(ty) = reality_field_type(rk) {
+                check_field_type(&format!("{ctx}.reality"), rk, rv, ty)?;
             }
         }
         if let Some(hs) = robj.get("handshake").filter(|x| !x.is_null()) {
@@ -1343,16 +1884,23 @@ fn validate_handshake_obj(v: &Value, ctx: &str) -> Result<()> {
     for (k, val) in obj {
         let ks = k.as_str();
         if matches!(ks, "server" | "server_port") {
+            let ty = if ks == "server" {
+                FieldType::Str
+            } else {
+                FieldType::Uint
+            };
+            check_field_type(ctx, ks, val, ty)?;
             continue;
         }
         if ks == "detour" || UNWIRED_DIAL_FIELDS.contains(&ks) {
-            if is_non_default(val) {
+            if typed_is_non_default(ctx, ks, val, dial_field_type(ks))? {
                 return Err(anyhow!("{ctx}: dial field '{k}' is not implemented"));
             }
             continue;
         }
         return Err(anyhow!("{ctx}: unknown field '{k}'"));
     }
+    crate::core::u16_strict(v, "server_port", ctx)?;
     Ok(())
 }
 
@@ -1360,6 +1908,9 @@ fn validate_transport_obj(v: &Value, ctx: &str) -> Result<()> {
     let obj = v
         .as_object()
         .ok_or_else(|| anyhow!("{ctx} must be a JSON object"))?;
+    if let Some(tv) = obj.get("type").filter(|x| !x.is_null()) {
+        check_field_type(ctx, "type", tv, FieldType::Str)?;
+    }
     let ttype = obj
         .get("type")
         .and_then(|x| x.as_str())
@@ -1387,10 +1938,24 @@ fn validate_transport_obj(v: &Value, ctx: &str) -> Result<()> {
     for (k, val) in obj {
         let ks = k.as_str();
         if wired.contains(&ks) {
+            let ty = match ks {
+                "max_early_data" => FieldType::Uint,
+                "headers" => FieldType::Object,
+                "host" => FieldType::StrOrList,
+                _ => FieldType::Str,
+            };
+            check_field_type(ctx, ks, val, ty)?;
+            if ks == "headers" {
+                if let Some(hobj) = val.as_object() {
+                    for (hk, hv) in hobj {
+                        check_field_type(&format!("{ctx}.headers"), hk, hv, FieldType::StrOrList)?;
+                    }
+                }
+            }
             continue;
         }
         if unwired.contains(&ks) {
-            if is_non_default(val) {
+            if typed_is_non_default(ctx, ks, val, transport_unwired_field_type(ks))? {
                 return Err(anyhow!("{ctx} ({ttype}): field '{k}' is not implemented"));
             }
             continue;
@@ -1404,9 +1969,30 @@ fn validate_multiplex(v: &Value, ctx: &str) -> Result<()> {
     let obj = v
         .as_object()
         .ok_or_else(|| anyhow!("{ctx} must be a JSON object"))?;
-    for k in obj.keys() {
+    for (k, val) in obj {
         if !MULTIPLEX_KEYS.contains(&k.as_str()) {
             return Err(anyhow!("{ctx}: unknown field '{k}'"));
+        }
+        let ty = match k.as_str() {
+            "enabled" | "padding" => FieldType::Bool,
+            "protocol" => FieldType::Str,
+            "brutal" => FieldType::Object,
+            _ => FieldType::Uint,
+        };
+        check_field_type(ctx, k, val, ty)?;
+        if k == "brutal" {
+            if let Some(bobj) = val.as_object() {
+                for (bk, bv) in bobj {
+                    let bty = match bk.as_str() {
+                        "enabled" => FieldType::Bool,
+                        "up_mbps" | "down_mbps" => FieldType::Uint,
+                        _ => {
+                            return Err(anyhow!("{ctx}.brutal: unknown field '{bk}'"));
+                        }
+                    };
+                    check_field_type(&format!("{ctx}.brutal"), bk, bv, bty)?;
+                }
+            }
         }
     }
     if obj.get("enabled") == Some(&Value::Bool(true)) {
@@ -1509,10 +2095,11 @@ fn validate_obfs(v: &Value, ctx: &str) -> Result<()> {
     let obj = v
         .as_object()
         .ok_or_else(|| anyhow!("{ctx} must be a JSON object"))?;
-    for k in obj.keys() {
+    for (k, val) in obj {
         if !matches!(k.as_str(), "type" | "password") {
             return Err(anyhow!("{ctx}: unknown field '{k}'"));
         }
+        check_field_type(ctx, k, val, FieldType::Str)?;
     }
     if let Some(t) = obj
         .get("type")
@@ -1548,8 +2135,8 @@ fn validate_users(v: &Value, allowed: &[&str], ctx: &str) -> Result<()> {
                         return Err(anyhow!("{ctx}[{i}].{k} must be a string"));
                     }
                 }
-                "alterId" | "alter_id" if val.as_u64().is_none() => {
-                    return Err(anyhow!("{ctx}[{i}].{k} must be a non-negative integer"));
+                "alterId" | "alter_id" => {
+                    crate::core::u_strict_range(u, ks, &format!("{ctx}[{i}]"), 0, 1024)?;
                 }
                 _ => {}
             }
@@ -1566,11 +2153,44 @@ fn validate_port_bindings(v: &Value, ctx: &str) -> Result<()> {
         let obj = item
             .as_object()
             .ok_or_else(|| anyhow!("{ctx}[{i}] must be a JSON object"))?;
-        for k in obj.keys() {
+        for (k, val) in obj {
             if !matches!(k.as_str(), "port" | "port_range" | "portRange" | "protocol") {
                 return Err(anyhow!("{ctx}[{i}]: unknown field '{k}'"));
             }
+            let ty = if k == "port" {
+                FieldType::Uint
+            } else {
+                FieldType::Str
+            };
+            check_field_type(&format!("{ctx}[{i}]"), k, val, ty)?;
         }
+        crate::core::u16_strict(item, "port", &format!("{ctx}[{i}]"))?;
+    }
+    Ok(())
+}
+
+/// Numeric range checks mirroring the runtime constructors, so
+/// `Engine::new` (which does not build inbounds) rejects wrap /
+/// out-of-range values exactly like `check` and the serve path.
+fn validate_numeric_ranges(kind: &str, v: &Value, ctx: &str) -> Result<()> {
+    let ranges: &[(&str, u64, u64)] = match kind {
+        "tun" | "wireguard" | "openvpn" => &[("mtu", 576, 65535)],
+        "masque" => &[("mtu", 68, 65535)],
+        "shadowtls" => &[("version", 1, 3)],
+        "snell" => &[("version", 1, 5)],
+        "vmess" => &[("alter_id", 0, 1024), ("alterId", 0, 1024)],
+        "urltest" => &[("tolerance", 0, 65535)],
+        "hysteria2" => &[
+            ("up_mbps", 0, u64::MAX / 1_000_000),
+            ("down_mbps", 0, u64::MAX / 1_000_000),
+        ],
+        _ => &[],
+    };
+    for (k, min, max) in ranges {
+        crate::core::u_strict_range(v, k, ctx, *min, *max)?;
+    }
+    if kind == "openvpn" {
+        crate::core::u_strict_range(v, "key_direction", ctx, 0, 1)?;
     }
     Ok(())
 }
@@ -1584,6 +2204,9 @@ fn validate_inbounds(v: &Value) -> Result<()> {
         let obj = item
             .as_object()
             .ok_or_else(|| anyhow!("inbounds[{idx}] must be a JSON object"))?;
+        if let Some(tv) = obj.get("type").filter(|x| !x.is_null()) {
+            check_field_type(&format!("inbounds[{idx}]"), "type", tv, FieldType::Str)?;
+        }
         let kind = obj.get("type").and_then(|x| x.as_str()).unwrap_or("");
         if let Some(tag_val) = obj.get("tag").filter(|x| !x.is_null()) {
             let tag = tag_val
@@ -1971,33 +2594,40 @@ fn validate_inbounds(v: &Value) -> Result<()> {
         for (k, val) in obj {
             let ks = k.as_str();
             if wired.contains(&ks) {
+                if let Some(ty) = wired_field_type(kind, ks) {
+                    check_field_type(&ctx, ks, val, ty)?;
+                }
                 continue;
             }
             if unwired_specific.contains(&ks) {
                 if ks == "tls" {
-                    if let Some(tobj) = val.as_object() {
-                        validate_tls(val, &format!("{ctx}.tls"))?;
-                        if tobj.get("enabled") == Some(&Value::Bool(true)) {
-                            return Err(anyhow!("{ctx}: field 'tls' is not implemented"));
-                        }
-                    } else if is_non_default(val) {
+                    if val.is_null() {
+                        continue;
+                    }
+                    let tobj = val
+                        .as_object()
+                        .ok_or_else(|| anyhow!("{ctx}.tls must be a JSON object"))?;
+                    validate_tls(val, &format!("{ctx}.tls"))?;
+                    if tobj.get("enabled") == Some(&Value::Bool(true)) {
                         return Err(anyhow!("{ctx}: field 'tls' is not implemented"));
                     }
                     continue;
                 }
-                if is_non_default(val) {
+                if typed_is_non_default(&ctx, ks, val, specific_unwired_field_type(ks))? {
                     return Err(anyhow!("{ctx}: field '{k}' is not implemented"));
                 }
                 continue;
             }
             if ks == "detour" || UNWIRED_LISTEN_FIELDS.contains(&ks) {
-                if is_non_default(val) {
+                if typed_is_non_default(&ctx, ks, val, listen_field_type(ks))? {
                     return Err(anyhow!("{ctx}: listen field '{k}' is not implemented"));
                 }
                 continue;
             }
             return Err(anyhow!("{ctx}: unknown field '{k}'"));
         }
+        crate::core::u16_strict(item, "listen_port", &ctx)?;
+        validate_numeric_ranges(kind, item, &ctx)?;
 
         if has_tls {
             if let Some(tls) = obj.get("tls").filter(|x| !x.is_null()) {
@@ -2037,10 +2667,13 @@ fn validate_inbounds(v: &Value) -> Result<()> {
             if let Some(hs) = obj.get("handshake").filter(|x| !x.is_null()) {
                 validate_handshake_obj(hs, &format!("{ctx}.handshake"))?;
             }
-            if let Some(map) = obj
+            if let Some(map_val) = obj
                 .get("handshake_for_server_name")
-                .and_then(|x| x.as_object())
+                .filter(|x| !x.is_null())
             {
+                let map = map_val.as_object().ok_or_else(|| {
+                    anyhow!("{ctx}.handshake_for_server_name must be a JSON object")
+                })?;
                 for (sni, hs) in map {
                     validate_handshake_obj(
                         hs,
@@ -2075,6 +2708,9 @@ fn validate_outbounds(v: &Value, seen_tags: &mut HashSet<String>) -> Result<()> 
             if !tag.is_empty() && !seen_tags.insert(tag.to_string()) {
                 return Err(anyhow!("duplicate outbound tag '{tag}'"));
             }
+        }
+        if let Some(tv) = obj.get("type").filter(|x| !x.is_null()) {
+            check_field_type(&format!("outbounds[{idx}]"), "type", tv, FieldType::Str)?;
         }
         let kind = obj.get("type").and_then(|x| x.as_str()).unwrap_or("");
         let tag = obj.get("tag").and_then(|x| x.as_str()).unwrap_or("");
@@ -2484,27 +3120,33 @@ fn validate_outbounds(v: &Value, seen_tags: &mut HashSet<String>) -> Result<()> 
         for (k, val) in obj {
             let ks = k.as_str();
             if wired.contains(&ks) {
+                if let Some(ty) = wired_field_type(kind, ks) {
+                    check_field_type(&ctx, ks, val, ty)?;
+                }
                 continue;
             }
             if unwired_specific.contains(&ks) {
                 if ks == "tls" {
-                    if let Some(tobj) = val.as_object() {
-                        validate_tls(val, &format!("{ctx}.tls"))?;
-                        if tobj.get("enabled") == Some(&Value::Bool(true)) {
-                            return Err(anyhow!("{ctx}: field 'tls' is not implemented"));
-                        }
-                    } else if is_non_default(val) {
+                    if val.is_null() {
+                        continue;
+                    }
+                    let tobj = val
+                        .as_object()
+                        .ok_or_else(|| anyhow!("{ctx}.tls must be a JSON object"))?;
+                    validate_tls(val, &format!("{ctx}.tls"))?;
+                    if tobj.get("enabled") == Some(&Value::Bool(true)) {
                         return Err(anyhow!("{ctx}: field 'tls' is not implemented"));
                     }
                     continue;
                 }
-                if is_non_default(val) {
+                if typed_is_non_default(&ctx, ks, val, specific_unwired_field_type(ks))? {
                     return Err(anyhow!("{ctx}: field '{k}' is not implemented"));
                 }
                 continue;
             }
             if has_dial {
                 if ks == "detour" {
+                    check_field_type(&ctx, ks, val, FieldType::Str)?;
                     if !DETOUR_OUTBOUND_TYPES.contains(&kind) && is_non_default(val) {
                         return Err(anyhow!(
                             "{ctx}: dial field 'detour' is not implemented for outbound type {kind}"
@@ -2513,7 +3155,7 @@ fn validate_outbounds(v: &Value, seen_tags: &mut HashSet<String>) -> Result<()> 
                     continue;
                 }
                 if UNWIRED_DIAL_FIELDS.contains(&ks) {
-                    if is_non_default(val) {
+                    if typed_is_non_default(&ctx, ks, val, dial_field_type(ks))? {
                         return Err(anyhow!("{ctx}: dial field '{k}' is not implemented"));
                     }
                     continue;
@@ -2521,6 +3163,8 @@ fn validate_outbounds(v: &Value, seen_tags: &mut HashSet<String>) -> Result<()> 
             }
             return Err(anyhow!("{ctx}: unknown field '{k}'"));
         }
+        crate::core::u16_strict(item, "server_port", &ctx)?;
+        validate_numeric_ranges(kind, item, &ctx)?;
 
         if has_tls {
             if let Some(tls) = obj.get("tls").filter(|x| !x.is_null()) {

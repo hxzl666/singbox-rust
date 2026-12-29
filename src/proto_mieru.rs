@@ -182,19 +182,14 @@ fn parse_transport_str(val: &str, field: &str) -> Result<Transport> {
 }
 
 fn parse_transport(v: &Value) -> Result<Transport> {
-    match v.get("transport") {
-        None | Some(Value::Null) => Ok(Transport::Tcp),
-        Some(Value::String(x)) => parse_transport_str(x, "transport"),
-        Some(other) => Err(anyhow!("mieru: invalid transport value: {other}")),
+    match s_strict(v, "transport", "mieru")? {
+        None => Ok(Transport::Tcp),
+        Some(x) => parse_transport_str(x, "transport"),
     }
 }
 
 fn parse_multiplexing(v: &Value) -> Result<usize> {
-    let raw = match v.get("multiplexing") {
-        None | Some(Value::Null) => "",
-        Some(Value::String(x)) => x.as_str(),
-        Some(other) => return Err(anyhow!("mieru: invalid multiplexing value: {other}")),
-    };
+    let raw = s_strict(v, "multiplexing", "mieru")?.unwrap_or("");
     let norm = raw.trim().to_ascii_uppercase();
     let stripped = norm.strip_prefix("MULTIPLEXING_").unwrap_or(&norm);
     match stripped {
@@ -207,11 +202,7 @@ fn parse_multiplexing(v: &Value) -> Result<usize> {
 }
 
 fn parse_handshake_mode(v: &Value) -> Result<HandshakeMode> {
-    let raw = match v.get("handshake_mode") {
-        None | Some(Value::Null) => "",
-        Some(Value::String(x)) => x.as_str(),
-        Some(other) => return Err(anyhow!("mieru: invalid handshake_mode value: {other}")),
-    };
+    let raw = s_strict(v, "handshake_mode", "mieru")?.unwrap_or("");
     let norm = raw.trim().to_ascii_uppercase();
     let stripped = norm.strip_prefix("HANDSHAKE_").unwrap_or(&norm);
     match stripped {
@@ -222,11 +213,7 @@ fn parse_handshake_mode(v: &Value) -> Result<HandshakeMode> {
 }
 
 fn parse_network_filter(v: &Value) -> Result<NetworkFilter> {
-    let raw = match v.get("network") {
-        None | Some(Value::Null) => "",
-        Some(Value::String(x)) => x.as_str(),
-        Some(other) => return Err(anyhow!("mieru: invalid network value: {other}")),
-    };
+    let raw = s_strict(v, "network", "mieru")?.unwrap_or("");
     match raw.trim().to_ascii_lowercase().as_str() {
         "" => Ok(NetworkFilter::Both),
         "tcp" => Ok(NetworkFilter::TcpOnly),
@@ -236,12 +223,14 @@ fn parse_network_filter(v: &Value) -> Result<NetworkFilter> {
 }
 
 fn check_traffic_pattern(v: &Value) -> Result<()> {
+    if !v.is_object() {
+        return Err(anyhow!("mieru config must be an object, got {v}"));
+    }
     if let Some(tp) = v.get("traffic_pattern") {
         let non_empty = match tp {
             Value::Null => false,
             Value::String(s) => !s.trim().is_empty(),
             Value::Object(m) => !m.is_empty(),
-            Value::Array(a) => !a.is_empty(),
             _ => true,
         };
         if non_empty {
@@ -351,25 +340,28 @@ fn parse_port_bindings(
     transport: Transport,
     first_only: bool,
 ) -> Result<Option<Vec<u16>>> {
-    let bindings_val = v.get("portBindings").or_else(|| v.get("port_bindings"));
+    let bindings_val = v
+        .get("portBindings")
+        .filter(|x| !x.is_null())
+        .or_else(|| v.get("port_bindings").filter(|x| !x.is_null()));
     let Some(bindings_val) = bindings_val else {
         return Ok(None);
     };
-    if bindings_val.is_null() {
-        return Ok(None);
-    }
     let items = bindings_val
         .as_array()
-        .ok_or_else(|| anyhow!("mieru: portBindings must be an array"))?;
+        .ok_or_else(|| anyhow!("mieru: portBindings must be an array, got {bindings_val}"))?;
     let mut matched = Vec::new();
     let mut any_matched = false;
-    for item in items {
-        let proto = match item.get("protocol") {
-            None | Some(Value::Null) => Transport::Tcp,
-            Some(Value::String(p)) => parse_transport_str(p, "portBindings.protocol")?,
-            Some(other) => {
-                return Err(anyhow!("mieru: invalid portBindings.protocol: {other}"));
-            }
+    for (idx, item) in items.iter().enumerate() {
+        if !item.is_object() {
+            return Err(anyhow!(
+                "mieru: portBindings[{idx}] must be an object, got {item}"
+            ));
+        }
+        let bctx = format!("mieru portBindings[{idx}]");
+        let proto = match s_strict(item, "protocol", &bctx)? {
+            None => Transport::Tcp,
+            Some(p) => parse_transport_str(p, "portBindings.protocol")?,
         };
         let mut binding_ports = Vec::new();
         if let Some(pv) = item.get("port").filter(|x| !x.is_null()) {
@@ -377,7 +369,7 @@ fn parse_port_bindings(
                 Value::Number(n) => {
                     let p = n
                         .as_u64()
-                        .ok_or_else(|| anyhow!("mieru: invalid portBindings.port: {pv}"))?;
+                        .ok_or_else(|| anyhow!("{bctx} port: invalid port {pv}"))?;
                     binding_ports.push(parse_port_u16(p, "portBindings.port")?);
                 }
                 Value::String(s) if !s.trim().is_empty() => {
@@ -385,14 +377,14 @@ fn parse_port_bindings(
                 }
                 Value::String(_) => {}
                 other => {
-                    return Err(anyhow!("mieru: invalid portBindings.port: {other}"));
+                    return Err(anyhow!("{bctx} port: invalid portBindings.port: {other}"));
                 }
             }
         }
         if let Some(rv) = item
             .get("portRange")
-            .or_else(|| item.get("port_range"))
             .filter(|x| !x.is_null())
+            .or_else(|| item.get("port_range").filter(|x| !x.is_null()))
         {
             match rv {
                 Value::String(s) if !s.trim().is_empty() => {
@@ -400,13 +392,15 @@ fn parse_port_bindings(
                 }
                 Value::String(_) => {}
                 other => {
-                    return Err(anyhow!("mieru: invalid portBindings.portRange: {other}"));
+                    return Err(anyhow!(
+                        "{bctx} portRange: invalid portBindings.portRange: {other}"
+                    ));
                 }
             }
         }
         if binding_ports.is_empty() {
             return Err(anyhow!(
-                "mieru: portBindings entry missing port or portRange"
+                "mieru: portBindings[{idx}] missing port or portRange"
             ));
         }
         if proto == transport {
@@ -426,57 +420,55 @@ fn parse_port_bindings(
 
 fn parse_outbound_config(v: &Value, reg: &Registry) -> Result<OutboundConfig> {
     check_traffic_pattern(v)?;
+    let tag = s_strict(v, "tag", "mieru outbound")?
+        .unwrap_or("")
+        .to_string();
     let transport = parse_transport(v)?;
     let max_sessions = parse_multiplexing(v)?;
     let handshake_mode = parse_handshake_mode(v)?;
     let network = parse_network_filter(v)?;
 
-    let detour = match s(v, "detour").filter(|x| !x.is_empty()) {
-        Some(tag) => {
-            if transport == Transport::Udp {
-                return Err(anyhow!(
-                    "mieru outbound {}: detour is only supported with TCP transport, not UDP",
-                    tag_of(v)
+    let detour =
+        match s_strict(v, "detour", "mieru outbound")?.filter(|x| !x.is_empty()) {
+            Some(dtag) => {
+                if transport == Transport::Udp {
+                    return Err(anyhow!(
+                    "mieru outbound {tag}: detour is only supported with TCP transport, not UDP"
                 ));
+                }
+                Some(reg.get(dtag).map_err(|_| {
+                    anyhow!("mieru outbound {tag}: detour outbound not found: {dtag}")
+                })?)
             }
-            Some(reg.get(tag).map_err(|_| {
-                anyhow!(
-                    "mieru outbound {}: detour outbound not found: {tag}",
-                    tag_of(v)
-                )
-            })?)
-        }
-        None => None,
-    };
+            None => None,
+        };
 
-    let username = s(v, "username")
+    let username = s_strict(v, "username", "mieru outbound")?
         .filter(|x| !x.is_empty())
         .ok_or_else(|| anyhow!("mieru outbound: missing username"))?
         .to_string();
-    let password = s(v, "password")
+    let password = s_strict(v, "password", "mieru outbound")?
         .filter(|x| !x.is_empty())
         .ok_or_else(|| anyhow!("mieru outbound: missing password"))?;
 
-    let server = match s(v, "server").filter(|x| !x.is_empty()) {
+    let server = match s_strict(v, "server", "mieru outbound")?.filter(|x| !x.is_empty()) {
         Some(host) => host.to_string(),
         None if detour.is_some() => "0.0.0.0".to_string(),
         None => return Err(anyhow!("mieru outbound: missing server")),
     };
 
+    let mut direct_ports = Vec::new();
+    if let Some(p) = u_strict_range(v, "server_port", "mieru outbound", 1, 65535)? {
+        direct_ports.push(p as u16);
+    }
+    if let Some(sps) = v.get("server_ports").filter(|x| !x.is_null()) {
+        direct_ports.extend(parse_ports_list(sps, "server_ports")?);
+    }
+
     let mut ports = if let Some(pb) = parse_port_bindings(v, transport, true)? {
         pb
     } else {
-        let mut ps = Vec::new();
-        if let Some(sp) = v.get("server_port").filter(|x| !x.is_null()) {
-            let p = sp
-                .as_u64()
-                .ok_or_else(|| anyhow!("mieru outbound: invalid server_port"))?;
-            ps.push(parse_port_u16(p, "server_port")?);
-        }
-        if let Some(sps) = v.get("server_ports").filter(|x| !x.is_null()) {
-            ps.extend(parse_ports_list(sps, "server_ports")?);
-        }
-        dedup_ports(ps)
+        dedup_ports(direct_ports)
     };
 
     if ports.is_empty() {
@@ -490,7 +482,7 @@ fn parse_outbound_config(v: &Value, reg: &Registry) -> Result<OutboundConfig> {
     }
 
     Ok(OutboundConfig {
-        tag: tag_of(v),
+        tag,
         server,
         ports,
         transport,
@@ -504,16 +496,19 @@ fn parse_outbound_config(v: &Value, reg: &Registry) -> Result<OutboundConfig> {
 
 fn parse_inbound_config(v: &Value, require_ports: bool) -> Result<InboundConfig> {
     check_traffic_pattern(v)?;
+    let tag = s_strict(v, "tag", "mieru inbound")?
+        .unwrap_or("")
+        .to_string();
     let transport = parse_transport(v)?;
 
-    let listen_str = s(v, "listen")
+    let listen_str = s_strict(v, "listen", "mieru inbound")?
         .filter(|x| !x.is_empty())
         .unwrap_or("0.0.0.0");
     let listen: IpAddr = listen_str
         .parse()
         .map_err(|e| anyhow!("mieru inbound: invalid listen address '{listen_str}': {e}"))?;
 
-    let users_arr = arr(v, "users");
+    let users_arr = arr_strict(v, "users", "mieru inbound")?;
     if users_arr.is_empty() {
         return Err(anyhow!(
             "mieru inbound: users is required and must be non-empty"
@@ -521,14 +516,21 @@ fn parse_inbound_config(v: &Value, require_ports: bool) -> Result<InboundConfig>
     }
     let mut users = Vec::with_capacity(users_arr.len());
     for (idx, uval) in users_arr.iter().enumerate() {
-        let uname = s(uval, "name")
-            .or_else(|| s(uval, "username"))
-            .filter(|x| !x.is_empty())
-            .ok_or_else(|| anyhow!("mieru inbound: users[{idx}] missing name/username"))?
+        if !uval.is_object() {
+            return Err(anyhow!(
+                "mieru inbound users[{idx}] must be an object, got {uval}"
+            ));
+        }
+        let uctx = format!("mieru inbound users[{idx}]");
+        let name_field = s_strict(uval, "name", &uctx)?.filter(|x| !x.is_empty());
+        let username_field = s_strict(uval, "username", &uctx)?.filter(|x| !x.is_empty());
+        let uname = name_field
+            .or(username_field)
+            .ok_or_else(|| anyhow!("{uctx}: missing name/username"))?
             .to_string();
-        let pass = s(uval, "password")
+        let pass = s_strict(uval, "password", &uctx)?
             .filter(|x| !x.is_empty())
-            .ok_or_else(|| anyhow!("mieru inbound: users[{idx}] missing password"))?;
+            .ok_or_else(|| anyhow!("{uctx}: missing password"))?;
         users.push(UserCred::new(uname, pass));
     }
 
@@ -541,11 +543,8 @@ fn parse_inbound_config(v: &Value, require_ports: bool) -> Result<InboundConfig>
     if let Some(pb) = parse_port_bindings(v, transport, false)? {
         ports.extend(pb);
     }
-    if let Some(lp) = v.get("listen_port").filter(|x| !x.is_null()) {
-        let p = lp
-            .as_u64()
-            .ok_or_else(|| anyhow!("mieru inbound: invalid listen_port"))?;
-        ports.push(parse_port_u16(p, "listen_port")?);
+    if let Some(p) = u_strict_range(v, "listen_port", "mieru inbound", 1, 65535)? {
+        ports.push(p as u16);
     }
     if let Some(lps) = v.get("listen_ports").filter(|x| !x.is_null()) {
         ports.extend(parse_ports_list(lps, "listen_ports")?);
@@ -560,7 +559,7 @@ fn parse_inbound_config(v: &Value, require_ports: bool) -> Result<InboundConfig>
     }
 
     Ok(InboundConfig {
-        tag: tag_of(v),
+        tag,
         listen,
         ports,
         transport,
@@ -3823,5 +3822,108 @@ mod tests {
             let _orphan = OrphanGuard(Some(ul.clone()));
         } // drop: underlay closed, reader would exit
         assert!(ul.closed.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn config_strict_rejects_wrong_types_and_wraps() {
+        let reg = Registry::default();
+        // Outbound strict checks
+        for (bad, expect) in [
+            (
+                json!({"type":"mieru","server":"1.2.3.4","server_port":8000,"username":"u","password":"p","detour":false}),
+                "detour",
+            ),
+            (
+                json!({"type":"mieru","server":"1.2.3.4","server_port":8000,"username":123,"password":"p"}),
+                "username",
+            ),
+            (
+                json!({"type":"mieru","server":"1.2.3.4","server_port":8000,"username":"u","password":false}),
+                "password",
+            ),
+            (
+                json!({"type":"mieru","server":0,"server_port":8000,"username":"u","password":"p"}),
+                "server",
+            ),
+            (
+                json!({"type":"mieru","server":"1.2.3.4","server_port":65537,"username":"u","password":"p"}),
+                "server_port",
+            ),
+            (
+                json!({"type":"mieru","server":"1.2.3.4","server_port":"","username":"u","password":"p"}),
+                "server_port",
+            ),
+            (
+                json!({"type":"mieru","server":"1.2.3.4","server_port":8000,"username":"u","password":"p","transport":false}),
+                "transport",
+            ),
+            (
+                json!({"type":"mieru","server":"1.2.3.4","server_port":8000,"username":"u","password":"p","multiplexing":0}),
+                "multiplexing",
+            ),
+            (
+                json!({"type":"mieru","server":"1.2.3.4","server_port":8000,"username":"u","password":"p","handshake_mode":false}),
+                "handshake_mode",
+            ),
+            (
+                json!({"type":"mieru","server":"1.2.3.4","server_port":8000,"username":"u","password":"p","traffic_pattern":[]}),
+                "traffic_pattern",
+            ),
+            (
+                json!({"type":"mieru","server":"1.2.3.4","portBindings":[123],"username":"u","password":"p"}),
+                "portBindings[0]",
+            ),
+        ] {
+            let err = build_outbound(&bad, &reg).err().unwrap_or_else(|| {
+                panic!("expected Err for mieru outbound {bad}");
+            });
+            assert!(
+                err.to_string().contains(expect),
+                "expected '{expect}' in err for {bad}, got: {err}"
+            );
+        }
+
+        // Inbound strict checks
+        for (bad, expect) in [
+            (
+                json!({"type":"mieru","listen":false,"listen_port":8000,"users":[{"name":"u","password":"p"}]}),
+                "listen",
+            ),
+            (
+                json!({"type":"mieru","listen_port":65537,"users":[{"name":"u","password":"p"}]}),
+                "listen_port",
+            ),
+            (
+                json!({"type":"mieru","listen_port":"","users":[{"name":"u","password":"p"}]}),
+                "listen_port",
+            ),
+            (
+                json!({"type":"mieru","listen_port":8000,"users":{}}),
+                "users",
+            ),
+            (
+                json!({"type":"mieru","listen_port":8000,"users":[123]}),
+                "users[0]",
+            ),
+            (
+                json!({"type":"mieru","listen_port":8000,"users":[{"name":123,"username":"u","password":"p"}]}),
+                "name",
+            ),
+            (
+                json!({"type":"mieru","listen_port":8000,"users":[{"name":"u","username":false,"password":"p"}]}),
+                "username",
+            ),
+            (
+                json!({"type":"mieru","listen_port":8000,"users":[{"name":"u","password":0}]}),
+                "password",
+            ),
+        ] {
+            let err =
+                validate_inbound(&bad).expect_err(&format!("expected Err for mieru inbound {bad}"));
+            assert!(
+                err.to_string().contains(expect),
+                "expected '{expect}' in err for {bad}, got: {err}"
+            );
+        }
     }
 }

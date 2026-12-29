@@ -308,9 +308,48 @@ pub fn arr<'a>(v: &'a Value, k: &str) -> Vec<&'a Value> {
         .map(|a| a.iter().collect())
         .unwrap_or_default()
 }
+
+/// Strict array variant of `arr`: absent/`null` is empty, a present
+/// non-array is a loud error instead of silently reading as empty.
+pub fn arr_strict<'a>(v: &'a Value, k: &str, ctx: &str) -> Result<Vec<&'a Value>> {
+    if !v.is_object() && !v.is_null() {
+        return Err(anyhow!(
+            "{ctx} must be an object, got {} {v}",
+            json_type_name(v)
+        ));
+    }
+    match v.get(k) {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(a)) => Ok(a.iter().collect()),
+        Some(other) => Err(anyhow!(
+            "{ctx} {k} must be an array, got {} {other}",
+            json_type_name(other)
+        )),
+    }
+}
+
+/// Strict unsigned field with an inclusive value range, checked
+/// *before* any narrowing cast so oversized values cannot wrap into
+/// the valid range (e.g. mtu 4294968796 wrapping to 1500 via `as u32`,
+/// port 65537 wrapping to 1 via `as u16`).
+pub fn u_strict_range(v: &Value, k: &str, ctx: &str, min: u64, max: u64) -> Result<Option<u64>> {
+    match u_strict(v, k, ctx)? {
+        None => Ok(None),
+        Some(x) if (min..=max).contains(&x) => Ok(Some(x)),
+        Some(x) => Err(anyhow!("{ctx} {k} must be in {min}..={max}, got {x}")),
+    }
+}
+
+/// Strict u16 field (ports and other uint16 config values): wrong
+/// type or a value above 65535 is a loud error, never a wrap.
+pub fn u16_strict(v: &Value, k: &str, ctx: &str) -> Result<Option<u16>> {
+    Ok(u_strict_range(v, k, ctx, 0, u16::MAX as u64)?.map(|x| x as u16))
+}
+
 pub fn server_addr(v: &Value) -> Result<Addr> {
-    let host = s(v, "server").ok_or_else(|| anyhow!("missing server"))?;
-    let port = u(v, "server_port").ok_or_else(|| anyhow!("missing server_port"))? as u16;
+    let host = s_strict(v, "server", "outbound")?.ok_or_else(|| anyhow!("missing server"))?;
+    let port =
+        u16_strict(v, "server_port", "outbound")?.ok_or_else(|| anyhow!("missing server_port"))?;
     if let Ok(ip) = host.parse::<std::net::IpAddr>() {
         Ok(Addr::Socket(SocketAddr::new(ip, port)))
     } else {

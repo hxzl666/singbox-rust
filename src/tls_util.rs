@@ -34,7 +34,7 @@
 //! | Byte-level ClientHello / JA3 / JA4 equivalence | not implemented, never claimed |
 //! | QUIC / REALITY / shadowtls transports | shaping not applied (one-time warning) |
 
-use crate::core::{b, s, BoxStream};
+use crate::core::{b, b_strict, s, s_strict, BoxStream};
 use anyhow::{anyhow, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -62,6 +62,10 @@ pub(crate) fn ring_provider() -> rustls::crypto::CryptoProvider {
 
 pub fn tls_enabled(cfg: &Value) -> bool {
     b(cfg, "enabled")
+}
+
+pub(crate) fn tls_enabled_strict(cfg: &Value) -> Result<bool> {
+    b_strict(cfg, "enabled", "tls")
 }
 
 /// Process-lifetime selection for the `"random"` uTLS fingerprint, matching
@@ -111,6 +115,9 @@ fn resolve_utls_fingerprint(raw: &str) -> Result<&'static str> {
 pub fn validate_utls(tls_cfg: &Value) -> Result<()> {
     if tls_cfg.is_null() {
         return Ok(());
+    }
+    if !tls_cfg.is_object() {
+        return Err(anyhow!("tls must be an object, got {tls_cfg}"));
     }
     let Some(utls) = tls_cfg.get("utls") else {
         return Ok(());
@@ -558,6 +565,29 @@ pub(crate) fn alpn_list(cfg: &Value) -> Vec<Vec<u8>> {
             .collect(),
         Some(Value::String(x)) => vec![x.as_bytes().to_vec()],
         _ => Vec::new(),
+    }
+}
+
+pub(crate) fn alpn_list_strict(cfg: &Value) -> Result<Vec<Vec<u8>>> {
+    if !cfg.is_object() && !cfg.is_null() {
+        return Err(anyhow!("tls must be an object, got {cfg}"));
+    }
+    match cfg.get("alpn") {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::String(x)) => Ok(vec![x.as_bytes().to_vec()]),
+        Some(Value::Array(a)) => {
+            let mut out = Vec::with_capacity(a.len());
+            for item in a {
+                let x = item
+                    .as_str()
+                    .ok_or_else(|| anyhow!("tls alpn entries must be strings, got {item}"))?;
+                out.push(x.as_bytes().to_vec());
+            }
+            Ok(out)
+        }
+        Some(other) => Err(anyhow!(
+            "tls alpn must be a string or array of strings, got {other}"
+        )),
     }
 }
 
@@ -1086,22 +1116,34 @@ pub(crate) fn pem_from_cfg(
     inline_key: &str,
     path_key: &str,
 ) -> Result<Option<String>> {
-    if let Some(p) = s(cfg, path_key) {
+    let path = s_strict(cfg, path_key, "tls")?;
+    let inline = match cfg.get(inline_key) {
+        None | Some(Value::Null) => None,
+        Some(Value::String(x)) => Some(x.clone()),
+        Some(Value::Array(a)) => {
+            let mut parts = Vec::with_capacity(a.len());
+            for item in a {
+                let part = item.as_str().ok_or_else(|| {
+                    anyhow!("tls {inline_key} entries must be strings, got {item}")
+                })?;
+                parts.push(part);
+            }
+            if !parts.is_empty() {
+                Some(parts.join("\n"))
+            } else {
+                None
+            }
+        }
+        Some(other) => {
+            return Err(anyhow!(
+                "tls {inline_key} must be a string or array of strings, got {other}"
+            ));
+        }
+    };
+    if let Some(p) = path {
         return Ok(Some(std::fs::read_to_string(p)?));
     }
-    if let Some(v) = cfg.get(inline_key) {
-        match v {
-            Value::String(x) => return Ok(Some(x.clone())),
-            Value::Array(a) => {
-                let parts: Vec<&str> = a.iter().filter_map(|x| x.as_str()).collect();
-                if !parts.is_empty() {
-                    return Ok(Some(parts.join("\n")));
-                }
-            }
-            _ => {}
-        }
-    }
-    Ok(None)
+    Ok(inline)
 }
 
 #[derive(Debug)]
@@ -1149,11 +1191,57 @@ impl ServerCertVerifier for NoVerify {
 }
 
 pub(crate) fn check_unsupported(cfg: &Value) -> Result<()> {
-    if let Some(e) = cfg.get("ech") {
-        if b(e, "enabled") {
+    if !cfg.is_object() && !cfg.is_null() {
+        return Err(anyhow!("tls must be an object, got {cfg}"));
+    }
+    if let Some(e) = cfg.get("ech").filter(|v| !v.is_null()) {
+        if !e.is_object() {
+            return Err(anyhow!("tls.ech must be an object, got {e}"));
+        }
+        if b_strict(e, "enabled", "tls.ech")? {
             return Err(anyhow!("ECH unsupported in this kernel build"));
         }
     }
+    Ok(())
+}
+
+/// Type-check all implemented fields on a `tls` config object regardless of
+/// whether `enabled` or `insecure` is true.
+pub(crate) fn validate_tls_fields(cfg: &Value) -> Result<()> {
+    if cfg.is_null() {
+        return Ok(());
+    }
+    if !cfg.is_object() {
+        return Err(anyhow!("tls must be an object, got {cfg}"));
+    }
+    let _ = b_strict(cfg, "enabled", "tls")?;
+    let _ = b_strict(cfg, "insecure", "tls")?;
+    let _ = s_strict(cfg, "server_name", "tls")?;
+    let _ = alpn_list_strict(cfg)?;
+    let _ = s_strict(cfg, "certificate_path", "tls")?;
+    let _ = s_strict(cfg, "key_path", "tls")?;
+    for inline_key in ["certificate", "key"] {
+        match cfg.get(inline_key) {
+            None | Some(Value::Null) | Some(Value::String(_)) => {}
+            Some(Value::Array(a)) => {
+                for item in a {
+                    if !item.is_string() {
+                        return Err(anyhow!(
+                            "tls {inline_key} entries must be strings, got {item}"
+                        ));
+                    }
+                }
+            }
+            Some(other) => {
+                return Err(anyhow!(
+                    "tls {inline_key} must be a string or array of strings, got {other}"
+                ));
+            }
+        }
+    }
+    validate_utls(cfg)?;
+    check_unsupported(cfg)?;
+    let _ = crate::reality::reality_enabled_strict(cfg)?;
     Ok(())
 }
 
@@ -1163,8 +1251,7 @@ fn plain_client_config(
     cfg: &Value,
     default_sni: &str,
 ) -> Result<(Arc<ClientConfig>, ServerName<'static>)> {
-    check_unsupported(cfg)?;
-    validate_utls(cfg)?;
+    validate_tls_fields(cfg)?;
     let (provider, builder, default_utls_alpn) = if let Some(fp) = utls_fingerprint(cfg) {
         let profile = utls_profile(&fp);
         // UTLS-02: warn from the actual generated spec (for `randomized`,
@@ -1182,7 +1269,7 @@ fn plain_client_config(
             .map_err(|e| anyhow!("tls versions: {e}"))?;
         (provider, builder, None)
     };
-    let mut config = if b(cfg, "insecure") {
+    let mut config = if b_strict(cfg, "insecure", "tls")? {
         builder
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(NoVerify(provider)))
@@ -1201,13 +1288,13 @@ fn plain_client_config(
         }
         builder.with_root_certificates(roots).with_no_client_auth()
     };
-    let alpn = alpn_list(cfg);
+    let alpn = alpn_list_strict(cfg)?;
     if !alpn.is_empty() {
         config.alpn_protocols = alpn;
     } else if let Some(default_alpn) = default_utls_alpn {
         config.alpn_protocols = default_alpn;
     }
-    let sni = s(cfg, "server_name")
+    let sni = s_strict(cfg, "server_name", "tls")?
         .filter(|x| !x.is_empty())
         .unwrap_or(default_sni);
     if sni.is_empty() {
@@ -1221,16 +1308,15 @@ fn plain_client_config(
 /// Client TLS wrap. `cfg` is the sing-box `tls` object; disabled/absent
 /// returns the stream unchanged.
 pub async fn tls_client(stream: BoxStream, cfg: &Value, default_sni: &str) -> Result<BoxStream> {
+    validate_tls_fields(cfg)?;
     if cfg.is_null() {
         return Ok(stream);
     }
-    validate_utls(cfg)?;
-    if crate::reality::reality_enabled(cfg) {
-        check_unsupported(cfg)?;
+    if crate::reality::reality_enabled_strict(cfg)? {
         warn_utls_if_enabled(cfg);
         return crate::reality::client(stream, cfg, default_sni).await;
     }
-    if !tls_enabled(cfg) {
+    if !tls_enabled_strict(cfg)? {
         return Ok(stream);
     }
     let (config, server_name) = plain_client_config(cfg, default_sni)?;
@@ -1253,13 +1339,17 @@ pub async fn tls_client_alpn(
     cfg: &Value,
     default_sni: &str,
 ) -> Result<(BoxStream, Option<Vec<u8>>)> {
-    if cfg.is_null() || (!reality_enabled_pub(cfg) && !tls_enabled(cfg)) {
+    validate_tls_fields(cfg)?;
+    if cfg.is_null() {
         return Ok((stream, None));
     }
-    if reality_enabled_pub(cfg) {
-        check_unsupported(cfg)?;
+    if crate::reality::reality_enabled_strict(cfg)? {
+        warn_utls_if_enabled(cfg);
         let s = crate::reality::client(stream, cfg, default_sni).await?;
         return Ok((s, None));
+    }
+    if !tls_enabled_strict(cfg)? {
+        return Ok((stream, None));
     }
     let (config, server_name) = plain_client_config(cfg, default_sni)?;
     let connector = tokio_rustls::TlsConnector::from(config);
@@ -1273,18 +1363,15 @@ pub async fn tls_client_alpn(
     Ok((Box::pin(tls), alpn))
 }
 
-fn reality_enabled_pub(cfg: &Value) -> bool {
-    crate::reality::reality_enabled(cfg)
-}
-
 /// Accept-side TLS reporting negotiated ALPN. `Ok((None, _))` =
 /// REALITY unauthenticated connection spliced to dest.
 pub async fn tls_accept_alpn(
     stream: BoxStream,
     cfg: &Value,
 ) -> Result<(Option<BoxStream>, Option<Vec<u8>>)> {
-    if crate::reality::reality_enabled(cfg) {
-        check_unsupported(cfg)?;
+    validate_tls_fields(cfg)?;
+    validate_server_utls(cfg)?;
+    if crate::reality::reality_enabled_strict(cfg)? {
         return Ok(match crate::reality::server(stream, cfg).await? {
             crate::reality::ServerOutcome::Stream(s) => (Some(s), None),
             crate::reality::ServerOutcome::Proxied => (None, None),
@@ -1311,16 +1398,15 @@ pub async fn tls_client_vision(
     cfg: &Value,
     default_sni: &str,
 ) -> Result<VisionWire> {
+    validate_tls_fields(cfg)?;
     if cfg.is_null() {
         return Ok(VisionWire::boxed(stream));
     }
-    validate_utls(cfg)?;
-    if crate::reality::reality_enabled(cfg) {
-        check_unsupported(cfg)?;
+    if crate::reality::reality_enabled_strict(cfg)? {
         warn_utls_if_enabled(cfg);
         return crate::reality::client_vision(stream, cfg, default_sni).await;
     }
-    if !tls_enabled(cfg) {
+    if !tls_enabled_strict(cfg)? {
         return Ok(VisionWire::boxed(stream));
     }
     let (config, server_name) = plain_client_config(cfg, default_sni)?;
@@ -1337,16 +1423,16 @@ pub async fn tls_client_vision(
 /// Server TLS acceptor from the sing-box `tls` object. `Ok(None)` when TLS
 /// disabled. Self-signed (rcgen) when no cert/key supplied.
 pub fn tls_acceptor(cfg: &Value) -> Result<Option<tokio_rustls::TlsAcceptor>> {
+    validate_tls_fields(cfg)?;
     validate_server_utls(cfg)?;
-    if crate::reality::reality_enabled(cfg) {
+    if crate::reality::reality_enabled_strict(cfg)? {
         return Err(anyhow!(
             "tls.reality server is per-connection; use tls_accept, not tls_acceptor"
         ));
     }
-    if cfg.is_null() || !tls_enabled(cfg) {
+    if cfg.is_null() || !tls_enabled_strict(cfg)? {
         return Ok(None);
     }
-    check_unsupported(cfg)?;
     let cert_pem = pem_from_cfg(cfg, "certificate", "certificate_path")?;
     let key_pem = pem_from_cfg(cfg, "key", "key_path")?;
     let (certs, key): (Vec<CertificateDer<'static>>, PrivateKeyDer<'static>) =
@@ -1374,7 +1460,7 @@ pub fn tls_acceptor(cfg: &Value) -> Result<Option<tokio_rustls::TlsAcceptor>> {
                 (certs, key)
             }
             _ => {
-                let name = s(cfg, "server_name")
+                let name = s_strict(cfg, "server_name", "tls")?
                     .filter(|x| !x.is_empty())
                     .unwrap_or("localhost")
                     .to_string();
@@ -1393,7 +1479,7 @@ pub fn tls_acceptor(cfg: &Value) -> Result<Option<tokio_rustls::TlsAcceptor>> {
         .with_no_client_auth()
         .with_single_cert(certs, key)
         .map_err(|e| anyhow!("tls server cert: {e}"))?;
-    let alpn = alpn_list(cfg);
+    let alpn = alpn_list_strict(cfg)?;
     if !alpn.is_empty() {
         config.alpn_protocols = alpn;
     }
@@ -1410,9 +1496,9 @@ pub enum TlsAccept {
 
 /// Accept-side TLS wrap, REALITY-aware.
 pub async fn tls_accept(stream: BoxStream, cfg: &Value) -> Result<TlsAccept> {
+    validate_tls_fields(cfg)?;
     validate_server_utls(cfg)?;
-    if crate::reality::reality_enabled(cfg) {
-        check_unsupported(cfg)?;
+    if crate::reality::reality_enabled_strict(cfg)? {
         return Ok(match crate::reality::server(stream, cfg).await? {
             crate::reality::ServerOutcome::Stream(s) => TlsAccept::Stream(s),
             crate::reality::ServerOutcome::Proxied => TlsAccept::Proxied,
@@ -1438,9 +1524,9 @@ pub enum TlsAcceptVision {
 /// rustls stream sits on a [`RecordGatedStream`] and stays extractable for
 /// `CommandPaddingDirect (0x02)` raw splice.
 pub async fn tls_accept_vision(stream: BoxStream, cfg: &Value) -> Result<TlsAcceptVision> {
+    validate_tls_fields(cfg)?;
     validate_server_utls(cfg)?;
-    if crate::reality::reality_enabled(cfg) {
-        check_unsupported(cfg)?;
+    if crate::reality::reality_enabled_strict(cfg)? {
         return Ok(match crate::reality::server_vision(stream, cfg).await? {
             crate::reality::ServerOutcomeVision::Stream(s) => TlsAcceptVision::Stream(s),
             crate::reality::ServerOutcomeVision::Proxied => TlsAcceptVision::Proxied,
@@ -1879,5 +1965,103 @@ mod tests {
         assert!(!claim_utls_warn_slot("quic", "test-scope-fp"));
         assert!(claim_utls_warn_slot("reality", "test-scope-fp"));
         assert!(!claim_utls_warn_slot("reality", "test-scope-fp"));
+    }
+
+    #[tokio::test]
+    async fn tls_strict_rejects_wrong_types_and_non_objects() {
+        use serde_json::json;
+
+        for (bad, expect) in [
+            (json!(true), "tls"),
+            (json!("tls"), "tls"),
+            (json!([]), "tls"),
+            (json!({"enabled": "true"}), "enabled"),
+            (json!({"enabled": 0}), "enabled"),
+            (json!({"enabled": true, "insecure": "false"}), "insecure"),
+            (json!({"enabled": true, "insecure": 0}), "insecure"),
+            (json!({"enabled": false, "insecure": 1}), "insecure"),
+            (
+                json!({"enabled": true, "server_name": false}),
+                "server_name",
+            ),
+            (json!({"enabled": true, "server_name": 123}), "server_name"),
+            (json!({"enabled": false, "server_name": []}), "server_name"),
+            (json!({"enabled": true, "alpn": false}), "alpn"),
+            (json!({"enabled": true, "alpn": 123}), "alpn"),
+            (json!({"enabled": true, "alpn": {}}), "alpn"),
+            (json!({"enabled": true, "alpn": ["h2", 1]}), "alpn"),
+            (
+                json!({"enabled": true, "certificate_path": false}),
+                "certificate_path",
+            ),
+            (json!({"enabled": true, "key_path": 0}), "key_path"),
+            (
+                json!({"enabled": true, "certificate": false}),
+                "certificate",
+            ),
+            (
+                json!({"enabled": true, "certificate": ["ok", 123]}),
+                "certificate",
+            ),
+            (json!({"enabled": true, "key": 0}), "key"),
+            (json!({"enabled": true, "ech": true}), "ech"),
+            (json!({"enabled": true, "ech": []}), "ech"),
+            (
+                json!({"enabled": true, "ech": {"enabled": "true"}}),
+                "enabled",
+            ),
+            (json!({"enabled": true, "ech": {"enabled": 0}}), "enabled"),
+            (json!({"enabled": true, "reality": true}), "reality"),
+            (json!({"enabled": true, "reality": []}), "reality"),
+            (
+                json!({"enabled": true, "reality": {"enabled": "true"}}),
+                "enabled",
+            ),
+            (json!({"enabled": true, "utls": "chrome"}), "utls"),
+            (json!({"enabled": true, "utls": {"enabled": 0}}), "enabled"),
+        ] {
+            let err = tls_acceptor(&bad)
+                .err()
+                .unwrap_or_else(|| panic!("tls_acceptor must reject {bad}"));
+            assert!(
+                err.to_string().contains(expect),
+                "tls_acceptor expected '{expect}' for {bad}, got: {err}"
+            );
+            let (a, _b) = tokio::io::duplex(64);
+            let err = tls_client(Box::pin(a), &bad, "example.com")
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("tls_client must reject {bad}"));
+            assert!(
+                err.to_string().contains(expect),
+                "tls_client expected '{expect}' for {bad}, got: {err}"
+            );
+            let (a, _b) = tokio::io::duplex(64);
+            let err = tls_client_alpn(Box::pin(a), &bad, "example.com")
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("tls_client_alpn must reject {bad}"));
+            assert!(
+                err.to_string().contains(expect),
+                "tls_client_alpn expected '{expect}' for {bad}, got: {err}"
+            );
+            let (a, _b) = tokio::io::duplex(64);
+            let err = tls_accept_alpn(Box::pin(a), &bad)
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("tls_accept_alpn must reject {bad}"));
+            assert!(
+                err.to_string().contains(expect),
+                "tls_accept_alpn expected '{expect}' for {bad}, got: {err}"
+            );
+        }
+
+        // Valid disabled / null configs keep working
+        assert!(tls_acceptor(&Value::Null).unwrap().is_none());
+        assert!(
+            tls_acceptor(&json!({"enabled": false, "alpn": null, "ech": null}))
+                .unwrap()
+                .is_none()
+        );
     }
 }

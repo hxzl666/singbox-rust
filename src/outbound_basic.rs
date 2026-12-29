@@ -18,9 +18,12 @@ use tokio::net::{TcpStream, UdpSocket};
 /// Build one of the basic outbounds (`direct`, `block`, `dns`, `selector`,
 /// `urltest`, `socks`, `http`). Returns `Ok(None)` for other outbound types.
 pub fn build(v: &Value, reg: &Registry) -> Result<Option<OutboundRef>> {
-    let kind = kind_of(v);
-    let tag = tag_of(v);
-    match kind.as_str() {
+    if !v.is_object() {
+        return Err(anyhow!("outbound must be an object, got {v}"));
+    }
+    let kind = s_strict(v, "type", "outbound")?.unwrap_or("");
+    let tag = s_strict(v, "tag", "outbound")?.unwrap_or("").to_string();
+    match kind {
         "direct" => Ok(Some(Arc::new(Direct { tag }))),
         "block" => Ok(Some(Arc::new(Block { tag }))),
         "dns" => Ok(Some(Arc::new(DnsOutbound { tag }))),
@@ -160,9 +163,17 @@ pub struct Selector {
 
 impl Selector {
     fn from_config(v: &Value, reg: &Registry) -> Result<Self> {
-        let tag = tag_of(v);
+        let tag = s_strict(v, "tag", "selector outbound")?
+            .unwrap_or("")
+            .to_string();
+        let ctx = if tag.is_empty() {
+            "selector outbound".to_string()
+        } else {
+            format!("selector outbound '{tag}'")
+        };
+        let _ = b_strict(v, "interrupt_exist_connections", &ctx)?;
         let members = resolve_group_members(v, reg, &tag)?;
-        let default_idx = if let Some(def) = s(v, "default") {
+        let default_idx = if let Some(def) = s_strict(v, "default", &ctx)? {
             members.iter().position(|(t, _)| t == def).ok_or_else(|| {
                 anyhow!("selector '{tag}': default outbound '{def}' not in outbounds")
             })?
@@ -271,15 +282,25 @@ struct UrlTest {
 
 impl UrlTest {
     fn from_config(v: &Value, reg: &Registry) -> Result<Self> {
-        let tag = tag_of(v);
+        let tag = s_strict(v, "tag", "urltest outbound")?
+            .unwrap_or("")
+            .to_string();
+        let ctx = if tag.is_empty() {
+            "urltest outbound".to_string()
+        } else {
+            format!("urltest outbound '{tag}'")
+        };
+        let _ = b_strict(v, "interrupt_exist_connections", &ctx)?;
+        let _ = s_strict(v, "idle_timeout", &ctx)?;
         let members = resolve_group_members(v, reg, &tag)?;
-        let url = s(v, "url").unwrap_or("https://www.gstatic.com/generate_204");
+        let url = s_strict(v, "url", &ctx)?.unwrap_or("https://www.gstatic.com/generate_204");
         let probe_addr = parse_url_addr(url)?;
-        let interval = match s(v, "interval") {
+        let interval = match s_strict(v, "interval", &ctx)? {
             Some(dur_s) if !dur_s.is_empty() => parse_duration(dur_s)?,
             _ => Duration::from_secs(180),
         };
-        let tolerance_ms = u(v, "tolerance").unwrap_or(50);
+        // Upstream sing-box URLTestOutboundOptions.Tolerance is uint16 (0..=65535 ms).
+        let tolerance_ms = u16_strict(v, "tolerance", &ctx)?.unwrap_or(50) as u64;
         Ok(Self {
             tag,
             members,
@@ -402,24 +423,30 @@ struct SocksOutbound {
 
 impl SocksOutbound {
     fn from_config(v: &Value) -> Result<Self> {
-        let tag = tag_of(v);
+        let tag = s_strict(v, "tag", "socks outbound")?
+            .unwrap_or("")
+            .to_string();
+        let ctx = if tag.is_empty() {
+            "socks outbound".to_string()
+        } else {
+            format!("socks outbound '{tag}'")
+        };
         let server = server_addr(v)?;
-        if let Some(ver) = v.get("version") {
-            let ok = match ver {
-                Value::Null => true,
-                Value::String(s) => s == "5",
-                Value::Number(n) => n.as_u64() == Some(5),
-                _ => false,
-            };
-            if !ok {
+        if server.port() == 0 {
+            return Err(anyhow!("{ctx} server_port must be in 1..=65535, got 0"));
+        }
+        if let Some(ver) = s_strict(v, "version", &ctx)? {
+            if ver != "5" {
                 return Err(anyhow!(
-                    "socks outbound '{tag}': unsupported socks version {ver} (only version 5 is supported)"
+                    "{ctx}: unsupported socks version '{ver}' (only version 5 is supported)"
                 ));
             }
         }
-        let auth = s(v, "username")
+        let username = s_strict(v, "username", &ctx)?;
+        let password = s_strict(v, "password", &ctx)?;
+        let auth = username
             .filter(|u| !u.is_empty())
-            .map(|u| (u.to_string(), s(v, "password").unwrap_or("").to_string()));
+            .map(|u| (u.to_string(), password.unwrap_or("").to_string()));
         Ok(Self { tag, server, auth })
     }
 
@@ -597,11 +624,23 @@ struct HttpOutbound {
 
 impl HttpOutbound {
     fn from_config(v: &Value) -> Result<Self> {
-        let tag = tag_of(v);
+        let tag = s_strict(v, "tag", "http outbound")?
+            .unwrap_or("")
+            .to_string();
+        let ctx = if tag.is_empty() {
+            "http outbound".to_string()
+        } else {
+            format!("http outbound '{tag}'")
+        };
         let server = server_addr(v)?;
-        let auth = s(v, "username")
+        if server.port() == 0 {
+            return Err(anyhow!("{ctx} server_port must be in 1..=65535, got 0"));
+        }
+        let username = s_strict(v, "username", &ctx)?;
+        let password = s_strict(v, "password", &ctx)?;
+        let auth = username
             .filter(|u| !u.is_empty())
-            .map(|u| (u.to_string(), s(v, "password").unwrap_or("").to_string()));
+            .map(|u| (u.to_string(), password.unwrap_or("").to_string()));
         Ok(Self { tag, server, auth })
     }
 }
@@ -670,15 +709,16 @@ fn resolve_group_members(
     reg: &Registry,
     group_tag: &str,
 ) -> Result<Vec<(String, OutboundRef)>> {
-    let items = arr(v, "outbounds");
+    let ctx = format!("group outbound '{group_tag}'");
+    let items = arr_strict(v, "outbounds", &ctx)?;
     if items.is_empty() {
-        return Err(anyhow!("group outbound '{group_tag}': missing outbounds"));
+        return Err(anyhow!("{ctx}: missing outbounds"));
     }
     let mut members = Vec::with_capacity(items.len());
-    for item in items {
+    for (idx, item) in items.into_iter().enumerate() {
         let t = item
             .as_str()
-            .ok_or_else(|| anyhow!("group outbound '{group_tag}': outbound tag must be string"))?;
+            .ok_or_else(|| anyhow!("{ctx}: outbounds[{idx}] must be a string, got {item}"))?;
         let ob = reg.get(t)?;
         members.push((t.to_string(), ob));
     }
@@ -807,8 +847,11 @@ fn parse_duration(input: &str) -> Result<Duration> {
             "d" => 86_400_000,
             _ => return Err(anyhow!("unknown duration unit '{unit}' in '{input}'")),
         };
+        let part = val
+            .checked_mul(mult_ms)
+            .ok_or_else(|| anyhow!("duration overflow '{input}'"))?;
         total_ms = total_ms
-            .checked_add(val.saturating_mul(mult_ms))
+            .checked_add(part)
             .ok_or_else(|| anyhow!("duration overflow '{input}'"))?;
     }
     Ok(Duration::from_millis(total_ms))
@@ -961,5 +1004,131 @@ mod tests {
         let mut buf2 = [0u8; 11];
         h_stream.read_exact(&mut buf2).await.unwrap();
         assert_eq!(&buf2, b"hello http!");
+    }
+
+    #[test]
+    fn test_outbound_basic_strict_config_validation() {
+        let mut reg = Registry::default();
+        let d = build(&json!({"type": "direct", "tag": "direct"}), &reg)
+            .unwrap()
+            .unwrap();
+        reg.order.push("direct".into());
+        reg.outbounds.insert("direct".into(), d);
+
+        // Selector: wrong types for default, outbounds, interrupt_exist_connections
+        for bad_default in [json!(false), json!(0), json!([]), json!({})] {
+            let err = build(
+                &json!({"type": "selector", "tag": "sel", "outbounds": ["direct"], "default": bad_default}),
+                &reg,
+            )
+            .err()
+            .expect("must fail")
+            .to_string();
+            assert!(err.contains("default"), "expected default in: {err}");
+        }
+        let err = build(
+            &json!({"type": "selector", "tag": "sel", "outbounds": {}}),
+            &reg,
+        )
+        .err()
+        .expect("must fail")
+        .to_string();
+        assert!(err.contains("outbounds"), "expected outbounds in: {err}");
+
+        let err = build(
+            &json!({"type": "selector", "tag": "sel", "outbounds": ["direct"], "interrupt_exist_connections": 0}),
+            &reg,
+        )
+        .err()
+        .expect("must fail")
+        .to_string();
+        assert!(
+            err.contains("interrupt_exist_connections"),
+            "expected interrupt_exist_connections in: {err}"
+        );
+
+        // URLTest: wrong types for url, interval, tolerance, tolerance wrap (>65535), interrupt_exist_connections
+        let err = build(
+            &json!({"type": "urltest", "tag": "ut", "outbounds": ["direct"], "url": false}),
+            &reg,
+        )
+        .err()
+        .expect("must fail")
+        .to_string();
+        assert!(err.contains("url"), "expected url in: {err}");
+
+        let err = build(
+            &json!({"type": "urltest", "tag": "ut", "outbounds": ["direct"], "interval": 180}),
+            &reg,
+        )
+        .err()
+        .expect("must fail")
+        .to_string();
+        assert!(err.contains("interval"), "expected interval in: {err}");
+
+        for bad_tol in [
+            json!(65536),
+            json!(65537),
+            json!("50"),
+            json!(""),
+            json!(false),
+            json!(-1),
+        ] {
+            let err = build(
+                &json!({"type": "urltest", "tag": "ut", "outbounds": ["direct"], "tolerance": bad_tol}),
+                &reg,
+            )
+            .err()
+            .expect("must fail")
+            .to_string();
+            assert!(err.contains("tolerance"), "expected tolerance in: {err}");
+        }
+
+        // SOCKS / HTTP outbounds: username, password, server_port=0 and >65535
+        for kind in ["socks", "http"] {
+            let err = build(
+                &json!({"type": kind, "tag": "o", "server": "127.0.0.1", "server_port": 1080, "username": 123}),
+                &reg,
+            )
+            .err()
+            .expect("must fail")
+            .to_string();
+            assert!(err.contains("username"), "expected username in: {err}");
+
+            let err = build(
+                &json!({"type": kind, "tag": "o", "server": "127.0.0.1", "server_port": 1080, "password": false}),
+                &reg,
+            )
+            .err()
+            .expect("must fail")
+            .to_string();
+            assert!(err.contains("password"), "expected password in: {err}");
+
+            for bad_port in [json!(0), json!(65537), json!("1080")] {
+                let err = build(
+                    &json!({"type": kind, "tag": "o", "server": "127.0.0.1", "server_port": bad_port}),
+                    &reg,
+                )
+                .err()
+                .expect("must fail")
+                .to_string();
+                assert!(
+                    err.contains("server_port"),
+                    "expected server_port in: {err}"
+                );
+            }
+        }
+
+        // SOCKS version must be string "5" (wrong types such as numeric 5 or false fail).
+        for bad_ver in [json!(5), json!(false), json!([]), json!("4"), json!("")] {
+            let err = build(
+                &json!({"type": "socks", "tag": "s", "server": "127.0.0.1", "server_port": 1080, "version": bad_ver}),
+                &reg,
+            )
+            .err()
+            .expect("must fail")
+            .to_string();
+            assert!(err.contains("version"), "expected version in: {err}");
+        }
     }
 }

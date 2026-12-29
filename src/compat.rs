@@ -14,7 +14,7 @@
 //! off as equivalents; a feature counts as done only when it is wired at
 //! runtime AND passes interop tests against the locked upstream.
 
-use crate::core::{arr, kind_of, s, tag_of};
+use crate::core::{arr_strict, kind_of, s_strict, tag_of};
 use anyhow::{anyhow, Result};
 use serde_json::Value;
 use std::sync::Once;
@@ -370,7 +370,18 @@ static PARROT_WARN: Once = Once::new();
 /// implement as upstream equivalents. Called from `Engine::new` so `check`
 /// and `run` agree.
 pub fn validate_unsupported(cfg: &Value) -> Result<()> {
-    for v in arr(cfg, "endpoints") {
+    // Wrong-typed type/tag/stack must loud-fail here too, not read
+    // as "" and skip the unsupported-feature gates below.
+    for section in ["endpoints", "inbounds", "outbounds"] {
+        for v in arr_strict(cfg, section, "config")? {
+            if !v.is_object() {
+                return Err(anyhow!("{section} entry must be a JSON object"));
+            }
+            s_strict(v, "type", section)?;
+            s_strict(v, "tag", section)?;
+        }
+    }
+    for v in arr_strict(cfg, "endpoints", "config")? {
         if kind_of(v) == "tailscale" {
             return Err(anyhow!(
                 "endpoint {}: tailscale endpoint unsupported feature (no pure-Rust Tailscale control plane/DERP/MagicDNS equivalent in this kernel; use an external tailscaled)",
@@ -378,15 +389,15 @@ pub fn validate_unsupported(cfg: &Value) -> Result<()> {
             ));
         }
     }
-    for v in arr(cfg, "inbounds") {
+    for v in arr_strict(cfg, "inbounds", "config")? {
         if kind_of(v) == "tun" {
-            match s(v, "stack").unwrap_or("system") {
+            match s_strict(v, "stack", "tun inbound")?.unwrap_or("system") {
                 "system" | "" => {}
                 "gvisor" | "mixed" => {
                     return Err(anyhow!(
                         "inbound {}: tun stack '{}' unsupported feature (gVisor is a Go userspace stack; this kernel's smoltcp stack is not behaviour-equivalent and is not claimed as gVisor)",
                         tag_of(v),
-                        s(v, "stack").unwrap_or("")
+                        s_strict(v, "stack", "tun inbound")?.unwrap_or("")
                     ))
                 }
                 other => {
@@ -398,7 +409,7 @@ pub fn validate_unsupported(cfg: &Value) -> Result<()> {
             }
         }
     }
-    for v in arr(cfg, "outbounds") {
+    for v in arr_strict(cfg, "outbounds", "config")? {
         if kind_of(v) == "hysteria2" {
             match v.get("disable_chrome_parrot") {
                 Some(Value::Bool(false)) => {

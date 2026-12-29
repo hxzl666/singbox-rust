@@ -18,7 +18,7 @@
 //! additionally sniffs the HTTP/2 client preface (h2c) and
 //! chunked-coding HTTP/1.1 requests for peer compatibility.
 
-use crate::core::{s, Addr, BoxStream};
+use crate::core::{b_strict, s_strict, Addr, BoxStream};
 use crate::transport::{bridged, AbortOnDrop};
 use anyhow::{anyhow, Result};
 use bytes::Bytes;
@@ -38,10 +38,22 @@ pub struct HttpTransportConfig {
 }
 
 pub fn parse_config(cfg: &Value) -> Result<HttpTransportConfig> {
+    if !cfg.is_object() && !cfg.is_null() {
+        return Err(anyhow!("http transport must be an object, got {cfg}"));
+    }
+    let _ = s_strict(cfg, "type", "http transport")?;
+    let _ = s_strict(cfg, "_sni", "http transport")?;
+    if let Some(t) = cfg.get("_tls_cfg").filter(|v| !v.is_null()) {
+        let _ = b_strict(t, "enabled", "http transport _tls_cfg")?;
+    }
     let mut hosts = Vec::new();
     match cfg.get("host") {
         None | Some(Value::Null) => {}
-        Some(Value::String(h)) if !h.is_empty() => hosts.push(h.clone()),
+        Some(Value::String(h)) => {
+            if !h.is_empty() {
+                hosts.push(h.clone());
+            }
+        }
         Some(Value::Array(items)) => {
             for it in items {
                 let h = it
@@ -58,7 +70,7 @@ pub fn parse_config(cfg: &Value) -> Result<HttpTransportConfig> {
             ))
         }
     }
-    let path = s(cfg, "path")
+    let path = s_strict(cfg, "path", "http transport")?
         .filter(|p| !p.is_empty())
         .unwrap_or("/")
         .to_string();
@@ -67,36 +79,43 @@ pub fn parse_config(cfg: &Value) -> Result<HttpTransportConfig> {
     } else {
         format!("/{path}")
     };
-    let method = s(cfg, "method").unwrap_or("").to_string();
+    let method = s_strict(cfg, "method", "http transport")?
+        .unwrap_or("")
+        .to_string();
     let mut headers = Vec::new();
-    if let Some(h) = cfg.get("headers") {
-        let obj = h
-            .as_object()
-            .ok_or_else(|| anyhow!("http transport headers must be an object"))?;
-        for (k, v) in obj {
-            match v {
-                Value::String(x) => headers.push((k.clone(), x.clone())),
-                Value::Array(items) => {
-                    for it in items {
-                        let x = it.as_str().ok_or_else(|| {
-                            anyhow!("http transport header '{k}' must be string list")
-                        })?;
-                        headers.push((k.clone(), x.to_string()));
+    match cfg.get("headers") {
+        None | Some(Value::Null) => {}
+        Some(Value::Object(obj)) => {
+            for (k, v) in obj {
+                match v {
+                    Value::String(x) => headers.push((k.clone(), x.clone())),
+                    Value::Array(items) => {
+                        for it in items {
+                            let x = it.as_str().ok_or_else(|| {
+                                anyhow!("http transport header '{k}' must be string list")
+                            })?;
+                            headers.push((k.clone(), x.to_string()));
+                        }
                     }
-                }
-                _ => {
-                    return Err(anyhow!(
-                        "http transport header '{k}' must be string or list"
-                    ))
+                    _ => {
+                        return Err(anyhow!(
+                            "http transport header '{k}' must be string or list"
+                        ))
+                    }
                 }
             }
         }
+        Some(other) => {
+            return Err(anyhow!(
+                "http transport headers must be an object, got {other}"
+            ));
+        }
     }
-    let idle_timeout = match s(cfg, "idle_timeout") {
+    let idle_timeout = match s_strict(cfg, "idle_timeout", "http transport")? {
         Some(d) if !d.is_empty() => parse_duration(d)?,
         _ => Duration::ZERO,
     };
-    let ping_timeout = match s(cfg, "ping_timeout") {
+    let ping_timeout = match s_strict(cfg, "ping_timeout", "http transport")? {
         Some(d) if !d.is_empty() => parse_duration(d)?,
         _ => Duration::from_secs(15),
     };
@@ -150,25 +169,28 @@ fn parse_duration(input: &str) -> Result<Duration> {
         while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
             i += 1;
         }
-        let mult = match &s[ustart..i] {
-            "ns" => Duration::from_nanos(1),
-            "us" | "µs" => Duration::from_micros(1),
-            "ms" => Duration::from_millis(1),
-            "s" => Duration::from_secs(1),
-            "m" => Duration::from_secs(60),
-            "h" => Duration::from_secs(3600),
+        let mult_secs = match &s[ustart..i] {
+            "ns" => 1e-9,
+            "us" | "µs" => 1e-6,
+            "ms" => 1e-3,
+            "s" => 1.0,
+            "m" => 60.0,
+            "h" => 3600.0,
             other => return Err(anyhow!("unknown duration unit '{other}' in '{input}'")),
         };
-        total += mult.mul_f64(val);
+        let part = crate::core::duration_from_secs_f64(val * mult_secs)?;
+        total = total
+            .checked_add(part)
+            .ok_or_else(|| anyhow!("duration overflow in '{input}'"))?;
     }
     Ok(total)
 }
 
-fn tls_enabled(cfg: &Value) -> bool {
-    cfg.get("_tls_cfg")
-        .and_then(|t| t.get("enabled"))
-        .and_then(|e| e.as_bool())
-        .unwrap_or(false)
+fn tls_enabled_strict(cfg: &Value) -> Result<bool> {
+    match cfg.get("_tls_cfg") {
+        None | Some(Value::Null) => Ok(false),
+        Some(t) => b_strict(t, "enabled", "http transport _tls_cfg"),
+    }
 }
 
 pub async fn client(stream: BoxStream, cfg: &Value, server: &Addr) -> Result<BoxStream> {
@@ -178,7 +200,7 @@ pub async fn client(stream: BoxStream, cfg: &Value, server: &Addr) -> Result<Box
     } else {
         tc.hosts[rand::thread_rng().gen_range(0..tc.hosts.len())].clone()
     };
-    if tls_enabled(cfg) {
+    if tls_enabled_strict(cfg)? {
         Ok(h2_client(stream, tc, host))
     } else {
         http1_client(stream, tc, host).await
@@ -670,6 +692,69 @@ mod tests {
         assert!(verify_request(&tc, "POST", "/other", Some("a.example")).is_err());
         assert!(verify_request(&tc, "POST", "/p", Some("evil.example")).is_err());
         assert!(parse_config(&json!({"type": "http", "bogus": 1})).is_err());
+    }
+
+    #[test]
+    fn parse_config_strict_rejects_wrong_types() {
+        for bad in [json!("http"), json!(false), json!(0), json!([])] {
+            assert!(
+                parse_config(&bad).is_err(),
+                "should reject non-object {bad}"
+            );
+        }
+        for (bad, expect) in [
+            (json!({"type": false}), "type"),
+            (json!({"type": "http", "path": false}), "path"),
+            (json!({"type": "http", "path": 123}), "path"),
+            (json!({"type": "http", "method": false}), "method"),
+            (json!({"type": "http", "method": 0}), "method"),
+            (json!({"type": "http", "idle_timeout": 15}), "idle_timeout"),
+            (
+                json!({"type": "http", "idle_timeout": false}),
+                "idle_timeout",
+            ),
+            (json!({"type": "http", "ping_timeout": 5}), "ping_timeout"),
+            (
+                json!({"type": "http", "ping_timeout": false}),
+                "ping_timeout",
+            ),
+            (json!({"type": "http", "host": false}), "host"),
+            (json!({"type": "http", "host": 0}), "host"),
+            (json!({"type": "http", "host": {}}), "host"),
+            (json!({"type": "http", "host": [123]}), "host"),
+            (json!({"type": "http", "headers": []}), "headers"),
+            (json!({"type": "http", "headers": false}), "headers"),
+            (json!({"type": "http", "headers": {"X-A": 0}}), "X-A"),
+            (json!({"type": "http", "headers": {"X-A": false}}), "X-A"),
+            (json!({"type": "http", "headers": {"X-A": [1]}}), "X-A"),
+            (json!({"type": "http", "_tls_cfg": "true"}), "_tls_cfg"),
+            (
+                json!({"type": "http", "_tls_cfg": {"enabled": "true"}}),
+                "enabled",
+            ),
+        ] {
+            let err = parse_config(&bad).unwrap_err();
+            assert!(
+                err.to_string().contains(expect),
+                "expected '{expect}' in error for {bad}, got: {err}"
+            );
+        }
+        // Null fields keep defaults
+        let tc = parse_config(&json!({
+            "type": "http",
+            "host": null,
+            "path": null,
+            "method": null,
+            "headers": null,
+            "idle_timeout": null,
+            "ping_timeout": null,
+        }))
+        .unwrap();
+        assert_eq!(tc.path, "/");
+        assert!(tc.hosts.is_empty());
+        assert!(tc.headers.is_empty());
+        assert_eq!(tc.idle_timeout, Duration::ZERO);
+        assert_eq!(tc.ping_timeout, Duration::from_secs(15));
     }
 
     #[tokio::test]

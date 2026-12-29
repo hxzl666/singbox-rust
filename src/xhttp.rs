@@ -32,7 +32,7 @@
 //!   packet-up keep-alive pool; H1 stream legs are one connection
 //!   per leg by nature.
 
-use crate::core::{s, Addr, BoxStream};
+use crate::core::{b_strict, s, s_strict, u_strict_range, Addr, BoxStream};
 use crate::http_types::{ClientExchange, HttpRequest, HttpResponseHead, ServerExchange};
 use anyhow::{anyhow, Result};
 use serde_json::Value;
@@ -102,13 +102,18 @@ fn parse_range(v: &Value, field: &str) -> Result<Range> {
                     return Err(anyhow!("xhttp {field}: unknown range key {k:?}"));
                 }
             }
-            let from = o.get("from").and_then(|x| x.as_i64()).unwrap_or(0);
-            let to = o.get("to").and_then(|x| x.as_i64()).unwrap_or(0);
-            if (o.contains_key("from") && o["from"].as_i64().is_none())
-                || (o.contains_key("to") && o["to"].as_i64().is_none())
-            {
-                return Err(anyhow!("xhttp {field}: range bounds must be integers"));
-            }
+            let from = match o.get("from") {
+                None | Some(Value::Null) => 0,
+                Some(x) => x.as_i64().ok_or_else(|| {
+                    anyhow!("xhttp {field}: range from must be an integer, got {x}")
+                })?,
+            };
+            let to = match o.get("to") {
+                None | Some(Value::Null) => 0,
+                Some(x) => x.as_i64().ok_or_else(|| {
+                    anyhow!("xhttp {field}: range to must be an integer, got {x}")
+                })?,
+            };
             Ok(Range { from, to })
         }
         _ => Err(anyhow!(
@@ -534,6 +539,11 @@ pub fn parse_config(cfg: &Value) -> Result<XhttpConfig> {
         .as_object()
         .ok_or_else(|| anyhow!("xhttp transport: must be an object"))?;
     check_unknown(outer, "transport")?;
+    let _ = opt_string(outer, "type")?;
+    let _ = opt_string(outer, "_sni")?;
+    if let Some(t) = outer.get("_tls_cfg").filter(|x| !x.is_null()) {
+        crate::tls_util::validate_tls_fields(t)?;
+    }
     // extra: when present, only host/path/mode come from outer.
     let inner_owned: serde_json::Map<String, Value>;
     let obj: &serde_json::Map<String, Value> = match outer.get("extra") {
@@ -951,14 +961,16 @@ fn parse_download_settings(v: &Value) -> Result<DownloadSettings> {
                 return Err(anyhow!("xhttp downloadSettings: unknown field {k:?}"));
             }
         }
-        if let Some(p) = obj.get("server_port") {
-            if !p.as_u64().is_some_and(|p| (1..=65535).contains(&p)) {
-                return Err(anyhow!(
-                    "xhttp downloadSettings.server_port: missing/invalid"
-                ));
-            }
+        if let Some(t) = obj.get("tls").filter(|x| !x.is_null()) {
+            crate::tls_util::validate_tls_fields(t)?;
         }
+        let _ = u_strict_range(v, "server_port", "xhttp downloadSettings", 1, 65535)?;
         let server = crate::core::server_addr(v)?;
+        if server.port() == 0 {
+            return Err(anyhow!(
+                "xhttp downloadSettings server_port must be in 1..=65535, got 0"
+            ));
+        }
         let tls = obj.get("tls").cloned().unwrap_or(Value::Null);
         let transport = obj
             .get("transport")
@@ -992,35 +1004,25 @@ fn parse_download_settings(v: &Value) -> Result<DownloadSettings> {
             ));
         }
     }
-    let address = s(v, "address")
+    let address = s_strict(v, "address", "xhttp downloadSettings")?
         .filter(|x| !x.is_empty())
         .ok_or_else(|| anyhow!("xhttp downloadSettings.address: missing"))?;
-    let port =
-        v.get("port")
-            .and_then(|x| x.as_u64())
-            .filter(|p| (1..=65535).contains(p))
-            .ok_or_else(|| anyhow!("xhttp downloadSettings.port: missing/invalid"))? as u16;
-    if s(v, "method").is_some() && s(v, "network").is_some() {
+    let port = u_strict_range(v, "port", "xhttp downloadSettings", 1, 65535)?
+        .ok_or_else(|| anyhow!("xhttp downloadSettings.port: missing"))? as u16;
+    let method_opt = s_strict(v, "method", "xhttp downloadSettings")?;
+    let network_opt = s_strict(v, "network", "xhttp downloadSettings")?;
+    if method_opt.is_some() && network_opt.is_some() {
         return Err(anyhow!(
             "xhttp downloadSettings: both method and network set; pick one"
         ));
     }
-    let method = s(v, "method")
-        .or_else(|| s(v, "network"))
-        .unwrap_or("xhttp");
+    let method = method_opt.or(network_opt).unwrap_or("xhttp");
     if method != "xhttp" && method != "splithttp" {
         return Err(anyhow!(
             "xhttp downloadSettings.method: only xhttp download is supported, got {method:?}"
         ));
     }
-    for f in ["method", "network", "security", "address"] {
-        if let Some(x) = obj.get(f) {
-            if !x.is_string() {
-                return Err(anyhow!("xhttp downloadSettings.{f}: must be a string"));
-            }
-        }
-    }
-    let security = s(v, "security").unwrap_or("none");
+    let security = s_strict(v, "security", "xhttp downloadSettings")?.unwrap_or("none");
     if security == "tls" && obj.contains_key("realitySettings") {
         return Err(anyhow!(
             "xhttp downloadSettings: realitySettings present but security is tls"
@@ -1063,7 +1065,8 @@ fn parse_download_settings(v: &Value) -> Result<DownloadSettings> {
     }
     let xh = obj
         .get("xhttpSettings")
-        .or_else(|| obj.get("splithttpSettings"))
+        .filter(|x| !x.is_null())
+        .or_else(|| obj.get("splithttpSettings").filter(|x| !x.is_null()))
         .cloned()
         .unwrap_or_else(|| serde_json::json!({}));
     let mut transport = xh;
@@ -1095,11 +1098,18 @@ fn xray_tls_to_singbox(t: &Value) -> Result<Value> {
             "serverName" => out["server_name"] = v.clone(),
             "allowInsecure" => out["insecure"] = v.clone(),
             "alpn" => out["alpn"] = v.clone(),
-            "fingerprint" => {
-                if v.as_str().map(|x| !x.is_empty()).unwrap_or(false) {
+            "fingerprint" => match v {
+                Value::Null => {}
+                Value::String(x) if x.is_empty() => {}
+                Value::String(_) => {
                     out["utls"] = serde_json::json!({"enabled": true, "fingerprint": v});
                 }
-            }
+                other => {
+                    return Err(anyhow!(
+                        "xhttp downloadSettings.tlsSettings.fingerprint: must be a string, got {other}"
+                    ));
+                }
+            },
             other => {
                 return Err(anyhow!(
                     "xhttp downloadSettings.tlsSettings: unsupported field {other:?}"
@@ -1107,6 +1117,7 @@ fn xray_tls_to_singbox(t: &Value) -> Result<Value> {
             }
         }
     }
+    crate::tls_util::validate_tls_fields(&out)?;
     Ok(out)
 }
 
@@ -1118,21 +1129,44 @@ fn xray_reality_to_singbox(r: &Value) -> Result<Value> {
     let mut out = serde_json::json!({"enabled": true});
     for (k, v) in obj {
         match k.as_str() {
-            "publicKey" => reality["public_key"] = v.clone(),
-            "shortId" => reality["short_id"] = v.clone(),
+            "publicKey" => {
+                if !v.is_null() && !v.is_string() {
+                    return Err(anyhow!(
+                        "xhttp downloadSettings.realitySettings.publicKey: must be a string, got {v}"
+                    ));
+                }
+                reality["public_key"] = v.clone();
+            }
+            "shortId" => {
+                if !v.is_null() && !v.is_string() {
+                    return Err(anyhow!(
+                        "xhttp downloadSettings.realitySettings.shortId: must be a string, got {v}"
+                    ));
+                }
+                reality["short_id"] = v.clone();
+            }
             "serverName" => out["server_name"] = v.clone(),
-            "fingerprint" => {
-                if v.as_str().map(|x| !x.is_empty()).unwrap_or(false) {
+            "fingerprint" => match v {
+                Value::Null => {}
+                Value::String(x) if x.is_empty() => {}
+                Value::String(_) => {
                     out["utls"] = serde_json::json!({"enabled": true, "fingerprint": v});
                 }
-            }
-            "spiderX" | "mldsa65Verify" => {
-                if v.as_str().map(|x| !x.is_empty()).unwrap_or(false) {
+                other => {
+                    return Err(anyhow!(
+                        "xhttp downloadSettings.realitySettings.fingerprint: must be a string, got {other}"
+                    ));
+                }
+            },
+            "spiderX" | "mldsa65Verify" => match v {
+                Value::Null => {}
+                Value::String(x) if x.is_empty() => {}
+                _ => {
                     return Err(anyhow!(
                         "xhttp downloadSettings.realitySettings.{k}: unsupported in this kernel"
                     ));
                 }
-            }
+            },
             other => {
                 return Err(anyhow!(
                     "xhttp downloadSettings.realitySettings: unsupported field {other:?}"
@@ -1141,6 +1175,7 @@ fn xray_reality_to_singbox(r: &Value) -> Result<Value> {
         }
     }
     out["reality"] = reality;
+    crate::tls_util::validate_tls_fields(&out)?;
     Ok(out)
 }
 
@@ -1618,8 +1653,12 @@ pub fn tls_alpn(tls_cfg: &Value) -> Vec<String> {
 
 /// Client-side version decision from the sing-box `tls` object.
 pub fn decide_version(tls_cfg: &Value) -> Result<HttpVersion> {
-    if crate::reality::reality_enabled(tls_cfg) {
-        let alpn = tls_alpn(tls_cfg);
+    crate::tls_util::validate_tls_fields(tls_cfg)?;
+    let alpn: Vec<String> = crate::tls_util::alpn_list_strict(tls_cfg)?
+        .into_iter()
+        .map(|a| String::from_utf8_lossy(&a).into_owned())
+        .collect();
+    if crate::reality::reality_enabled_strict(tls_cfg)? {
         if alpn.iter().any(|a| a == "h3") {
             return Err(anyhow!(
                 "xhttp: REALITY forces HTTP/2, alpn \"h3\" is invalid with reality"
@@ -1637,15 +1676,14 @@ pub fn decide_version(tls_cfg: &Value) -> Result<HttpVersion> {
         }
         return Ok(HttpVersion::H2);
     }
-    if tls_cfg.is_null() || !crate::tls_util::tls_enabled(tls_cfg) {
-        if !tls_alpn(tls_cfg).is_empty() {
+    if tls_cfg.is_null() || !crate::tls_util::tls_enabled_strict(tls_cfg)? {
+        if !alpn.is_empty() {
             return Err(anyhow!(
                 "xhttp: tls.alpn is set but tls.enabled is false (would be silently ignored)"
             ));
         }
         return Ok(HttpVersion::H1);
     }
-    let alpn = tls_alpn(tls_cfg);
     for a in &alpn {
         if !matches!(a.as_str(), "h3" | "h2" | "http/1.1") {
             return Err(anyhow!(
@@ -2894,9 +2932,9 @@ fn quic_transport_config(cfg: &XhttpConfig) -> quinn::TransportConfig {
 }
 
 async fn quic_dial(cfg: &XhttpConfig, tls_cfg: &Value, server: &Addr) -> Result<quinn::Connection> {
-    crate::tls_util::check_unsupported(tls_cfg)?;
+    crate::tls_util::validate_tls_fields(tls_cfg)?;
     let provider = Arc::new(crate::tls_util::ring_provider());
-    let insecure = crate::core::b(tls_cfg, "insecure");
+    let insecure = b_strict(tls_cfg, "insecure", "xhttp tls")?;
     let mut config = if insecure {
         rustls::ClientConfig::builder_with_provider(provider.clone())
             .with_protocol_versions(&[&rustls::version::TLS13])
@@ -2938,7 +2976,7 @@ async fn quic_dial(cfg: &XhttpConfig, tls_cfg: &Value, server: &Addr) -> Result<
     let mut endpoint = quinn::Endpoint::client(bind)?;
     endpoint.set_default_client_config(client_config);
     let sni_owned;
-    let sni = match s(tls_cfg, "server_name").filter(|x| !x.is_empty()) {
+    let sni = match s_strict(tls_cfg, "server_name", "xhttp tls")?.filter(|x| !x.is_empty()) {
         Some(sn) => sn,
         None => {
             sni_owned = server.host();
@@ -2964,7 +3002,7 @@ async fn quic_dial(cfg: &XhttpConfig, tls_cfg: &Value, server: &Addr) -> Result<
 }
 
 fn quic_server_config(cfg: &XhttpConfig, tls_cfg: &Value) -> Result<quinn::ServerConfig> {
-    crate::tls_util::check_unsupported(tls_cfg)?;
+    crate::tls_util::validate_tls_fields(tls_cfg)?;
     let cert_pem = crate::tls_util::pem_from_cfg(tls_cfg, "certificate", "certificate_path")?;
     let key_pem = crate::tls_util::pem_from_cfg(tls_cfg, "key", "key_path")?;
     let (certs, key) = match (cert_pem, key_pem) {
@@ -3021,23 +3059,23 @@ fn quic_server_config(cfg: &XhttpConfig, tls_cfg: &Value) -> Result<quinn::Serve
 // Client dial: modes over a pooled connection
 // ---------------------------------------------------------------------------
 
-fn authority_of(cfg: &XhttpConfig, tls_cfg: &Value, server: &Addr) -> String {
+fn authority_of(cfg: &XhttpConfig, tls_cfg: &Value, server: &Addr) -> Result<String> {
     if !cfg.host.is_empty() {
-        return cfg.host.clone();
+        return Ok(cfg.host.clone());
     }
-    if let Some(sn) = s(tls_cfg, "server_name").filter(|x| !x.is_empty()) {
-        return sn.to_string();
+    if let Some(sn) = s_strict(tls_cfg, "server_name", "xhttp tls")?.filter(|x| !x.is_empty()) {
+        return Ok(sn.to_string());
     }
-    server.host()
+    Ok(server.host())
 }
 
-fn scheme_of(tls_cfg: &Value) -> &'static str {
-    if crate::reality::reality_enabled(tls_cfg)
-        || (!tls_cfg.is_null() && crate::tls_util::tls_enabled(tls_cfg))
+fn scheme_of(tls_cfg: &Value) -> Result<&'static str> {
+    if crate::reality::reality_enabled_strict(tls_cfg)?
+        || (!tls_cfg.is_null() && crate::tls_util::tls_enabled_strict(tls_cfg)?)
     {
-        "https"
+        Ok("https")
     } else {
-        "http"
+        Ok("http")
     }
 }
 
@@ -3093,11 +3131,11 @@ fn bridge_exchange(
 /// XMUX-pooled. This is the primary outbound path.
 pub async fn dial(transport_cfg: &Value, tls_cfg: &Value, server: &Addr) -> Result<BoxStream> {
     let cfg = validate(transport_cfg, tls_cfg)?;
-    let reality = crate::reality::reality_enabled(tls_cfg);
+    let reality = crate::reality::reality_enabled_strict(tls_cfg)?;
     let mode = cfg.client_mode(reality);
     let manager = get_manager(transport_cfg, tls_cfg, server)?;
-    let authority = authority_of(&cfg, tls_cfg, server);
-    let scheme = scheme_of(tls_cfg);
+    let authority = authority_of(&cfg, tls_cfg, server)?;
+    let scheme = scheme_of(tls_cfg)?;
     let session = if mode == Mode::StreamOne {
         String::new()
     } else {
@@ -3138,12 +3176,12 @@ pub async fn dial(transport_cfg: &Value, tls_cfg: &Value, server: &Addr) -> Resu
             Ok(bridge_exchange(ex.send_body, ex.response, vec![client]))
         }
         Mode::StreamUp => {
-            let down_authority = authority_of(&down_cfg, &down_tls, &down_server);
+            let down_authority = authority_of(&down_cfg, &down_tls, &down_server)?;
             let down_req = build_request(
                 &down_cfg,
                 "GET",
                 &down_authority,
-                scheme_of(&down_tls),
+                scheme_of(&down_tls)?,
                 &session,
                 None,
                 false,
@@ -3187,12 +3225,12 @@ pub async fn dial(transport_cfg: &Value, tls_cfg: &Value, server: &Addr) -> Resu
             Ok(bridge_exchange(up_ex.send_body, down_ex.response, guards))
         }
         Mode::PacketUp => {
-            let down_authority = authority_of(&down_cfg, &down_tls, &down_server);
+            let down_authority = authority_of(&down_cfg, &down_tls, &down_server)?;
             let down_req = build_request(
                 &down_cfg,
                 "GET",
                 &down_authority,
-                scheme_of(&down_tls),
+                scheme_of(&down_tls)?,
                 &session,
                 None,
                 false,
@@ -3520,10 +3558,10 @@ pub async fn wrap_client(stream: BoxStream, cfg_value: &Value, server: &Addr) ->
             "xhttp: alpn h3 requires QUIC dial, cannot wrap an existing TCP stream"
         ));
     }
-    let reality = crate::reality::reality_enabled(&tls_cfg);
+    let reality = crate::reality::reality_enabled_strict(&tls_cfg)?;
     let mode = cfg.client_mode(reality);
-    let authority = authority_of(&cfg, &tls_cfg, server);
-    let scheme = scheme_of(&tls_cfg);
+    let authority = authority_of(&cfg, &tls_cfg, server)?;
+    let scheme = scheme_of(&tls_cfg)?;
     let session = if mode == Mode::StreamOne {
         String::new()
     } else {
@@ -3538,8 +3576,8 @@ pub async fn wrap_client(stream: BoxStream, cfg_value: &Value, server: &Addr) ->
             // alpn=["http/1.1"] for H1.
             if version == HttpVersion::Auto
                 && !tls_cfg.is_null()
-                && crate::tls_util::tls_enabled(&tls_cfg)
-                && tls_alpn(&tls_cfg).is_empty()
+                && crate::tls_util::tls_enabled_strict(&tls_cfg)?
+                && crate::tls_util::alpn_list_strict(&tls_cfg)?.is_empty()
             {
                 // No ALPN was offered by legacy caller: peer speaks
                 // H1. Preserve legacy behaviour.
@@ -5067,17 +5105,20 @@ pub async fn serve_inbound(
     scope: String,
     on_session: SessionCallback,
 ) -> Result<()> {
+    if !inbound.is_object() {
+        return Err(anyhow!("xhttp inbound must be an object, got {inbound}"));
+    }
     let transport_cfg = inbound.get("transport").cloned().unwrap_or(Value::Null);
     let tls_cfg = inbound.get("tls").cloned().unwrap_or(Value::Null);
     let cfg = Arc::new(validate(&transport_cfg, &tls_cfg)?);
-    let listen = s(inbound, "listen").unwrap_or("0.0.0.0");
-    let port = crate::core::u(inbound, "listen_port")
-        .filter(|p| (1..=65535).contains(p))
-        .ok_or_else(|| anyhow!("xhttp inbound: missing/invalid listen_port"))?
-        as u16;
-    let addr: std::net::SocketAddr = format!("{listen}:{port}")
+    let listen: std::net::IpAddr = s_strict(inbound, "listen", "xhttp inbound")?
+        .filter(|x| !x.is_empty())
+        .unwrap_or("0.0.0.0")
         .parse()
-        .map_err(|_| anyhow!("xhttp inbound: bad listen {listen}:{port}"))?;
+        .map_err(|e| anyhow!("xhttp inbound: bad listen address: {e}"))?;
+    let port = u_strict_range(inbound, "listen_port", "xhttp inbound", 1, 65535)?
+        .ok_or_else(|| anyhow!("xhttp inbound: missing listen_port"))? as u16;
+    let addr = std::net::SocketAddr::new(listen, port);
     if server_is_h3(&tls_cfg) {
         let server_config = quic_server_config(&cfg, &tls_cfg)?;
         let endpoint = quinn::Endpoint::server(server_config, addr)?;
@@ -5626,5 +5667,118 @@ mod tests {
             18106,
         )
         .await;
+    }
+
+    #[tokio::test]
+    async fn config_strict_rejects_wrong_types_non_objects_and_wraps() {
+        // Non-object transport / extra / downloadSettings / xmux / h2Params / headers
+        for bad in [
+            json!("xhttp"),
+            json!(false),
+            json!([]),
+            json!({"type": false}),
+            json!({"type": 123}),
+            json!({"type": "xhttp", "host": false}),
+            json!({"type": "xhttp", "path": 123}),
+            json!({"type": "xhttp", "mode": false}),
+            json!({"type": "xhttp", "headers": []}),
+            json!({"type": "xhttp", "headers": {"X-A": 123}}),
+            json!({"type": "xhttp", "headers": {"X-A": ["ok", false]}}),
+            json!({"type": "xhttp", "extra": []}),
+            json!({"type": "xhttp", "extra": false}),
+            json!({"type": "xhttp", "xmux": []}),
+            json!({"type": "xhttp", "xmux": {"hKeepAlivePeriod": "10"}}),
+            json!({"type": "xhttp", "h2Params": []}),
+            json!({"type": "xhttp", "xPaddingBytes": false}),
+            json!({"type": "xhttp", "xPaddingBytes": {"from": "10", "to": 20}}),
+            json!({"type": "xhttp", "xPaddingBytes": {"from": 10, "to": false}}),
+            json!({"type": "xhttp", "noGRPCHeader": 0}),
+            json!({"type": "xhttp", "noSSEHeader": "false"}),
+            json!({"type": "xhttp", "scMaxBufferedPosts": "30"}),
+            json!({"type": "xhttp", "serverMaxHeaderBytes": ""}),
+            json!({"type": "xhttp", "_tls_cfg": true}),
+            json!({"type": "xhttp", "_tls_cfg": {"insecure": "true"}}),
+            // downloadSettings sing-box form: port wrap & wrong types
+            json!({"type": "xhttp", "downloadSettings": false}),
+            json!({"type": "xhttp", "downloadSettings": {"server": "1.2.3.4", "server_port": 65537, "transport": {"type": "xhttp"}}}),
+            json!({"type": "xhttp", "downloadSettings": {"server": "1.2.3.4", "server_port": 0, "transport": {"type": "xhttp"}}}),
+            json!({"type": "xhttp", "downloadSettings": {"server": "1.2.3.4", "server_port": "", "transport": {"type": "xhttp"}}}),
+            json!({"type": "xhttp", "downloadSettings": {"server": "1.2.3.4", "server_port": 443, "tls": true, "transport": {"type": "xhttp"}}}),
+            json!({"type": "xhttp", "downloadSettings": {"server": "1.2.3.4", "server_port": 443, "tls": {"enabled": "true"}, "transport": {"type": "xhttp"}}}),
+            // downloadSettings Xray form: wrong types, port wrap, tlsSettings/realitySettings wrong types
+            json!({"type": "xhttp", "downloadSettings": {"address": 123, "port": 443}}),
+            json!({"type": "xhttp", "downloadSettings": {"address": "1.2.3.4", "port": 65537}}),
+            json!({"type": "xhttp", "downloadSettings": {"address": "1.2.3.4", "port": 0}}),
+            json!({"type": "xhttp", "downloadSettings": {"address": "1.2.3.4", "port": "443"}}),
+            json!({"type": "xhttp", "downloadSettings": {"address": "1.2.3.4", "port": 443, "method": false}}),
+            json!({"type": "xhttp", "downloadSettings": {"address": "1.2.3.4", "port": 443, "network": 123}}),
+            json!({"type": "xhttp", "downloadSettings": {"address": "1.2.3.4", "port": 443, "security": false}}),
+            json!({"type": "xhttp", "downloadSettings": {"address": "1.2.3.4", "port": 443, "security": "tls", "tlsSettings": {"fingerprint": 123}}}),
+            json!({"type": "xhttp", "downloadSettings": {"address": "1.2.3.4", "port": 443, "security": "tls", "tlsSettings": {"allowInsecure": "true"}}}),
+            json!({"type": "xhttp", "downloadSettings": {"address": "1.2.3.4", "port": 443, "security": "reality", "realitySettings": {"publicKey": 123}}}),
+            json!({"type": "xhttp", "downloadSettings": {"address": "1.2.3.4", "port": 443, "security": "reality", "realitySettings": {"spiderX": true}}}),
+            json!({"type": "xhttp", "downloadSettings": {"address": "1.2.3.4", "port": 443, "xhttpSettings": []}}),
+        ] {
+            assert!(
+                parse_config(&bad).is_err(),
+                "parse_config must reject {bad}"
+            );
+        }
+
+        // TLS wrong types on decide_version / validate / authority_of / scheme_of
+        for (bad_tls, expect) in [
+            (json!(true), "tls"),
+            (json!([]), "tls"),
+            (json!({"enabled": "true"}), "enabled"),
+            (json!({"enabled": true, "insecure": 0}), "insecure"),
+            (
+                json!({"enabled": true, "server_name": false}),
+                "server_name",
+            ),
+            (json!({"enabled": true, "alpn": 123}), "alpn"),
+            (json!({"enabled": true, "alpn": ["h2", 0]}), "alpn"),
+            (json!({"enabled": true, "ech": true}), "ech"),
+            (json!({"enabled": true, "reality": true}), "reality"),
+        ] {
+            let err = decide_version(&bad_tls).unwrap_err();
+            assert!(
+                err.to_string().contains(expect),
+                "decide_version expected '{expect}' for {bad_tls}, got: {err}"
+            );
+        }
+
+        // serve_inbound listen / listen_port wrap & wrong types
+        let on_session: SessionCallback = Arc::new(|_| {});
+        for (bad_in, expect) in [
+            (json!("bad"), "xhttp inbound"),
+            (
+                json!({"transport": {"type": "xhttp"}, "listen": false, "listen_port": 443}),
+                "listen",
+            ),
+            (
+                json!({"transport": {"type": "xhttp"}, "listen": "127.0.0.1", "listen_port": 65537}),
+                "listen_port",
+            ),
+            (
+                json!({"transport": {"type": "xhttp"}, "listen": "127.0.0.1", "listen_port": 0}),
+                "listen_port",
+            ),
+            (
+                json!({"transport": {"type": "xhttp"}, "listen": "127.0.0.1", "listen_port": ""}),
+                "listen_port",
+            ),
+            (
+                json!({"transport": {"type": "xhttp"}, "listen": "127.0.0.1", "listen_port": false}),
+                "listen_port",
+            ),
+        ] {
+            let err = serve_inbound(&bad_in, "test".into(), on_session.clone())
+                .await
+                .unwrap_err();
+            assert!(
+                err.to_string().contains(expect),
+                "serve_inbound expected '{expect}' for {bad_in}, got: {err}"
+            );
+        }
     }
 }

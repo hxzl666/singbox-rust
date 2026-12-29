@@ -1143,3 +1143,270 @@ fn reject_wireguard_wrong_typed_system() {
     });
     assert_reject(&cfg, "system");
 }
+
+// ---------------------------------------------------------------------------
+// Round-4 review (P2x8): narrowing wrap, validate generic-gate type
+// checks, and implemented-field strict reads. Default-like wrong
+// types (false/0/"") and wrap values must loud-fail naming the field.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn reject_r4_narrowing_wrap() {
+    // TUN mtu 4294968796 wraps to 1500 via `as u32`.
+    assert_reject(
+        &json!({
+            "inbounds": [{"type": "tun", "tag": "tun-in",
+                          "address": ["172.18.0.1/30"], "mtu": 4294968796u64}],
+            "outbounds": [{"type": "direct", "tag": "direct"}]
+        }),
+        "mtu",
+    );
+    // WireGuard peer port 65537 wraps to 1 via `as u16`.
+    assert_reject(
+        &json!({
+            "endpoints": [{"type": "wireguard", "tag": "wg",
+                           "address": ["10.0.0.1/32"],
+                           "private_key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+                           "peers": [{"public_key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+                                      "address": "127.0.0.1", "port": 65537,
+                                      "allowed_ips": ["0.0.0.0/0"]}]}],
+            "outbounds": [{"type": "direct", "tag": "direct"}]
+        }),
+        "port",
+    );
+    // OpenVPN key_direction 257 wraps to 1 via `as u8`.
+    assert_reject(
+        &json!({
+            "outbounds": [{"type": "openvpn", "tag": "ovpn",
+                           "server": "127.0.0.1", "server_port": 1194,
+                           "key_direction": 257}]
+        }),
+        "key_direction",
+    );
+    // server_port / listen_port wrap.
+    assert_reject(
+        &json!({
+            "outbounds": [{"type": "socks", "tag": "s",
+                           "server": "127.0.0.1", "server_port": 65537}]
+        }),
+        "server_port",
+    );
+    assert_reject(
+        &json!({
+            "inbounds": [{"type": "socks", "tag": "in", "listen_port": 65537}],
+            "outbounds": [{"type": "direct", "tag": "direct"}]
+        }),
+        "listen_port",
+    );
+}
+
+#[test]
+fn reject_r4_validate_generic_gate_wrong_types() {
+    // Named examples: WG routing_mark:false, VLESS network:false.
+    assert_reject(
+        &json!({
+            "endpoints": [{"type": "wireguard", "tag": "wg",
+                           "address": ["10.0.0.1/32"], "routing_mark": false}],
+            "outbounds": [{"type": "direct", "tag": "direct"}]
+        }),
+        "routing_mark",
+    );
+    assert_reject(
+        &json!({
+            "outbounds": [{"type": "vless", "tag": "v", "server": "127.0.0.1",
+                           "server_port": 443,
+                           "uuid": "00000000-0000-0000-0000-000000000001",
+                           "network": false}]
+        }),
+        "network",
+    );
+    // Generic dial / listen / tls / route / transport / multiplex gates.
+    for (cfg, name) in [
+        (
+            json!({"outbounds": [{"type": "direct", "tag": "direct",
+                                  "routing_mark": false}]}),
+            "routing_mark",
+        ),
+        (
+            json!({"outbounds": [{"type": "direct", "tag": "direct",
+                                  "bind_interface": 0}]}),
+            "bind_interface",
+        ),
+        (
+            json!({"inbounds": [{"type": "socks", "tag": "in", "listen_port": 1080,
+                                 "sniff": 0}],
+                   "outbounds": [{"type": "direct", "tag": "direct"}]}),
+            "sniff",
+        ),
+        (
+            json!({"outbounds": [{"type": "trojan", "tag": "t", "server": "127.0.0.1",
+                                  "server_port": 443, "password": "x",
+                                  "tls": {"enabled": true, "disable_sni": 0}}]}),
+            "disable_sni",
+        ),
+        (
+            json!({"outbounds": [{"type": "trojan", "tag": "t", "server": "127.0.0.1",
+                                  "server_port": 443, "password": "x",
+                                  "tls": {"enabled": "true"}}]}),
+            "enabled",
+        ),
+        (
+            json!({"route": {"auto_detect_interface": 0},
+                   "outbounds": [{"type": "direct", "tag": "direct"}]}),
+            "auto_detect_interface",
+        ),
+        (
+            json!({"route": {"rules": [{"process_name": false,
+                                        "outbound": "direct"}]},
+                   "outbounds": [{"type": "direct", "tag": "direct"}]}),
+            "process_name",
+        ),
+        (
+            json!({"route": {"rules": [{"ip_version": false,
+                                        "outbound": "direct"}]},
+                   "outbounds": [{"type": "direct", "tag": "direct"}]}),
+            "ip_version",
+        ),
+        (
+            json!({"outbounds": [{"type": "vless", "tag": "v", "server": "127.0.0.1",
+                                  "server_port": 443,
+                                  "uuid": "00000000-0000-0000-0000-000000000001",
+                                  "transport": {"type": "ws",
+                                                "early_data_header_name": false}}]}),
+            "early_data_header_name",
+        ),
+        (
+            json!({"outbounds": [{"type": "vless", "tag": "v", "server": "127.0.0.1",
+                                  "server_port": 443,
+                                  "uuid": "00000000-0000-0000-0000-000000000001",
+                                  "multiplex": {"enabled": "false"}}]}),
+            "enabled",
+        ),
+        (
+            json!({"experimental": {"debug": {"gc_percent": false}},
+                   "outbounds": [{"type": "direct", "tag": "direct"}]}),
+            "gc_percent",
+        ),
+        (
+            json!({"experimental": {"clash_api":
+                        {"external_ui_download_url": false}},
+                   "outbounds": [{"type": "direct", "tag": "direct"}]}),
+            "external_ui_download_url",
+        ),
+        (
+            json!({"ntp": {"enabled": false, "server": 123},
+                   "outbounds": [{"type": "direct", "tag": "direct"}]}),
+            "server",
+        ),
+        (
+            json!({"dns": {"servers": [{"type": "udp", "tag": "u",
+                                        "server": "8.8.8.8", "detour": false}]},
+                   "outbounds": [{"type": "direct", "tag": "direct"}]}),
+            "detour",
+        ),
+        (
+            json!({"outbounds": [{"type": "shadowsocks", "tag": "ss",
+                                  "server": "127.0.0.1", "server_port": 8388,
+                                  "method": "aes-128-gcm", "password": "x",
+                                  "detour": false}]}),
+            "detour",
+        ),
+    ] {
+        assert_reject(&cfg, name);
+    }
+    // Correctly-typed defaults on unwired fields still pass.
+    let cfg = json!({
+        "outbounds": [{"type": "direct", "tag": "direct", "routing_mark": 0}]
+    });
+    assert!(
+        check(&cfg).is_ok(),
+        "routing_mark: 0 must pass: {:?}",
+        check(&cfg).err()
+    );
+}
+
+#[test]
+fn reject_r4_implemented_field_wrong_types() {
+    for (cfg, name) in [
+        // OpenVPN string fields.
+        (
+            json!({"outbounds": [{"type": "openvpn", "tag": "o",
+                                  "server": "127.0.0.1", "server_port": 1194,
+                                  "username": 123}]}),
+            "username",
+        ),
+        (
+            json!({"outbounds": [{"type": "openvpn", "tag": "o",
+                                  "server": "127.0.0.1", "server_port": 1194,
+                                  "protocol": 123}]}),
+            "protocol",
+        ),
+        // VMess alter_id / security, outbound and inbound users.
+        (
+            json!({"outbounds": [{"type": "vmess", "tag": "v", "server": "127.0.0.1",
+                                  "server_port": 443,
+                                  "uuid": "00000000-0000-0000-0000-000000000001",
+                                  "alter_id": "5"}]}),
+            "alter_id",
+        ),
+        (
+            json!({"outbounds": [{"type": "vmess", "tag": "v", "server": "127.0.0.1",
+                                  "server_port": 443,
+                                  "uuid": "00000000-0000-0000-0000-000000000001",
+                                  "security": 123}]}),
+            "security",
+        ),
+        (
+            json!({"inbounds": [{"type": "vmess", "tag": "in", "listen_port": 10086,
+                                 "users": [{"uuid": "00000000-0000-0000-0000-000000000001",
+                                            "alter_id": "5"}]}],
+                   "outbounds": [{"type": "direct", "tag": "direct"}]}),
+            "alter_id",
+        ),
+        // VLESS inbound flow, root and users.
+        (
+            json!({"inbounds": [{"type": "vless", "tag": "in", "listen_port": 443,
+                                 "uuid": "00000000-0000-0000-0000-000000000001",
+                                 "flow": false}],
+                   "outbounds": [{"type": "direct", "tag": "direct"}]}),
+            "flow",
+        ),
+        (
+            json!({"inbounds": [{"type": "vless", "tag": "in", "listen_port": 443,
+                                 "users": [{"uuid": "00000000-0000-0000-0000-000000000001",
+                                            "flow": false}]}],
+                   "outbounds": [{"type": "direct", "tag": "direct"}]}),
+            "flow",
+        ),
+        // ShadowTLS version / strict_mode / tls.insecure.
+        (
+            json!({"outbounds": [{"type": "shadowtls", "tag": "st",
+                                  "server": "127.0.0.1", "server_port": 443,
+                                  "version": "3", "password": "x",
+                                  "tls": {"enabled": true,
+                                          "server_name": "example.com"}}]}),
+            "version",
+        ),
+        (
+            json!({"inbounds": [{"type": "shadowtls", "tag": "in",
+                                 "listen_port": 443, "version": 3,
+                                 "password": "x", "strict_mode": "true",
+                                 "handshake": {"server": "127.0.0.1",
+                                               "server_port": 443},
+                                 "detour": "in"}],
+                   "outbounds": [{"type": "direct", "tag": "direct"}]}),
+            "strict_mode",
+        ),
+        (
+            json!({"outbounds": [{"type": "shadowtls", "tag": "st",
+                                  "server": "127.0.0.1", "server_port": 443,
+                                  "version": 3, "password": "x",
+                                  "tls": {"enabled": true,
+                                          "server_name": "example.com",
+                                          "insecure": "true"}}]}),
+            "insecure",
+        ),
+    ] {
+        assert_reject(&cfg, name);
+    }
+}

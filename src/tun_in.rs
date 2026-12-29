@@ -1454,15 +1454,19 @@ const TUN_KNOWN_FIELDS: &[&str] = &[
 ];
 
 pub(crate) fn parse_tun_config(v: &Value) -> Result<TunConfig> {
-    if let Some(obj) = v.as_object() {
-        for key in obj.keys() {
-            if !TUN_KNOWN_FIELDS.contains(&key.as_str()) {
-                return Err(anyhow!(
-                    "tun unknown field '{key}' unsupported in this kernel"
-                ));
-            }
+    let Some(obj) = v.as_object() else {
+        return Err(anyhow!("tun inbound must be an object, got {v}"));
+    };
+    for key in obj.keys() {
+        if !TUN_KNOWN_FIELDS.contains(&key.as_str()) {
+            return Err(anyhow!(
+                "tun unknown field '{key}' unsupported in this kernel"
+            ));
         }
     }
+    let _ = core::s_strict(v, "type", "tun")?;
+    let _ = core::s_strict(v, "tag", "tun")?;
+    let _ = core::s_strict(v, "listen", "tun")?;
     // Non-string include/exclude uid entries (e.g. numbers) must
     // fail loud here with the param name, before tun_str_list's
     // generic handling could be bypassed.
@@ -1576,10 +1580,7 @@ pub(crate) fn parse_tun_config(v: &Value) -> Result<TunConfig> {
     if name.len() > 15 || name.contains(|c: char| c.is_whitespace() || c == '/') {
         return Err(anyhow!("tun interface_name '{name}' invalid"));
     }
-    let mtu = core::u_strict(v, "mtu", "tun")?.unwrap_or(9000) as u32;
-    if !(576..=65535).contains(&mtu) {
-        return Err(anyhow!("tun mtu {mtu} out of range"));
-    }
+    let mtu = core::u_strict_range(v, "mtu", "tun", 576, 65535)?.unwrap_or(9000) as u32;
     let mut addresses = Vec::new();
     for key in ["address", "inet4_address", "inet6_address"] {
         addresses.extend(tun_str_list(v, key)?);
@@ -1901,8 +1902,8 @@ fn create_tun(name: &str, mtu: u32) -> Result<std::os::unix::io::RawFd> {
 
 #[cfg(target_os = "linux")]
 async fn serve_tun(v: Value, router: Arc<crate::route::Router>) -> Result<()> {
-    let tag = core::tag_of(&v);
     let cfg = parse_tun_config(&v)?;
+    let tag = core::s_strict(&v, "tag", "tun")?.unwrap_or("").to_string();
     // Discover gateways before installing TUN routes (exclude routes
     // bypass the TUN via the original default gateway).
     let gw = if cfg.route_exclude_address.iter().any(|a| !a.contains(':')) {
@@ -2073,6 +2074,37 @@ async fn handle_transparent_tcp(
     }
 }
 
+pub(crate) fn parse_transparent_config(v: &Value, tproxy: bool) -> Result<(String, IpAddr, u16)> {
+    let kind = if tproxy { "tproxy" } else { "redirect" };
+    if !v.is_object() {
+        return Err(anyhow!("{kind} inbound must be an object, got {v}"));
+    }
+    let _ = core::s_strict(v, "type", kind)?;
+    let tag = core::s_strict(v, "tag", kind)?.unwrap_or("").to_string();
+    let ctx = if tag.is_empty() {
+        format!("{kind} inbound")
+    } else {
+        format!("{kind} inbound '{tag}'")
+    };
+    if tproxy {
+        let _ = core::s_strict(v, "network", &ctx)?;
+    }
+    let host = core::s_strict(v, "listen", &ctx)?
+        .filter(|s| !s.is_empty())
+        .unwrap_or("0.0.0.0");
+    // 0..=65535 allows ephemeral listen while preventing narrowing wraps (e.g. 65537 -> 1).
+    let port = core::u16_strict(v, "listen_port", &ctx)?
+        .ok_or_else(|| anyhow!("{ctx}: missing listen_port"))?;
+    let ip: IpAddr = host
+        .parse()
+        .map_err(|_| anyhow!("{ctx} listen '{host}' invalid IP"))?;
+    Ok((tag, ip, port))
+}
+
+pub fn validate_transparent_inbound(v: &Value, tproxy: bool) -> Result<()> {
+    parse_transparent_config(v, tproxy).map(|_| ())
+}
+
 #[cfg(target_os = "linux")]
 async fn serve_transparent(
     v: Value,
@@ -2080,10 +2112,7 @@ async fn serve_transparent(
     tproxy: bool,
 ) -> Result<()> {
     use std::os::unix::io::AsRawFd;
-    let tag = core::tag_of(&v);
-    let host = core::s(&v, "listen").unwrap_or("0.0.0.0");
-    let port = core::u(&v, "listen_port").ok_or_else(|| anyhow!("missing listen_port"))? as u16;
-    let ip: IpAddr = host.parse().unwrap_or_else(|_| "0.0.0.0".parse().unwrap());
+    let (tag, ip, port) = parse_transparent_config(&v, tproxy)?;
     let listen = SocketAddr::new(ip, port);
     // TCP listener（tproxy 需 IP_TRANSPARENT）
     let socket = if ip.is_ipv6() {
@@ -2524,7 +2553,7 @@ fn sendmsg_from(_fd: std::os::unix::io::RawFd, from: SocketAddr, to: SocketAddr,
 // ================= 入口 =================
 
 pub async fn serve_inbound(v: Value, router: Arc<crate::route::Router>) -> Result<Option<()>> {
-    match core::kind_of(&v).as_str() {
+    match core::s_strict(&v, "type", "inbound")?.unwrap_or("") {
         "tun" => {
             #[cfg(target_os = "linux")]
             {
@@ -3473,8 +3502,22 @@ mod tests {
                 "endpoint_independent_nat",
             ),
             (serde_json::json!({"mtu":"1400"}), "mtu"),
+            (serde_json::json!({"mtu":4294968796u64}), "mtu"),
+            (serde_json::json!({"mtu":65536}), "mtu"),
+            (serde_json::json!({"mtu":575}), "mtu"),
+            (serde_json::json!({"mtu":""}), "mtu"),
+            (serde_json::json!({"mtu":false}), "mtu"),
             (serde_json::json!({"interface_name":123}), "interface_name"),
+            (
+                serde_json::json!({"interface_name":false}),
+                "interface_name",
+            ),
             (serde_json::json!({"dns_mode":123}), "dns_mode"),
+            (serde_json::json!({"dns_mode":false}), "dns_mode"),
+            (serde_json::json!({"tag":123}), "tag"),
+            (serde_json::json!({"listen":false}), "listen"),
+            (serde_json::json!({"platform":[]}), "platform"),
+            (serde_json::json!({"udp_timeout":false}), "udp_timeout"),
         ] {
             let err = parse_tun_config(&base(extra))
                 .err()
@@ -3483,6 +3526,46 @@ mod tests {
                 err.to_string().contains(name),
                 "{name}: error '{err}' must mention param"
             );
+        }
+
+        // Transparent (tproxy/redirect) inbound strict checks: listen, listen_port wrap, tag
+        for tproxy in [true, false] {
+            let kind = if tproxy { "tproxy" } else { "redirect" };
+            assert!(parse_transparent_config(
+                &serde_json::json!({"type": kind, "tag": "t", "listen": "127.0.0.1", "listen_port": 7893}),
+                tproxy
+            )
+            .is_ok());
+
+            for bad_port in [
+                serde_json::json!(65537),
+                serde_json::json!(65536),
+                serde_json::json!("7893"),
+                serde_json::json!(""),
+                serde_json::json!(false),
+            ] {
+                let err = parse_transparent_config(
+                    &serde_json::json!({"type": kind, "tag": "t", "listen_port": bad_port}),
+                    tproxy,
+                )
+                .unwrap_err()
+                .to_string();
+                assert!(err.contains("listen_port"), "{kind}: {err}");
+            }
+
+            for bad_listen in [
+                serde_json::json!(false),
+                serde_json::json!(0),
+                serde_json::json!([]),
+            ] {
+                let err = parse_transparent_config(
+                    &serde_json::json!({"type": kind, "tag": "t", "listen": bad_listen, "listen_port": 7893}),
+                    tproxy,
+                )
+                .unwrap_err()
+                .to_string();
+                assert!(err.contains("listen"), "{kind}: {err}");
+            }
         }
         // Correct-typed unimplemented fields still loud-fail.
         for extra in [

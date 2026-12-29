@@ -46,39 +46,82 @@ struct InboundCtx {
     router: Arc<Router>,
 }
 
-pub async fn serve(v: Value, router: Arc<Router>) -> Result<()> {
-    let kind = kind_of(&v);
+#[derive(Debug)]
+struct LocalInboundConfig {
+    tag: String,
+    kind: String,
+    listen: String,
+    listen_port: u16,
+    users: Vec<(String, String)>,
+}
+
+fn parse_config(v: &Value) -> Result<LocalInboundConfig> {
+    if !v.is_object() {
+        return Err(anyhow!("local inbound must be an object, got {v}"));
+    }
+    let kind = s_strict(v, "type", "local inbound")?
+        .unwrap_or("")
+        .to_string();
     if !matches!(kind.as_str(), "socks" | "http" | "mixed") {
         return Err(anyhow!("inbound_local: unsupported type '{kind}'"));
     }
-    let listen = s(&v, "listen").unwrap_or("127.0.0.1");
-    let listen_port = u(&v, "listen_port")
-        .ok_or_else(|| anyhow!("inbound '{}': missing listen_port", tag_of(&v)))?
-        as u16;
-    let tag = tag_of(&v);
+    let tag = s_strict(v, "tag", &format!("{kind} inbound"))?
+        .unwrap_or("")
+        .to_string();
+    let ctx = if tag.is_empty() {
+        format!("{kind} inbound")
+    } else {
+        format!("{kind} inbound '{tag}'")
+    };
+    let listen = s_strict(v, "listen", &ctx)?
+        .unwrap_or("127.0.0.1")
+        .to_string();
+    // 0..=65535 allows ephemeral port 0 for listen_port while rejecting wraps (>65535).
+    let listen_port =
+        u16_strict(v, "listen_port", &ctx)?.ok_or_else(|| anyhow!("{ctx}: missing listen_port"))?;
 
     let mut users = Vec::new();
-    for uval in arr(&v, "users") {
-        if let Some(uname) = s(uval, "username") {
-            let pass = s(uval, "password").unwrap_or("").to_string();
-            users.push((uname.to_string(), pass));
+    for (idx, uval) in arr_strict(v, "users", &ctx)?.into_iter().enumerate() {
+        let uctx = format!("{ctx} users[{idx}]");
+        if !uval.is_object() {
+            return Err(anyhow!("{uctx} must be an object, got {uval}"));
+        }
+        let uname = s_strict(uval, "username", &uctx)?;
+        let pass = s_strict(uval, "password", &uctx)?;
+        if let Some(uname) = uname {
+            users.push((uname.to_string(), pass.unwrap_or("").to_string()));
         }
     }
 
-    let listener = TcpListener::bind((listen, listen_port)).await?;
+    Ok(LocalInboundConfig {
+        tag,
+        kind,
+        listen,
+        listen_port,
+        users,
+    })
+}
+
+pub fn validate_inbound(v: &Value) -> Result<()> {
+    parse_config(v).map(|_| ())
+}
+
+pub async fn serve(v: Value, router: Arc<Router>) -> Result<()> {
+    let cfg = parse_config(&v)?;
+    let listener = TcpListener::bind((cfg.listen.as_str(), cfg.listen_port)).await?;
     let listen_ip = listener.local_addr()?.ip();
     tracing::info!(
-        tag = %tag,
-        kind = %kind,
+        tag = %cfg.tag,
+        kind = %cfg.kind,
         addr = %listener.local_addr()?,
         "local inbound listening"
     );
 
     let ctx = Arc::new(InboundCtx {
-        tag,
-        kind,
+        tag: cfg.tag,
+        kind: cfg.kind,
         listen_ip,
-        users,
+        users: cfg.users,
         router,
     });
 
@@ -1328,5 +1371,107 @@ mod tests {
             ips2,
             vec![IpAddr::V4(std::net::Ipv4Addr::new(10, 20, 30, 40))]
         );
+    }
+
+    #[test]
+    fn test_local_inbound_strict_config_validation() {
+        // Valid baseline (including ephemeral port 0)
+        assert!(parse_config(&json!({
+            "type": "mixed",
+            "tag": "m",
+            "listen": "127.0.0.1",
+            "listen_port": 0,
+            "users": [{"username": "alice", "password": "secret"}]
+        }))
+        .is_ok());
+
+        // listen_port narrowing wrap (65537 -> 1) and wrong types
+        for bad_port in [
+            json!(65537),
+            json!(65536),
+            json!(-1),
+            json!("1080"),
+            json!(false),
+            json!([]),
+        ] {
+            let err = parse_config(&json!({
+                "type": "socks",
+                "tag": "s",
+                "listen": "127.0.0.1",
+                "listen_port": bad_port
+            }))
+            .unwrap_err()
+            .to_string();
+            assert!(
+                err.contains("listen_port"),
+                "expected listen_port in: {err}"
+            );
+        }
+
+        // listen wrong types (including default-like false/0/[])
+        for bad_listen in [json!(false), json!(0), json!([]), json!({})] {
+            let err = parse_config(&json!({
+                "type": "http",
+                "tag": "h",
+                "listen": bad_listen,
+                "listen_port": 8080
+            }))
+            .unwrap_err()
+            .to_string();
+            assert!(err.contains("listen"), "expected listen in: {err}");
+        }
+
+        // users wrong container type & non-object item
+        for bad_users in [json!({}), json!("u"), json!(false), json!(0)] {
+            let err = parse_config(&json!({
+                "type": "socks",
+                "tag": "s",
+                "listen_port": 1080,
+                "users": bad_users
+            }))
+            .unwrap_err()
+            .to_string();
+            assert!(err.contains("users"), "expected users in: {err}");
+        }
+        let err = parse_config(&json!({
+            "type": "socks",
+            "tag": "s",
+            "listen_port": 1080,
+            "users": ["alice"]
+        }))
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("users[0]"), "expected users[0] in: {err}");
+
+        // users[].username / users[].password wrong types (incl. password without username)
+        let err = parse_config(&json!({
+            "type": "socks",
+            "tag": "s",
+            "listen_port": 1080,
+            "users": [{"username": 123, "password": "pw"}]
+        }))
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("username"), "expected username in: {err}");
+
+        let err = parse_config(&json!({
+            "type": "http",
+            "tag": "h",
+            "listen_port": 8080,
+            "users": [{"username": "alice", "password": false}]
+        }))
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("password"), "expected password in: {err}");
+
+        let err = parse_config(&json!({
+            "type": "mixed",
+            "tag": "m",
+            "listen_port": 1080,
+            "users": [{"password": 42}]
+        }))
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("password"), "expected password in: {err}");
     }
 }

@@ -308,19 +308,22 @@ impl EvalState<'_> {
 
 impl HeadlessRule {
     fn from_value(v: &Value) -> Result<Self> {
-        match s(v, "type") {
+        if !v.is_object() {
+            return Err(anyhow!("route rule must be a JSON object, got {v}"));
+        }
+        match s_strict(v, "type", "route rule")? {
             Some("logical") => {
-                let mode = match s(v, "mode") {
+                let mode = match s_strict(v, "mode", "route rule")? {
                     Some("and") => LogicalMode::And,
                     Some("or") => LogicalMode::Or,
                     Some(other) => return Err(anyhow!("invalid logical rule mode '{other}'")),
                     None => return Err(anyhow!("logical rule missing mode")),
                 };
                 let mut rules = Vec::new();
-                for sub in arr(v, "rules") {
+                for sub in arr_strict(v, "rules", "route rule")? {
                     rules.push(HeadlessRule::from_value(sub)?);
                 }
-                let invert = b(v, "invert");
+                let invert = b_strict(v, "invert", "route rule")?;
                 Ok(HeadlessRule::Logical {
                     mode,
                     rules,
@@ -384,80 +387,87 @@ impl HeadlessRule {
 
 impl DefaultRuleMatcher {
     fn from_value(v: &Value) -> Result<Self> {
-        let inbound = str_list(v, "inbound");
-        let protocol = str_list(v, "protocol")
+        let inbound = str_list(v, "inbound")?;
+        let protocol = str_list(v, "protocol")?
             .into_iter()
             .map(|p| p.to_ascii_lowercase())
             .collect();
-        let domain = str_list(v, "domain")
+        let domain = str_list(v, "domain")?
             .into_iter()
             .map(|d| d.trim_end_matches('.').to_ascii_lowercase())
             .filter(|d| !d.is_empty())
             .collect();
-        let domain_suffix = str_list(v, "domain_suffix")
+        let domain_suffix = str_list(v, "domain_suffix")?
             .into_iter()
             .map(|d| d.trim_end_matches('.').to_ascii_lowercase())
             .filter(|d| !d.is_empty() && d != ".")
             .collect();
-        let domain_keyword = str_list(v, "domain_keyword")
+        let domain_keyword = str_list(v, "domain_keyword")?
             .into_iter()
             .map(|k| k.to_ascii_lowercase())
             .filter(|k| !k.is_empty())
             .collect();
 
         let mut domain_regex = Vec::new();
-        for pat in str_list(v, "domain_regex") {
+        for pat in str_list(v, "domain_regex")? {
             let re = Regex::new(&pat).map_err(|e| anyhow!("invalid domain_regex '{pat}': {e}"))?;
             domain_regex.push(re);
         }
 
         let mut ip_cidr = IpRangeList::default();
-        for c in str_list(v, "ip_cidr") {
+        for c in str_list(v, "ip_cidr")? {
             ip_cidr.push_cidr(&c)?;
         }
 
         let mut source_ip_cidr = IpRangeList::default();
-        for c in str_list(v, "source_ip_cidr") {
+        for c in str_list(v, "source_ip_cidr")? {
             source_ip_cidr.push_cidr(&c)?;
         }
 
-        let ip_is_private = b(v, "ip_is_private");
-        let source_ip_is_private = b(v, "source_ip_is_private");
+        let ip_is_private = b_strict(v, "ip_is_private", "route rule")?;
+        let source_ip_is_private = b_strict(v, "source_ip_is_private", "route rule")?;
 
         let port = u16_list(v, "port")?;
         let mut port_range = Vec::new();
-        for pr in str_list(v, "port_range") {
+        for pr in str_list(v, "port_range")? {
             port_range.push(parse_port_range(&pr)?);
         }
 
         let source_port = u16_list(v, "source_port")?;
         let mut source_port_range = Vec::new();
-        for pr in str_list(v, "source_port_range") {
+        for pr in str_list(v, "source_port_range")? {
             source_port_range.push(parse_port_range(&pr)?);
         }
 
-        let network = str_list(v, "network")
+        let network = str_list(v, "network")?
             .into_iter()
             .map(|n| n.to_ascii_lowercase())
             .collect();
 
         let query_type = parse_query_type_list(v, "query_type")?;
-        let clash_mode = str_list(v, "clash_mode")
+        let clash_mode = str_list(v, "clash_mode")?
             .into_iter()
             .map(|m| m.to_ascii_lowercase())
             .collect();
-        let rule_set = str_list(v, "rule_set");
+        let rule_set = str_list(v, "rule_set")?;
 
         for field in crate::validate::ROUTE_UNSUPPORTED_METADATA_MATCHERS {
-            if has_nonempty_field(v, field) {
-                return Err(anyhow!(
-                    "route rule: unsupported metadata matcher '{field}' is not implemented"
-                ));
+            if let Some(fv) = v.get(*field) {
+                if crate::validate::typed_is_non_default(
+                    "route rule",
+                    field,
+                    fv,
+                    crate::validate::metadata_matcher_type(field),
+                )? {
+                    return Err(anyhow!(
+                        "route rule: unsupported metadata matcher '{field}' is not implemented"
+                    ));
+                }
             }
         }
         let has_unmatchable_filter = false;
 
-        let invert = b(v, "invert");
+        let invert = b_strict(v, "invert", "route rule")?;
 
         Ok(Self {
             inbound,
@@ -691,14 +701,40 @@ impl Router {
     pub fn new(cfg: &Value, reg: Registry) -> Result<Self> {
         let dns = Arc::new(DnsClient::new(cfg)?);
         let bg_stop = Arc::new((Mutex::new(false), Condvar::new()));
-        let initial_mode = cfg
-            .get("experimental")
-            .and_then(|e| e.get("clash_api"))
-            .and_then(|c| c.get("default_mode"))
-            .and_then(|v| v.as_str())
-            .map(|m| m.trim().to_ascii_lowercase())
-            .filter(|m| matches!(m.as_str(), "rule" | "global" | "direct"))
-            .unwrap_or_else(|| "rule".to_string());
+        let initial_mode = {
+            let clash = cfg
+                .get("experimental")
+                .filter(|e| !e.is_null())
+                .map(|e| {
+                    if !e.is_object() {
+                        return Err(anyhow!("experimental must be a JSON object"));
+                    }
+                    Ok(e.get("clash_api").filter(|c| !c.is_null()))
+                })
+                .transpose()?
+                .flatten();
+            match clash {
+                Some(c) => {
+                    if !c.is_object() {
+                        return Err(anyhow!("experimental.clash_api must be a JSON object"));
+                    }
+                    match s_strict(c, "default_mode", "experimental.clash_api")? {
+                        Some(m) if !m.trim().is_empty() => {
+                            let low = m.trim().to_ascii_lowercase();
+                            if matches!(low.as_str(), "rule" | "global" | "direct") {
+                                low
+                            } else {
+                                return Err(anyhow!(
+                                    "experimental.clash_api.default_mode: invalid mode '{m}' (expected rule|global|direct)"
+                                ));
+                            }
+                        }
+                        _ => "rule".to_string(),
+                    }
+                }
+                None => "rule".to_string(),
+            }
+        };
         let clash_mode = Arc::new(RwLock::new(initial_mode));
 
         let Some(route_cfg) = cfg.get("route").filter(|v| !v.is_null()) else {
@@ -715,7 +751,7 @@ impl Router {
 
         crate::validate::validate_route_section(route_cfg)?;
 
-        let final_tag = s(route_cfg, "final")
+        let final_tag = s_strict(route_cfg, "final", "route")?
             .filter(|t| !t.is_empty())
             .map(str::to_string);
         if let Some(ref ft) = final_tag {
@@ -727,11 +763,14 @@ impl Router {
         // Load rule_sets first so rules can validate references.
         let mut initial_sets: HashMap<String, Vec<HeadlessRule>> = HashMap::new();
         let mut remote_jobs: Vec<RemoteRefreshJob> = Vec::new();
-        for rs in arr(route_cfg, "rule_set") {
-            let tag = s(rs, "tag")
+        for rs in arr_strict(route_cfg, "rule_set", "route")? {
+            if !rs.is_object() {
+                return Err(anyhow!("route.rule_set entry must be a JSON object"));
+            }
+            let tag = s_strict(rs, "tag", "route.rule_set")?
                 .filter(|t| !t.is_empty())
                 .ok_or_else(|| anyhow!("rule_set missing tag"))?;
-            let rs_type = match s(rs, "type").filter(|t| !t.is_empty()) {
+            let rs_type = match s_strict(rs, "type", "route.rule_set")?.filter(|t| !t.is_empty()) {
                 Some(t) => t,
                 None if rs.get("rules").and_then(|x| x.as_array()).is_some() => "inline",
                 None => return Err(anyhow!("rule_set '{tag}': missing type")),
@@ -744,7 +783,7 @@ impl Router {
         }
 
         let mut rules = Vec::new();
-        for r in arr(route_cfg, "rules") {
+        for r in arr_strict(route_cfg, "rules", "route")? {
             let matcher = HeadlessRule::from_value(r)?;
             let mut refs = Vec::new();
             matcher.collect_rule_sets(&mut refs);
@@ -755,10 +794,12 @@ impl Router {
                     ));
                 }
             }
-            let action_str = s(r, "action").unwrap_or("route");
+            let action_str = s_strict(r, "action", "route rule")?
+                .filter(|a| !a.is_empty())
+                .unwrap_or("route");
             let action = match action_str {
                 "route" => {
-                    let ob_tag = s(r, "outbound")
+                    let ob_tag = s_strict(r, "outbound", "route rule")?
                         .filter(|t| !t.is_empty())
                         .ok_or_else(|| anyhow!("route rule with action=route missing outbound"))?;
                     RuleAction::Route(ob_tag.to_string())
@@ -766,25 +807,32 @@ impl Router {
                 "reject" => RuleAction::Reject,
                 "hijack-dns" => RuleAction::HijackDns,
                 "sniff" => {
-                    let mut sniffers: Vec<String> = str_list(r, "sniffer")
+                    let mut sniffers: Vec<String> = str_list(r, "sniffer")?
                         .into_iter()
                         .map(|x| x.to_ascii_lowercase())
                         .collect();
                     if sniffers.is_empty() {
                         sniffers = vec!["tls".into(), "http".into(), "dns".into(), "quic".into()];
                     }
-                    let override_destination = r
-                        .get("override_destination")
-                        .and_then(|x| x.as_bool())
-                        .unwrap_or(true);
+                    let override_destination = match r.get("override_destination") {
+                        None | Some(Value::Null) => true,
+                        Some(Value::Bool(x)) => *x,
+                        Some(other) => {
+                            return Err(anyhow!(
+                                "route rule override_destination must be a boolean, got {other}"
+                            ))
+                        }
+                    };
                     RuleAction::Sniff {
                         sniffers,
                         override_destination,
                     }
                 }
                 "resolve" => {
-                    let server = s(r, "server").filter(|x| !x.is_empty()).map(str::to_string);
-                    let strategy = s(r, "strategy")
+                    let server = s_strict(r, "server", "route rule")?
+                        .filter(|x| !x.is_empty())
+                        .map(str::to_string);
+                    let strategy = s_strict(r, "strategy", "route rule")?
                         .filter(|x| !x.is_empty())
                         .map(|x| x.to_ascii_lowercase());
                     if let Some(st) = &strategy {
@@ -797,7 +845,7 @@ impl Router {
                             }
                         }
                     }
-                    let disable_cache = b(r, "disable_cache");
+                    let disable_cache = b_strict(r, "disable_cache", "route rule")?;
                     RuleAction::Resolve {
                         server,
                         strategy,
@@ -2002,15 +2050,15 @@ struct RemoteRefreshJob {
     interval: Duration,
 }
 
-fn infer_format(v: &Value, loc: &str) -> String {
-    if let Some(f) = s(v, "format").filter(|x| !x.is_empty()) {
-        return f.to_ascii_lowercase();
+fn infer_format(v: &Value, loc: &str) -> Result<String> {
+    if let Some(f) = s_strict(v, "format", "rule_set")?.filter(|x| !x.is_empty()) {
+        return Ok(f.to_ascii_lowercase());
     }
     let path_only = loc.split(['?', '#']).next().unwrap_or(loc);
     if path_only.to_ascii_lowercase().ends_with(".srs") {
-        "binary".to_string()
+        Ok("binary".to_string())
     } else {
-        "source".to_string()
+        Ok("source".to_string())
     }
 }
 
@@ -2022,14 +2070,15 @@ fn load_rule_set(
     match rs_type {
         "inline" => {
             let mut rules = Vec::new();
-            for r in arr(v, "rules") {
+            for r in arr_strict(v, "rules", "rule_set")? {
                 rules.push(HeadlessRule::from_value(r)?);
             }
             Ok((rules, None))
         }
         "local" => {
-            let path = s(v, "path").ok_or_else(|| anyhow!("rule_set '{tag}': missing path"))?;
-            let fmt = infer_format(v, path);
+            let path = s_strict(v, "path", "rule_set")?
+                .ok_or_else(|| anyhow!("rule_set '{tag}': missing path"))?;
+            let fmt = infer_format(v, path)?;
             match fmt.as_str() {
                 "binary" => {
                     let bytes = std::fs::read(path)
@@ -2045,24 +2094,30 @@ fn load_rule_set(
             }
         }
         "remote" => {
-            if let Some(detour) = s(v, "download_detour").filter(|d| !d.is_empty()) {
+            if let Some(detour) =
+                s_strict(v, "download_detour", "rule_set")?.filter(|d| !d.is_empty())
+            {
                 return Err(anyhow!(
                     "rule_set '{tag}': download_detour '{detour}' is not supported"
                 ));
             }
-            let url = s(v, "url").ok_or_else(|| anyhow!("rule_set '{tag}': missing url"))?;
-            let fmt = infer_format(v, url);
+            let url = s_strict(v, "url", "rule_set")?
+                .ok_or_else(|| anyhow!("rule_set '{tag}': missing url"))?;
+            let fmt = infer_format(v, url)?;
             if fmt != "binary" && fmt != "source" {
                 return Err(anyhow!("rule_set '{tag}': unsupported format '{fmt}'"));
             }
             // Non-official extension: `tls.insecure: true` for self-signed HTTPS tests.
-            let tls_insecure = v.get("tls").map(|t| b(t, "insecure")).unwrap_or(false);
+            let tls_insecure = match v.get("tls").filter(|t| !t.is_null()) {
+                Some(t) => b_strict(t, "insecure", "rule_set tls")?,
+                None => false,
+            };
 
             let body = fetch_url_blocking(url, tls_insecure)
                 .map_err(|e| anyhow!("rule_set '{tag}': failed to fetch '{url}': {e}"))?;
             let rules = parse_rule_set_bytes(tag, &fmt, &body)?;
 
-            let interval = match s(v, "update_interval") {
+            let interval = match s_strict(v, "update_interval", "rule_set")? {
                 None | Some("") => Duration::from_secs(24 * 3600),
                 Some(dur_s) => parse_duration(dur_s).map_err(|e| {
                     anyhow!("rule_set '{tag}': invalid update_interval '{dur_s}': {e}")
@@ -2130,7 +2185,10 @@ fn parse_source_rule_set(tag: &str, text: &str) -> Result<Vec<HeadlessRule>> {
         }
     }
     let mut rules = Vec::new();
-    for (ri, r) in arr(&val, "rules").into_iter().enumerate() {
+    for (ri, r) in arr_strict(&val, "rules", "rule_set")?
+        .into_iter()
+        .enumerate()
+    {
         crate::validate::validate_route_rule(r, false, &format!("rule_set '{tag}'.rules[{ri}]"))?;
         rules.push(HeadlessRule::from_value(r)?);
     }
@@ -2490,25 +2548,26 @@ fn decode_chunked(mut data: &[u8]) -> Result<Vec<u8>> {
 // Parsing Helpers
 // ============================================================================
 
-fn has_nonempty_field(v: &Value, k: &str) -> bool {
+/// Strict string-or-list config read: absent/null is empty, a
+/// present wrong-typed value (or non-string array item) is a loud
+/// error instead of silently reading as no matcher values.
+fn str_list(v: &Value, k: &str) -> Result<Vec<String>> {
     match v.get(k) {
-        None | Some(Value::Null) => false,
-        Some(Value::String(x)) => !x.is_empty(),
-        Some(Value::Array(a)) => !a.is_empty(),
-        Some(Value::Object(m)) => !m.is_empty(),
-        Some(Value::Bool(b)) => *b,
-        Some(Value::Number(_)) => true,
-    }
-}
-
-fn str_list(v: &Value, k: &str) -> Vec<String> {
-    match v.get(k) {
-        Some(Value::String(x)) => vec![x.clone()],
-        Some(Value::Array(a)) => a
-            .iter()
-            .filter_map(|x| x.as_str().map(str::to_string))
-            .collect(),
-        _ => Vec::new(),
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::String(x)) => Ok(vec![x.clone()]),
+        Some(Value::Array(a)) => {
+            let mut out = Vec::with_capacity(a.len());
+            for item in a {
+                let x = item
+                    .as_str()
+                    .ok_or_else(|| anyhow!("route rule {k} entries must be strings, got {item}"))?;
+                out.push(x.to_string());
+            }
+            Ok(out)
+        }
+        Some(other) => Err(anyhow!(
+            "route rule {k} must be a string or array of strings, got {other}"
+        )),
     }
 }
 

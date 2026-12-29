@@ -2291,6 +2291,17 @@ fn parse_server(
             continue;
         }
         if let Some(fv) = obj.get(unimpl_field) {
+            // Type-check before the non-default gate: a default-like
+            // wrong-typed value (detour: false, tls: false,
+            // address_strategy: 0) must not slip past as "unset".
+            let ty = match unimpl_field {
+                "detour" | "address_strategy" | "address_fallback_delay" => {
+                    crate::validate::FieldType::Str
+                }
+                "domain_resolver" | "address_resolver" => crate::validate::FieldType::StrOrObject,
+                _ => crate::validate::FieldType::Object,
+            };
+            crate::validate::check_field_type(&ctx, unimpl_field, fv, ty)?;
             if is_non_default_val(fv) {
                 return Err(anyhow!("{ctx}: field '{unimpl_field}' is not implemented"));
             }
@@ -3195,13 +3206,16 @@ fn parse_dns_tls(v: &Value, tag: &str) -> Result<crate::dns_quic::DnsTlsOpts> {
             }
         }
     }
-    if tls.get("enabled").and_then(|x| x.as_bool()) == Some(false) {
+    let tls_ctx = format!("dns server '{tag}' tls");
+    if !crate::core::b_strict(tls, "enabled", &tls_ctx)?
+        && tls.get("enabled").is_some_and(|x| !x.is_null())
+    {
         return Err(anyhow!(
             "dns server '{tag}': tls.enabled=false invalid for quic/h3 dns (TLS is mandatory)"
         ));
     }
-    opts.server_name = crate::core::s(tls, "server_name").map(|x| x.to_string());
-    opts.insecure = crate::core::b(tls, "insecure");
+    opts.server_name = crate::core::s_strict(tls, "server_name", &tls_ctx)?.map(|x| x.to_string());
+    opts.insecure = crate::core::b_strict(tls, "insecure", &tls_ctx)?;
     Ok(opts)
 }
 

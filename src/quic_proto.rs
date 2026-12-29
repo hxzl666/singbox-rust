@@ -578,16 +578,29 @@ fn spawn_auth_deadline(
     });
 }
 
-fn tls_obj(v: &Value) -> Option<&Value> {
-    v.get("tls")
+fn tls_obj<'a>(v: &'a Value, ctx: &str) -> Result<Option<&'a Value>> {
+    match v.get("tls") {
+        None | Some(Value::Null) => Ok(None),
+        Some(t) if t.is_object() => Ok(Some(t)),
+        Some(other) => Err(anyhow!("{ctx} tls must be an object, got {other}")),
+    }
 }
-fn tls_str<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
-    tls_obj(v).and_then(|t| core::s(t, k))
+fn tls_str<'a>(v: &'a Value, k: &str, ctx: &str) -> Result<Option<&'a str>> {
+    match tls_obj(v, ctx)? {
+        None => Ok(None),
+        Some(t) => core::s_strict(t, k, &format!("{ctx} tls")),
+    }
 }
-fn listen_addr(v: &Value) -> Result<SocketAddr> {
-    let host = core::s(v, "listen").unwrap_or("0.0.0.0");
-    let port = core::u(v, "listen_port").ok_or_else(|| anyhow!("missing listen_port"))? as u16;
-    let ip: std::net::IpAddr = host.parse().unwrap_or_else(|_| "0.0.0.0".parse().unwrap());
+fn listen_addr(v: &Value, ctx: &str) -> Result<SocketAddr> {
+    let host = core::s_strict(v, "listen", ctx)?
+        .filter(|s| !s.is_empty())
+        .unwrap_or("0.0.0.0");
+    // 0..=65535 allows ephemeral listen while preventing narrowing wraps (e.g. 65537 -> 1).
+    let port = core::u16_strict(v, "listen_port", ctx)?
+        .ok_or_else(|| anyhow!("{ctx}: missing listen_port"))?;
+    let ip: std::net::IpAddr = host
+        .parse()
+        .map_err(|_| anyhow!("{ctx} listen '{host}' invalid IP"))?;
     Ok(SocketAddr::new(ip, port))
 }
 
@@ -754,20 +767,38 @@ impl rustls::client::danger::ServerCertVerifier for InsecureVerifier {
     }
 }
 
-fn alpn_list(v: &Value, default: &str) -> Vec<Vec<u8>> {
-    if let Some(arr) = tls_obj(v)
-        .and_then(|t| t.get("alpn"))
-        .and_then(|a| a.as_array())
-    {
-        let list: Vec<Vec<u8>> = arr
-            .iter()
-            .filter_map(|x| x.as_str().map(|s| s.as_bytes().to_vec()))
-            .collect();
-        if !list.is_empty() {
-            return list;
+fn alpn_list(v: &Value, default: &str, ctx: &str) -> Result<Vec<Vec<u8>>> {
+    let Some(t) = tls_obj(v, ctx)? else {
+        return Ok(vec![default.as_bytes().to_vec()]);
+    };
+    let tctx = format!("{ctx} tls");
+    match t.get("alpn") {
+        None | Some(Value::Null) => Ok(vec![default.as_bytes().to_vec()]),
+        Some(Value::String(s)) => {
+            if s.is_empty() {
+                Ok(vec![default.as_bytes().to_vec()])
+            } else {
+                Ok(vec![s.as_bytes().to_vec()])
+            }
         }
+        Some(Value::Array(arr)) => {
+            let mut list = Vec::with_capacity(arr.len());
+            for (idx, x) in arr.iter().enumerate() {
+                let s = x
+                    .as_str()
+                    .ok_or_else(|| anyhow!("{tctx} alpn[{idx}] must be a string, got {x}"))?;
+                list.push(s.as_bytes().to_vec());
+            }
+            if list.is_empty() {
+                Ok(vec![default.as_bytes().to_vec()])
+            } else {
+                Ok(list)
+            }
+        }
+        Some(other) => Err(anyhow!(
+            "{tctx} alpn must be a string or array, got {other}"
+        )),
     }
-    vec![default.as_bytes().to_vec()]
 }
 
 fn quic_provider() -> Arc<rustls::crypto::CryptoProvider> {
@@ -791,12 +822,19 @@ fn quic_provider() -> Arc<rustls::crypto::CryptoProvider> {
 fn client_config(
     v: &Value,
     default_alpn: &str,
+    ctx: &str,
 ) -> Result<(quinn::ClientConfig, Option<Arc<Hy2CcState>>)> {
-    if let Some(tls) = tls_obj(v) {
-        crate::tls_util::validate_utls(tls)?;
-        crate::tls_util::warn_utls_quic_if_enabled(tls);
-    }
-    let insecure = tls_obj(v).map(|t| core::b(t, "insecure")).unwrap_or(false);
+    let tls = tls_obj(v, ctx)?;
+    let insecure = if let Some(t) = tls {
+        let tctx = format!("{ctx} tls");
+        let _ = core::b_strict(t, "enabled", &tctx)?;
+        let _ = core::b_strict(t, "disable_sni", &tctx)?;
+        crate::tls_util::validate_utls(t)?;
+        crate::tls_util::warn_utls_quic_if_enabled(t);
+        core::b_strict(t, "insecure", &tctx)?
+    } else {
+        false
+    };
     let provider = quic_provider();
     let mut cfg = if insecure {
         rustls::ClientConfig::builder_with_provider(provider)
@@ -813,12 +851,12 @@ fn client_config(
             .with_root_certificates(roots)
             .with_no_client_auth()
     };
-    cfg.alpn_protocols = alpn_list(v, default_alpn);
+    cfg.alpn_protocols = alpn_list(v, default_alpn, ctx)?;
     cfg.enable_early_data = true;
     let quic_cfg = quinn::crypto::rustls::QuicClientConfig::try_from(cfg)
         .map_err(|e| anyhow!("quic client config: {e}"))?;
     let mut cc = quinn::ClientConfig::new(Arc::new(quic_cfg));
-    let (tc, brutal_rate) = transport_config_for(v, false, None);
+    let (tc, brutal_rate) = transport_config_for(v, false, None)?;
     cc.transport_config(Arc::new(tc));
     Ok((cc, brutal_rate))
 }
@@ -1389,19 +1427,23 @@ fn hy2_client_negotiate(up_mbps: u64, server_cc_rx: Option<&str>) -> u64 {
     }
 }
 
+/// Upper bound for Hysteria2 `up_mbps` / `down_mbps` so `mbps * 1_000_000`
+/// (bps) and `mbps * 125_000` (bytes/s) never overflow `u64`.
+const HY2_MAX_MBPS: u64 = u64::MAX / 1_000_000;
+
 /// hy2 本端发送方向带宽（Mbps）：出站与入站都是 up_mbps（各自
 /// 视角的上传；入站 up_mbps 即服务端发送、客户端下载，down_mbps
 /// 是本端接收带宽、经 Hysteria-CC-RX 通告对端）。旧代码入站误用
 /// down_mbps 作发送速率、up_mbps 作通告，已按官方语义修正。
-fn hy2_send_mbps(v: &Value) -> u64 {
-    core::u(v, "up_mbps").unwrap_or(0)
+fn hy2_send_mbps(v: &Value) -> Result<u64> {
+    Ok(core::u_strict_range(v, "up_mbps", "hysteria2", 0, HY2_MAX_MBPS)?.unwrap_or(0))
 }
 
 fn transport_config_for(
     v: &Value,
     server: bool,
     cc_override: Option<Arc<Hy2CcState>>,
-) -> (quinn::TransportConfig, Option<Arc<Hy2CcState>>) {
+) -> Result<(quinn::TransportConfig, Option<Arc<Hy2CcState>>)> {
     let mut t = quinn::TransportConfig::default();
     t.max_concurrent_bidi_streams(512u32.into());
     t.max_concurrent_uni_streams(256u32.into());
@@ -1411,7 +1453,7 @@ fn transport_config_for(
     // conn 窗口，靠入站连接配额 + RSS 压测封顶，不靠压小窗口。
     t.datagram_receive_buffer_size(Some(QUIC_DATAGRAM_RECV_BUFFER));
     let mut brutal_rate = None;
-    if core::kind_of(v) == "hysteria2" {
+    if core::s_strict(v, "type", "quic")?.unwrap_or("") == "hysteria2" {
         let sw = hy2_window(
             "SINGBOX_HY2_STREAM_WINDOW",
             HY2_STREAM_WINDOW_DEFAULT,
@@ -1433,7 +1475,7 @@ fn transport_config_for(
         let initial_bps = if server {
             0
         } else {
-            hy2_send_mbps(v).saturating_mul(1_000_000)
+            hy2_send_mbps(v)?.saturating_mul(1_000_000)
         };
         let cc = cc_override.unwrap_or_else(|| Hy2CcState::new(initial_bps));
         t.congestion_controller_factory(Arc::new(BrutalConfig { cc: cc.clone() }));
@@ -1456,7 +1498,7 @@ fn transport_config_for(
     if let Ok(idle) = quinn::IdleTimeout::try_from(Duration::from_secs(60)) {
         t.max_idle_timeout(Some(idle));
     }
-    (t, brutal_rate)
+    Ok((t, brutal_rate))
 }
 
 fn parse_pem_certs(pem: &str) -> Result<Vec<rustls::pki_types::CertificateDer<'static>>> {
@@ -1504,18 +1546,38 @@ fn parse_pem_key(pem: &str) -> Result<rustls::pki_types::PrivateKeyDer<'static>>
     bail!("no private key in PEM")
 }
 
-fn server_config(v: &Value, default_alpn: &str) -> Result<quinn::ServerConfig> {
-    let cert_pem = tls_str(v, "certificate")
+fn validate_server_tls_fields(v: &Value, default_alpn: &str, ctx: &str) -> Result<()> {
+    if let Some(t) = tls_obj(v, ctx)? {
+        let tctx = format!("{ctx} tls");
+        let _ = core::b_strict(t, "enabled", &tctx)?;
+        let _ = core::s_strict(t, "certificate", &tctx)?;
+        let _ = core::s_strict(t, "certificate_path", &tctx)?;
+        let _ = core::s_strict(t, "key", &tctx)?;
+        let _ = core::s_strict(t, "key_path", &tctx)?;
+        let _ = core::s_strict(t, "server_name", &tctx)?;
+    }
+    let _ = alpn_list(v, default_alpn, ctx)?;
+    Ok(())
+}
+
+fn server_config(v: &Value, default_alpn: &str, ctx: &str) -> Result<quinn::ServerConfig> {
+    validate_server_tls_fields(v, default_alpn, ctx)?;
+    let cert_inline = tls_str(v, "certificate", ctx)?;
+    let cert_path = tls_str(v, "certificate_path", ctx)?;
+    let key_inline = tls_str(v, "key", ctx)?;
+    let key_path = tls_str(v, "key_path", ctx)?;
+    let sni_opt = tls_str(v, "server_name", ctx)?;
+    let cert_pem = cert_inline
         .map(|s| s.to_string())
-        .or_else(|| tls_str(v, "certificate_path").and_then(|p| std::fs::read_to_string(p).ok()));
-    let key_pem = tls_str(v, "key")
+        .or_else(|| cert_path.and_then(|p| std::fs::read_to_string(p).ok()));
+    let key_pem = key_inline
         .map(|s| s.to_string())
-        .or_else(|| tls_str(v, "key_path").and_then(|p| std::fs::read_to_string(p).ok()));
+        .or_else(|| key_path.and_then(|p| std::fs::read_to_string(p).ok()));
     let (certs, key) = match (cert_pem, key_pem) {
         (Some(c), Some(k)) => (parse_pem_certs(&c)?, parse_pem_key(&k)?),
         _ => {
             // 无证书时自签（sing-box 需显式证书；此处为可用性兜底，客户端需 insecure）
-            let sni = tls_str(v, "server_name").unwrap_or("localhost").to_string();
+            let sni = sni_opt.unwrap_or("localhost").to_string();
             let certified =
                 rcgen::generate_simple_self_signed(vec![sni]).map_err(|e| anyhow!("rcgen: {e}"))?;
             let cert = rustls::pki_types::CertificateDer::from(certified.cert.der().to_vec());
@@ -1529,12 +1591,12 @@ fn server_config(v: &Value, default_alpn: &str) -> Result<quinn::ServerConfig> {
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .with_no_client_auth()
         .with_single_cert(certs, key)?;
-    cfg.alpn_protocols = alpn_list(v, default_alpn);
+    cfg.alpn_protocols = alpn_list(v, default_alpn, ctx)?;
     cfg.max_early_data_size = u32::MAX;
     let quic_cfg = quinn::crypto::rustls::QuicServerConfig::try_from(cfg)
         .map_err(|e| anyhow!("quic server config: {e}"))?;
     let mut sc = quinn::ServerConfig::with_crypto(Arc::new(quic_cfg));
-    sc.transport_config(Arc::new(transport_config_for(v, true, None).0));
+    sc.transport_config(Arc::new(transport_config_for(v, true, None)?.0));
     Ok(sc)
 }
 
@@ -1972,12 +2034,19 @@ impl quinn::AsyncUdpSocket for FallbackUdpSocket {
     }
 }
 
-fn obfs_password(v: &Value) -> Option<Vec<u8>> {
-    let obfs = v.get("obfs")?;
-    if core::s(obfs, "type") == Some("salamander") {
-        core::s(obfs, "password").map(|p| p.as_bytes().to_vec())
-    } else {
-        None
+fn obfs_password(v: &Value, ctx: &str) -> Result<Option<Vec<u8>>> {
+    let obfs = match v.get("obfs") {
+        None | Some(Value::Null) => return Ok(None),
+        Some(o) if o.is_object() => o,
+        Some(other) => return Err(anyhow!("{ctx} obfs must be an object, got {other}")),
+    };
+    let octx = format!("{ctx} obfs");
+    let ty = core::s_strict(obfs, "type", &octx)?;
+    let pw = core::s_strict(obfs, "password", &octx)?;
+    match ty {
+        None | Some("") => Ok(None),
+        Some("salamander") => Ok(pw.map(|p| p.as_bytes().to_vec())),
+        Some(other) => Err(anyhow!("{octx} unsupported type '{other}'")),
     }
 }
 
@@ -4636,45 +4705,68 @@ impl UdpSession for MasqueUdpSession {
 /// 已按官方语义逐连接接线（见 hy2_server_negotiate 与
 /// docs/hysteria2-brutal.md），CC 本身为自研非官方等价。
 fn validate_hy2_fields(v: &Value) -> Result<()> {
-    if v.get("masquerade").is_some() {
+    if !v.is_object() {
+        bail!("hysteria2 must be an object, got {v}");
+    }
+    if v.get("masquerade").is_some_and(|x| !x.is_null()) {
         bail!(
             "hysteria2 masquerade unsupported in this kernel (not implemented, refusing to ignore)"
         );
     }
-    if v.get("server_ports").is_some() || v.get("hop_interval").is_some() {
+    if v.get("server_ports").is_some_and(|x| !x.is_null())
+        || v.get("hop_interval").is_some_and(|x| !x.is_null())
+    {
         bail!("hysteria2 port hopping (server_ports/hop_interval) unsupported in this kernel");
     }
     if core::b_strict(v, "brutal_debug", "hysteria2")? {
         bail!("hysteria2 brutal_debug unsupported in this kernel");
     }
-    // Wired numeric/bool fields: wrong JSON type must not silently
-    // become 0/false on the direct build/serve path (validate.rs
-    // checks these too, but only via validate_config).
-    core::u_strict(v, "up_mbps", "hysteria2")?;
-    core::u_strict(v, "down_mbps", "hysteria2")?;
+    // Wired numeric/bool/string fields: wrong JSON type or overflow
+    // must not silently become 0/false on the direct build/serve path.
+    core::u_strict_range(v, "up_mbps", "hysteria2", 0, HY2_MAX_MBPS)?;
+    core::u_strict_range(v, "down_mbps", "hysteria2", 0, HY2_MAX_MBPS)?;
     core::b_strict(v, "ignore_client_bandwidth", "hysteria2")?;
+    core::s_strict(v, "bbr_profile", "hysteria2")?;
     Ok(())
 }
 
 pub fn build_outbound(v: &Value) -> Result<Option<OutboundRef>> {
-    let tag = core::tag_of(v);
-    match core::kind_of(v).as_str() {
+    if !v.is_object() {
+        return Err(anyhow!("outbound must be an object, got {v}"));
+    }
+    let kind = core::s_strict(v, "type", "outbound")?.unwrap_or("");
+    let tag = core::s_strict(v, "tag", "outbound")?
+        .unwrap_or("")
+        .to_string();
+    match kind {
         "hysteria2" => {
             validate_hy2_fields(v)?;
             let server = core::server_addr(v)?;
-            let sni = tls_str(v, "server_name")
+            if server.port() == 0 {
+                bail!("hysteria2 server_port must be in 1..=65535, got 0");
+            }
+            let sni = tls_str(v, "server_name", "hysteria2")?
                 .map(|s| s.to_string())
                 .unwrap_or_else(|| server.host());
-            let (client_cfg, cc) = client_config(v, "h3")?;
+            let password = core::s_strict(v, "password", "hysteria2")?
+                .unwrap_or("")
+                .to_string();
+            let obfs = obfs_password(v, "hysteria2")?;
+            let up_mbps =
+                core::u_strict_range(v, "up_mbps", "hysteria2", 0, HY2_MAX_MBPS)?.unwrap_or(0);
+            let down_mbps =
+                core::u_strict_range(v, "down_mbps", "hysteria2", 0, HY2_MAX_MBPS)?.unwrap_or(0);
+            let _ = core::s_strict(v, "network", "hysteria2")?;
+            let (client_cfg, cc) = client_config(v, "h3", "hysteria2")?;
             Ok(Some(Arc::new(Hy2Outbound {
                 tag,
                 server,
-                password: core::s(v, "password").unwrap_or("").to_string(),
+                password,
                 sni,
                 client_cfg,
-                obfs: obfs_password(v),
-                up_mbps: core::u(v, "up_mbps").unwrap_or(0),
-                down_mbps: core::u(v, "down_mbps").unwrap_or(0),
+                obfs,
+                up_mbps,
+                down_mbps,
                 cc,
                 conn: Arc::new(Mutex::new(None)),
                 connecting: Mutex::new(()),
@@ -4683,20 +4775,37 @@ pub fn build_outbound(v: &Value) -> Result<Option<OutboundRef>> {
         }
         "tuic" => {
             let server = core::server_addr(v)?;
-            let sni = tls_str(v, "server_name")
+            if server.port() == 0 {
+                bail!("tuic server_port must be in 1..=65535, got 0");
+            }
+            let sni = tls_str(v, "server_name", "tuic")?
                 .map(|s| s.to_string())
                 .unwrap_or_else(|| server.host());
-            let uuid_str = core::s(v, "uuid").ok_or_else(|| anyhow!("tuic missing uuid"))?;
+            let uuid_str =
+                core::s_strict(v, "uuid", "tuic")?.ok_or_else(|| anyhow!("tuic missing uuid"))?;
             let uuid =
                 uuid::Uuid::parse_str(uuid_str).map_err(|e| anyhow!("tuic bad uuid: {e}"))?;
+            let password = core::s_strict(v, "password", "tuic")?
+                .unwrap_or("")
+                .to_string();
+            let udp_native = match core::s_strict(v, "udp_relay_mode", "tuic")? {
+                None | Some("") | Some("quic") => false,
+                Some("native") => true,
+                Some(other) => bail!("tuic invalid udp_relay_mode: {other}"),
+            };
+            let _ = core::s_strict(v, "congestion_control", "tuic")?;
+            let _ = core::s_strict(v, "heartbeat", "tuic")?;
+            let _ = core::s_strict(v, "network", "tuic")?;
+            let _ = core::b_strict(v, "udp_over_stream", "tuic")?;
+            let _ = core::b_strict(v, "zero_rtt_handshake", "tuic")?;
             Ok(Some(Arc::new(TuicOutbound {
                 tag,
                 server,
                 uuid: *uuid.as_bytes(),
-                password: core::s(v, "password").unwrap_or("").to_string(),
+                password,
                 sni,
-                client_cfg: client_config(v, "h3")?.0,
-                udp_native: core::s(v, "udp_relay_mode") == Some("native"),
+                client_cfg: client_config(v, "h3", "tuic")?.0,
+                udp_native,
                 conn: Mutex::new(None),
                 connecting: Mutex::new(()),
                 next_assoc: AtomicU16::new(1),
@@ -4704,10 +4813,13 @@ pub fn build_outbound(v: &Value) -> Result<Option<OutboundRef>> {
         }
         "masque" => {
             let server = core::server_addr(v)?;
-            let sni = tls_str(v, "server_name")
+            if server.port() == 0 {
+                bail!("masque server_port must be in 1..=65535, got 0");
+            }
+            let sni = tls_str(v, "server_name", "masque")?
                 .map(|s| s.to_string())
                 .unwrap_or_else(|| server.host());
-            let protocol = match core::s(v, "protocol") {
+            let protocol = match core::s_strict(v, "protocol", "masque")? {
                 None => MasqueProtocol::Auto,
                 Some("connect-udp") => MasqueProtocol::ConnectUdp,
                 Some("connect-tcp") => MasqueProtocol::ConnectTcp,
@@ -4716,23 +4828,22 @@ pub fn build_outbound(v: &Value) -> Result<Option<OutboundRef>> {
             };
             let mut static_addrs = Vec::new();
             for key in ["ip", "ipv6"] {
-                if let Some(s) = core::s(v, key) {
+                if let Some(s) = core::s_strict(v, key, "masque")? {
                     let parsed = crate::vpn::parse_cidr(s)
                         .ok_or_else(|| anyhow!("masque invalid {key}: {s}"))?;
                     static_addrs.push(parsed);
                 }
             }
-            let mtu = core::u(v, "mtu").unwrap_or(1280) as usize;
-            if mtu < 68 {
-                bail!("masque invalid mtu: {mtu}");
-            }
+            let mtu = core::u_strict_range(v, "mtu", "masque", 68, 65535)?.unwrap_or(1280) as usize;
+            let path_template = core::s_strict(v, "path", "masque")?.map(|s| s.to_string());
+            let _ = core::s_strict(v, "network", "masque")?;
             Ok(Some(Arc::new(MasqueOutbound {
                 tag,
                 server,
                 sni,
-                client_cfg: client_config(v, "h3")?.0,
+                client_cfg: client_config(v, "h3", "masque")?.0,
                 protocol,
-                path_template: core::s(v, "path").map(|s| s.to_string()),
+                path_template,
                 static_addrs,
                 mtu,
                 ip_state: Mutex::new(None),
@@ -4742,37 +4853,142 @@ pub fn build_outbound(v: &Value) -> Result<Option<OutboundRef>> {
     }
 }
 
+struct Hy2InboundCfg {
+    listen: SocketAddr,
+    passwords: Vec<String>,
+    obfs: Option<Vec<u8>>,
+    up_mbps: u64,
+    down_mbps: u64,
+    ignore_client_bandwidth: bool,
+}
+
+fn parse_hy2_inbound_cfg(v: &Value) -> Result<Hy2InboundCfg> {
+    validate_hy2_fields(v)?;
+    let mut passwords = Vec::new();
+    for (idx, u) in core::arr_strict(v, "users", "hysteria2 inbound")?
+        .into_iter()
+        .enumerate()
+    {
+        let uctx = format!("hysteria2 inbound users[{idx}]");
+        if !u.is_object() {
+            return Err(anyhow!("{uctx} must be an object, got {u}"));
+        }
+        let _ = core::s_strict(u, "name", &uctx)?;
+        if let Some(p) = core::s_strict(u, "password", &uctx)? {
+            passwords.push(p.to_string());
+        }
+    }
+    if let Some(p) = core::s_strict(v, "password", "hysteria2 inbound")? {
+        passwords.push(p.to_string());
+    }
+    let listen = listen_addr(v, "hysteria2 inbound")?;
+    let obfs = obfs_password(v, "hysteria2 inbound")?;
+    validate_server_tls_fields(v, "h3", "hysteria2 inbound")?;
+    let up_mbps =
+        core::u_strict_range(v, "up_mbps", "hysteria2 inbound", 0, HY2_MAX_MBPS)?.unwrap_or(0);
+    let down_mbps =
+        core::u_strict_range(v, "down_mbps", "hysteria2 inbound", 0, HY2_MAX_MBPS)?.unwrap_or(0);
+    let ignore_client_bandwidth =
+        core::b_strict(v, "ignore_client_bandwidth", "hysteria2 inbound")?;
+    Ok(Hy2InboundCfg {
+        listen,
+        passwords,
+        obfs,
+        up_mbps,
+        down_mbps,
+        ignore_client_bandwidth,
+    })
+}
+
+struct TuicInboundCfg {
+    listen: SocketAddr,
+    users: Vec<([u8; 16], String)>,
+}
+
+fn parse_tuic_inbound_cfg(v: &Value) -> Result<TuicInboundCfg> {
+    if !v.is_object() {
+        bail!("tuic inbound must be an object, got {v}");
+    }
+    let mut users: Vec<([u8; 16], String)> = Vec::new();
+    for (idx, u) in core::arr_strict(v, "users", "tuic inbound")?
+        .into_iter()
+        .enumerate()
+    {
+        let uctx = format!("tuic inbound users[{idx}]");
+        if !u.is_object() {
+            return Err(anyhow!("{uctx} must be an object, got {u}"));
+        }
+        let _ = core::s_strict(u, "name", &uctx)?;
+        let uuid_opt = core::s_strict(u, "uuid", &uctx)?;
+        let pass_opt = core::s_strict(u, "password", &uctx)?;
+        if let Some(uuid_str) = uuid_opt {
+            let uuid =
+                uuid::Uuid::parse_str(uuid_str).map_err(|e| anyhow!("{uctx} bad uuid: {e}"))?;
+            users.push((*uuid.as_bytes(), pass_opt.unwrap_or("").to_string()));
+        }
+    }
+    let top_uuid = core::s_strict(v, "uuid", "tuic inbound")?;
+    let top_pass = core::s_strict(v, "password", "tuic inbound")?;
+    if let Some(uuid_str) = top_uuid {
+        let uuid =
+            uuid::Uuid::parse_str(uuid_str).map_err(|e| anyhow!("tuic inbound bad uuid: {e}"))?;
+        users.push((*uuid.as_bytes(), top_pass.unwrap_or("").to_string()));
+    }
+    let _ = core::s_strict(v, "congestion_control", "tuic inbound")?;
+    let _ = core::s_strict(v, "auth_timeout", "tuic inbound")?;
+    let _ = core::s_strict(v, "heartbeat", "tuic inbound")?;
+    let _ = core::b_strict(v, "zero_rtt_handshake", "tuic inbound")?;
+    let listen = listen_addr(v, "tuic inbound")?;
+    validate_server_tls_fields(v, "h3", "tuic inbound")?;
+    Ok(TuicInboundCfg { listen, users })
+}
+
+pub fn validate_inbound(v: &Value) -> Result<()> {
+    if !v.is_object() {
+        return Err(anyhow!("quic inbound must be an object, got {v}"));
+    }
+    let kind = core::s_strict(v, "type", "inbound")?.unwrap_or("");
+    let _ = core::s_strict(v, "tag", "inbound")?;
+    match kind {
+        "hysteria2" => {
+            parse_hy2_inbound_cfg(v)?;
+            Ok(())
+        }
+        "tuic" => {
+            parse_tuic_inbound_cfg(v)?;
+            Ok(())
+        }
+        other => Err(anyhow!("quic_proto: unsupported inbound type '{other}'")),
+    }
+}
+
 pub async fn serve_inbound(v: Value, router: Arc<crate::route::Router>) -> Result<Option<()>> {
-    let kind = core::kind_of(&v);
-    let tag = core::tag_of(&v);
+    if !v.is_object() {
+        return Err(anyhow!("quic inbound must be an object, got {v}"));
+    }
+    let kind = core::s_strict(&v, "type", "inbound")?
+        .unwrap_or("")
+        .to_string();
+    let tag = core::s_strict(&v, "tag", "inbound")?
+        .unwrap_or("")
+        .to_string();
     match kind.as_str() {
         "hysteria2" => {
-            validate_hy2_fields(&v)?;
-            let mut passwords: Vec<String> = core::arr(&v, "users")
-                .iter()
-                .filter_map(|u| core::s(u, "password").map(|s| s.to_string()))
-                .collect();
-            if let Some(p) = core::s(&v, "password") {
-                passwords.push(p.to_string());
-            }
-            let base_server_cfg = server_config(&v, "h3")?;
-            let endpoint = make_endpoint(
-                listen_addr(&v)?,
-                Some(base_server_cfg.clone()),
-                obfs_password(&v),
-            )?;
+            let cfg = parse_hy2_inbound_cfg(&v)?;
+            let base_server_cfg = server_config(&v, "h3", "hysteria2 inbound")?;
+            let endpoint = make_endpoint(cfg.listen, Some(base_server_cfg.clone()), cfg.obfs)?;
             // Server point of view: up_mbps = server send rate,
             // down_mbps = server receive rate advertised as
             // Hysteria-CC-RX. Each incoming connection gets its own
             // transport config + CC state via accept_with, so
             // negotiation is truly per-connection.
-            let nego_up = core::u(&v, "up_mbps").unwrap_or(0);
-            let nego_down = core::u(&v, "down_mbps").unwrap_or(0);
-            let nego_ignore = core::b(&v, "ignore_client_bandwidth");
+            let nego_up = cfg.up_mbps;
+            let nego_down = cfg.down_mbps;
+            let nego_ignore = cfg.ignore_client_bandwidth;
             let inbound_cfg = v.clone();
             let (tcp_dial, udp_dial) = router_dialers(router, tag);
             {
-                let passwords = Arc::new(passwords);
+                let passwords = Arc::new(cfg.passwords);
                 while let Some(incoming) = endpoint.accept().await {
                     // Pending + whole-connection quotas: refuse
                     // before handshake work.
@@ -4789,9 +5005,10 @@ pub async fn serve_inbound(v: Value, router: Arc<crate::route::Router>) -> Resul
                     let udp_dial = udp_dial.clone();
                     let cc = Hy2CcState::new(0); // BBR until negotiated
                     let mut per_conn_cfg = base_server_cfg.clone();
-                    per_conn_cfg.transport_config(Arc::new(
-                        transport_config_for(&inbound_cfg, true, Some(cc.clone())).0,
-                    ));
+                    if let Ok((tc, _)) = transport_config_for(&inbound_cfg, true, Some(cc.clone()))
+                    {
+                        per_conn_cfg.transport_config(Arc::new(tc));
+                    }
                     let nego = Hy2ServerNego {
                         up_mbps: nego_up,
                         down_mbps: nego_down,
@@ -4819,29 +5036,15 @@ pub async fn serve_inbound(v: Value, router: Arc<crate::route::Router>) -> Resul
             Ok(Some(()))
         }
         "tuic" => {
-            let mut users: Vec<([u8; 16], String)> = Vec::new();
-            for u in core::arr(&v, "users") {
-                if let Some(uuid_str) = core::s(u, "uuid") {
-                    if let Ok(uuid) = uuid::Uuid::parse_str(uuid_str) {
-                        users.push((
-                            *uuid.as_bytes(),
-                            core::s(u, "password").unwrap_or("").to_string(),
-                        ));
-                    }
-                }
-            }
-            if let Some(uuid_str) = core::s(&v, "uuid") {
-                if let Ok(uuid) = uuid::Uuid::parse_str(uuid_str) {
-                    users.push((
-                        *uuid.as_bytes(),
-                        core::s(&v, "password").unwrap_or("").to_string(),
-                    ));
-                }
-            }
-            let endpoint = make_endpoint(listen_addr(&v)?, Some(server_config(&v, "h3")?), None)?;
+            let cfg = parse_tuic_inbound_cfg(&v)?;
+            let endpoint = make_endpoint(
+                cfg.listen,
+                Some(server_config(&v, "h3", "tuic inbound")?),
+                None,
+            )?;
             let (tcp_dial, udp_dial) = router_dialers(router, tag);
             {
-                let users = Arc::new(users);
+                let users = Arc::new(cfg.users);
                 while let Some(incoming) = endpoint.accept().await {
                     let Some(pending) = crate::relay::try_acquire_pending() else {
                         incoming.refuse();
@@ -5032,16 +5235,16 @@ mod tests {
         // (inbound up = server send / client download). The old code
         // used down_mbps for the server send rate: direction bug.
         let cfg = serde_json::json!({"type":"hysteria2","up_mbps":50,"down_mbps":100});
-        assert_eq!(hy2_send_mbps(&cfg), 50);
+        assert_eq!(hy2_send_mbps(&cfg).unwrap(), 50);
         let none = serde_json::json!({"type":"hysteria2"});
-        assert_eq!(hy2_send_mbps(&none), 0);
+        assert_eq!(hy2_send_mbps(&none).unwrap(), 0);
         // Client starts at configured up_mbps; server starts BBR (0)
         // until per-connection negotiation after auth.
-        let (_, cc) = transport_config_for(&cfg, false, None);
+        let (_, cc) = transport_config_for(&cfg, false, None).unwrap();
         assert_eq!(cc.unwrap().rate(), 50_000_000);
-        let (_, cc) = transport_config_for(&cfg, true, None);
+        let (_, cc) = transport_config_for(&cfg, true, None).unwrap();
         assert_eq!(cc.unwrap().rate(), 0);
-        let (_, cc) = transport_config_for(&none, false, None);
+        let (_, cc) = transport_config_for(&none, false, None).unwrap();
         assert_eq!(cc.unwrap().rate(), 0); // BBR
     }
 
@@ -5612,7 +5815,7 @@ mod tests {
         let port = free_udp_port();
         let endpoint = make_endpoint(
             SocketAddr::from(([127, 0, 0, 1], port)),
-            Some(server_config(&serde_json::json!({}), "h3").unwrap()),
+            Some(server_config(&serde_json::json!({}), "h3", "test").unwrap()),
             None,
         )
         .unwrap();
@@ -6325,7 +6528,7 @@ mod tests {
                 "utls": {"enabled": true, "fingerprint": "chrome"}
             }
         });
-        assert!(client_config(&valid, "h3").is_ok());
+        assert!(client_config(&valid, "h3", "test").is_ok());
 
         let invalid = serde_json::json!({
             "tls": {
@@ -6334,7 +6537,221 @@ mod tests {
                 "utls": {"enabled": true, "fingerprint": "bogus-quic-fp"}
             }
         });
-        let err = client_config(&invalid, "h3").unwrap_err().to_string();
+        let err = client_config(&invalid, "h3", "test")
+            .unwrap_err()
+            .to_string();
         assert_eq!(err, "unknown uTLS fingerprint: bogus-quic-fp");
+    }
+
+    #[test]
+    fn quic_strict_config_validation_sweep() {
+        // listen_addr: listen wrong type, listen_port narrowing wrap (65537 -> 1)
+        for bad_port in [
+            serde_json::json!(65537),
+            serde_json::json!(65536),
+            serde_json::json!("443"),
+            serde_json::json!(""),
+            serde_json::json!(false),
+        ] {
+            let err = listen_addr(
+                &serde_json::json!({"listen": "127.0.0.1", "listen_port": bad_port}),
+                "hysteria2 inbound",
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(err.contains("listen_port"), "got: {err}");
+        }
+        for bad_listen in [
+            serde_json::json!(false),
+            serde_json::json!(0),
+            serde_json::json!([]),
+        ] {
+            let err = listen_addr(
+                &serde_json::json!({"listen": bad_listen, "listen_port": 443}),
+                "hysteria2 inbound",
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(err.contains("listen"), "got: {err}");
+        }
+
+        // tls object & tls.insecure / tls.alpn / tls.server_name
+        for bad_tls in [
+            serde_json::json!([]),
+            serde_json::json!(false),
+            serde_json::json!("yes"),
+        ] {
+            let err = client_config(&serde_json::json!({"tls": bad_tls}), "h3", "hysteria2")
+                .expect_err("non-object tls must fail")
+                .to_string();
+            assert!(err.contains("tls"), "got: {err}");
+        }
+        for bad_insec in [
+            serde_json::json!("true"),
+            serde_json::json!(0),
+            serde_json::json!([]),
+        ] {
+            let err = client_config(
+                &serde_json::json!({"tls": {"insecure": bad_insec}}),
+                "h3",
+                "hysteria2",
+            )
+            .expect_err("bad insecure must fail")
+            .to_string();
+            assert!(err.contains("insecure"), "got: {err}");
+        }
+        for bad_alpn in [
+            serde_json::json!(123),
+            serde_json::json!(false),
+            serde_json::json!([123]),
+        ] {
+            let err = alpn_list(
+                &serde_json::json!({"tls": {"alpn": bad_alpn}}),
+                "h3",
+                "hysteria2",
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(err.contains("alpn"), "got: {err}");
+        }
+
+        // obfs: non-object, bad type, unknown type, bad password
+        for bad_obfs in [
+            serde_json::json!([]),
+            serde_json::json!(false),
+            serde_json::json!("salamander"),
+        ] {
+            let err = obfs_password(&serde_json::json!({"obfs": bad_obfs}), "hysteria2")
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("obfs"), "got: {err}");
+        }
+        assert!(obfs_password(&serde_json::json!({"obfs": {"type": 123}}), "hysteria2").is_err());
+        assert!(obfs_password(
+            &serde_json::json!({"obfs": {"type": "salamander", "password": false}}),
+            "hysteria2"
+        )
+        .is_err());
+        assert!(obfs_password(
+            &serde_json::json!({"obfs": {"type": "unknown"}}),
+            "hysteria2"
+        )
+        .is_err());
+
+        // hy2 outbound & inbound: up_mbps / down_mbps overflow + wrong types + users[]
+        let hy2_out = serde_json::json!({
+            "type": "hysteria2", "tag": "h",
+            "server": "127.0.0.1", "server_port": 443,
+            "password": "pw", "tls": {"enabled": true}
+        });
+        assert!(build_outbound(&hy2_out).is_ok());
+        for (field, val) in [
+            ("password", serde_json::json!(false)),
+            ("up_mbps", serde_json::json!(HY2_MAX_MBPS + 1)),
+            ("down_mbps", serde_json::json!(HY2_MAX_MBPS + 1)),
+            ("up_mbps", serde_json::json!("")),
+            ("server_port", serde_json::json!(0)),
+            ("server_port", serde_json::json!(65537)),
+        ] {
+            let mut v = hy2_out.clone();
+            v[field] = val;
+            let err = build_outbound(&v)
+                .err()
+                .unwrap_or_else(|| panic!("hy2 outbound {field} must fail"))
+                .to_string();
+            assert!(err.contains(field), "hy2 {field}: {err}");
+        }
+
+        let hy2_in = serde_json::json!({
+            "type": "hysteria2", "tag": "hi",
+            "listen": "127.0.0.1", "listen_port": 443,
+            "users": [{"password": "pw"}]
+        });
+        assert!(parse_hy2_inbound_cfg(&hy2_in).is_ok());
+        for (field, val) in [
+            ("users", serde_json::json!({})),
+            ("users", serde_json::json!(["not-obj"])),
+            ("users", serde_json::json!([{"password": 123}])),
+            ("ignore_client_bandwidth", serde_json::json!(0)),
+            ("listen_port", serde_json::json!(65537)),
+        ] {
+            let mut v = hy2_in.clone();
+            v[field] = val;
+            assert!(
+                parse_hy2_inbound_cfg(&v).is_err(),
+                "hy2 inbound {field} must fail"
+            );
+        }
+
+        // TUIC outbound & inbound
+        let tuic_out = serde_json::json!({
+            "type": "tuic", "tag": "t",
+            "server": "127.0.0.1", "server_port": 443,
+            "uuid": "00000000-0000-0000-0000-000000000001",
+            "password": "pw", "udp_relay_mode": "native"
+        });
+        assert!(build_outbound(&tuic_out).is_ok());
+        for (field, val) in [
+            ("uuid", serde_json::json!(123)),
+            ("password", serde_json::json!(false)),
+            ("udp_relay_mode", serde_json::json!(false)),
+            ("udp_relay_mode", serde_json::json!("bogus")),
+            ("server_port", serde_json::json!(0)),
+        ] {
+            let mut v = tuic_out.clone();
+            v[field] = val;
+            let err = build_outbound(&v)
+                .err()
+                .unwrap_or_else(|| panic!("tuic {field} must fail"))
+                .to_string();
+            assert!(err.contains(field), "tuic {field}: {err}");
+        }
+
+        let tuic_in = serde_json::json!({
+            "type": "tuic", "tag": "ti",
+            "listen": "127.0.0.1", "listen_port": 443,
+            "users": [{"uuid": "00000000-0000-0000-0000-000000000001", "password": "pw"}]
+        });
+        assert!(parse_tuic_inbound_cfg(&tuic_in).is_ok());
+        for (field, val) in [
+            ("users", serde_json::json!({})),
+            ("users", serde_json::json!(["not-obj"])),
+            ("users", serde_json::json!([{"uuid": 123}])),
+            ("users", serde_json::json!([{"password": false}])),
+            ("listen_port", serde_json::json!(65537)),
+        ] {
+            let mut v = tuic_in.clone();
+            v[field] = val;
+            assert!(
+                parse_tuic_inbound_cfg(&v).is_err(),
+                "tuic inbound {field} must fail"
+            );
+        }
+
+        // MASQUE outbound: protocol, mtu wrap/range, ip/ipv6/path
+        let masque_out = serde_json::json!({
+            "type": "masque", "tag": "m",
+            "server": "127.0.0.1", "server_port": 443,
+            "protocol": "connect-udp", "mtu": 1280
+        });
+        assert!(build_outbound(&masque_out).is_ok());
+        for (field, val) in [
+            ("protocol", serde_json::json!(false)),
+            ("mtu", serde_json::json!(4294968796u64)),
+            ("mtu", serde_json::json!(65536)),
+            ("mtu", serde_json::json!(67)),
+            ("mtu", serde_json::json!("")),
+            ("ip", serde_json::json!(123)),
+            ("ipv6", serde_json::json!(false)),
+            ("path", serde_json::json!(0)),
+        ] {
+            let mut v = masque_out.clone();
+            v[field] = val;
+            let err = build_outbound(&v)
+                .err()
+                .unwrap_or_else(|| panic!("masque {field} must fail"))
+                .to_string();
+            assert!(err.contains(field), "masque {field}: {err}");
+        }
     }
 }

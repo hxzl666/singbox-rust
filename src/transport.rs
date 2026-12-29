@@ -10,7 +10,7 @@
 //! - grpc: minimal hand-written HTTP/2 (literal HPACK only, no Huffman
 //!   decode, coarse flow control). Interop with real gRPC servers unverified.
 
-use crate::core::{s, u, Addr, BoxStream};
+use crate::core::{s, s_strict, u_strict_range, Addr, BoxStream};
 use anyhow::{anyhow, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use rand::RngCore;
@@ -23,43 +23,69 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 
-fn cfg_headers(cfg: &Value) -> Vec<(String, String)> {
+fn cfg_headers(cfg: &Value) -> Result<Vec<(String, String)>> {
+    if !cfg.is_object() && !cfg.is_null() {
+        return Err(anyhow!("transport must be an object, got {cfg}"));
+    }
     let mut out = Vec::new();
-    if let Some(h) = cfg.get("headers").and_then(|x| x.as_object()) {
-        for (k, v) in h {
-            match v {
-                Value::String(x) => out.push((k.clone(), x.clone())),
-                Value::Array(a) => {
-                    for x in a.iter().filter_map(|x| x.as_str()) {
-                        out.push((k.clone(), x.to_string()));
+    match cfg.get("headers") {
+        None | Some(Value::Null) => {}
+        Some(Value::Object(h)) => {
+            for (k, v) in h {
+                match v {
+                    Value::String(x) => out.push((k.clone(), x.clone())),
+                    Value::Array(a) => {
+                        for x in a {
+                            let val = x.as_str().ok_or_else(|| {
+                                anyhow!(
+                                    "transport headers.{k} must be an array of strings, got {x}"
+                                )
+                            })?;
+                            out.push((k.clone(), val.to_string()));
+                        }
+                    }
+                    other => {
+                        return Err(anyhow!(
+                            "transport headers.{k} must be a string or array of strings, got {other}"
+                        ));
                     }
                 }
-                _ => {}
             }
         }
-    }
-    out
-}
-fn host_of(cfg: &Value, server: Option<&Addr>) -> String {
-    if let Some(h) = s(cfg, "host").filter(|x| !x.is_empty()) {
-        return h.to_string();
-    }
-    for (k, v) in cfg_headers(cfg) {
-        if k.eq_ignore_ascii_case("host") {
-            return v;
+        Some(other) => {
+            return Err(anyhow!("transport headers must be an object, got {other}"));
         }
     }
-    server
-        .map(|a| a.to_string())
-        .unwrap_or_else(|| "localhost".into())
+    Ok(out)
 }
-fn path_of(cfg: &Value) -> String {
-    let p = s(cfg, "path").filter(|x| !x.is_empty()).unwrap_or("/");
-    if p.starts_with('/') {
-        p.to_string()
-    } else {
-        format!("/{p}")
+fn host_of(cfg: &Value, server: Option<&Addr>) -> Result<String> {
+    if let Some(h) = s_strict(cfg, "host", "transport")?.filter(|x| !x.is_empty()) {
+        return Ok(h.to_string());
     }
+    for (k, v) in cfg_headers(cfg)? {
+        if k.eq_ignore_ascii_case("host") {
+            return Ok(v);
+        }
+    }
+    Ok(server
+        .map(|a| a.to_string())
+        .unwrap_or_else(|| "localhost".into()))
+}
+fn path_of(cfg: &Value) -> Result<String> {
+    let p = s_strict(cfg, "path", "transport")?
+        .filter(|x| !x.is_empty())
+        .unwrap_or("/");
+    if p.starts_with('/') {
+        Ok(p.to_string())
+    } else {
+        Ok(format!("/{p}"))
+    }
+}
+fn max_early_data_of(cfg: &Value) -> Result<Option<u32>> {
+    Ok(
+        u_strict_range(cfg, "max_early_data", "ws transport", 0, u32::MAX as u64)?
+            .map(|x| x as u32),
+    )
 }
 
 /// Stream that first yields `prefix` bytes, then delegates to inner.
@@ -408,21 +434,22 @@ fn ws_bridge(stream: BoxStream, is_client: bool, early: Vec<u8>) -> BoxStream {
 }
 
 async fn ws_client(mut stream: BoxStream, cfg: &Value, server: &Addr) -> Result<BoxStream> {
-    let mut key = [0u8; 16];
-    rand::thread_rng().fill_bytes(&mut key);
-    let key_b64 = STANDARD.encode(key);
-    let mut path = path_of(cfg);
-    if let Some(ed) = u(cfg, "max_early_data") {
+    let mut path = path_of(cfg)?;
+    if let Some(ed) = max_early_data_of(cfg)? {
         if ed > 0 && !path.contains("ed=") {
             path.push_str(if path.contains('?') { "&ed=" } else { "?ed=" });
             path.push_str(&ed.to_string());
         }
     }
+    let host = host_of(cfg, Some(server))?;
+    let headers = cfg_headers(cfg)?;
+    let mut key = [0u8; 16];
+    rand::thread_rng().fill_bytes(&mut key);
+    let key_b64 = STANDARD.encode(key);
     let mut req = format!(
-        "GET {path} HTTP/1.1\r\nHost: {}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key_b64}\r\nSec-WebSocket-Version: 13\r\n",
-        host_of(cfg, Some(server))
+        "GET {path} HTTP/1.1\r\nHost: {host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key_b64}\r\nSec-WebSocket-Version: 13\r\n",
     );
-    for (k, v) in cfg_headers(cfg) {
+    for (k, v) in headers {
         if !k.eq_ignore_ascii_case("host") {
             req.push_str(&format!("{k}: {v}\r\n"));
         }
@@ -449,12 +476,16 @@ async fn ws_client(mut stream: BoxStream, cfg: &Value, server: &Addr) -> Result<
 }
 
 async fn ws_server(mut stream: BoxStream, cfg: &Value) -> Result<BoxStream> {
+    let _ = path_of(cfg)?;
+    let _ = host_of(cfg, None)?;
+    let _ = cfg_headers(cfg)?;
+    let max_early_data = max_early_data_of(cfg)?.unwrap_or(0);
     let head = read_http_head(&mut stream).await?;
     let key = head_field(&head, "sec-websocket-key")
         .ok_or_else(|| anyhow!("ws: missing Sec-WebSocket-Key"))?
         .to_string();
     let mut early = Vec::new();
-    if u(cfg, "max_early_data").unwrap_or(0) > 0 {
+    if max_early_data > 0 {
         if let Some(p) = head_field(&head, "sec-websocket-protocol") {
             let p = p.split(',').next().unwrap_or("").trim();
             use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -481,12 +512,13 @@ async fn httpupgrade_client(
     cfg: &Value,
     server: &Addr,
 ) -> Result<BoxStream> {
+    let path = path_of(cfg)?;
+    let host = host_of(cfg, Some(server))?;
+    let headers = cfg_headers(cfg)?;
     let mut req = format!(
-        "GET {} HTTP/1.1\r\nHost: {}\r\nConnection: Upgrade\r\nUpgrade: httpupgrade\r\n",
-        path_of(cfg),
-        host_of(cfg, Some(server))
+        "GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: Upgrade\r\nUpgrade: httpupgrade\r\n",
     );
-    for (k, v) in cfg_headers(cfg) {
+    for (k, v) in headers {
         if !k.eq_ignore_ascii_case("host") {
             req.push_str(&format!("{k}: {v}\r\n"));
         }
@@ -503,7 +535,10 @@ async fn httpupgrade_client(
     Ok(stream)
 }
 
-async fn httpupgrade_server(mut stream: BoxStream, _cfg: &Value) -> Result<BoxStream> {
+async fn httpupgrade_server(mut stream: BoxStream, cfg: &Value) -> Result<BoxStream> {
+    let _ = path_of(cfg)?;
+    let _ = host_of(cfg, None)?;
+    let _ = cfg_headers(cfg)?;
     let _head = read_http_head(&mut stream).await?;
     stream
         .write_all(b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: httpupgrade\r\n\r\n")
@@ -728,6 +763,15 @@ fn transport_type(cfg: &Value) -> Option<String> {
         .map(|x| x.to_lowercase())
 }
 
+fn transport_type_strict(cfg: &Value) -> Result<Option<String>> {
+    if cfg.is_null() {
+        return Ok(None);
+    }
+    Ok(s_strict(cfg, "type", "transport")?
+        .filter(|x| !x.is_empty())
+        .map(|x| x.to_lowercase()))
+}
+
 pub(crate) fn is_http1_only_transport(cfg: &Value) -> bool {
     matches!(
         transport_type(cfg).as_deref(),
@@ -766,42 +810,215 @@ pub(crate) fn client_tls_for_transport(tls_cfg: &Value, tr_cfg: &Value) -> Value
 }
 
 pub async fn wrap_client(stream: BoxStream, cfg: &Value, server: &Addr) -> Result<BoxStream> {
-    match transport_type(cfg).as_deref() {
+    match transport_type_strict(cfg)?.as_deref() {
         None | Some("tcp") | Some("raw") => Ok(stream),
         Some("ws") | Some("websocket") => ws_client(stream, cfg, server).await,
         Some("http") => crate::transport_http::client(stream, cfg, server).await,
         Some("httpupgrade") => httpupgrade_client(stream, cfg, server).await,
         Some("xhttp") | Some("splithttp") => crate::xhttp::wrap_client(stream, cfg, server).await,
         Some("grpc") => {
-            let service = s(cfg, "service_name")
+            let service = s_strict(cfg, "service_name", "grpc transport")?
                 .filter(|x| !x.is_empty())
                 .unwrap_or("GunService")
                 .to_string();
-            Ok(grpc_bridge(
-                stream,
-                true,
-                service,
-                host_of(cfg, Some(server)),
-            ))
+            let host = host_of(cfg, Some(server))?;
+            Ok(grpc_bridge(stream, true, service, host))
         }
         Some(other) => Err(anyhow!("unsupported transport type: {other}")),
     }
 }
 
 pub async fn wrap_server(stream: BoxStream, cfg: &Value) -> Result<BoxStream> {
-    match transport_type(cfg).as_deref() {
+    match transport_type_strict(cfg)?.as_deref() {
         None | Some("tcp") | Some("raw") => Ok(stream),
         Some("ws") | Some("websocket") => ws_server(stream, cfg).await,
         Some("http") => crate::transport_http::server(stream, cfg).await,
         Some("httpupgrade") => httpupgrade_server(stream, cfg).await,
         Some("xhttp") | Some("splithttp") => crate::xhttp::wrap_server(stream, cfg).await,
         Some("grpc") => {
-            let service = s(cfg, "service_name")
+            let service = s_strict(cfg, "service_name", "grpc transport")?
                 .filter(|x| !x.is_empty())
                 .unwrap_or("GunService")
                 .to_string();
-            Ok(grpc_bridge(stream, false, service, host_of(cfg, None)))
+            let host = host_of(cfg, None)?;
+            Ok(grpc_bridge(stream, false, service, host))
         }
         Some(other) => Err(anyhow!("unsupported transport type: {other}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn transport_strict_rejects_wrong_types_and_overflow() {
+        let srv = Addr::Domain("example.com".into(), 443);
+
+        // Non-object transport value
+        for bad in [json!("ws"), json!(123), json!(false), json!([])] {
+            let (a, _b) = tokio::io::duplex(64);
+            let err = wrap_client(Box::pin(a), &bad, &srv)
+                .await
+                .err()
+                .expect("expected Err");
+            assert!(
+                err.to_string().contains("transport"),
+                "expected transport error for {bad}, got: {err}"
+            );
+            let (a, _b) = tokio::io::duplex(64);
+            let err = wrap_server(Box::pin(a), &bad)
+                .await
+                .err()
+                .expect("expected Err");
+            assert!(
+                err.to_string().contains("transport"),
+                "expected transport error for {bad}, got: {err}"
+            );
+        }
+
+        // Wrong-typed `type`
+        for bad in [
+            json!({"type": false}),
+            json!({"type": 0}),
+            json!({"type": []}),
+            json!({"type": {}}),
+        ] {
+            let (a, _b) = tokio::io::duplex(64);
+            let err = wrap_client(Box::pin(a), &bad, &srv)
+                .await
+                .err()
+                .expect("expected Err");
+            assert!(
+                err.to_string().contains("type"),
+                "expected type error for {bad}, got: {err}"
+            );
+        }
+
+        // WS wrong-typed fields and max_early_data u32 wrap
+        for (bad, expect) in [
+            (json!({"type": "ws", "path": false}), "path"),
+            (json!({"type": "ws", "path": 123}), "path"),
+            (json!({"type": "ws", "host": false}), "host"),
+            (json!({"type": "ws", "host": []}), "host"),
+            (json!({"type": "ws", "headers": []}), "headers"),
+            (json!({"type": "ws", "headers": false}), "headers"),
+            (json!({"type": "ws", "headers": {"X-A": 123}}), "headers"),
+            (json!({"type": "ws", "headers": {"X-A": false}}), "headers"),
+            (
+                json!({"type": "ws", "headers": {"X-A": ["ok", 42]}}),
+                "headers",
+            ),
+            (
+                json!({"type": "ws", "max_early_data": "2048"}),
+                "max_early_data",
+            ),
+            (
+                json!({"type": "ws", "max_early_data": ""}),
+                "max_early_data",
+            ),
+            (
+                json!({"type": "ws", "max_early_data": false}),
+                "max_early_data",
+            ),
+            (
+                json!({"type": "ws", "max_early_data": 4294968796u64}),
+                "max_early_data",
+            ),
+            (
+                json!({"type": "ws", "max_early_data": 4294967296u64}),
+                "max_early_data",
+            ),
+        ] {
+            let (a, _b) = tokio::io::duplex(64);
+            let err = wrap_client(Box::pin(a), &bad, &srv)
+                .await
+                .err()
+                .expect("expected Err");
+            assert!(
+                err.to_string().contains(expect),
+                "ws_client expected {expect} in error for {bad}, got: {err}"
+            );
+            let (a, _b) = tokio::io::duplex(64);
+            let err = wrap_server(Box::pin(a), &bad)
+                .await
+                .err()
+                .expect("expected Err");
+            assert!(
+                err.to_string().contains(expect),
+                "ws_server expected {expect} in error for {bad}, got: {err}"
+            );
+        }
+
+        // httpupgrade wrong-typed fields
+        for (bad, expect) in [
+            (json!({"type": "httpupgrade", "path": 0}), "path"),
+            (json!({"type": "httpupgrade", "host": false}), "host"),
+            (json!({"type": "httpupgrade", "headers": "bad"}), "headers"),
+        ] {
+            let (a, _b) = tokio::io::duplex(64);
+            let err = wrap_client(Box::pin(a), &bad, &srv)
+                .await
+                .err()
+                .expect("expected Err");
+            assert!(
+                err.to_string().contains(expect),
+                "httpupgrade_client expected {expect}, got: {err}"
+            );
+            let (a, _b) = tokio::io::duplex(64);
+            let err = wrap_server(Box::pin(a), &bad)
+                .await
+                .err()
+                .expect("expected Err");
+            assert!(
+                err.to_string().contains(expect),
+                "httpupgrade_server expected {expect}, got: {err}"
+            );
+        }
+
+        // grpc wrong-typed fields
+        for (bad, expect) in [
+            (
+                json!({"type": "grpc", "service_name": false}),
+                "service_name",
+            ),
+            (json!({"type": "grpc", "service_name": 123}), "service_name"),
+            (json!({"type": "grpc", "host": 0}), "host"),
+            (json!({"type": "grpc", "headers": []}), "headers"),
+        ] {
+            let (a, _b) = tokio::io::duplex(64);
+            let err = wrap_client(Box::pin(a), &bad, &srv)
+                .await
+                .err()
+                .expect("expected Err");
+            assert!(
+                err.to_string().contains(expect),
+                "grpc client expected {expect}, got: {err}"
+            );
+            let (a, _b) = tokio::io::duplex(64);
+            let err = wrap_server(Box::pin(a), &bad)
+                .await
+                .err()
+                .expect("expected Err");
+            assert!(
+                err.to_string().contains(expect),
+                "grpc server expected {expect}, got: {err}"
+            );
+        }
+
+        // Valid helpers
+        assert_eq!(path_of(&json!({"path": null})).unwrap(), "/");
+        assert_eq!(
+            max_early_data_of(&json!({"max_early_data": 2048})).unwrap(),
+            Some(2048)
+        );
+        assert_eq!(
+            cfg_headers(&json!({"headers": {"X-A": ["1", "2"], "X-B": "3"}}))
+                .unwrap()
+                .len(),
+            3
+        );
+        assert!(cfg_headers(&json!({"headers": null})).unwrap().is_empty());
     }
 }
