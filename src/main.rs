@@ -191,8 +191,25 @@ fn default_sources(opts: &GlobalOpts) -> Vec<ConfigSource> {
     }
 }
 
+/// Low-RSS allocator tuning (glibc only): cap arenas, return freed
+/// top-of-heap pages aggressively, and mmap large allocations so
+/// they are returned to the OS on free instead of pinning peak RSS
+/// after connection bursts close. No-op on musl/other platforms.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn tune_allocator() {
+    // SAFETY: mallopt is thread-safe; called once at startup.
+    unsafe {
+        libc::mallopt(libc::M_ARENA_MAX, 2);
+        libc::mallopt(libc::M_TRIM_THRESHOLD, 64 * 1024);
+        libc::mallopt(libc::M_MMAP_THRESHOLD, 64 * 1024);
+    }
+}
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+fn tune_allocator() {}
+
 #[tokio::main]
 async fn main() -> Result<()> {
+    tune_allocator();
     let args: Vec<String> = std::env::args().collect();
     let mut opts = GlobalOpts::default();
     let mut i = 1;

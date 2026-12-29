@@ -60,8 +60,18 @@ Trade-off of the single knob: the in-flight cap is `0.8 * BDP * comp`, so
 under ideal ACK clocking throughput can undershoot the target by up to
 ~20%. That is the price of never pacing above `rate * comp` with quinn.
 A floor of `4 * mtu` prevents starvation at very low rate×RTT; there
-the floor, not the formula, bounds the burst, so pacing can exceed the
-formula value on tiny-BDP paths (unit-tested, documented exception).
+the floor, not the formula, bounds the burst. On near-zero-RTT paths
+(loopback) that floor plus quinn's 10*MTU minimum pacer burst made
+every low-rate config run at tens of Mbps (measured ~33Mbps for
+cfg 1/5/10Mbps), because expressing 1Mbps at 0.15ms RTT would need a
+window of a few dozen bytes. Writes into QUIC streams/datagrams are
+therefore also metered by a per-connection application-layer token
+bucket at `rate * comp` (shared across streams/sessions, same loss
+compensation as the controller; disabled at rate 0/BBR). At higher
+RTT the in-flight cap binds first and the bucket stays full, so the
+50ms-RTT behaviour is unchanged (cfg 10Mbps @25ms one-way delay:
+7.29Mbps goodput, inside the previous 65-75% band; cfg 1/5Mbps at
+zero delay: 1.01/5.03Mbps).
 
 RTT for the window is quinn's smoothed estimate taken directly per ACK
 (no slow EWMA from a 100ms initial guess inflating low-RTT paths),
@@ -127,3 +137,21 @@ Interop vs official sing-box 1.14.11 (same harness):
   ignore=true with no server bandwidth → connection works on BBR
   (8.83Mbps, 5ms delay cell); ignore=true with `down_mbps` set and
   client CC-RX=0 → auth rejected as specified.
+
+## Connection bounds (2026-12-29 matrix fixes)
+
+- Client TCP streams per QUIC connection are capped at 511
+  (512 advertised bidi streams minus the auth stream) with a
+  semaphore: the next dial fast-fails with an explicit
+  "hy2 stream limit reached" error instead of queueing in
+  `open_bi` for the 10s stream-credit timeout.
+- A cached client connection with no active TCP stream or UDP
+  session for 60s is closed and evicted (next dial reconnects);
+  with keep-alive on it otherwise lived forever and pinned peak
+  RSS. Internal env override `SINGBOX_HY2_CLIENT_IDLE_SECS`.
+  After connection close, glibc builds call `malloc_trim` and the
+  binary caps malloc arenas / trim / mmap thresholds at startup
+  (no-op on musl). Measured (debug build, loopback, 8x2MiB):
+  peak RSS 33/34MB (server/client) vs 41/44MB before, falling to
+  29/32MB after idle close vs a 24/23MB baseline — partial, not
+  full, return; remaining retention is allocator fragmentation.

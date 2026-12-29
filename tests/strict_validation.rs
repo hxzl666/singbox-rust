@@ -980,3 +980,119 @@ fn reject_39_duplicate_tags_inbound_outbound_dns() {
         "dup-dns",
     );
 }
+
+#[test]
+fn hy2_bandwidth_fields_accepted_and_invalid_rejected() {
+    // Wired in quic_proto (negotiation + Brutal-like CC): inbound
+    // up/down/ignore_client_bandwidth and outbound up/down must pass
+    // check, including 0 (= unlimited/BBR upstream semantics).
+    let ok = json!({
+        "inbounds": [{
+            "type": "hysteria2", "tag": "hy2-in",
+            "listen": "127.0.0.1", "listen_port": 24443,
+            "users": [{ "password": "secret" }],
+            "up_mbps": 50, "down_mbps": 100,
+            "ignore_client_bandwidth": true,
+            "tls": { "enabled": true, "server_name": "example.com" }
+        }],
+        "outbounds": [{
+            "type": "hysteria2", "tag": "hy2-out",
+            "server": "127.0.0.1", "server_port": 24443,
+            "password": "secret",
+            "up_mbps": 20, "down_mbps": 0,
+            "tls": { "enabled": true, "server_name": "example.com", "insecure": true }
+        }]
+    });
+    assert!(check(&ok).is_ok(), "hy2 bandwidth config must pass check()");
+
+    // Negative / fractional / string bandwidth would be silently read
+    // as 0 (unlimited) by the runtime reader: loud-fail instead.
+    for (field, val) in [
+        ("up_mbps", json!(-5)),
+        ("down_mbps", json!(1.5)),
+        ("up_mbps", json!("50")),
+    ] {
+        let mut cfg = ok.clone();
+        cfg["inbounds"][0][field] = val.clone();
+        assert_reject(&cfg, field);
+        let mut cfg = ok.clone();
+        cfg["outbounds"][0][field] = val;
+        assert_reject(&cfg, field);
+    }
+    let mut cfg = ok.clone();
+    cfg["inbounds"][0]["ignore_client_bandwidth"] = json!("yes");
+    assert_reject(&cfg, "ignore_client_bandwidth");
+}
+
+#[test]
+fn naive_and_ss_udp_over_tcp_accepted_socks_rejected() {
+    // naive + shadowsocks outbound UoT v1/v2 is implemented
+    // (proto_naive / proto_ss via crate::uot); check must accept it.
+    for uot in [
+        json!(true),
+        json!({ "enabled": true, "version": 1 }),
+        json!({ "enabled": true, "version": 2 }),
+        json!({ "enabled": true, "version": 0 }),
+        json!(false),
+    ] {
+        let cfg = json!({
+            "outbounds": [{
+                "type": "naive", "tag": "n",
+                "server": "127.0.0.1", "server_port": 443,
+                "username": "u", "password": "p",
+                "tls": { "enabled": true, "server_name": "localhost" },
+                "udp_over_tcp": uot
+            }]
+        });
+        assert!(check(&cfg).is_ok(), "naive udp_over_tcp must pass check()");
+    }
+    for uot in [
+        json!(true),
+        json!({ "enabled": true, "version": 1 }),
+        json!({ "enabled": true, "version": 2 }),
+    ] {
+        let cfg = json!({
+            "outbounds": [{
+                "type": "shadowsocks", "tag": "ss",
+                "server": "127.0.0.1", "server_port": 8388,
+                "method": "aes-128-gcm", "password": "secret",
+                "udp_over_tcp": uot
+            }]
+        });
+        assert!(check(&cfg).is_ok(), "ss udp_over_tcp must pass check()");
+    }
+    // Unknown version / non-bool enabled loud-fail (mirrors runtime).
+    assert_reject(
+        &json!({
+            "outbounds": [{
+                "type": "naive", "tag": "n",
+                "server": "127.0.0.1", "server_port": 443,
+                "tls": { "enabled": true, "server_name": "localhost" },
+                "udp_over_tcp": { "enabled": true, "version": 3 }
+            }]
+        }),
+        "udp_over_tcp",
+    );
+    assert_reject(
+        &json!({
+            "outbounds": [{
+                "type": "naive", "tag": "n",
+                "server": "127.0.0.1", "server_port": 443,
+                "tls": { "enabled": true, "server_name": "localhost" },
+                "udp_over_tcp": { "enabled": "true" }
+            }]
+        }),
+        "udp_over_tcp",
+    );
+    // socks UoT is not implemented: keep loud-reject.
+    assert_reject(
+        &json!({
+            "outbounds": [{
+                "type": "socks", "tag": "s",
+                "server": "127.0.0.1", "server_port": 1080,
+                "udp_over_tcp": true
+            }]
+        }),
+        "udp_over_tcp",
+    );
+}

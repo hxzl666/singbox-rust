@@ -52,7 +52,26 @@ def vless_utls(fp):
             "tls": {"enabled": True, "server_name": "localhost",
                     "utls": {"enabled": True, "fingerprint": fp}}}]}
 
+def hy2_out(**kw):
+    ob = {"type": "hysteria2", "tag": "h", "server": "127.0.0.1", "server_port": 443,
+          "password": "p",
+          "tls": {"enabled": True, "server_name": "localhost", "insecure": True}}
+    ob.update(kw); return {"outbounds": [ob]}
+
+def hy2_in(**kw):
+    ib = {"type": "hysteria2", "tag": "in", "listen": "127.0.0.1", "listen_port": 18444,
+          "users": [{"password": "p"}],
+          "tls": {"enabled": True, "server_name": "localhost",
+                  "certificate_path": CERT, "key_path": KEY}}
+    ib.update(kw)
+    return {"inbounds": [ib], "outbounds": [{"type": "direct", "tag": "direct"}]}
+
 CASES = [
+    ("hy2-out bandwidth", hy2_out(up_mbps=20, down_mbps=50), None),
+    ("hy2-out bandwidth zero (unlimited)", hy2_out(up_mbps=0, down_mbps=0), None),
+    ("hy2-in bandwidth+ignore", hy2_in(up_mbps=50, down_mbps=100, ignore_client_bandwidth=True), None),
+    ("hy2-out negative up_mbps", hy2_out(up_mbps=-5),
+     "upstream int field accepts negative (wraps to huge uint64); we loud-reject instead of silently treating as unlimited"),
     ("naive-out valid", naive_out(), None),
     ("naive-out quic valid", naive_out(quic=True), None),
     ("naive-out bogus congestion", naive_out(quic=True, quic_congestion_control="bogus"), None),

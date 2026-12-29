@@ -20,6 +20,7 @@ use anyhow::{anyhow, bail, Result};
 use async_trait::async_trait;
 use serde_json::Value;
 use std::collections::HashMap;
+use std::future::Future;
 use std::io::{self, IoSliceMut};
 use std::net::SocketAddr;
 use std::pin::Pin;
@@ -538,6 +539,12 @@ fn spawn_conn_watchdog(
             }
             if activity.should_reap(authed.load(Ordering::Relaxed), QUIC_CONN_IDLE) {
                 conn.close(0u32.into(), b"idle timeout");
+                // Connection buffers die with the serve tasks;
+                // give the allocator a chance to return the pages.
+                tokio::spawn(async {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    trim_allocator();
+                });
                 break;
             }
         }
@@ -844,14 +851,18 @@ fn hy2_window(env_key: &str, default: u64, max: u64) -> u64 {
 /// peer never gets an unnegotiated fixed rate. Client connections start
 /// at the configured `up_mbps` and are adjusted by the server's
 /// Hysteria-CC-RX reply. See docs/hysteria2-brutal.md.
-#[derive(Debug, Default)]
 struct Hy2CcState {
     rate_bps: std::sync::atomic::AtomicU64,
+    /// ACK-rate estimator shared between the Brutal controller
+    /// (cwnd derivation) and the application-layer rate limiter
+    /// (token refill), so both apply the same loss compensation.
+    estimator: std::sync::Mutex<AckRateEstimator>,
 }
 impl Hy2CcState {
     fn new(rate_bps: u64) -> Arc<Self> {
         Arc::new(Self {
             rate_bps: std::sync::atomic::AtomicU64::new(rate_bps),
+            estimator: std::sync::Mutex::new(AckRateEstimator::new(std::time::Instant::now())),
         })
     }
     fn rate(&self) -> u64 {
@@ -859,6 +870,35 @@ impl Hy2CcState {
     }
     fn set(&self, rate_bps: u64) {
         self.rate_bps.store(rate_bps, Ordering::Relaxed);
+    }
+    fn record(&self, now: std::time::Instant, acked: u64, lost: u64) {
+        self.estimator
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .record(now, acked, lost);
+    }
+    fn reset_estimator(&self) {
+        self.estimator
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .reset();
+    }
+    /// Loss compensation `1 / ack_rate`, capped at 1.25 by the
+    /// estimator's ack-rate floor.
+    fn loss_comp(&self) -> f64 {
+        1.0 / self
+            .estimator
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .ack_rate(std::time::Instant::now())
+    }
+}
+
+impl std::fmt::Debug for Hy2CcState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Hy2CcState")
+            .field("rate_bps", &self.rate())
+            .finish()
     }
 }
 
@@ -947,7 +987,6 @@ struct Brutal {
     cc: Arc<Hy2CcState>,
     mtu: u64,
     rtt: Option<Duration>,
-    estimator: AckRateEstimator,
     bbr: Box<dyn quinn::congestion::Controller>,
 }
 impl Brutal {
@@ -957,16 +996,16 @@ impl Brutal {
             now,
             mtu,
         );
+        let _ = now;
         Self {
             cc,
             mtu: mtu as u64,
             rtt: None,
-            estimator: AckRateEstimator::new(now),
             bbr,
         }
     }
     fn loss_comp(&self) -> f64 {
-        1.0 / self.estimator.ack_rate(std::time::Instant::now())
+        self.cc.loss_comp()
     }
     fn cwnd(&self) -> u64 {
         let rate = self.cc.rate() as f64; // bits/s, >0 in Brutal mode
@@ -994,7 +1033,7 @@ impl quinn::congestion::Controller for Brutal {
         rtt: &quinn_proto::RttEstimator,
     ) {
         self.bbr.on_ack(now, sent, bytes, app_limited, rtt);
-        self.estimator.record(now, bytes, 0);
+        self.cc.record(now, bytes, 0);
         let r = rtt.get();
         if !r.is_zero() {
             // rtt.get() is already quinn's smoothed estimate; taking
@@ -1026,9 +1065,9 @@ impl quinn::congestion::Controller for Brutal {
             // Persistent congestion: forget the loss history rather
             // than keep compensating into a dead path. The sliding
             // window re-estimates from fresh samples.
-            self.estimator.reset();
+            self.cc.reset_estimator();
         } else {
-            self.estimator.record(now, 0, lost_bytes);
+            self.cc.record(now, 0, lost_bytes);
         }
     }
     fn on_mtu_update(&mut self, new_mtu: u16) {
@@ -1059,7 +1098,6 @@ impl quinn::congestion::Controller for Brutal {
             cc: self.cc.clone(),
             mtu: self.mtu,
             rtt: self.rtt,
-            estimator: self.estimator.clone(),
             bbr: self.bbr.clone_box(),
         })
     }
@@ -1087,6 +1125,194 @@ impl quinn::congestion::ControllerFactory for BrutalConfig {
         Box::new(Brutal::new(self.cc.clone(), now, current_mtu))
     }
 }
+
+/// Application-layer token-bucket pacer for hy2 data writes.
+///
+/// Why this exists on top of the Brutal controller: quinn's pacer
+/// refills at `1.25 * window / smoothed_rtt` with a minimum burst
+/// capacity of 10*MTU, and the controller's window has a 4*MTU
+/// floor. On a near-zero-RTT path (loopback) a 1-10Mbps negotiation
+/// would need a window of a few dozen bytes to pace at rate; the
+/// floor instead lets every config run at tens of Mbps (measured
+/// ~33Mbps for cfg 1/5/10Mbps on loopback). The single `window()`
+/// knob cannot express a low rate at low RTT, so writes into QUIC
+/// streams/datagrams are metered here at `rate * loss_comp` (the
+/// same target the controller derives its window from), shared per
+/// connection across all streams/sessions like upstream Brutal's
+/// pacer. At higher RTT the controller's in-flight cap
+/// (0.8*BDP*comp) binds first and this bucket stays full, so the
+/// 50ms behaviour is unchanged. Rate 0 (BBR/"auto") disables it.
+struct Hy2RateLimiter {
+    cc: Arc<Hy2CcState>,
+    bucket: std::sync::Mutex<Hy2TokenBucket>,
+}
+struct Hy2TokenBucket {
+    tokens: f64,
+    last: std::time::Instant,
+}
+impl Hy2RateLimiter {
+    fn new(cc: Arc<Hy2CcState>) -> Arc<Self> {
+        Arc::new(Self {
+            cc,
+            bucket: std::sync::Mutex::new(Hy2TokenBucket {
+                // Start empty: no initial burst credit beyond what
+                // the first refill interval earns.
+                tokens: 0.0,
+                last: std::time::Instant::now(),
+            }),
+        })
+    }
+    /// Metered send rate in bytes/s; 0 = unlimited (BBR mode).
+    fn rate_bytes(&self) -> f64 {
+        let rate = self.cc.rate();
+        if rate == 0 {
+            0.0
+        } else {
+            rate as f64 / 8.0 * self.cc.loss_comp()
+        }
+    }
+    /// Burst capacity: ~10ms of rate, clamped so tiny rates still
+    /// emit MTU-ish chunks and huge rates cannot dump megabytes.
+    fn burst_bytes(rate_bytes: f64) -> f64 {
+        (rate_bytes * 0.01).clamp(8192.0, 262_144.0)
+    }
+    fn refill(bucket: &mut Hy2TokenBucket, rate_bytes: f64) {
+        let now = std::time::Instant::now();
+        let elapsed = now.saturating_duration_since(bucket.last).as_secs_f64();
+        bucket.last = now;
+        if elapsed > 0.0 {
+            bucket.tokens =
+                (bucket.tokens + elapsed * rate_bytes).min(Self::burst_bytes(rate_bytes));
+        }
+    }
+    /// Try to take up to `want` bytes of credit. `Ok(n)` = may write
+    /// n bytes now; `Err(wait)` = retry after `wait`.
+    fn try_take(&self, want: usize) -> std::result::Result<usize, Duration> {
+        let rate = self.rate_bytes();
+        if rate <= 0.0 || want == 0 {
+            return Ok(want);
+        }
+        // Wait for an MTU-ish chunk (or the whole write if smaller)
+        // instead of dribbling a few bytes per wakeup.
+        let threshold = (want as f64).min((rate * 0.002).clamp(1200.0, 8192.0));
+        let mut bucket = self.bucket.lock().unwrap_or_else(|e| e.into_inner());
+        Self::refill(&mut bucket, rate);
+        if bucket.tokens >= threshold {
+            let n = (bucket.tokens.floor() as usize).min(want);
+            bucket.tokens -= n as f64;
+            Ok(n)
+        } else {
+            Err(Duration::from_secs_f64((threshold - bucket.tokens) / rate))
+        }
+    }
+    fn refund(&self, n: usize) {
+        let rate = self.rate_bytes();
+        if rate <= 0.0 {
+            return;
+        }
+        let mut bucket = self.bucket.lock().unwrap_or_else(|e| e.into_inner());
+        bucket.tokens = (bucket.tokens + n as f64).min(Self::burst_bytes(rate));
+    }
+    /// Async credit for one datagram. A datagram larger than the
+    /// burst capacity is allowed to drive the bucket negative
+    /// (debt) once some credit exists, so it can never deadlock.
+    async fn acquire(&self, n: usize) {
+        loop {
+            let rate = self.rate_bytes();
+            if rate <= 0.0 || n == 0 {
+                return;
+            }
+            let wait = {
+                let mut bucket = self.bucket.lock().unwrap_or_else(|e| e.into_inner());
+                Self::refill(&mut bucket, rate);
+                let threshold = (n as f64).min(Self::burst_bytes(rate));
+                if bucket.tokens >= threshold {
+                    bucket.tokens -= n as f64;
+                    return;
+                }
+                Duration::from_secs_f64((threshold - bucket.tokens) / rate)
+            };
+            tokio::time::sleep(wait).await;
+        }
+    }
+}
+
+/// AsyncWrite wrapper metering writes through a shared
+/// [`Hy2RateLimiter`]. Flush/shutdown pass through unmetered (the
+/// bytes were already credited when written).
+struct RateLimitedWrite<W> {
+    inner: W,
+    limiter: Arc<Hy2RateLimiter>,
+    sleep: Option<Pin<Box<tokio::time::Sleep>>>,
+}
+impl<W> RateLimitedWrite<W> {
+    fn new(inner: W, limiter: Arc<Hy2RateLimiter>) -> Self {
+        Self {
+            inner,
+            limiter,
+            sleep: None,
+        }
+    }
+}
+impl<W: AsyncWrite + Unpin> AsyncWrite for RateLimitedWrite<W> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match self.limiter.try_take(buf.len()) {
+            Ok(n) => {
+                self.sleep = None;
+                let r = tokio::io::AsyncWrite::poll_write(Pin::new(&mut self.inner), cx, &buf[..n]);
+                // Refund credit the inner writer did not consume
+                // (Pending / short write), else flow-control stalls
+                // would double-charge and under-run the rate.
+                let consumed = match &r {
+                    Poll::Ready(Ok(m)) => *m,
+                    _ => 0,
+                };
+                if consumed < n {
+                    self.limiter.refund(n - consumed);
+                }
+                r
+            }
+            Err(wait) => {
+                let sleep = self
+                    .sleep
+                    .get_or_insert_with(|| Box::pin(tokio::time::sleep(wait)));
+                match sleep.as_mut().poll(cx) {
+                    Poll::Ready(()) => {
+                        self.sleep = None;
+                        cx.waker().wake_by_ref();
+                        Poll::Pending
+                    }
+                    Poll::Pending => Poll::Pending,
+                }
+            }
+        }
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        tokio::io::AsyncWrite::poll_flush(Pin::new(&mut self.inner), cx)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        tokio::io::AsyncWrite::poll_shutdown(Pin::new(&mut self.inner), cx)
+    }
+}
+
+/// Return freed heap pages to the OS after a QUIC connection (and
+/// its buffers) is dropped. glibc arenas otherwise keep the peak
+/// RSS resident indefinitely on a long-lived process. No-op where
+/// malloc_trim does not exist (musl, non-Linux): there the idle
+/// connection close alone bounds retention.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn trim_allocator() {
+    // SAFETY: malloc_trim is thread-safe and takes a pad size.
+    unsafe {
+        libc::malloc_trim(0);
+    }
+}
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+fn trim_allocator() {}
 
 /// Server-side hy2 bandwidth negotiation (official sing-box semantics,
 /// server point of view): inbound `up_mbps` is the server send rate,
@@ -1121,7 +1347,7 @@ fn hy2_server_negotiate(
         if ignore_client_bandwidth {
             // down_mbps set here: deny clients that want BBR.
             return Hy2ServerDecision {
-                reply_cc_rx: (down_mbps * 125_000).to_string(),
+                reply_cc_rx: (down_mbps.saturating_mul(125_000)).to_string(),
                 send_rate_bps: 0,
                 reject: true,
             };
@@ -1135,10 +1361,10 @@ fn hy2_server_negotiate(
     }
     let mut rate_bps = client_cc_rx_bytes.saturating_mul(8);
     if up_mbps > 0 {
-        rate_bps = rate_bps.min(up_mbps * 1_000_000);
+        rate_bps = rate_bps.min(up_mbps.saturating_mul(1_000_000));
     }
     Hy2ServerDecision {
-        reply_cc_rx: (down_mbps * 125_000).to_string(),
+        reply_cc_rx: (down_mbps.saturating_mul(125_000)).to_string(),
         send_rate_bps: rate_bps,
         reject: false,
     }
@@ -1152,7 +1378,7 @@ fn hy2_client_negotiate(up_mbps: u64, server_cc_rx: Option<&str>) -> u64 {
     if up_mbps == 0 {
         return 0;
     }
-    let local = up_mbps * 1_000_000;
+    let local = up_mbps.saturating_mul(1_000_000);
     match server_cc_rx {
         Some("auto") => 0,
         Some(s) => match s.parse::<u64>() {
@@ -1207,7 +1433,7 @@ fn transport_config_for(
         let initial_bps = if server {
             0
         } else {
-            hy2_send_mbps(v) * 1_000_000
+            hy2_send_mbps(v).saturating_mul(1_000_000)
         };
         let cc = cc_override.unwrap_or_else(|| Hy2CcState::new(initial_bps));
         t.congestion_controller_factory(Arc::new(BrutalConfig { cc: cc.clone() }));
@@ -1900,7 +2126,9 @@ fn box_quic_state<T: Send + Sync + 'static>(
 /// (e.g. TLS ClientHello).
 struct Hy2TcpStream {
     _state: Arc<Hy2ConnState>,
-    send: quinn::SendStream,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+    _activity: Hy2ActivityGuard,
+    send: RateLimitedWrite<quinn::SendStream>,
     recv: quinn::RecvStream,
     head: Vec<u8>,
     head_done: bool,
@@ -2061,8 +2289,8 @@ fn router_dialers(router: Arc<crate::route::Router>, tag: String) -> (TcpDialer,
     (tcp, udp)
 }
 
-async fn relay_bidi(
-    mut a_send: quinn::SendStream,
+async fn relay_bidi<AW: AsyncWrite + Unpin>(
+    mut a_send: AW,
     mut a_recv: quinn::RecvStream,
     upstream: BoxStream,
 ) {
@@ -2076,7 +2304,8 @@ async fn relay_bidi(
     crate::relay::release_pending();
     let _ =
         crate::relay::relay_split_unmetered(&mut a_recv, &mut a_send, &mut up_r, &mut up_w).await;
-    let _ = a_send.finish();
+    // relay_split propagates shutdown(Write) on EOF; the explicit
+    // finish() the concrete SendStream version did is subsumed.
 }
 
 // ---------- Hysteria2 ----------
@@ -2098,7 +2327,7 @@ struct Hy2Outbound {
     /// (0 = BBR). Resetting matters: a previous connection's lower
     /// cap or "auto" must not leak into the next connection.
     cc: Option<Arc<Hy2CcState>>,
-    conn: Mutex<Option<Arc<Hy2ConnState>>>,
+    conn: Arc<Mutex<Option<Arc<Hy2ConnState>>>>,
     /// Serialises connection establishment only; the cache lock
     /// itself is never held across handshake/auth, so cache reads
     /// and eviction are not blocked for seconds by a slow handshake.
@@ -2110,8 +2339,45 @@ struct Hy2Outbound {
 /// every stream/session using it; a reconnect builds a fresh
 /// state and never touches this one's critical streams or UDP
 /// routes.
+/// Max concurrent TCP streams on one hy2 QUIC connection. Peers
+/// (including this kernel's server) advertise 512 bidi streams and
+/// the auth stream occupies one, leaving 511 for TCP. Beyond that,
+/// `open_bi` queues for stream credit until the 10s open timeout:
+/// a slow, opaque failure. A semaphore makes the (512th) dial
+/// fast-fail with an explicit error instead. If a peer advertises
+/// fewer streams, the open timeout path still applies.
+const HY2_MAX_TCP_STREAMS_PER_CONN: usize = 511;
+/// Idle client connection close: with keep-alive on, a cached hy2
+/// connection (endpoint, socket, buffers, route table) otherwise
+/// lives forever and pins peak RSS. After this long with no active
+/// TCP stream or UDP session the connection is closed and evicted;
+/// the next dial reconnects. Env override is internal tuning only
+/// (sing-box has no such config field), like the hy2 windows.
+const HY2_CLIENT_IDLE_CLOSE: Duration = Duration::from_secs(60);
+fn hy2_client_idle_close() -> Duration {
+    std::env::var("SINGBOX_HY2_CLIENT_IDLE_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|v| *v > 0)
+        .map(Duration::from_secs)
+        .unwrap_or(HY2_CLIENT_IDLE_CLOSE)
+}
+fn try_acquire_hy2_stream(
+    sem: &Arc<tokio::sync::Semaphore>,
+) -> Result<tokio::sync::OwnedSemaphorePermit> {
+    sem.clone().try_acquire_owned().map_err(|_| {
+        anyhow!(
+            "hy2 stream limit reached: {HY2_MAX_TCP_STREAMS_PER_CONN} concurrent TCP streams on one QUIC connection; refusing fast instead of waiting for stream credit"
+        )
+    })
+}
+
 struct Hy2ConnState {
     conn: quinn::Connection,
+    limiter: Arc<Hy2RateLimiter>,
+    stream_sem: Arc<tokio::sync::Semaphore>,
+    active: std::sync::atomic::AtomicUsize,
+    last_activity: std::sync::Mutex<std::time::Instant>,
     // H3 control/QPACK uni streams + auth stream must stay open
     // for the connection's lifetime: closing the control stream
     // is H3_CLOSED_CRITICAL_STREAM and strict servers drop the
@@ -2123,6 +2389,74 @@ impl CachedConnState for Hy2ConnState {
     fn conn(&self) -> &quinn::Connection {
         &self.conn
     }
+}
+impl Hy2ConnState {
+    fn touch(&self) {
+        *self.last_activity.lock().unwrap_or_else(|e| e.into_inner()) = std::time::Instant::now();
+    }
+    fn idle_for(&self) -> Duration {
+        self.last_activity
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .elapsed()
+    }
+    fn should_idle_close(&self, limit: Duration) -> bool {
+        idle_close_due(self.active.load(Ordering::Relaxed), self.idle_for(), limit)
+    }
+}
+
+fn idle_close_due(active: usize, idle_for: Duration, limit: Duration) -> bool {
+    active == 0 && idle_for >= limit
+}
+
+/// RAII active-stream/session count for the idle-close reaper.
+struct Hy2ActivityGuard(Arc<Hy2ConnState>);
+impl Hy2ActivityGuard {
+    fn new(state: Arc<Hy2ConnState>) -> Self {
+        state.active.fetch_add(1, Ordering::Relaxed);
+        state.touch();
+        Self(state)
+    }
+}
+impl Drop for Hy2ActivityGuard {
+    fn drop(&mut self) {
+        let _ = self
+            .0
+            .active
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                Some(n.saturating_sub(1))
+            });
+        self.0.touch();
+    }
+}
+
+/// Close + evict a cached client connection once it has been idle
+/// (no TCP stream / UDP session) past the limit, then return freed
+/// heap pages to the OS. Weak reference: never keeps the state
+/// alive by itself.
+fn spawn_hy2_idle_reaper(
+    cache: Arc<Mutex<Option<Arc<Hy2ConnState>>>>,
+    state: &Arc<Hy2ConnState>,
+    idle_limit: Duration,
+) {
+    let weak = Arc::downgrade(state);
+    let tick = (idle_limit / 4).clamp(Duration::from_millis(100), Duration::from_secs(10));
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(tick).await;
+            let Some(state) = weak.upgrade() else { return };
+            if state.conn.close_reason().is_some() {
+                return;
+            }
+            if state.should_idle_close(idle_limit) {
+                state.conn.close(0u32.into(), b"idle timeout");
+                evict_cached_conn(&cache, &state.conn).await;
+                drop(state);
+                trim_allocator();
+                return;
+            }
+        }
+    });
 }
 
 impl Hy2Outbound {
@@ -2144,7 +2478,7 @@ impl Hy2Outbound {
             }
         }
         if let Some(cc) = &self.cc {
-            cc.set(self.up_mbps * 1_000_000);
+            cc.set(self.up_mbps.saturating_mul(1_000_000));
         }
         let bind: SocketAddr = if self.server.resolve().await?.is_ipv6() {
             "[::]:0".parse().unwrap()
@@ -2206,7 +2540,7 @@ impl Hy2Outbound {
         // congestion controller) and a random Hysteria-Padding header.
         headers.push((
             "hysteria-cc-rx".into(),
-            (self.down_mbps * 125_000).to_string(),
+            (self.down_mbps.saturating_mul(125_000)).to_string(),
         ));
         headers.push(("hysteria-padding".into(), "x".repeat(64)));
         if let Err(e) = write_all_timed(
@@ -2271,10 +2605,18 @@ impl Hy2Outbound {
         }
         let state = Arc::new(Hy2ConnState {
             conn,
+            // cc is always Some for hy2 (transport_config_for
+            // installs the delegating controller); the fallback
+            // only disables metering, never panics.
+            limiter: Hy2RateLimiter::new(self.cc.clone().unwrap_or_else(|| Hy2CcState::new(0))),
+            stream_sem: Arc::new(tokio::sync::Semaphore::new(HY2_MAX_TCP_STREAMS_PER_CONN)),
+            active: std::sync::atomic::AtomicUsize::new(0),
+            last_activity: std::sync::Mutex::new(std::time::Instant::now()),
             _h3_streams: h3_streams,
             udp_routes,
         });
         *self.conn.lock().await = Some(state.clone());
+        spawn_hy2_idle_reaper(self.conn.clone(), &state, hy2_client_idle_close());
         Ok(state)
     }
 }
@@ -2319,6 +2661,7 @@ fn hy2_udp_decode(buf: &[u8]) -> Option<(u32, Addr, Vec<u8>)> {
 
 struct Hy2UdpSession {
     state: Arc<Hy2ConnState>,
+    _activity: Hy2ActivityGuard,
     session: u32,
     packet: AtomicU16,
     rx: Mutex<mpsc::Receiver<(Addr, Vec<u8>)>>,
@@ -2333,6 +2676,8 @@ impl UdpSession for Hy2UdpSession {
     async fn send(&self, dest: &Addr, data: &[u8]) -> Result<()> {
         let pkt = self.packet.fetch_add(1, Ordering::Relaxed);
         let buf = hy2_udp_encode(self.session, pkt, dest, data);
+        self.state.limiter.acquire(buf.len()).await;
+        self.state.touch();
         self.state
             .conn
             .send_datagram(bytes::Bytes::from(buf))
@@ -2359,6 +2704,10 @@ impl Outbound for Hy2Outbound {
     }
     async fn dial_tcp(&self, dest: &Addr) -> Result<BoxStream> {
         let state = self.connection().await?;
+        state.touch();
+        // Fast-fail past the per-connection stream cap instead of
+        // queueing in open_bi for the 10s stream-credit timeout.
+        let permit = try_acquire_hy2_stream(&state.stream_sem)?;
         let conn = &state.conn;
         let (mut send, recv) = match open_bi_timed(conn).await {
             Ok(pair) => pair,
@@ -2378,9 +2727,12 @@ impl Outbound for Hy2Outbound {
             return Err(e);
         }
         // Do not wait for the response head here (see Hy2TcpStream).
+        let limiter = state.limiter.clone();
         Ok(Box::pin(Hy2TcpStream {
+            _activity: Hy2ActivityGuard::new(state.clone()),
             _state: state,
-            send,
+            _permit: permit,
+            send: RateLimitedWrite::new(send, limiter),
             recv,
             head: Vec::new(),
             head_done: false,
@@ -2405,7 +2757,9 @@ impl Outbound for Hy2Outbound {
                 }
             }
         };
+        state.touch();
         Ok(Box::new(Hy2UdpSession {
+            _activity: Hy2ActivityGuard::new(state.clone()),
             state,
             session,
             packet: AtomicU16::new(0),
@@ -2435,6 +2789,10 @@ async fn hy2_serve_conn(
     let activity = ConnActivity::new();
     spawn_auth_deadline(&conn, &authed, pending);
     spawn_conn_watchdog(&conn, &authed, &activity);
+    // Per-connection send pacer (rate set at auth negotiation;
+    // 0/BBR disables metering). Shared by TCP streams and UDP
+    // datagram replies on this connection.
+    let limiter = Hy2RateLimiter::new(nego.cc.clone());
     // datagram 转发: capped + idle-reaped session table, each
     // session with its own reply pump (datagram loop never blocks
     // 5s waiting for one session's reply).
@@ -2443,6 +2801,7 @@ async fn hy2_serve_conn(
         let authed = authed.clone();
         let activity = activity.clone();
         let udp_dial = udp_dial.clone();
+        let limiter = limiter.clone();
         let sessions: ServerUdpSessions<u32> = Arc::new(Mutex::new(HashMap::new()));
         spawn_server_udp_reaper(&conn, &sessions);
         tokio::spawn(async move {
@@ -2457,6 +2816,7 @@ async fn hy2_serve_conn(
                 let reply_conn = conn.clone();
                 let reply_sessions = sessions.clone();
                 let reply_activity = activity.clone();
+                let reply_limiter = limiter.clone();
                 server_udp_session(
                     &sessions,
                     sid,
@@ -2469,6 +2829,7 @@ async fn hy2_serve_conn(
                                 sess_activity.touch();
                                 reply_activity.touch();
                                 let out = hy2_udp_encode(sid, 0, &src, &data);
+                                reply_limiter.acquire(out.len()).await;
                                 if reply_conn.send_datagram(bytes::Bytes::from(out)).is_err() {
                                     break;
                                 }
@@ -2528,6 +2889,7 @@ async fn hy2_serve_conn(
         let authed = authed.clone();
         let activity = activity.clone();
         let nego = nego.clone();
+        let limiter = limiter.clone();
         tokio::spawn(async move {
             // 首字节区分：H3 HEADERS 帧 0x01 vs hy2 TCP 请求 varint 0x401(编码 0x44 0x01)
             // Bounded head read: an authed peer opening streams and
@@ -2643,7 +3005,8 @@ async fn hy2_serve_conn(
                     Ok(upstream) => {
                         let _ = write_all_timed(&mut send, &[0, 0, 0], "hy2 tcp resp").await; // status ok
                         activity.stream_started();
-                        relay_bidi(send, recv, upstream).await;
+                        relay_bidi(RateLimitedWrite::new(send, limiter.clone()), recv, upstream)
+                            .await;
                         activity.stream_ended();
                     }
                     Err(e) => {
@@ -2658,6 +3021,12 @@ async fn hy2_serve_conn(
             }
         });
     }
+    // Connection closed (peer close, idle watchdog, auth deadline):
+    // stream/datagram tasks drain on their own; return freed pages.
+    tokio::spawn(async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        trim_allocator();
+    });
 }
 
 // ---------- TUIC v5 ----------
@@ -4199,7 +4568,7 @@ pub fn build_outbound(v: &Value) -> Result<Option<OutboundRef>> {
                 up_mbps: core::u(v, "up_mbps").unwrap_or(0),
                 down_mbps: core::u(v, "down_mbps").unwrap_or(0),
                 cc,
-                conn: Mutex::new(None),
+                conn: Arc::new(Mutex::new(None)),
                 connecting: Mutex::new(()),
                 next_session: AtomicU32::new(1),
             })))
@@ -4550,7 +4919,7 @@ mod tests {
         let now = std::time::Instant::now();
         let mut b = Brutal::new(Hy2CcState::new(rate_bps), now, 1200);
         b.rtt = Some(Duration::from_millis(rtt_ms));
-        b.estimator.record(now, acked, lost);
+        b.cc.record(now, acked, lost);
         b
     }
 
@@ -4674,6 +5043,119 @@ mod tests {
         assert_eq!(hy2_client_negotiate(50, Some("0")), 50_000_000); // unlimited
         assert_eq!(hy2_client_negotiate(50, None), 50_000_000);
         assert_eq!(hy2_client_negotiate(50, Some("garbage")), 50_000_000);
+    }
+
+    #[tokio::test]
+    async fn hy2_rate_limiter_meters_writes_at_negotiated_rate() {
+        // 8Mbps = 1MB/s: 256KiB must take ~0.25s, not line rate.
+        // This is the low-RTT pacing bound quinn's window knob
+        // cannot express (4*MTU floor + 10*MTU min burst).
+        let cc = Hy2CcState::new(8_000_000);
+        let limiter = Hy2RateLimiter::new(cc);
+        let mut w = RateLimitedWrite::new(tokio::io::sink(), limiter.clone());
+        let data = vec![0u8; 256 * 1024];
+        let t0 = std::time::Instant::now();
+        w.write_all(&data).await.unwrap();
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(180),
+            "256KiB at 8Mbps finished too fast: {elapsed:?} (pacing overshoot)"
+        );
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "256KiB at 8Mbps took too long: {elapsed:?}"
+        );
+        // Datagram acquire shares the bucket and cannot deadlock
+        // on a packet larger than the burst capacity.
+        tokio::time::timeout(Duration::from_secs(2), limiter.acquire(64 * 1024))
+            .await
+            .expect("acquire larger than burst deadlocked");
+        // Rate 0 (BBR) disables metering entirely.
+        let cc0 = Hy2CcState::new(0);
+        let mut w0 = RateLimitedWrite::new(tokio::io::sink(), Hy2RateLimiter::new(cc0));
+        let t0 = std::time::Instant::now();
+        w0.write_all(&data).await.unwrap();
+        assert!(t0.elapsed() < Duration::from_millis(100));
+    }
+
+    #[test]
+    fn hy2_stream_semaphore_fast_fails_at_cap() {
+        assert_eq!(HY2_MAX_TCP_STREAMS_PER_CONN, 511);
+        let sem = Arc::new(tokio::sync::Semaphore::new(2));
+        let _p1 = try_acquire_hy2_stream(&sem).unwrap();
+        let p2 = try_acquire_hy2_stream(&sem).unwrap();
+        let t0 = std::time::Instant::now();
+        let err = try_acquire_hy2_stream(&sem).unwrap_err().to_string();
+        assert!(err.contains("stream limit"), "unexpected error: {err}");
+        assert!(
+            t0.elapsed() < Duration::from_millis(100),
+            "cap failure must be fast, not the 10s credit timeout"
+        );
+        drop(p2);
+        assert!(try_acquire_hy2_stream(&sem).is_ok());
+    }
+
+    #[test]
+    fn hy2_idle_close_predicate() {
+        let limit = Duration::from_secs(60);
+        assert!(idle_close_due(0, Duration::from_secs(61), limit));
+        assert!(!idle_close_due(1, Duration::from_secs(3600), limit));
+        assert!(!idle_close_due(0, Duration::from_secs(59), limit));
+    }
+
+    #[tokio::test]
+    async fn hy2_loopback_pacing_does_not_overshoot_low_rate() {
+        // Regression: cfg 1/5/10Mbps on zero-delay loopback all ran
+        // ~33Mbps (cwnd floor dominated). At 5Mbps both ways,
+        // 512KiB of echo traffic must take roughly
+        // 512KiB / (5Mbps/8) = 0.84s of metering, not ~0.12s.
+        let (tcp_echo, _udp_echo) = echo_servers().await;
+        let port = free_udp_port();
+        tokio::spawn(serve_inbound(
+            serde_json::json!({"type":"hysteria2","tag":"hy2-pace-in","listen":"127.0.0.1",
+                "listen_port":port,"password":"secret","up_mbps":5,"down_mbps":5,
+                "obfs":{"type":"salamander","password":"obfs-pw"}}),
+            test_router(),
+        ));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let client = build_outbound(&serde_json::json!({"type":"hysteria2","tag":"hy2-pace-out",
+            "server":"127.0.0.1","server_port":port,"password":"secret",
+            "up_mbps":5,"down_mbps":5,
+            "tls":{"insecure":true,"server_name":"localhost"},
+            "obfs":{"type":"salamander","password":"obfs-pw"}}))
+        .unwrap()
+        .unwrap();
+        let stream = tokio::time::timeout(
+            Duration::from_secs(10),
+            client.dial_tcp(&Addr::Socket(tcp_echo)),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let data = vec![0x5au8; 512 * 1024];
+        let t0 = std::time::Instant::now();
+        let (mut rd, mut wr) = tokio::io::split(stream);
+        let writer = tokio::spawn(async move {
+            wr.write_all(&data).await.unwrap();
+            wr.shutdown().await.unwrap();
+        });
+        let mut got = Vec::new();
+        tokio::time::timeout(Duration::from_secs(20), rd.read_to_end(&mut got))
+            .await
+            .unwrap()
+            .unwrap();
+        writer.await.unwrap();
+        let elapsed = t0.elapsed();
+        assert_eq!(got.len(), 512 * 1024);
+        let mbps = got.len() as f64 * 8.0 / elapsed.as_secs_f64() / 1e6;
+        assert!(
+            elapsed >= Duration::from_millis(550),
+            "512KiB at cfg 5Mbps took {elapsed:?} ({mbps:.1}Mbps): pacing overshoot"
+        );
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "512KiB at cfg 5Mbps took {elapsed:?} ({mbps:.1}Mbps): pacing under-run"
+        );
     }
 
     #[tokio::test]

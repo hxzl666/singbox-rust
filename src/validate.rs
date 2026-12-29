@@ -1356,23 +1356,94 @@ fn validate_multiplex(v: &Value, ctx: &str) -> Result<()> {
     Ok(())
 }
 
-fn validate_udp_over_tcp(v: &Value, ctx: &str) -> Result<()> {
+/// `implemented` kinds (naive, shadowsocks outbound) wire UoT v1/v2
+/// in their protocol modules; other kinds (socks) loud-reject an
+/// enabled UoT instead of silently ignoring it. Version rules mirror
+/// the runtime parsers exactly: naive treats the Go zero value 0 as
+/// unset (defaults to v2), shadowsocks accepts only 1/2.
+fn validate_udp_over_tcp(v: &Value, ctx: &str, kind: &str) -> Result<()> {
+    let implemented = matches!(kind, "naive" | "shadowsocks");
     match v {
         Value::Null | Value::Bool(false) => Ok(()),
-        Value::Bool(true) => Err(anyhow!("{ctx}: udp_over_tcp is not implemented")),
+        Value::Bool(true) => {
+            if implemented {
+                Ok(())
+            } else {
+                Err(anyhow!("{ctx}: udp_over_tcp is not implemented"))
+            }
+        }
         Value::Object(obj) => {
             for k in obj.keys() {
                 if !matches!(k.as_str(), "enabled" | "version") {
                     return Err(anyhow!("{ctx}: unknown field '{k}'"));
                 }
             }
-            if obj.get("enabled") == Some(&Value::Bool(true)) {
+            let enabled = match obj.get("enabled") {
+                None | Some(Value::Null) => false,
+                Some(Value::Bool(b)) => *b,
+                Some(other) => {
+                    return Err(anyhow!(
+                        "{ctx}: udp_over_tcp.enabled must be a boolean, got {other}"
+                    ))
+                }
+            };
+            if let Some(version) = obj.get("version").filter(|x| !x.is_null()) {
+                let n = version.as_u64().ok_or_else(|| {
+                    anyhow!(
+                        "{ctx}: udp_over_tcp.version must be a non-negative integer, got {version}"
+                    )
+                })?;
+                let ok = if kind == "naive" {
+                    matches!(n, 0..=2)
+                } else {
+                    matches!(n, 1 | 2)
+                };
+                if !ok {
+                    return Err(anyhow!(
+                        "{ctx}: unknown udp_over_tcp version: {n} (supported: 1, 2)"
+                    ));
+                }
+            }
+            if enabled && !implemented {
                 return Err(anyhow!("{ctx}: udp_over_tcp is not implemented"));
             }
             Ok(())
         }
         _ => Err(anyhow!("{ctx}: udp_over_tcp must be a boolean or object")),
     }
+}
+
+/// Hysteria2 bandwidth fields are wired in quic_proto (Brutal-like
+/// fixed-rate CC + auth negotiation). Upstream sing-box semantics:
+/// `up_mbps`/`down_mbps` are max bandwidth in Mbps from this side's
+/// point of view, empty/0 = not limited (BBR); `ignore_client_bandwidth`
+/// (inbound only) is a bool. Negative or non-integer values must
+/// loud-fail here: the runtime `core::u` reader would otherwise
+/// silently treat them as 0 (unlimited), swallowing the parameter.
+fn validate_hy2_bandwidth(
+    obj: &serde_json::Map<String, Value>,
+    ctx: &str,
+    inbound: bool,
+) -> Result<()> {
+    for field in ["up_mbps", "down_mbps"] {
+        if let Some(val) = obj.get(field).filter(|x| !x.is_null()) {
+            if val.as_u64().is_none() {
+                return Err(anyhow!(
+                    "{ctx}: field '{field}' must be a non-negative integer (Mbps, 0 = unlimited), got {val}"
+                ));
+            }
+        }
+    }
+    if inbound {
+        if let Some(val) = obj.get("ignore_client_bandwidth").filter(|x| !x.is_null()) {
+            if !val.is_boolean() {
+                return Err(anyhow!(
+                    "{ctx}: field 'ignore_client_bandwidth' must be a boolean, got {val}"
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn validate_obfs(v: &Value, ctx: &str) -> Result<()> {
@@ -1741,12 +1812,12 @@ fn validate_inbounds(v: &Value) -> Result<()> {
                     "users",
                     "password",
                     "obfs",
-                    "tls",
-                ],
-                &[
                     "up_mbps",
                     "down_mbps",
                     "ignore_client_bandwidth",
+                    "tls",
+                ],
+                &[
                     "masquerade",
                     "brutal_debug",
                     "bbr_profile",
@@ -1850,13 +1921,17 @@ fn validate_inbounds(v: &Value) -> Result<()> {
             }
         }
         if kind == "hysteria2" {
+            validate_hy2_bandwidth(obj, &ctx, true)?;
             if let Some(obfs) = obj.get("obfs").filter(|x| !x.is_null()) {
                 validate_obfs(obfs, &format!("{ctx}.obfs"))?;
             }
         }
         if kind == "shadowsocks" {
+            // Inbound udp_over_tcp is not a sing-box inbound field
+            // (UoT is accepted on the magic destination regardless);
+            // runtime rejects it enabled, validate mirrors that.
             if let Some(uot) = obj.get("udp_over_tcp").filter(|x| !x.is_null()) {
-                validate_udp_over_tcp(uot, &format!("{ctx}.udp_over_tcp"))?;
+                validate_udp_over_tcp(uot, &format!("{ctx}.udp_over_tcp"), "shadowsocks-inbound")?;
             }
         }
         if kind == "shadowtls" {
@@ -2183,13 +2258,13 @@ fn validate_outbounds(v: &Value, seen_tags: &mut HashSet<String>) -> Result<()> 
                     "server_port",
                     "password",
                     "obfs",
+                    "up_mbps",
                     "down_mbps",
                     "tls",
                 ],
                 &[
                     "server_ports",
                     "hop_interval",
-                    "up_mbps",
                     "network",
                     "brutal_debug",
                     "bbr_profile",
@@ -2364,13 +2439,14 @@ fn validate_outbounds(v: &Value, seen_tags: &mut HashSet<String>) -> Result<()> 
             }
         }
         if kind == "hysteria2" {
+            validate_hy2_bandwidth(obj, &ctx, false)?;
             if let Some(obfs) = obj.get("obfs").filter(|x| !x.is_null()) {
                 validate_obfs(obfs, &format!("{ctx}.obfs"))?;
             }
         }
         if matches!(kind, "shadowsocks" | "socks" | "naive") {
             if let Some(uot) = obj.get("udp_over_tcp").filter(|x| !x.is_null()) {
-                validate_udp_over_tcp(uot, &format!("{ctx}.udp_over_tcp"))?;
+                validate_udp_over_tcp(uot, &format!("{ctx}.udp_over_tcp"), kind)?;
             }
         }
         if kind == "mieru" {
