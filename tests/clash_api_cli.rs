@@ -336,13 +336,35 @@ async fn clash_api_full_tcp_localhost() {
     .await;
     assert_eq!(delay_missing.status, 404);
 
-    // Explicit 501 endpoints: delay (existing proxy), traffic, logs, memory.
+    // Delay is a real HTTP probe through the outbound: point it at a
+    // local HTTP server via the selector (now switched to direct).
+    let probe_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let probe_addr = probe_listener.local_addr().unwrap();
+    let probe_srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = probe_listener.accept().await else { break };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                let _ = s.read(&mut buf).await;
+                let _ = s
+                    .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .await;
+            });
+        }
+    });
     for ep in [
-        "/proxies/proxy/delay?timeout=5000&url=https://www.gstatic.com/generate_204",
-        "/traffic",
-        "/logs",
-        "/memory",
+        format!("/proxies/proxy/delay?timeout=5000&url=http://{probe_addr}/generate_204"),
+        format!("/group/proxy/delay?timeout=5000&url=http://{probe_addr}/generate_204"),
     ] {
+        let r = http_req(addr, "GET", &ep, &auth, None).await;
+        assert_eq!(r.status, 200, "delay probe {ep}: {}", r.body);
+        let j: Value = serde_json::from_str(&r.body).unwrap();
+        assert!(j["delay"].is_number(), "delay must be numeric: {j}");
+    }
+    probe_srv.abort();
+
+    // Explicit 501 endpoints: traffic, logs, memory (no fake WS zeroes).
+    for ep in ["/traffic", "/logs", "/memory"] {
         let r = http_req(addr, "GET", ep, &auth, None).await;
         assert_eq!(r.status, 501, "expected 501 for {ep}, got {}", r.status);
         let j: Value = serde_json::from_str(&r.body).expect("501 body must be JSON");
@@ -362,12 +384,6 @@ async fn clash_api_full_tcp_localhost() {
 fn clash_api_rejects_unknown_and_unsupported_fields() {
     let cases: &[(&str, Value)] = &[
         ("unknown_clash_opt", json!({ "unknown_clash_opt": true })),
-        ("store_mode", json!({ "store_mode": true })),
-        ("store_selected", json!({ "store_selected": true })),
-        ("store_fakeip", json!({ "store_fakeip": true })),
-        ("cache_file", json!({ "cache_file": "cache.db" })),
-        ("cache_id", json!({ "cache_id": "cid" })),
-        ("external_ui", json!({ "external_ui": "ui" })),
         (
             "external_ui_download_url",
             json!({ "external_ui_download_url": "https://example.com/ui.zip" }),
@@ -413,6 +429,26 @@ fn clash_api_rejects_unknown_and_unsupported_fields() {
         "outbounds": [{ "type": "direct", "tag": "direct" }]
     });
     assert!(Engine::new(&ok_cfg).is_ok());
+
+    // store_*/cache_file/external_ui are implemented (single Clash API
+    // graft): accepted, with cache persisted under the given path.
+    let dir = make_temp_dir("clash-cache");
+    let cache_path = dir.join("cache.db");
+    let cache_cfg = json!({
+        "experimental": {
+            "clash_api": {
+                "external_controller": "127.0.0.1:0",
+                "store_mode": true,
+                "store_selected": true,
+                "cache_file": cache_path.to_str().unwrap(),
+                "cache_id": "cid",
+                "external_ui": dir.to_str().unwrap()
+            }
+        },
+        "outbounds": [{ "type": "direct", "tag": "direct" }]
+    });
+    assert!(Engine::new(&cache_cfg).is_ok());
+    assert!(check(&cache_cfg).is_ok());
 }
 
 #[test]

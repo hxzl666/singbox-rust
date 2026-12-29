@@ -42,6 +42,9 @@ const KNOWN_INBOUND_KINDS: &[&str] = &[
 impl Engine {
     pub fn new(cfg: &Value) -> Result<Self> {
         crate::validate::validate_config(cfg)?;
+        // Explicit rejection of assessed-but-unsupported features
+        // (tailscale/gVisor/Chrome parrot/v2ray_api/...) so check==run.
+        crate::compat::validate_unsupported(cfg)?;
         let mut reg = Registry::default();
         let outbounds = arr(cfg, "outbounds");
         let endpoints = arr(cfg, "endpoints");
@@ -151,10 +154,12 @@ impl Engine {
             }
         }
         let inbounds = arr(cfg, "inbounds").into_iter().cloned().collect();
-        let clash_api = crate::clash_api::ClashApi::from_config_with_mode(
+        // Single Clash API: dns-branch server + vmess cache_file/
+        // external_ui/providers/dns-query grafted in clash_api.rs.
+        let clash_api = crate::clash_api::ClashApi::from_config_with_router(
             cfg,
             reg.clone(),
-            router.clash_mode(),
+            router.clone(),
         )?;
         Ok(Self { router, registry: reg, inbounds, clash_api })
     }
@@ -204,7 +209,7 @@ impl Engine {
         );
         let mut handles = tokio::task::JoinSet::new();
         if let Some(api) = self.clash_api {
-            if api.listen_addr().is_some() {
+            if api.needs_serve() {
                 handles.spawn(async move { api.serve().await });
             }
         }
@@ -380,9 +385,15 @@ pub fn check(cfg: &Value) -> Result<Vec<String>> {
         }
         lines.push(format!("inbound {} ({})", tag_of(v), kind_of(v)));
     }
-    if let Some(api) = &eng.clash_api {
-        if let Some(addr) = api.listen_addr() {
-            lines.push(format!("clash_api ({addr})"));
+    if let Some(api) = crate::compat::parse_experimental(cfg)? {
+        if !api.external_controller.is_empty() {
+            lines.push(format!(
+                "clash_api {} (cache_file {})",
+                api.external_controller,
+                if api.cache.enabled { "enabled" } else { "disabled" }
+            ));
+        } else if api.cache.enabled {
+            lines.push(format!("cache_file {} enabled", api.cache.path));
         }
     }
     Ok(lines)

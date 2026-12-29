@@ -149,6 +149,18 @@ enum ServerKind {
         path: String,
         headers: Vec<(String, String)>,
     },
+    Quic {
+        host: String,
+        port: u16,
+        tls: crate::dns_quic::DnsTlsOpts,
+    },
+    H3 {
+        host: String,
+        port: u16,
+        path: String,
+        headers: Vec<(String, String)>,
+        tls: crate::dns_quic::DnsTlsOpts,
+    },
     Local,
     Hosts(HostsTable),
     FakeIp {
@@ -756,6 +768,36 @@ impl FakeIpPool {
         }
     }
 
+    fn snapshot(&self) -> HashMap<String, String> {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.forward
+            .iter()
+            .map(|(h, ip)| (h.clone(), ip.to_string()))
+            .collect()
+    }
+
+    /// Restore persisted mappings that fall inside this pool and do not
+    /// collide. Returns how many were restored.
+    fn restore(&self, map: &HashMap<String, String>) -> usize {
+        let mut restored = 0;
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        for (host, ip_s) in map {
+            let Ok(ip) = ip_s.parse::<Ipv4Addr>() else { continue };
+            if !self.contains(ip) || st.reverse.contains_key(&ip) {
+                continue;
+            }
+            let key = host.trim_end_matches('.').to_ascii_lowercase();
+            if st.forward.contains_key(&key) {
+                continue;
+            }
+            st.forward.insert(key.clone(), ip);
+            st.reverse.insert(ip, key.clone());
+            Self::touch(&mut st, &key);
+            restored += 1;
+        }
+        restored
+    }
+
     fn reverse(&self, ip: Ipv4Addr) -> Option<String> {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let host = st.reverse.get(&ip).cloned()?;
@@ -1131,6 +1173,26 @@ impl DnsClient {
 
     pub fn default_strategy(&self) -> &str {
         &self.default_strategy
+    }
+
+    pub fn fakeip_snapshot(&self) -> HashMap<String, String> {
+        let mut out = HashMap::new();
+        for sv in &self.servers {
+            if let ServerKind::FakeIp { v4: Some(pool), .. } = &sv.kind {
+                out.extend(pool.snapshot());
+            }
+        }
+        out
+    }
+
+    pub fn restore_fakeip(&self, map: &HashMap<String, String>) -> usize {
+        let mut n = 0;
+        for sv in &self.servers {
+            if let ServerKind::FakeIp { v4: Some(pool), .. } = &sv.kind {
+                n += pool.restore(map);
+            }
+        }
+        n
     }
 
     pub async fn lookup(&self, host: &str) -> Result<Vec<IpAddr>> {
@@ -1617,6 +1679,8 @@ impl DnsClient {
                         | ServerKind::Tcp { .. }
                         | ServerKind::Tls { .. }
                         | ServerKind::Https { .. }
+                        | ServerKind::Quic { .. }
+                        | ServerKind::H3 { .. }
                 ) =>
             {
                 std::borrow::Cow::Owned(append_ecs_to_query(query, ecs))
@@ -1657,6 +1721,38 @@ impl DnsClient {
                 headers,
             } => {
                 let mut resp = query_https(host, *port, path, headers, &wire_query).await?;
+                if resp.len() >= 2 {
+                    resp[0] = query[0];
+                    resp[1] = query[1];
+                }
+                resp
+            }
+            ServerKind::Quic { host, port, tls } => {
+                let target = resolve_server(host, *port).await?;
+                let mut resp = crate::dns_quic::query_doq(target, host, tls, &wire_query).await?;
+                if resp.len() >= 2 {
+                    resp[0] = query[0];
+                    resp[1] = query[1];
+                }
+                resp
+            }
+            ServerKind::H3 {
+                host,
+                port,
+                path,
+                headers,
+                tls,
+            } => {
+                let mut resp = crate::dns_quic::query_doh3(
+                    resolve_server(host, *port).await?,
+                    host,
+                    *port,
+                    path,
+                    headers,
+                    tls,
+                    &wire_query,
+                )
+                .await?;
                 if resp.len() >= 2 {
                     resp[0] = query[0];
                     resp[1] = query[1];
@@ -1933,6 +2029,24 @@ impl DnsServer {
                 path,
                 headers,
             } => query_https(s, *port, path, headers, &req).await?,
+            ServerKind::Quic {
+                host: s,
+                port,
+                tls,
+            } => {
+                let target = resolve_server(s, *port).await?;
+                crate::dns_quic::query_doq(target, s, tls, &req).await?
+            }
+            ServerKind::H3 {
+                host: s,
+                port,
+                path,
+                headers,
+                tls,
+            } => {
+                let target = resolve_server(s, *port).await?;
+                crate::dns_quic::query_doh3(target, s, *port, path, headers, tls, &req).await?
+            }
             ServerKind::Local | ServerKind::FakeIp { .. } | ServerKind::Hosts(_) => unreachable!(),
         };
         parse_response_with_ttl(&resp)
@@ -2040,6 +2154,16 @@ fn is_non_default_val(v: &Value) -> bool {
 // Server config parsing (new and legacy sing-box formats)
 // ============================================================================
 
+/// Strip a legacy address scheme case-insensitively (RFC 3986 schemes
+/// are case-insensitive; host part keeps its original case).
+fn strip_scheme_ci<'a>(addr: &'a str, scheme: &str) -> &'a str {
+    if addr.len() >= scheme.len() && addr[..scheme.len()].eq_ignore_ascii_case(scheme) {
+        &addr[scheme.len()..]
+    } else {
+        addr
+    }
+}
+
 const SERVER_COMMON_FIELDS: &[&str] = &[
     "tag",
     "type",
@@ -2079,6 +2203,8 @@ fn parse_server(
         Tcp,
         Tls,
         Https,
+        Quic,
+        H3,
     }
 
     let is_legacy = parse_opt_str(v, "type", &ctx)?.is_none();
@@ -2092,6 +2218,8 @@ fn parse_server(
                 "tcp" => ParsedKindTag::Tcp,
                 "tls" => ParsedKindTag::Tls,
                 "https" => ParsedKindTag::Https,
+                "quic" => ParsedKindTag::Quic,
+                "h3" => ParsedKindTag::H3,
                 other => return Err(anyhow!("unsupported dns server type '{other}'")),
             };
             (kt, kind_str, None)
@@ -2102,7 +2230,7 @@ fn parse_server(
             // Scheme matching is case-insensitive (RFC 3986): "QUIC://..." must
             // hit the same loud error as "quic://...", never fall through to UDP.
             let addr_low = addr.to_ascii_lowercase();
-            if let Some(scheme) = ["quic://", "h3://", "dhcp://", "mdns://", "rcode://"]
+            if let Some(scheme) = ["dhcp://", "mdns://", "rcode://"]
                 .iter()
                 .find(|p| addr_low.starts_with(*p))
             {
@@ -2115,6 +2243,10 @@ fn parse_server(
                 (ParsedKindTag::FakeIp, "fakeip")
             } else if addr_low.starts_with("https://") {
                 (ParsedKindTag::Https, "https")
+            } else if addr_low.starts_with("quic://") {
+                (ParsedKindTag::Quic, "quic")
+            } else if addr_low.starts_with("h3://") || addr_low.starts_with("http3://") {
+                (ParsedKindTag::H3, "h3")
             } else if addr_low.starts_with("tls://") {
                 (ParsedKindTag::Tls, "tls")
             } else if addr_low.starts_with("tcp://") {
@@ -2136,6 +2268,8 @@ fn parse_server(
         ParsedKindTag::Udp | ParsedKindTag::Tcp => &["server", "server_port"],
         ParsedKindTag::Tls => &["server", "server_port", "tls"],
         ParsedKindTag::Https => &["server", "server_port", "path", "headers", "tls"],
+        ParsedKindTag::Quic => &["server", "server_port", "tls"],
+        ParsedKindTag::H3 => &["server", "server_port", "path", "headers", "tls"],
     };
 
     for k in obj.keys() {
@@ -2157,6 +2291,13 @@ fn parse_server(
         "address_strategy",
         "address_fallback_delay",
     ] {
+        // tls.* is wired for quic/h3 servers (parse_dns_tls); for other
+        // kinds it remains an explicit not-implemented error.
+        if unimpl_field == "tls"
+            && matches!(kind_tag, ParsedKindTag::Quic | ParsedKindTag::H3)
+        {
+            continue;
+        }
         if let Some(fv) = obj.get(unimpl_field) {
             if is_non_default_val(fv) {
                 return Err(anyhow!("{ctx}: field '{unimpl_field}' is not implemented"));
@@ -2201,7 +2342,7 @@ fn parse_server(
         ParsedKindTag::Hosts => ServerKind::Hosts(parse_hosts_server(v, &ctx)?),
         ParsedKindTag::Udp => {
             let (host, port) = if let Some(addr) = legacy_addr {
-                let rest = addr.strip_prefix("udp://").unwrap_or(addr);
+                let rest = strip_scheme_ci(addr, "udp://");
                 split_host_port(rest, 53)?
             } else {
                 let host = parse_opt_str(v, "server", &ctx)?
@@ -2215,7 +2356,7 @@ fn parse_server(
         }
         ParsedKindTag::Tcp => {
             let (host, port) = if let Some(addr) = legacy_addr {
-                let rest = addr.strip_prefix("tcp://").unwrap_or(addr);
+                let rest = strip_scheme_ci(addr, "tcp://");
                 split_host_port(rest, 53)?
             } else {
                 let host = parse_opt_str(v, "server", &ctx)?
@@ -2229,7 +2370,7 @@ fn parse_server(
         }
         ParsedKindTag::Tls => {
             let (host, port) = if let Some(addr) = legacy_addr {
-                let rest = addr.strip_prefix("tls://").unwrap_or(addr);
+                let rest = strip_scheme_ci(addr, "tls://");
                 split_host_port(rest, 853)?
             } else {
                 let host = parse_opt_str(v, "server", &ctx)?
@@ -2244,7 +2385,7 @@ fn parse_server(
         ParsedKindTag::Https => {
             let headers = parse_https_headers(v, &ctx)?;
             let (host, port, path) = if let Some(addr) = legacy_addr {
-                let rest = addr.strip_prefix("https://").unwrap_or(addr);
+                let rest = strip_scheme_ci(addr, "https://");
                 let split = rest.find('/').unwrap_or(rest.len());
                 let (host, port) = split_host_port(&rest[..split], 443)?;
                 let path = if split < rest.len() {
@@ -2271,6 +2412,55 @@ fn parse_server(
                 port,
                 path,
                 headers,
+            }
+        }
+        ParsedKindTag::Quic => {
+            let tls = parse_dns_tls(v, &tag)?;
+            let (host, port) = if let Some(addr) = legacy_addr {
+                let rest = strip_scheme_ci(addr, "quic://");
+                split_host_port(rest, 853)?
+            } else {
+                let host = parse_opt_str(v, "server", &ctx)?
+                    .filter(|h| !h.is_empty())
+                    .ok_or_else(|| anyhow!("dns quic server '{tag}' missing server"))?
+                    .to_string();
+                let port = parse_opt_u16(v, "server_port", &ctx)?.unwrap_or(853);
+                (host, port)
+            };
+            ServerKind::Quic { host, port, tls }
+        }
+        ParsedKindTag::H3 => {
+            let headers = parse_https_headers(v, &ctx)?;
+            let tls = parse_dns_tls(v, &tag)?;
+            let (host, port, path) = if let Some(addr) = legacy_addr {
+                let rest = strip_scheme_ci(strip_scheme_ci(addr, "h3://"), "http3://");
+                let split = rest.find('/').unwrap_or(rest.len());
+                let (host, port) = split_host_port(&rest[..split], 443)?;
+                let path = if split < rest.len() {
+                    rest[split..].to_string()
+                } else {
+                    parse_opt_str(v, "path", &ctx)?
+                        .unwrap_or("/dns-query")
+                        .to_string()
+                };
+                (host, port, path)
+            } else {
+                let host = parse_opt_str(v, "server", &ctx)?
+                    .filter(|h| !h.is_empty())
+                    .ok_or_else(|| anyhow!("dns h3 server '{tag}' missing server"))?
+                    .to_string();
+                let port = parse_opt_u16(v, "server_port", &ctx)?.unwrap_or(443);
+                let path = parse_opt_str(v, "path", &ctx)?
+                    .unwrap_or("/dns-query")
+                    .to_string();
+                (host, port, path)
+            };
+            ServerKind::H3 {
+                host,
+                port,
+                path,
+                headers,
+                tls,
             }
         }
     };
@@ -2988,6 +3178,135 @@ fn parse_predefined_record(line: &str) -> Result<PredefinedRecord> {
         rdata,
         ip,
     })
+}
+
+/// TLS options for DoQ/DoH3 servers. Only `enabled`, `server_name` and
+/// `insecure` are wired; anything else is an explicit error, not a swallow.
+fn parse_dns_tls(v: &Value, tag: &str) -> Result<crate::dns_quic::DnsTlsOpts> {
+    let mut opts = crate::dns_quic::DnsTlsOpts::default();
+    let Some(tls) = v.get("tls").filter(|t| !t.is_null()) else {
+        return Ok(opts);
+    };
+    let Some(map) = tls.as_object() else {
+        return Err(anyhow!("dns server '{tag}': tls must be an object"));
+    };
+    for k in map.keys() {
+        match k.as_str() {
+            "enabled" | "server_name" | "insecure" => {}
+            other => {
+                return Err(anyhow!(
+                    "dns server '{tag}': tls.{other} unsupported for quic/h3 dns in this kernel (only server_name/insecure wired)"
+                ))
+            }
+        }
+    }
+    if tls.get("enabled").and_then(|x| x.as_bool()) == Some(false) {
+        return Err(anyhow!(
+            "dns server '{tag}': tls.enabled=false invalid for quic/h3 dns (TLS is mandatory)"
+        ));
+    }
+    opts.server_name = crate::core::s(tls, "server_name").map(|x| x.to_string());
+    opts.insecure = crate::core::b(tls, "insecure");
+    Ok(opts)
+}
+
+pub fn build_query_pub(id: u16, host: &str, qtype: u16) -> Result<Vec<u8>> {
+    build_query(id, host, qtype)
+}
+
+/// Answers as Clash/mihomo `/dns/query` JSON entries.
+pub fn parse_answers_pub(buf: &[u8]) -> Vec<Value> {
+    let mut out = Vec::new();
+    if buf.len() < 12 {
+        return out;
+    }
+    let qd = u16::from_be_bytes([buf[4], buf[5]]) as usize;
+    let an = u16::from_be_bytes([buf[6], buf[7]]) as usize;
+    let mut pos = 12usize;
+    let mut qname = String::new();
+    for i in 0..qd {
+        match read_dns_name_full(buf, pos) {
+            Ok((name, next)) => {
+                if i == 0 {
+                    qname = name;
+                }
+                pos = next + 4;
+            }
+            Err(_) => return out,
+        }
+    }
+    for _ in 0..an {
+        let Ok((name, next)) = read_dns_name_full(buf, pos) else { break };
+        pos = next;
+        if pos + 10 > buf.len() {
+            break;
+        }
+        let rtype = u16::from_be_bytes([buf[pos], buf[pos + 1]]);
+        let ttl = u32::from_be_bytes([buf[pos + 4], buf[pos + 5], buf[pos + 6], buf[pos + 7]]);
+        let rdlen = u16::from_be_bytes([buf[pos + 8], buf[pos + 9]]) as usize;
+        pos += 10;
+        if pos + rdlen > buf.len() {
+            break;
+        }
+        let rdata = &buf[pos..pos + rdlen];
+        let data = match (rtype, rdlen) {
+            (1, 4) => Ipv4Addr::new(rdata[0], rdata[1], rdata[2], rdata[3]).to_string(),
+            (28, 16) => {
+                let octets: [u8; 16] = rdata.try_into().unwrap();
+                Ipv6Addr::from(octets).to_string()
+            }
+            (5, _) | (2, _) | (12, _) => read_dns_name_full(buf, pos)
+                .map(|(n, _)| n)
+                .unwrap_or_default(),
+            (16, _) if rdlen > 1 => String::from_utf8_lossy(&rdata[1..]).to_string(),
+            _ => hex::encode(rdata),
+        };
+        out.push(serde_json::json!({
+            "name": if name.is_empty() { qname.clone() } else { name },
+            "type": rtype,
+            "TTL": ttl,
+            "data": data,
+        }));
+        pos += rdlen;
+    }
+    out
+}
+
+fn read_dns_name_full(buf: &[u8], mut pos: usize) -> Result<(String, usize)> {
+    let mut labels = Vec::new();
+    let mut jumped = false;
+    let mut end = 0usize;
+    for _ in 0..128 {
+        if pos >= buf.len() {
+            return Err(anyhow!("dns name out of bounds"));
+        }
+        let len = buf[pos];
+        if len == 0 {
+            if !jumped {
+                end = pos + 1;
+            }
+            return Ok((labels.join("."), end));
+        }
+        if (len & 0xC0) == 0xC0 {
+            if pos + 1 >= buf.len() {
+                return Err(anyhow!("dns compression pointer truncated"));
+            }
+            if !jumped {
+                end = pos + 2;
+                jumped = true;
+            }
+            pos = (((len & 0x3F) as usize) << 8) | buf[pos + 1] as usize;
+            continue;
+        }
+        let start = pos + 1;
+        let stop = start + len as usize;
+        if stop > buf.len() {
+            return Err(anyhow!("dns label out of bounds"));
+        }
+        labels.push(String::from_utf8_lossy(&buf[start..stop]).to_string());
+        pos = stop;
+    }
+    Err(anyhow!("dns name too many labels"))
 }
 
 fn split_host_port(input: &str, default_port: u16) -> Result<(String, u16)> {
@@ -5736,17 +6055,14 @@ mod tests {
     }
 
     #[test]
-    fn test_doh3_doq_server_types_error_loudly() {
+    fn test_doh3_doq_server_types_parse() {
+        // DoQ/DoH3 are implemented (dns_quic); typed and legacy forms,
+        // including uppercase schemes, must parse instead of erroring.
         for stype in ["quic", "h3"] {
-            let err = DnsClient::new(&json!({
+            DnsClient::new(&json!({
                 "dns": { "servers": [{ "type": stype, "tag": "x", "server": "127.0.0.1" }] }
             }))
-            .err()
-            .expect("unsupported type must error");
-            assert!(
-                err.to_string().contains("unsupported dns server type"),
-                "{err}"
-            );
+            .unwrap_or_else(|e| panic!("{stype} server must parse: {e}"));
         }
         for addr in [
             "quic://127.0.0.1",
@@ -5754,15 +6070,17 @@ mod tests {
             "QUIC://127.0.0.1:853",
             "H3://127.0.0.1:443",
         ] {
-            let err = DnsClient::new(&json!({
+            DnsClient::new(&json!({
                 "dns": { "servers": [{ "tag": "x", "address": addr }] }
             }))
-            .err()
-            .expect("unsupported scheme must error");
-            assert!(
-                err.to_string().contains("unsupported dns server type"),
-                "{err}"
-            );
+            .unwrap_or_else(|e| panic!("{addr} must parse: {e}"));
         }
+        // Still-unsupported schemes keep failing loudly.
+        let err = DnsClient::new(&json!({
+            "dns": { "servers": [{ "tag": "x", "address": "dhcp://auto" }] }
+        }))
+        .err()
+        .expect("dhcp scheme must error");
+        assert!(err.to_string().contains("unsupported dns server type"), "{err}");
     }
 }

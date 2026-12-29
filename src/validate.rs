@@ -709,8 +709,14 @@ fn validate_experimental(v: &Value) -> Result<()> {
                         return Err(anyhow!("experimental.cache_file: unknown field '{ck}'"));
                     }
                 }
-                if cf.get("enabled") == Some(&Value::Bool(true)) {
-                    return Err(anyhow!("experimental.cache_file not implemented"));
+                // cache_file is implemented (clash_api::CacheStore);
+                // store_dns/store_rdrc remain loud errors via compat.
+                for k in ["store_dns", "store_rdrc"] {
+                    if cf.get(k) == Some(&Value::Bool(true)) {
+                        return Err(anyhow!(
+                            "experimental.cache_file.{k}: unsupported feature (no DNS response-cache layer to persist in this kernel)"
+                        ));
+                    }
                 }
             }
             "debug" => {

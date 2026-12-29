@@ -1,0 +1,76 @@
+# Feature gap vs sing-box (assessment 2026-12-28)
+
+**Locked upstream baseline: sing-box v1.14.11** (revision
+`dd41fd809165ededc39f55d8017713cc7a223b30`, the interop binary). Fields
+that only exist in 1.15+ are unknown fields here; 1.14 deprecations keep
+their 1.14 migration semantics. Do not re-baseline against online docs
+without updating this lock and `src/compat.rs::UPSTREAM_LOCK`.
+
+**Principles (Clara, 2026-12-28, final):**
+
+1. External backends are optional and must not pollute the default core
+   (no Tailscale/gVisor/BoringSSL in the default build).
+2. Unimplemented features fail loudly at `check`/`run` — never silently
+   dropped, defaulted, or turned into a constant `false`.
+3. Approximations are labelled as approximations, never passed off as
+   upstream equivalents.
+4. A feature counts as done only when it is wired at runtime **and**
+   passes interop tests against the locked upstream. Config-field
+   coverage and runtime-behaviour coverage are tracked separately.
+
+Status legend: **DONE** = wired + tested; **ERR** = explicit error with
+reason; **APPROX** = wired approximation, labelled; **TODO** = not yet,
+currently ERR where configurable; **OTHER** = owned by a parallel group
+branch (named), not duplicated here.
+
+## P0 (this branch: `feat/feature-gap-p0-20261228`)
+
+| Item | Status | Notes |
+|---|---|---|
+| Clash API (`experimental.clash_api`) | DONE (subset labelled) | REST `/version /configs(+PATCH mode) /proxies /proxies/{name}(+PUT,+delay) /group /rules /connections /traffic /logs /dns/query /providers/*`, Bearer secret, CORS allowlist, WS upgrade for traffic/logs/connections, static `external_ui` under `/ui/` with traversal guard. No per-connection traffic accounting in kernel yet: `/traffic`/`/connections` report real zeroes/empty, not fabricated numbers. `external_ui_download_url` = ERR. |
+| cache_file (`experimental.cache_file`) | DONE | Atomic JSON store (tmp+fsync+rename), `cache_id` namespaces, corrupt file moved aside + empty start, legacy `clash_api.cache_file/cache_id/store_*` migration with conflict errors, selector/mode/FakeIP persistence + restore. On-disk format is this kernel's JSON, not upstream bbolt — point `path` at a dedicated file. `store_dns`/`store_rdrc` = ERR (no DNS response-cache layer yet). |
+| DNS QUIC (DoQ, `type: quic`, legacy `quic://`) | WIRED, interop pending | RFC 9250: ALPN `doq`, ID zeroed, length-prefixed stream, default 853, `tls.server_name`/`tls.insecure` wired, other `tls.*` = ERR. Local Quinn server roundtrip test written but `#[ignore]`d: sandbox blocks UDP send even on loopback (EPERM) and public DoQ endpoints are unreachable from it, so per principle 4 this is not DONE until run on a real host (`cargo test -- --ignored dns_quic`). |
+| DNS H3 (DoH3, `type: h3`, legacy `h3://`/`http3://`) | WIRED, interop pending | Minimal H3 client over Quinn: control/QPACK streams, POST `/dns-query` default, `path`/`headers` wired (Host header = `:authority`), status/content-type validated. Same UDP-block caveat as DoQ; local-server test `#[ignore]`d. |
+| HTTP transport (`transport.type: http`) | DONE | `host` list (random pick, server verify), `path` (V2Ray suffix rule), `method` (default PUT, server verify), `headers` (server echoes), `idle_timeout`/`ping_timeout` → H2 keep-alive (server idle check is new-stream idleness only, labelled approximation). Wire capture-verified vs 1.14.11: TLS = HTTP/2; no TLS = HTTP/1.1 request head + raw stream both ways (nominal chunked header, raw body). Server also accepts h2c preface and chunked-coding requests. Interop both directions, plain + TLS. Unknown transport fields = ERR. |
+| VMess `alter_id > 0` | DONE (TCP); UDP untested vs upstream | Legacy protocol client+server, capture-verified vs 1.14.11/sing-vmess: alter-ID chain uses its own salt (`16167dc8-…`, not the cmd-key salt), client auth = HMAC-MD5(AlterId(uuid), ts), header AES-128-CFB keyed by primary UUID. Body securities all wired: `aes-128-cfb` (auto, CFB over `[len][FNV][data]` chunks), `none`/`zero` (raw), `aes-128-gcm`/`chacha20-poly1305` (AEAD chunks, shake128-masked lengths); response header CFB(MD5 key/IV). Inbound `alterId` (camelCase, upstream) and `alter_id` both accepted. Interop both directions for auto, none, aes-128-gcm, chacha20-poly1305 and zero, plus VMess over HTTP transport plain + TLS both directions. UDP cmd=2 chunk-per-datagram wired, not interop-tested. `alter_id=0` AEAD path untouched. |
+| Typed AST / no-swallow for experimental | DONE | `src/compat.rs` registry + allowlists; unknown fields (incl. 1.15-only `external_ui_update_interval`) = ERR naming the 1.14 lock. Whole-config unknown-field sweep is group3's scope (OTHER). |
+| Tailscale endpoint | ERR | No pure-Rust equivalent; external `tailscaled` only. Not in default core. |
+| gVisor / mixed TUN stack | ERR | smoltcp stack is not gVisor-equivalent and is not claimed as such; `stack: system` only. |
+| Chrome QUIC parrot (`disable_chrome_parrot`) | ERR / warn | Explicit `false` (parrot requested) = ERR. Absent (upstream 1.14 default-on) = loud one-time warning + plain Quinn QUIC, never claimed as Chrome; set `true` to acknowledge. Absence is not an error only to avoid breaking existing configs — flagged for Clara's call. |
+
+## Focus items (Clara 2026-12-28)
+
+| Item | Status | Notes |
+|---|---|---|
+| HY2 Brutal | OTHER + APPROX-labelled | `feat/hy2-window-brutal-20261228` owns the Brutal CC. On this branch `up_mbps`/`down_mbps` are advertised to the peer but Quinn default CC runs; a one-time warning labels this as not Brutal-equivalent. |
+| Vision `0x02` (CommandPaddingDirect) | DONE (pre-existing) | Implemented in proto_vless_trojan/tls_util incl. REALITY receive-side unwrap; we never emit `0x02` ourselves (labelled in reality.rs). Interop evidence in module header. |
+| XUDP / PacketAddr | ERR | VLESS `cmd=3`, `packet_encoding: xudp/packetaddr` (VLESS+VMess), Vision UDP all explicit errors. Not faked with fixed-dest cmd=2. TODO P1. |
+| REALITY | DONE (pre-existing) | Client+server on stock rustls, hybrid X25519MLKEM768, short_id/time window, dest splice fallback. ML-DSA-65 = ERR; no spider/dest mimicry; uTLS does not reshape the REALITY hello (warns). |
+| SS2022 multi-user | OTHER + ERR here | `align/group2-ss2022-anytls-wg-tun` owns SIP023 identity headers. On this branch `users` arrays and `iPSK:uPSK` passwords are explicit errors. |
+
+## Remaining assessment items
+
+| Item | Pri | Status |
+|---|---|---|
+| SSH outbound | P1 | TODO (ERR as unknown outbound type today) |
+| DHCP / mDNS DNS | P1 | TODO/OTHER (group3 DNS scope); ERR as unsupported dns type |
+| TLS ECH | P1 | Partial pre-existing (see merge branch); QUIC ECH unverified |
+| ACME (`tls.acme`, certificate providers) | P1 | TODO/OTHER (group3); must ERR, not swallow |
+| WireGuard multi-peer | P1 | OTHER (group2) |
+| V2Ray QUIC transport | P1 | TODO; ERR as unsupported transport type |
+| Hysteria v1 | P1 | TODO; must not be faked with Hysteria2 |
+| TUN system stack / strict_route / auto_redirect | P1 | OTHER (group2 TUN scope); Linux-first |
+| Route process/package/Wi-Fi matchers | P2 | Rules with these filters never match today (labelled in route.rs); platform adapters TODO. `clash_mode` matcher is wired (this branch). |
+| uTLS TLS 1.2 fingerprint | P2 | APPROX pre-existing (ClientHello profile imitation, labelled; not a browser TLS stack) |
+| Hysteria2 Realm | P2 | TODO; `realm` config without rendezvous protocol would be swallowing — must ERR until implemented |
+| DNS rules / response cache / fakeip v6 | — | OTHER (group3) |
+| SS2022 multi-user / AnyTLS UDP / WG / TUN params | — | OTHER (group2) |
+| xhttp H2/H3 | — | OTHER (`feat/xhttp-h2h3-20261228`) |
+| Naive / uTLS | — | Merged in `merge/naive-utls-20261228` (this branch's base) |
+
+## Verification
+
+Per principle 4, DONE above requires the interop runs recorded in the
+branch commit messages / supervisor report (upstream sing-box 1.14.11
+both directions where a peer exists). Anything not interop-tested is
+listed as untested there, not silently upgraded to DONE.

@@ -11,25 +11,42 @@
 //!   `selector`/`urltest` accessors; `now` omitted when inaccessible, never fabricated)
 //! - `PUT /proxies/{name}` — switches active outbound on `selector` groups (400 for non-selectors)
 //! - `GET /rules` — rules reflected from `route.rules` (or `[]`)
+//! - `GET /group`, `GET|PUT /group/{name}` — selector/urltest groups
+//! - `GET /proxies/{name}/delay`, `GET /group/{name}/delay` — real HTTP
+//!   probe through the outbound (dial + optional TLS + HTTP GET, status
+//!   line read); never a TCP-only number reported as HTTP delay
+//! - `GET /providers/proxies`, `GET /providers/rules` — empty (no provider
+//!   concept in this kernel's config model; truthful empty, not faked data)
+//! - `GET /dns/query?name=&type=` — real DNS exchange via the router's
+//!   DNS client
+//! - `GET /ui/*` — static `external_ui` directory (traversal-guarded,
+//!   served without auth like mihomo; download is not implemented and
+//!   `external_ui_download_url` is rejected at config time)
 //! - `OPTIONS *` — CORS preflight honoring `access_control_allow_origin` and
 //!   `access_control_allow_private_network`
+//!
+//! Cache file (`experimental.cache_file`, incl. legacy `clash_api`
+//! store_*/cache_file/cache_id migration via `crate::compat`): atomic
+//! JSON store namespaced by `cache_id`, persisting mode, selector choices
+//! and FakeIP mappings. Corrupt files are moved aside, never silently
+//! discarded. On-disk format is this kernel's JSON, not upstream bbolt.
 //!
 //! Explicitly unimplemented (`501 Not Implemented` JSON, never fake success):
 //! - `PUT /configs` — config reload not implemented (API-01; was unconditional 204)
 //! - `GET /connections` — live connection tracking not implemented
-//! - `GET /proxies/{name}/delay`, `GET /group/{name}/delay` — active latency
-//!   probing not implemented (API-02; proxy delay returns 404 first if the
-//!   proxy does not exist). No TCP-only probe is reported as HTTP delay.
 //! - `GET /traffic`, `GET /logs`, `GET /memory` — WebSocket streaming not
 //!   implemented (API-04; 501 also when `Upgrade: websocket` is sent, no
 //!   write-only socket pretending to be a stream)
 
-use crate::core::{arr, kind_of, s, u, Registry};
+use crate::compat::ClashApiConfig as CompatClashConfig;
+use crate::core::{arr, kind_of, s, u, Addr, Registry};
+use crate::route::Router;
 use anyhow::{anyhow, Result};
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::{Arc, RwLock};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -39,26 +56,165 @@ const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_BODY_BYTES: usize = 1024 * 1024;
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
 
+// ---------------------------------------------------------------------------
+// Cache store
+// ---------------------------------------------------------------------------
+
+#[derive(Default, Clone)]
+pub struct CacheNamespace {
+    pub mode: Option<String>,
+    pub selected: HashMap<String, String>,
+    pub fakeip: HashMap<String, String>,
+}
+
+pub struct CacheStore {
+    path: PathBuf,
+    cache_id: String,
+    inner: Mutex<HashMap<String, CacheNamespace>>,
+    /// Serializes flush(): concurrent flushes sharing one .tmp path
+    /// would otherwise interleave writes / rename a torn file.
+    flush_lock: Mutex<()>,
+}
+
+impl CacheStore {
+    pub fn open(path: &str, cache_id: &str) -> Result<Arc<Self>> {
+        let p = PathBuf::from(path);
+        let mut namespaces: HashMap<String, CacheNamespace> = HashMap::new();
+        if p.exists() {
+            match std::fs::read(&p) {
+                Ok(raw) if !raw.is_empty() => match parse_cache(&raw) {
+                    Ok(ns) => namespaces = ns,
+                    Err(e) => {
+                        let ts = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_secs())
+                            .unwrap_or(0);
+                        let aside = format!("{}.corrupt-{ts}", p.display());
+                        let _ = std::fs::rename(&p, &aside);
+                        tracing::warn!(
+                            "cache_file {} corrupt ({e}); moved to {aside}, starting empty",
+                            p.display()
+                        );
+                    }
+                },
+                Ok(_) => {}
+                Err(e) => return Err(anyhow!("cache_file {} unreadable: {e}", p.display())),
+            }
+        }
+        Ok(Arc::new(Self {
+            path: p,
+            cache_id: cache_id.to_string(),
+            inner: Mutex::new(namespaces),
+            flush_lock: Mutex::new(()),
+        }))
+    }
+
+    pub fn namespace(&self) -> CacheNamespace {
+        self.inner
+            .lock()
+            .unwrap()
+            .get(&self.cache_id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    fn update<F: FnOnce(&mut CacheNamespace)>(&self, f: F) -> Result<()> {
+        {
+            let mut g = self.inner.lock().unwrap();
+            f(g.entry(self.cache_id.clone()).or_default());
+        }
+        self.flush()
+    }
+
+    pub fn set_mode(&self, mode: &str) -> Result<()> {
+        self.update(|ns| ns.mode = Some(mode.to_string()))
+    }
+    pub fn set_selected(&self, selector: &str, member: &str) -> Result<()> {
+        self.update(|ns| {
+            ns.selected.insert(selector.to_string(), member.to_string());
+        })
+    }
+    pub fn set_fakeip(&self, map: HashMap<String, String>) -> Result<()> {
+        self.update(|ns| ns.fakeip = map)
+    }
+
+    /// Atomic write: serialize all namespaces to `<path>.tmp`, fsync,
+    /// rename over `<path>`.
+    pub fn flush(&self) -> Result<()> {
+        let _flush_guard = self.flush_lock.lock().unwrap();
+        let data = {
+            let g = self.inner.lock().unwrap();
+            let mut root = Map::new();
+            root.insert("version".into(), json!(1));
+            let mut nss = Map::new();
+            for (id, ns) in g.iter() {
+                nss.insert(
+                    id.clone(),
+                    json!({
+                        "mode": ns.mode,
+                        "selected": ns.selected,
+                        "fakeip": ns.fakeip,
+                    }),
+                );
+            }
+            root.insert("namespaces".into(), Value::Object(nss));
+            serde_json::to_vec(&Value::Object(root))?
+        };
+        if let Some(parent) = self.path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        let tmp = format!("{}.tmp", self.path.display());
+        {
+            use std::io::Write;
+            let mut f = std::fs::File::create(&tmp)?;
+            f.write_all(&data)?;
+            f.sync_all()?;
+        }
+        std::fs::rename(&tmp, &self.path)?;
+        Ok(())
+    }
+}
+
+fn parse_cache(raw: &[u8]) -> Result<HashMap<String, CacheNamespace>> {
+    let v: Value = serde_json::from_slice(raw)?;
+    let mut out = HashMap::new();
+    if let Some(nss) = v.get("namespaces").and_then(|x| x.as_object()) {
+        for (id, ns) in nss {
+            let mut entry = CacheNamespace {
+                mode: ns.get("mode").and_then(|x| x.as_str()).map(|x| x.to_string()),
+                ..Default::default()
+            };
+            for (field, target) in [
+                ("selected", &mut entry.selected),
+                ("fakeip", &mut entry.fakeip),
+            ] {
+                if let Some(m) = ns.get(field).and_then(|x| x.as_object()) {
+                    for (k, val) in m {
+                        if let Some(val) = val.as_str() {
+                            target.insert(k.clone(), val.to_string());
+                        }
+                    }
+                }
+            }
+            out.insert(id.clone(), entry);
+        }
+    }
+    Ok(out)
+}
+
+
 pub const CLASH_API_KEYS: &[&str] = &[
     "external_controller",
     "external_ui",
     "external_ui_download_url",
     "external_ui_download_detour",
+    "external_ui_http_client",
     "secret",
     "default_mode",
     "access_control_allow_origin",
     "access_control_allow_private_network",
-    "store_mode",
-    "store_selected",
-    "store_fakeip",
-    "cache_file",
-    "cache_id",
-];
-
-const CLASH_API_UNSUPPORTED_KEYS: &[&str] = &[
-    "external_ui",
-    "external_ui_download_url",
-    "external_ui_download_detour",
     "store_mode",
     "store_selected",
     "store_fakeip",
@@ -141,9 +297,15 @@ pub fn parse_and_validate(v: &Value) -> Result<ClashApiConfig> {
         if !CLASH_API_KEYS.contains(&ks) {
             return Err(anyhow!("experimental.clash_api: unknown field '{k}'"));
         }
-        if CLASH_API_UNSUPPORTED_KEYS.contains(&ks) && is_non_default(val) {
+        // external_ui static serving and cache persistence are wired;
+        // only UI auto-download remains unimplemented (loud, not faked).
+        if matches!(
+            ks,
+            "external_ui_download_url" | "external_ui_download_detour" | "external_ui_http_client"
+        ) && is_non_default(val)
+        {
             return Err(anyhow!(
-                "experimental.clash_api.{k} is not implemented in this kernel"
+                "experimental.clash_api.{k} is not implemented in this kernel (UI auto-download; pre-populate external_ui directory)"
             ));
         }
     }
@@ -300,10 +462,15 @@ pub(crate) fn has_direct_outbound(reg: &Registry) -> bool {
 
 pub struct ClashApi {
     cfg: ClashApiConfig,
+    /// Typed experimental config (cache_file/external_ui/store_*) from compat.
+    compat: CompatClashConfig,
+    store: Option<Arc<CacheStore>>,
+    router: Option<Arc<Router>>,
     registry: Registry,
     mode: Arc<RwLock<String>>,
     snapshot: ConfigSnapshot,
     rules: Vec<Value>,
+    final_outbound: String,
 }
 
 impl ClashApi {
@@ -321,24 +488,138 @@ impl ClashApi {
         registry: Registry,
         mode: Arc<RwLock<String>>,
     ) -> Result<Option<Arc<Self>>> {
-        let Some(raw) = cfg
+        Self::build(cfg, registry, mode, None)
+    }
+
+    /// Engine entry point: also wires the router (DNS query endpoint,
+    /// FakeIP cache restore/persistence).
+    pub fn from_config_with_router(
+        cfg: &Value,
+        registry: Registry,
+        router: Arc<Router>,
+    ) -> Result<Option<Arc<Self>>> {
+        let mode = router.clash_mode();
+        Self::build(cfg, registry, mode, Some(router))
+    }
+
+    fn build(
+        cfg: &Value,
+        registry: Registry,
+        mode: Arc<RwLock<String>>,
+        router: Option<Arc<Router>>,
+    ) -> Result<Option<Arc<Self>>> {
+        // Typed experimental AST: clash_api + cache_file + legacy migration.
+        // Present when either section exists (cache-only mode included).
+        let Some(compat) = crate::compat::parse_experimental(cfg)? else {
+            return Ok(None);
+        };
+        let parsed = match cfg
             .get("experimental")
             .and_then(|e| e.get("clash_api"))
             .filter(|v| !v.is_null())
-        else {
-            return Ok(None);
+        {
+            Some(raw) => parse_and_validate(raw)?,
+            None => ClashApiConfig {
+                external_controller: None,
+                secret: None,
+                default_mode: "rule".to_string(),
+                allow_origin: Vec::new(),
+                allow_private_network: false,
+            },
         };
-        let parsed = parse_and_validate(raw)?;
-        *mode.write().unwrap() = parsed.default_mode.clone();
+        let store = if compat.cache.enabled {
+            Some(CacheStore::open(&compat.cache.path, &compat.cache.cache_id)?)
+        } else {
+            None
+        };
+        // Restore persisted state (mode/selector/fakeip); mismatches warn,
+        // never fatal and never silent.
+        let mut initial_mode = parsed.default_mode.clone();
+        if let Some(store) = &store {
+            let ns = store.namespace();
+            if compat.store_mode {
+                if let Some(m) = ns.mode.as_deref().and_then(normalize_mode) {
+                    initial_mode = m.to_string();
+                } else if let Some(m) = &ns.mode {
+                    tracing::warn!("cache_file: stored mode '{m}' invalid, using default");
+                }
+            }
+            if compat.store_selected {
+                for (sel, member) in &ns.selected {
+                    let restored = registry
+                        .outbounds
+                        .get(sel)
+                        .and_then(|ob| ob.group_select(member));
+                    match restored {
+                        Some(Ok(())) => {}
+                        Some(Err(e)) => {
+                            tracing::warn!("cache_file: restore selector {sel}={member}: {e}")
+                        }
+                        None => tracing::warn!(
+                            "cache_file: restore selector {sel}={member}: not a selector"
+                        ),
+                    }
+                }
+            }
+            if compat.cache.store_fakeip && !ns.fakeip.is_empty() {
+                match &router {
+                    Some(r) => {
+                        if r.dns_client().restore_fakeip(&ns.fakeip) == 0 {
+                            tracing::warn!(
+                                "cache_file: stored fakeip mappings did not match any fakeip pool"
+                            );
+                        }
+                    }
+                    None => tracing::warn!(
+                        "cache_file: store_fakeip set but no router wired; mappings not restored"
+                    ),
+                }
+            }
+        }
+        *mode.write().unwrap() = initial_mode;
         let snapshot = ConfigSnapshot::from_config(cfg);
         let rules = build_rules_list(cfg);
+        let final_outbound = cfg
+            .get("route")
+            .and_then(|r| s(r, "final"))
+            .unwrap_or("")
+            .to_string();
         Ok(Some(Arc::new(Self {
             cfg: parsed,
+            compat,
+            store,
+            router,
             registry,
             mode,
             snapshot,
             rules,
+            final_outbound,
         })))
+    }
+
+    /// True when `serve()` has work: a controller listener and/or the
+    /// periodic FakeIP cache saver.
+    pub fn needs_serve(&self) -> bool {
+        self.listen_addr().is_some()
+            || (self.compat.cache.store_fakeip && self.store.is_some() && self.router.is_some())
+    }
+
+    fn spawn_fakeip_saver(self: &Arc<Self>) {
+        if !(self.compat.cache.store_fakeip && self.store.is_some() && self.router.is_some()) {
+            return;
+        }
+        let store = self.store.clone().unwrap();
+        let router = self.router.clone().unwrap();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(30));
+            loop {
+                tick.tick().await;
+                let snap = router.dns_client().fakeip_snapshot();
+                if !snap.is_empty() {
+                    let _ = store.set_fakeip(snap);
+                }
+            }
+        });
     }
 
     pub fn listen_addr(&self) -> Option<&str> {
@@ -351,11 +632,12 @@ impl ClashApi {
 
     /// Bind the configured `external_controller` address and serve HTTP/1.1 requests.
     pub async fn serve(self: Arc<Self>) -> Result<()> {
-        let addr = self
-            .cfg
-            .external_controller
-            .as_deref()
-            .ok_or_else(|| anyhow!("clash_api: external_controller not configured"))?;
+        self.spawn_fakeip_saver();
+        let Some(addr) = self.cfg.external_controller.as_deref() else {
+            // Cache-only mode: keep the saver alive, nothing to listen on.
+            std::future::pending::<()>().await;
+            return Ok(());
+        };
         let listener = TcpListener::bind(addr)
             .await
             .map_err(|e| anyhow!("clash_api: bind '{addr}': {e}"))?;
@@ -367,6 +649,7 @@ impl ClashApi {
     /// Bind `external_controller` and spawn the accept loop on Tokio, returning
     /// the bound local `SocketAddr` (useful with port `0` in tests) and task handle.
     pub async fn spawn(self: Arc<Self>) -> Result<(SocketAddr, JoinHandle<Result<()>>)> {
+        self.spawn_fakeip_saver();
         let addr = self
             .cfg
             .external_controller
@@ -453,6 +736,18 @@ impl ClashApi {
 
         let cors = self.cors_headers(origin, false);
 
+        // Static UI is served without auth (mihomo behaviour); API is not.
+        let ui_path = req.target.split('?').next().unwrap_or(&req.target);
+        if ui_path == "/ui" || ui_path.starts_with("/ui/") {
+            let mut resp = if req.method == "GET" {
+                self.serve_ui(ui_path)
+            } else {
+                HttpResponse::method_not_allowed()
+            };
+            resp.extra_headers.extend(cors);
+            return resp;
+        }
+
         if !self.check_auth(&req.headers) {
             let mut resp =
                 HttpResponse::json(401, "Unauthorized", &json!({"message": "Unauthorized"}));
@@ -474,7 +769,8 @@ impl ClashApi {
                     "OK",
                     &json!({
                         "version": env!("CARGO_PKG_VERSION"),
-                        "premium": true
+                        "premium": true,
+                        "meta": true
                     }),
                 ),
                 _ => HttpResponse::method_not_allowed(),
@@ -494,6 +790,18 @@ impl ClashApi {
             },
             "/proxies" => match req.method.as_str() {
                 "GET" => self.handle_get_proxies(),
+                _ => HttpResponse::method_not_allowed(),
+            },
+            "/group" => match req.method.as_str() {
+                "GET" => self.handle_get_groups(),
+                _ => HttpResponse::method_not_allowed(),
+            },
+            "/providers/proxies" => match req.method.as_str() {
+                "GET" => HttpResponse::json(200, "OK", &json!({"providers": {}})),
+                _ => HttpResponse::method_not_allowed(),
+            },
+            "/providers/rules" => match req.method.as_str() {
+                "GET" => HttpResponse::json(200, "OK", &json!({"providers": []})),
                 _ => HttpResponse::method_not_allowed(),
             },
             "/rules" => match req.method.as_str() {
@@ -524,31 +832,32 @@ impl ClashApi {
             },
             _ => {
                 if let Some(rest) = path.strip_prefix("/group/") {
-                    // API-02: mihomo group delay endpoint; explicit 501
-                    // instead of a misleading 404 or TCP-only probe.
-                    match rest.strip_suffix("/delay") {
-                        Some(encoded) if !encoded.is_empty() && !encoded.contains('/') => {
-                            if req.method != "GET" {
-                                HttpResponse::method_not_allowed()
-                            } else {
-                                match percent_decode(encoded) {
-                                    Err(e) => HttpResponse::bad_request(&format!(
-                                        "invalid group name encoding: {e}"
-                                    )),
-                                    Ok(name) if !self.registry.outbounds.contains_key(&name) => {
-                                        HttpResponse::not_found(&format!("group not found: {name}"))
-                                    }
-                                    Ok(_) => HttpResponse::json(
-                                        501,
-                                        "Not Implemented",
-                                        &json!({
-                                            "message": "group delay test is not implemented in this kernel"
-                                        }),
-                                    ),
+                    // Delay is probed asynchronously in handle_connection;
+                    // sync dispatch only validates name/method here.
+                    if let Some(encoded) = rest.strip_suffix("/delay") {
+                        if encoded.is_empty() || encoded.contains('/') {
+                            HttpResponse::not_found("not found")
+                        } else if req.method != "GET" {
+                            HttpResponse::method_not_allowed()
+                        } else {
+                            match percent_decode(encoded) {
+                                Err(e) => HttpResponse::bad_request(&format!(
+                                    "invalid group name encoding: {e}"
+                                )),
+                                Ok(name) if !self.registry.outbounds.contains_key(&name) => {
+                                    HttpResponse::not_found(&format!("group not found: {name}"))
                                 }
+                                Ok(_) => HttpResponse::json(
+                                    501,
+                                    "Not Implemented",
+                                    &json!({
+                                        "message": "delay probe requires the async server path"
+                                    }),
+                                ),
                             }
                         }
-                        _ => HttpResponse::not_found("not found"),
+                    } else {
+                        self.handle_proxy_subroute(&req.method, rest, &req.body)
                     }
                 } else if let Some(rest) = path.strip_prefix("/connections/") {
                     // DELETE /connections/{id}: same explicit 501 as the list.
@@ -592,6 +901,7 @@ impl ClashApi {
                 "allow-lan": self.snapshot.allow_lan,
                 "bind-address": self.snapshot.bind_address,
                 "mode": mode,
+                "mode-list": ["rule", "global", "direct"],
                 "log-level": self.snapshot.log_level,
                 "ipv6": self.snapshot.ipv6
             }),
@@ -642,6 +952,13 @@ impl ClashApi {
                 );
             }
             *self.mode.write().unwrap() = norm.to_string();
+            if self.compat.store_mode {
+                if let Some(store) = &self.store {
+                    if let Err(e) = store.set_mode(norm) {
+                        tracing::warn!("cache_file: persist mode: {e}");
+                    }
+                }
+            }
         }
         HttpResponse::no_content()
     }
@@ -668,7 +985,207 @@ impl ClashApi {
                 map.insert(tag.clone(), obj);
             }
         }
+        // GLOBAL mirrors upstream dashboards: Fallback over the groups,
+        // now = route final when it is a group. Never overwrites a real
+        // outbound literally tagged GLOBAL.
+        if !map.contains_key("GLOBAL") {
+            let groups: Vec<String> = self
+                .registry
+                .order
+                .iter()
+                .filter(|tag| {
+                    self.registry
+                        .outbounds
+                        .get(*tag)
+                        .is_some_and(|ob| matches!(ob.kind(), "selector" | "urltest"))
+                })
+                .cloned()
+                .collect();
+            if !groups.is_empty() {
+                let now = if groups.contains(&self.final_outbound) {
+                    self.final_outbound.clone()
+                } else {
+                    groups[0].clone()
+                };
+                map.insert(
+                    "GLOBAL".to_string(),
+                    json!({"all": groups, "history": [], "name": "GLOBAL", "now": now,
+                           "type": "Fallback", "udp": true}),
+                );
+            }
+        }
         HttpResponse::json(200, "OK", &json!({ "proxies": Value::Object(map) }))
+    }
+
+    fn handle_get_groups(&self) -> HttpResponse {
+        let groups: Vec<Value> = self
+            .registry
+            .order
+            .iter()
+            .filter(|tag| {
+                self.registry
+                    .outbounds
+                    .get(*tag)
+                    .is_some_and(|ob| matches!(ob.kind(), "selector" | "urltest"))
+            })
+            .filter_map(|tag| self.proxy_object(tag))
+            .collect();
+        HttpResponse::json(200, "OK", &json!({ "proxies": groups }))
+    }
+
+    fn serve_ui(&self, path: &str) -> HttpResponse {
+        if self.compat.external_ui.is_empty() {
+            return HttpResponse::not_found("external_ui not configured");
+        }
+        let rel = path.strip_prefix("/ui").unwrap_or("").trim_start_matches('/');
+        let rel = match percent_decode(rel) {
+            Ok(r) => r,
+            Err(e) => return HttpResponse::bad_request(&format!("invalid ui path: {e}")),
+        };
+        let rel = if rel.is_empty() { "index.html".to_string() } else { rel };
+        let root = Path::new(&self.compat.external_ui);
+        let file = root.join(&rel);
+        // Path traversal guard: canonical target must stay under root.
+        let (Ok(root_c), Ok(file_c)) = (root.canonicalize(), file.canonicalize()) else {
+            return HttpResponse::not_found("not found");
+        };
+        if !file_c.starts_with(&root_c) || !file_c.is_file() {
+            return HttpResponse::not_found("not found");
+        }
+        let body = match std::fs::read(&file_c) {
+            Ok(b) => b,
+            Err(e) => return HttpResponse::bad_request(&format!("external_ui read: {e}")),
+        };
+        let ctype: &'static str = match file_c.extension().and_then(|e| e.to_str()).unwrap_or("") {
+            "html" => "text/html; charset=utf-8",
+            "js" => "application/javascript",
+            "css" => "text/css",
+            "json" => "application/json",
+            "svg" => "image/svg+xml",
+            "png" => "image/png",
+            "ico" => "image/x-icon",
+            _ => "application/octet-stream",
+        };
+        HttpResponse {
+            status: 200,
+            reason: "OK",
+            body: Some(body),
+            content_type: Some(ctype),
+            extra_headers: Vec::new(),
+        }
+    }
+
+    /// Async endpoints (real delay probe, DNS query). Returns None for
+    /// paths handled by sync dispatch. Auth/CORS mirror dispatch.
+    async fn dispatch_async(&self, req: &HttpRequest) -> Option<HttpResponse> {
+        let path = req.target.split('?').next().unwrap_or(&req.target);
+        let is_delay = (path.starts_with("/proxies/") || path.starts_with("/group/"))
+            && path.ends_with("/delay");
+        if !is_delay && path != "/dns/query" {
+            return None;
+        }
+        let origin = req.headers.get("origin").map(|s| s.as_str());
+        let cors = self.cors_headers(origin, false);
+        let mut resp = if req.method == "OPTIONS" {
+            let mut r = HttpResponse::no_content();
+            r.extra_headers = self.cors_headers(origin, true);
+            return Some(r);
+        } else if !self.check_auth(&req.headers) {
+            let mut r =
+                HttpResponse::json(401, "Unauthorized", &json!({"message": "Unauthorized"}));
+            r.extra_headers.push(("WWW-Authenticate".to_string(), "Bearer".to_string()));
+            r
+        } else if path == "/dns/query" {
+            if req.method != "GET" {
+                HttpResponse::method_not_allowed()
+            } else {
+                self.handle_dns_query(req).await
+            }
+        } else {
+            self.handle_delay(req, path).await
+        };
+        resp.extra_headers.extend(cors);
+        Some(resp)
+    }
+
+    async fn handle_delay(&self, req: &HttpRequest, path: &str) -> HttpResponse {
+        if req.method != "GET" {
+            return HttpResponse::method_not_allowed();
+        }
+        let rest = path
+            .strip_prefix("/proxies/")
+            .or_else(|| path.strip_prefix("/group/"))
+            .unwrap_or("");
+        let Some(encoded) = rest.strip_suffix("/delay") else {
+            return HttpResponse::not_found("not found");
+        };
+        if encoded.is_empty() || encoded.contains('/') {
+            return HttpResponse::not_found("not found");
+        }
+        let name = match percent_decode(encoded) {
+            Ok(n) => n,
+            Err(e) => return HttpResponse::bad_request(&format!("invalid proxy name encoding: {e}")),
+        };
+        let Some(ob) = self.registry.outbounds.get(&name).cloned() else {
+            return HttpResponse::not_found(&format!("proxy not found: {name}"));
+        };
+        let query = parse_query_string(&req.target);
+        let url = query
+            .get("url")
+            .cloned()
+            .unwrap_or_else(|| "https://www.gstatic.com/generate_204".to_string());
+        let timeout_ms: u64 = query
+            .get("timeout")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(5000)
+            .clamp(1, 60_000);
+        match probe_http_delay(&ob, &url, timeout_ms).await {
+            Ok(ms) => HttpResponse::json(200, "OK", &json!({ "delay": ms })),
+            Err(e) => HttpResponse::json(
+                400,
+                "Bad Request",
+                &json!({ "message": format!("delay probe failed: {e}") }),
+            ),
+        }
+    }
+
+    async fn handle_dns_query(&self, req: &HttpRequest) -> HttpResponse {
+        let Some(router) = &self.router else {
+            return HttpResponse::json(
+                501,
+                "Not Implemented",
+                &json!({"message": "dns query endpoint requires router wiring"}),
+            );
+        };
+        let query = parse_query_string(&req.target);
+        let name = query.get("name").cloned().unwrap_or_default();
+        if name.is_empty() {
+            return HttpResponse::bad_request("missing name");
+        }
+        let qtype = match query.get("type").map(|v| v.to_ascii_uppercase()).as_deref() {
+            Some("AAAA") => 28,
+            Some("CNAME") => 5,
+            Some("TXT") => 16,
+            Some("MX") => 15,
+            _ => 1,
+        };
+        let wire = match crate::dns::build_query_pub(0, &name, qtype) {
+            Ok(q) => q,
+            Err(e) => return HttpResponse::bad_request(&e.to_string()),
+        };
+        match router.dns_client().exchange(&wire).await {
+            Ok(resp) => {
+                let answers = crate::dns::parse_answers_pub(&resp);
+                HttpResponse::json(
+                    200,
+                    "OK",
+                    &json!({"Status": 0, "TC": false, "RD": true, "RA": true, "AD": false,
+                            "CD": false, "Question": [{"name": name, "type": qtype}],
+                            "Answer": answers}),
+                )
+            }
+            Err(e) => HttpResponse::bad_request(&e.to_string()),
+        }
     }
 
     fn handle_proxy_subroute(&self, method: &str, rest: &str, body: &[u8]) -> HttpResponse {
@@ -692,7 +1209,7 @@ impl ClashApi {
                 501,
                 "Not Implemented",
                 &json!({
-                    "message": "proxy delay test is not implemented in this kernel"
+                    "message": "delay probe requires the async server path"
                 }),
             );
         }
@@ -731,13 +1248,108 @@ impl ClashApi {
                         "proxy '{name}' (type '{}') does not support manual selection",
                         ob.kind()
                     )),
-                    Some(Ok(())) => HttpResponse::no_content(),
+                    Some(Ok(())) => {
+                        if self.compat.store_selected {
+                            if let Some(store) = &self.store {
+                                if let Err(e) = store.set_selected(&name, target) {
+                                    tracing::warn!("cache_file: persist selector: {e}");
+                                }
+                            }
+                        }
+                        HttpResponse::no_content()
+                    }
                     Some(Err(e)) => HttpResponse::bad_request(&e.to_string()),
                 }
             }
             _ => HttpResponse::method_not_allowed(),
         }
     }
+}
+
+
+fn parse_query_string(target: &str) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    if let Some((_, q)) = target.split_once('?') {
+        for pair in q.split('&') {
+            if let Some((k, v)) = pair.split_once('=') {
+                let dec = |s: &str| {
+                    percent_decode(&s.replace('+', " ")).unwrap_or_else(|_| s.to_string())
+                };
+                out.insert(dec(k), dec(v));
+            }
+        }
+    }
+    out
+}
+
+/// Real HTTP delay probe: dial through the outbound, wrap TLS for
+/// https, send an HTTP/1.1 GET and read the status line. A TCP-only
+/// connect time is never reported as HTTP delay (API-02).
+async fn probe_http_delay(
+    ob: &crate::core::OutboundRef,
+    url: &str,
+    timeout_ms: u64,
+) -> Result<u64> {
+    let (is_https, rest) = if let Some(r) = url.strip_prefix("https://") {
+        (true, r)
+    } else if let Some(r) = url.strip_prefix("http://") {
+        (false, r)
+    } else {
+        return Err(anyhow!("delay url must be http:// or https://: {url}"));
+    };
+    let (authority, path) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, "/"),
+    };
+    if authority.is_empty() || authority.contains(['\r', '\n', ' ']) {
+        return Err(anyhow!("invalid delay url {url}"));
+    }
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((h, p)) if p.parse::<u16>().is_ok() => {
+            (h.trim_matches(['[', ']']).to_string(), p.parse::<u16>().unwrap())
+        }
+        _ => (
+            authority.trim_matches(['[', ']']).to_string(),
+            if is_https { 443 } else { 80 },
+        ),
+    };
+    let probe = async {
+        let start = std::time::Instant::now();
+        let dest = Addr::Domain(host.clone(), port);
+        let stream = crate::core::dial_tcp_timed(ob, &dest).await?;
+        let mut stream = if is_https {
+            let tls_cfg = json!({"enabled": true, "server_name": host});
+            crate::tls_util::tls_client(stream, &tls_cfg, &host).await?
+        } else {
+            stream
+        };
+        let req = format!(
+            "GET {path} HTTP/1.1\r\nHost: {authority}\r\nUser-Agent: singbox-rust-clash-delay\r\nConnection: close\r\n\r\n"
+        );
+        stream.write_all(req.as_bytes()).await?;
+        stream.flush().await?;
+        let mut buf = Vec::with_capacity(1024);
+        let mut tmp = [0u8; 1024];
+        loop {
+            if buf.windows(2).any(|w| w == b"\r\n") || buf.len() > 8192 {
+                break;
+            }
+            let n = stream.read(&mut tmp).await?;
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+        }
+        let head = String::from_utf8_lossy(&buf);
+        let status_line = head.lines().next().unwrap_or("");
+        if !status_line.starts_with("HTTP/") {
+            return Err(anyhow!("delay probe: non-HTTP response '{status_line}'"));
+        }
+        Ok(start.elapsed().as_millis() as u64)
+    };
+    tokio::time::timeout(Duration::from_millis(timeout_ms), probe)
+        .await
+        .map_err(|_| anyhow!("delay probe timeout after {timeout_ms}ms"))?
 }
 
 fn clash_proxy_type(kind: &str) -> &str {
@@ -1042,7 +1654,10 @@ fn find_header_end(buf: &[u8]) -> Option<usize> {
 
 async fn handle_connection(mut stream: TcpStream, api: Arc<ClashApi>) -> Result<()> {
     let resp = match read_http_request(&mut stream).await {
-        Ok(Some(req)) => api.dispatch(&req),
+        Ok(Some(req)) => match api.dispatch_async(&req).await {
+            Some(resp) => resp,
+            None => api.dispatch(&req),
+        },
         Ok(None) => return Ok(()),
         Err(e) => HttpResponse::bad_request(&e.to_string()),
     };
@@ -1116,9 +1731,11 @@ mod tests {
     }
 
     #[test]
-    fn api02_delay_endpoints_are_explicit_501() {
+    fn api02_delay_sync_dispatch_never_fakes_tcp_delay() {
         let api = test_api(true);
-        // Existing proxy: 501, never a TCP-only "delay" number.
+        // Sync dispatch cannot probe: explicit 501, never a TCP-only "delay"
+        // number. The real HTTP probe runs on the async server path
+        // (covered by clash_api_cli integration test).
         let resp = api.dispatch(&req(
             "GET",
             "/proxies/direct/delay?url=https://www.gstatic.com/generate_204&timeout=5000",
@@ -1139,6 +1756,37 @@ mod tests {
         assert_eq!(resp.status, 404);
         let resp = api.dispatch(&req("GET", "/group/%ZZ/delay", &[], b""));
         assert_eq!(resp.status, 400);
+    }
+
+    #[test]
+    fn cache_roundtrip_namespace_isolation_and_corrupt_recovery() {
+        let dir = std::env::temp_dir().join(format!("sb-cache-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("cache.db");
+        let path_s = path.to_string_lossy().to_string();
+        {
+            let store = CacheStore::open(&path_s, "a").unwrap();
+            store.set_mode("global").unwrap();
+            store.set_selected("proxy", "node1").unwrap();
+        }
+        {
+            let store = CacheStore::open(&path_s, "a").unwrap();
+            let ns = store.namespace();
+            assert_eq!(ns.mode.as_deref(), Some("global"));
+            assert_eq!(ns.selected.get("proxy").map(|x| x.as_str()), Some("node1"));
+            let other = CacheStore::open(&path_s, "b").unwrap();
+            assert!(other.namespace().mode.is_none(), "cache_id namespaces must isolate");
+        }
+        std::fs::write(&path, b"not json{{{").unwrap();
+        let store = CacheStore::open(&path_s, "a").unwrap();
+        assert!(store.namespace().mode.is_none());
+        assert!(
+            std::fs::read_dir(&dir).unwrap().any(|e| e
+                .map(|e| e.file_name().to_string_lossy().contains("corrupt"))
+                .unwrap_or(false)),
+            "corrupt file must be moved aside, not silently deleted"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

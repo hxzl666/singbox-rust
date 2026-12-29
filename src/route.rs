@@ -265,8 +265,8 @@ struct DefaultRuleMatcher {
     source_port_range: Vec<(u16, u16)>,
     network: Vec<String>,
     query_type: Vec<u16>,
+    clash_mode: Vec<String>,
     rule_set: Vec<String>,
-    clash_mode: Option<String>,
     /// True when any unsupported OS/device metadata filter is specified
     /// (`process_name`, `process_path`, `package_name`, `wifi_ssid`, `wifi_bssid`,
     /// `network_type`, `network_is_expensive`, `network_is_constrained`, etc.).
@@ -351,7 +351,7 @@ impl HeadlessRule {
 
     fn uses_clash_mode(&self) -> bool {
         match self {
-            HeadlessRule::Default(m) => m.clash_mode.is_some(),
+            HeadlessRule::Default(m) => !m.clash_mode.is_empty(),
             HeadlessRule::Logical { rules, .. } => rules.iter().any(|r| r.uses_clash_mode()),
         }
     }
@@ -442,10 +442,11 @@ impl DefaultRuleMatcher {
             .collect();
 
         let query_type = parse_query_type_list(v, "query_type")?;
+        let clash_mode = str_list(v, "clash_mode")
+            .into_iter()
+            .map(|m| m.to_ascii_lowercase())
+            .collect();
         let rule_set = str_list(v, "rule_set");
-        let clash_mode = s(v, "clash_mode")
-            .map(|m| m.trim().to_ascii_lowercase())
-            .filter(|m| !m.is_empty());
 
         for field in crate::validate::ROUTE_UNSUPPORTED_METADATA_MATCHERS {
             if has_nonempty_field(v, field) {
@@ -476,8 +477,8 @@ impl DefaultRuleMatcher {
             source_port_range,
             network,
             query_type,
-            rule_set,
             clash_mode,
+            rule_set,
             has_unmatchable_filter,
             invert,
         })
@@ -499,13 +500,6 @@ impl DefaultRuleMatcher {
             matched = false;
         }
 
-        if matched {
-            if let Some(ref want_mode) = self.clash_mode {
-                if eval.clash_mode != want_mode.as_str() {
-                    matched = false;
-                }
-            }
-        }
 
         if matched && !self.network.is_empty() && !self.network.iter().any(|n| n == &eval.network) {
             matched = false;
@@ -516,6 +510,13 @@ impl DefaultRuleMatcher {
                 Some(p) if self.protocol.iter().any(|x| x == p) => {}
                 _ => matched = false,
             }
+        }
+
+        if matched
+            && !self.clash_mode.is_empty()
+            && !self.clash_mode.iter().any(|m| m == eval.clash_mode)
+        {
+            matched = false;
         }
 
         if matched && !self.query_type.is_empty() {
@@ -865,6 +866,10 @@ impl Router {
             return self.reg.get(tag);
         }
         self.reg.first()
+    }
+
+    pub fn registry_get(&self, tag: &str) -> Result<OutboundRef> {
+        self.reg.get(tag)
     }
 
     pub async fn route_decision(
