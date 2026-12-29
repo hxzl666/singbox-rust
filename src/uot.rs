@@ -242,20 +242,23 @@ pub async fn serve(
                     let pump_sess = sess.clone();
                     let pump_writer = writer.clone();
                     let connect_dest2 = connect_dest.clone();
-                    pumps.insert(dest.clone(), tokio::spawn(async move {
-                        let _permit = _permit;
-                        while let Ok((from, data)) = pump_sess.recv().await {
-                            let pkt = match &connect_dest2 {
-                                Some(_) => encode_connect_packet(&data),
-                                None => encode_packet(&from, &data),
-                            };
-                            let Ok(pkt) = pkt else { break };
-                            let mut w = pump_writer.lock().await;
-                            if w.write_all(&pkt).await.is_err() || w.flush().await.is_err() {
-                                break;
+                    pumps.insert(
+                        dest.clone(),
+                        tokio::spawn(async move {
+                            let _permit = _permit;
+                            while let Ok((from, data)) = pump_sess.recv().await {
+                                let pkt = match &connect_dest2 {
+                                    Some(_) => encode_connect_packet(&data),
+                                    None => encode_packet(&from, &data),
+                                };
+                                let Ok(pkt) = pkt else { break };
+                                let mut w = pump_writer.lock().await;
+                                if w.write_all(&pkt).await.is_err() || w.flush().await.is_err() {
+                                    break;
+                                }
                             }
-                        }
-                    }));
+                        }),
+                    );
                     sess
                 }
             };

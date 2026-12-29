@@ -500,7 +500,6 @@ impl DefaultRuleMatcher {
             matched = false;
         }
 
-
         if matched && !self.network.is_empty() && !self.network.iter().any(|n| n == &eval.network) {
             matched = false;
         }

@@ -261,8 +261,8 @@ fn parse_settings_payload(payload: &[u8]) -> Result<()> {
 }
 
 fn parse_goaway_payload(payload: &[u8]) -> Result<u64> {
-    let (id, used) = decode_varint_slice(payload)
-        .map_err(|e| anyhow!("malformed GOAWAY payload: {e}"))?;
+    let (id, used) =
+        decode_varint_slice(payload).map_err(|e| anyhow!("malformed GOAWAY payload: {e}"))?;
     if used != payload.len() {
         bail!("trailing bytes in GOAWAY payload");
     }
@@ -302,8 +302,7 @@ fn qpack_decode_fields(
     block: &[u8],
     max_decoded_bytes: usize,
 ) -> std::result::Result<Vec<(String, String)>, (u32, anyhow::Error)> {
-    let mut dec =
-        simoom_qpack::Decoder::new(0, 0, qpack_decoder_section_cap(max_decoded_bytes));
+    let mut dec = simoom_qpack::Decoder::new(0, 0, qpack_decoder_section_cap(max_decoded_bytes));
     let fields = match dec.decode(0, block) {
         Ok(simoom_qpack::Decoded::Fields(fields)) => fields,
         Ok(simoom_qpack::Decoded::Blocked) => {
@@ -347,16 +346,10 @@ fn qpack_decode_fields(
     Ok(out)
 }
 
-
 fn is_hop_by_hop(lower: &str) -> bool {
     matches!(
         lower,
-        "connection"
-            | "keep-alive"
-            | "proxy-connection"
-            | "transfer-encoding"
-            | "upgrade"
-            | "host"
+        "connection" | "keep-alive" | "proxy-connection" | "transfer-encoding" | "upgrade" | "host"
     )
 }
 
@@ -703,10 +696,7 @@ async fn handle_peer_uni_stream(
                         return;
                     }
                     if let Err(e) = parse_settings_payload(&payload) {
-                        on_event(UniEvent::ProtocolError(
-                            H3_SETTINGS_ERROR,
-                            e.to_string(),
-                        ));
+                        on_event(UniEvent::ProtocolError(H3_SETTINGS_ERROR, e.to_string()));
                         return;
                     }
                     got_settings = true;
@@ -866,8 +856,12 @@ enum WriteCmd {
 
 type ReserveFuture = Pin<
     Box<
-        dyn Future<Output = std::result::Result<mpsc::OwnedPermit<WriteCmd>, mpsc::error::SendError<()>>>
-            + Send,
+        dyn Future<
+                Output = std::result::Result<
+                    mpsc::OwnedPermit<WriteCmd>,
+                    mpsc::error::SendError<()>,
+                >,
+            > + Send,
     >,
 >;
 
@@ -1146,9 +1140,9 @@ async fn run_write_pump(
                 let _ = ack.send(Ok(()));
             }
             WriteCmd::Shutdown(ack) => {
-                let res = send
-                    .finish()
-                    .map_err(|e| io::Error::new(io::ErrorKind::BrokenPipe, format!("h3 finish: {e}")));
+                let res = send.finish().map_err(|e| {
+                    io::Error::new(io::ErrorKind::BrokenPipe, format!("h3 finish: {e}"))
+                });
                 if let Err(ref e) = res {
                     let _ = err_tx.send(Some(e.to_string()));
                 }
@@ -1450,18 +1444,14 @@ async fn read_first_headers_block_inner(
             }
             Err(e) => return Err((H3_FRAME_ERROR, e)),
         };
-        let frame_len = read_varint(recv)
-            .await
-            .map_err(|e| (H3_FRAME_ERROR, e))?;
+        let frame_len = read_varint(recv).await.map_err(|e| (H3_FRAME_ERROR, e))?;
 
         match frame_ty {
             FRAME_HEADERS => {
                 if frame_len > encoded_cap {
                     return Err((
                         H3_MESSAGE_ERROR,
-                        anyhow!(
-                            "h3 HEADERS block length {frame_len} exceeds cap {encoded_cap}"
-                        ),
+                        anyhow!("h3 HEADERS block length {frame_len} exceeds cap {encoded_cap}"),
                     ));
                 }
                 let mut block = vec![0u8; frame_len as usize];
@@ -1690,34 +1680,36 @@ async fn handle_server_stream(
     let recv_body = spawn_read_body(recv);
     let (start_tx, start_rx) = oneshot::channel::<ResponseStart>();
 
-    let respond = Box::new(move |status: u16, headers: Vec<(String, String)>| -> Result<BoxStream> {
-        if !(100..=599).contains(&status) {
-            bail!("invalid HTTP status code: {status}");
-        }
-        for (k, _) in &headers {
-            if k.is_empty() || k.starts_with(':') {
-                bail!("invalid response header name: {k:?}");
+    let respond = Box::new(
+        move |status: u16, headers: Vec<(String, String)>| -> Result<BoxStream> {
+            if !(100..=599).contains(&status) {
+                bail!("invalid HTTP status code: {status}");
             }
-        }
-        let (body_tx, body_rx) = mpsc::channel(BODY_CHAN_CAP);
-        let (err_tx, err_rx) = watch::channel(None);
-        let aborted = Arc::new(AtomicBool::new(false));
-        let abort_notify = Arc::new(Notify::new());
-        let writer = H3BodyWriter::new(body_tx, err_rx, aborted.clone(), abort_notify.clone());
+            for (k, _) in &headers {
+                if k.is_empty() || k.starts_with(':') {
+                    bail!("invalid response header name: {k:?}");
+                }
+            }
+            let (body_tx, body_rx) = mpsc::channel(BODY_CHAN_CAP);
+            let (err_tx, err_rx) = watch::channel(None);
+            let aborted = Arc::new(AtomicBool::new(false));
+            let abort_notify = Arc::new(Notify::new());
+            let writer = H3BodyWriter::new(body_tx, err_rx, aborted.clone(), abort_notify.clone());
 
-        start_tx
-            .send(ResponseStart {
-                status,
-                headers,
-                body_rx,
-                aborted,
-                abort_notify,
-                err_tx,
-            })
-            .map_err(|_| anyhow!("h3 response stream closed before respond"))?;
+            start_tx
+                .send(ResponseStart {
+                    status,
+                    headers,
+                    body_rx,
+                    aborted,
+                    abort_notify,
+                    err_tx,
+                })
+                .map_err(|_| anyhow!("h3 response stream closed before respond"))?;
 
-        Ok(Box::pin(writer))
-    });
+            Ok(Box::pin(writer))
+        },
+    );
 
     handler(ServerExchange {
         request,
@@ -1736,7 +1728,9 @@ async fn handle_server_stream(
                 }
             };
             if let Err(e) = send.write_all(&header_frame).await {
-                let _ = start.err_tx.send(Some(format!("h3 write response HEADERS: {e}")));
+                let _ = start
+                    .err_tx
+                    .send(Some(format!("h3 write response HEADERS: {e}")));
                 return;
             }
             run_write_pump(
@@ -1894,9 +1888,8 @@ mod tests {
         let certified = rcgen::generate_simple_self_signed(vec!["localhost".into()])
             .expect("generate self-signed cert");
         let cert = rustls::pki_types::CertificateDer::from(certified.cert.der().to_vec());
-        let key = rustls::pki_types::PrivateKeyDer::Pkcs8(
-            certified.key_pair.serialize_der().into(),
-        );
+        let key =
+            rustls::pki_types::PrivateKeyDer::Pkcs8(certified.key_pair.serialize_der().into());
 
         let provider = Arc::new(crate::tls_util::ring_provider());
         let mut srv_tls = rustls::ServerConfig::builder_with_provider(provider.clone())
@@ -1906,8 +1899,8 @@ mod tests {
             .with_single_cert(vec![cert], key)
             .expect("server cert");
         srv_tls.alpn_protocols = vec![b"h3".to_vec()];
-        let quic_srv = quinn::crypto::rustls::QuicServerConfig::try_from(srv_tls)
-            .expect("quic server config");
+        let quic_srv =
+            quinn::crypto::rustls::QuicServerConfig::try_from(srv_tls).expect("quic server config");
         let mut srv_cfg = quinn::ServerConfig::with_crypto(Arc::new(quic_srv));
 
         let mut transport = quinn::TransportConfig::default();
@@ -1923,8 +1916,8 @@ mod tests {
             .with_custom_certificate_verifier(Arc::new(crate::quic_proto::InsecureVerifier))
             .with_no_client_auth();
         cli_tls.alpn_protocols = vec![b"h3".to_vec()];
-        let quic_cli = quinn::crypto::rustls::QuicClientConfig::try_from(cli_tls)
-            .expect("quic client config");
+        let quic_cli =
+            quinn::crypto::rustls::QuicClientConfig::try_from(cli_tls).expect("quic client config");
         let mut cli_cfg = quinn::ClientConfig::new(Arc::new(quic_cli));
         cli_cfg.transport_config(transport);
 
@@ -1948,9 +1941,8 @@ mod tests {
             .expect("bind server udp");
         let addr = srv_ep.local_addr().unwrap();
 
-        let mut cli_ep =
-            quinn::Endpoint::client("127.0.0.1:0".parse::<SocketAddr>().unwrap())
-                .expect("bind client udp");
+        let mut cli_ep = quinn::Endpoint::client("127.0.0.1:0".parse::<SocketAddr>().unwrap())
+            .expect("bind client udp");
         cli_ep.set_default_client_config(cli_cfg);
 
         let srv_accept = async {
@@ -2002,7 +1994,9 @@ mod tests {
     #[tokio::test]
     async fn test_post_echo_and_padding_header() {
         tokio::time::timeout(Duration::from_secs(10), async {
-            let Some((_se, _ce, srv_conn, cli_conn)) = make_quic_pair().await else { return };
+            let Some((_se, _ce, srv_conn, cli_conn)) = make_quic_pair().await else {
+                return;
+            };
             let srv_task = tokio::spawn(serve(srv_conn, echo_handler(), 0));
             let client = H3ClientConn::connect(cli_conn).await.unwrap();
 
@@ -2049,7 +2043,9 @@ mod tests {
     #[tokio::test]
     async fn test_get_end_of_stream_download() {
         tokio::time::timeout(Duration::from_secs(10), async {
-            let Some((_se, _ce, srv_conn, cli_conn)) = make_quic_pair().await else { return };
+            let Some((_se, _ce, srv_conn, cli_conn)) = make_quic_pair().await else {
+                return;
+            };
             let expected: Vec<u8> = (0..40_000).map(|i| (i % 251) as u8).collect();
             let expected_c = expected.clone();
 
@@ -2061,8 +2057,8 @@ mod tests {
                     ex.recv_body.read_to_end(&mut req_body).await.unwrap();
                     assert!(req_body.is_empty());
 
-                    let mut w = (ex.respond)(200, vec![("x-len".into(), data.len().to_string())])
-                        .unwrap();
+                    let mut w =
+                        (ex.respond)(200, vec![("x-len".into(), data.len().to_string())]).unwrap();
                     w.write_all(&data).await.unwrap();
                     w.shutdown().await.unwrap();
                 });
@@ -2098,7 +2094,9 @@ mod tests {
     #[tokio::test]
     async fn test_eight_concurrent_exchanges() {
         tokio::time::timeout(Duration::from_secs(15), async {
-            let Some((_se, _ce, srv_conn, cli_conn)) = make_quic_pair().await else { return };
+            let Some((_se, _ce, srv_conn, cli_conn)) = make_quic_pair().await else {
+                return;
+            };
             let srv_task = tokio::spawn(serve(srv_conn, echo_handler(), 0));
             let client = H3ClientConn::connect(cli_conn).await.unwrap();
 
@@ -2123,7 +2121,10 @@ mod tests {
                     });
                     let (head, mut body) = ex.response.await.unwrap();
                     assert_eq!(head.status, 201);
-                    assert_eq!(head.header("x-path"), Some(format!("/stream/{id}").as_str()));
+                    assert_eq!(
+                        head.header("x-path"),
+                        Some(format!("/stream/{id}").as_str())
+                    );
                     assert_eq!(
                         head.header("x-padding-echo"),
                         Some(format!("id-{id}").as_str())
@@ -2148,7 +2149,9 @@ mod tests {
     #[tokio::test]
     async fn test_half_close_client_finishes_then_reads_response() {
         tokio::time::timeout(Duration::from_secs(10), async {
-            let Some((_se, _ce, srv_conn, cli_conn)) = make_quic_pair().await else { return };
+            let Some((_se, _ce, srv_conn, cli_conn)) = make_quic_pair().await else {
+                return;
+            };
 
             // Server waits until full request body EOF before writing a multi-chunk response.
             let handler: ServerHandler = Arc::new(|mut ex: ServerExchange| {
@@ -2196,7 +2199,9 @@ mod tests {
     #[tokio::test]
     async fn test_handler_drop_without_respond_returns_500_and_keeps_conn_usable() {
         tokio::time::timeout(Duration::from_secs(10), async {
-            let Some((_se, _ce, srv_conn, cli_conn)) = make_quic_pair().await else { return };
+            let Some((_se, _ce, srv_conn, cli_conn)) = make_quic_pair().await else {
+                return;
+            };
 
             let handler: ServerHandler = Arc::new(|ex: ServerExchange| {
                 if ex.request.path == "/drop" {
@@ -2262,7 +2267,9 @@ mod tests {
     #[tokio::test]
     async fn test_server_close_marks_client_closed_and_errors_requests() {
         tokio::time::timeout(Duration::from_secs(10), async {
-            let Some((_se, _ce, srv_conn, cli_conn)) = make_quic_pair().await else { return };
+            let Some((_se, _ce, srv_conn, cli_conn)) = make_quic_pair().await else {
+                return;
+            };
             let srv_conn_close = srv_conn.clone();
             let srv_task = tokio::spawn(serve(srv_conn, echo_handler(), 0));
             let client = H3ClientConn::connect(cli_conn).await.unwrap();
@@ -2302,7 +2309,9 @@ mod tests {
     #[tokio::test]
     async fn test_max_header_bytes_rejection() {
         tokio::time::timeout(Duration::from_secs(10), async {
-            let Some((_se, _ce, srv_conn, cli_conn)) = make_quic_pair().await else { return };
+            let Some((_se, _ce, srv_conn, cli_conn)) = make_quic_pair().await else {
+                return;
+            };
             // Tight 256-byte decoded header limit.
             let srv_task = tokio::spawn(serve(srv_conn, echo_handler(), 256));
             let client = H3ClientConn::connect(cli_conn).await.unwrap();
@@ -2340,7 +2349,9 @@ mod tests {
     #[tokio::test]
     async fn test_drop_send_body_without_shutdown_resets_peer() {
         tokio::time::timeout(Duration::from_secs(10), async {
-            let Some((_se, _ce, srv_conn, cli_conn)) = make_quic_pair().await else { return };
+            let Some((_se, _ce, srv_conn, cli_conn)) = make_quic_pair().await else {
+                return;
+            };
             let (err_tx, err_rx) = oneshot::channel::<bool>();
             let err_tx = Arc::new(tokio::sync::Mutex::new(Some(err_tx)));
 
@@ -2389,7 +2400,9 @@ mod tests {
     #[tokio::test]
     async fn test_goaway_blocks_new_requests_allows_inflight() {
         tokio::time::timeout(Duration::from_secs(10), async {
-            let Some((_se, _ce, srv_conn, cli_conn)) = make_quic_pair().await else { return };
+            let Some((_se, _ce, srv_conn, cli_conn)) = make_quic_pair().await else {
+                return;
+            };
 
             // Raw mini-server on srv_conn that sends SETTINGS, accepts one request,
             // sends GOAWAY before replying, then finishes the in-flight response.
@@ -2481,7 +2494,9 @@ mod tests {
     #[tokio::test]
     async fn test_unknown_frames_trailers_and_data_before_headers() {
         tokio::time::timeout(Duration::from_secs(10), async {
-            let Some((_se, _ce, srv_conn, cli_conn)) = make_quic_pair().await else { return };
+            let Some((_se, _ce, srv_conn, cli_conn)) = make_quic_pair().await else {
+                return;
+            };
 
             // Raw mini-server testing:
             // Stream 1: GREASE unknown frame before HEADERS, DATA, unknown frame, trailers HEADERS.

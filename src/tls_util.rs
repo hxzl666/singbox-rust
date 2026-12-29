@@ -1081,7 +1081,11 @@ pub fn parse_pem(data: &str) -> Vec<(String, Vec<u8>)> {
     out
 }
 
-pub(crate) fn pem_from_cfg(cfg: &Value, inline_key: &str, path_key: &str) -> Result<Option<String>> {
+pub(crate) fn pem_from_cfg(
+    cfg: &Value,
+    inline_key: &str,
+    path_key: &str,
+) -> Result<Option<String>> {
     if let Some(p) = s(cfg, path_key) {
         return Ok(Some(std::fs::read_to_string(p)?));
     }
@@ -1242,7 +1246,6 @@ pub async fn tls_client(stream: BoxStream, cfg: &Value, default_sni: &str) -> Re
     Ok(Box::pin(tls))
 }
 
-
 /// Client TLS wrap reporting negotiated ALPN (xhttp H2/H1 decision).
 /// REALITY returns `None` (server selects no ALPN; xhttp forces H2).
 pub async fn tls_client_alpn(
@@ -1290,12 +1293,9 @@ pub async fn tls_accept_alpn(
     match tls_acceptor(cfg)? {
         None => Ok((Some(stream), None)),
         Some(acc) => {
-            let tls = tokio::time::timeout(
-                std::time::Duration::from_secs(30),
-                acc.accept(stream),
-            )
-            .await
-            .map_err(|_| anyhow!("tls server handshake timeout"))??;
+            let tls = tokio::time::timeout(std::time::Duration::from_secs(30), acc.accept(stream))
+                .await
+                .map_err(|_| anyhow!("tls server handshake timeout"))??;
             let alpn = tls.get_ref().1.alpn_protocol().map(|a| a.to_vec());
             Ok((Some(Box::pin(tls)), alpn))
         }

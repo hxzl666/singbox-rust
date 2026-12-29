@@ -60,7 +60,10 @@ fn smoke_valid_direct_config_checks_ok() {
         check_exit(r#"{"outbounds":[{"type":"direct","tag":"direct"}]}"#),
         0
     );
-    assert_ne!(check_exit(r#"{"outbounds":[{"type":"bogus","tag":"x"}]}"#), 0);
+    assert_ne!(
+        check_exit(r#"{"outbounds":[{"type":"bogus","tag":"x"}]}"#),
+        0
+    );
 }
 
 /// Desired Phase 0-3 behaviour. Each case: (label, config, expect_ok).
@@ -169,5 +172,9 @@ fn naive_utls_check_matrix() {
             failures.push(format!("{label}: exit={rc}, expect_ok={expect_ok}"));
         }
     }
-    assert!(failures.is_empty(), "check matrix failures:\n{}", failures.join("\n"));
+    assert!(
+        failures.is_empty(),
+        "check matrix failures:\n{}",
+        failures.join("\n")
+    );
 }

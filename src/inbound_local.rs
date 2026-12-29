@@ -202,14 +202,16 @@ async fn handle_socks(mut stream: TcpStream, ctx: Arc<InboundCtx>) -> Result<()>
                 };
                 match ctx.router.route_decision(&ctx.tag, &dest, &rctx).await? {
                     RouteDecision::HijackDns { .. } => {
-                        return handle_tcp_dns_hijack(&mut stream, &[], &ctx.router, &ctx.tag).await;
+                        return handle_tcp_dns_hijack(&mut stream, &[], &ctx.router, &ctx.tag)
+                            .await;
                     }
                     RouteDecision::Outbound {
                         outbound,
                         dest: final_dest,
                     } => {
                         if outbound.kind() == "dns" {
-                            return handle_tcp_dns_hijack(&mut stream, &[], &ctx.router, &ctx.tag).await;
+                            return handle_tcp_dns_hijack(&mut stream, &[], &ctx.router, &ctx.tag)
+                                .await;
                         }
                         let permit = crate::relay::try_acquire_established()
                             .ok_or_else(crate::relay::quota_error)?;
@@ -248,7 +250,8 @@ async fn handle_socks(mut stream: TcpStream, ctx: Arc<InboundCtx>) -> Result<()>
                     } => {
                         if outbound.kind() == "dns" {
                             send_socks_reply(&mut stream, 0x00, bnd.as_ref()).await?;
-                            return handle_tcp_dns_hijack(&mut stream, &[], &ctx.router, &ctx.tag).await;
+                            return handle_tcp_dns_hijack(&mut stream, &[], &ctx.router, &ctx.tag)
+                                .await;
                         }
                         let permit = crate::relay::try_acquire_established()
                             .ok_or_else(crate::relay::quota_error)?;
@@ -658,14 +661,16 @@ async fn handle_http(mut stream: TcpStream, ctx: Arc<InboundCtx>) -> Result<()> 
             };
             match ctx.router.route_decision(&ctx.tag, &dest, &rctx).await? {
                 RouteDecision::HijackDns { .. } => {
-                    return handle_tcp_dns_hijack(&mut stream, leftover, &ctx.router, &ctx.tag).await;
+                    return handle_tcp_dns_hijack(&mut stream, leftover, &ctx.router, &ctx.tag)
+                        .await;
                 }
                 RouteDecision::Outbound {
                     outbound,
                     dest: final_dest,
                 } => {
                     if outbound.kind() == "dns" {
-                        return handle_tcp_dns_hijack(&mut stream, leftover, &ctx.router, &ctx.tag).await;
+                        return handle_tcp_dns_hijack(&mut stream, leftover, &ctx.router, &ctx.tag)
+                            .await;
                     }
                     let permit = crate::relay::try_acquire_established()
                         .ok_or_else(crate::relay::quota_error)?;
@@ -715,7 +720,8 @@ async fn handle_http(mut stream: TcpStream, ctx: Arc<InboundCtx>) -> Result<()> 
                             .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
                             .await?;
                         stream.flush().await?;
-                        return handle_tcp_dns_hijack(&mut stream, leftover, &ctx.router, &ctx.tag).await;
+                        return handle_tcp_dns_hijack(&mut stream, leftover, &ctx.router, &ctx.tag)
+                            .await;
                     }
                     let permit = crate::relay::try_acquire_established()
                         .ok_or_else(crate::relay::quota_error)?;

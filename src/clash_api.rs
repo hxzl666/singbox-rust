@@ -183,7 +183,10 @@ fn parse_cache(raw: &[u8]) -> Result<HashMap<String, CacheNamespace>> {
     if let Some(nss) = v.get("namespaces").and_then(|x| x.as_object()) {
         for (id, ns) in nss {
             let mut entry = CacheNamespace {
-                mode: ns.get("mode").and_then(|x| x.as_str()).map(|x| x.to_string()),
+                mode: ns
+                    .get("mode")
+                    .and_then(|x| x.as_str())
+                    .map(|x| x.to_string()),
                 ..Default::default()
             };
             for (field, target) in [
@@ -203,7 +206,6 @@ fn parse_cache(raw: &[u8]) -> Result<HashMap<String, CacheNamespace>> {
     }
     Ok(out)
 }
-
 
 pub const CLASH_API_KEYS: &[&str] = &[
     "external_controller",
@@ -528,7 +530,10 @@ impl ClashApi {
             },
         };
         let store = if compat.cache.enabled {
-            Some(CacheStore::open(&compat.cache.path, &compat.cache.cache_id)?)
+            Some(CacheStore::open(
+                &compat.cache.path,
+                &compat.cache.cache_id,
+            )?)
         } else {
             None
         };
@@ -1037,12 +1042,19 @@ impl ClashApi {
         if self.compat.external_ui.is_empty() {
             return HttpResponse::not_found("external_ui not configured");
         }
-        let rel = path.strip_prefix("/ui").unwrap_or("").trim_start_matches('/');
+        let rel = path
+            .strip_prefix("/ui")
+            .unwrap_or("")
+            .trim_start_matches('/');
         let rel = match percent_decode(rel) {
             Ok(r) => r,
             Err(e) => return HttpResponse::bad_request(&format!("invalid ui path: {e}")),
         };
-        let rel = if rel.is_empty() { "index.html".to_string() } else { rel };
+        let rel = if rel.is_empty() {
+            "index.html".to_string()
+        } else {
+            rel
+        };
         let root = Path::new(&self.compat.external_ui);
         let file = root.join(&rel);
         // Path traversal guard: canonical target must stay under root.
@@ -1093,7 +1105,8 @@ impl ClashApi {
         } else if !self.check_auth(&req.headers) {
             let mut r =
                 HttpResponse::json(401, "Unauthorized", &json!({"message": "Unauthorized"}));
-            r.extra_headers.push(("WWW-Authenticate".to_string(), "Bearer".to_string()));
+            r.extra_headers
+                .push(("WWW-Authenticate".to_string(), "Bearer".to_string()));
             r
         } else if path == "/dns/query" {
             if req.method != "GET" {
@@ -1124,7 +1137,9 @@ impl ClashApi {
         }
         let name = match percent_decode(encoded) {
             Ok(n) => n,
-            Err(e) => return HttpResponse::bad_request(&format!("invalid proxy name encoding: {e}")),
+            Err(e) => {
+                return HttpResponse::bad_request(&format!("invalid proxy name encoding: {e}"))
+            }
         };
         let Some(ob) = self.registry.outbounds.get(&name).cloned() else {
             return HttpResponse::not_found(&format!("proxy not found: {name}"));
@@ -1266,7 +1281,6 @@ impl ClashApi {
     }
 }
 
-
 fn parse_query_string(target: &str) -> HashMap<String, String> {
     let mut out = HashMap::new();
     if let Some((_, q)) = target.split_once('?') {
@@ -1305,9 +1319,10 @@ async fn probe_http_delay(
         return Err(anyhow!("invalid delay url {url}"));
     }
     let (host, port) = match authority.rsplit_once(':') {
-        Some((h, p)) if p.parse::<u16>().is_ok() => {
-            (h.trim_matches(['[', ']']).to_string(), p.parse::<u16>().unwrap())
-        }
+        Some((h, p)) if p.parse::<u16>().is_ok() => (
+            h.trim_matches(['[', ']']).to_string(),
+            p.parse::<u16>().unwrap(),
+        ),
         _ => (
             authority.trim_matches(['[', ']']).to_string(),
             if is_https { 443 } else { 80 },
@@ -1775,7 +1790,10 @@ mod tests {
             assert_eq!(ns.mode.as_deref(), Some("global"));
             assert_eq!(ns.selected.get("proxy").map(|x| x.as_str()), Some("node1"));
             let other = CacheStore::open(&path_s, "b").unwrap();
-            assert!(other.namespace().mode.is_none(), "cache_id namespaces must isolate");
+            assert!(
+                other.namespace().mode.is_none(),
+                "cache_id namespaces must isolate"
+            );
         }
         std::fs::write(&path, b"not json{{{").unwrap();
         let store = CacheStore::open(&path_s, "a").unwrap();

@@ -52,10 +52,21 @@ pub fn parse_config(cfg: &Value) -> Result<HttpTransportConfig> {
                 }
             }
         }
-        Some(other) => return Err(anyhow!("http transport host must be string or list, got {other}")),
+        Some(other) => {
+            return Err(anyhow!(
+                "http transport host must be string or list, got {other}"
+            ))
+        }
     }
-    let path = s(cfg, "path").filter(|p| !p.is_empty()).unwrap_or("/").to_string();
-    let path = if path.starts_with('/') { path } else { format!("/{path}") };
+    let path = s(cfg, "path")
+        .filter(|p| !p.is_empty())
+        .unwrap_or("/")
+        .to_string();
+    let path = if path.starts_with('/') {
+        path
+    } else {
+        format!("/{path}")
+    };
     let method = s(cfg, "method").unwrap_or("").to_string();
     let mut headers = Vec::new();
     if let Some(h) = cfg.get("headers") {
@@ -73,7 +84,11 @@ pub fn parse_config(cfg: &Value) -> Result<HttpTransportConfig> {
                         headers.push((k.clone(), x.to_string()));
                     }
                 }
-                _ => return Err(anyhow!("http transport header '{k}' must be string or list")),
+                _ => {
+                    return Err(anyhow!(
+                        "http transport header '{k}' must be string or list"
+                    ))
+                }
             }
         }
     }
@@ -90,8 +105,15 @@ pub fn parse_config(cfg: &Value) -> Result<HttpTransportConfig> {
         for k in obj.keys() {
             if !matches!(
                 k.as_str(),
-                "type" | "host" | "path" | "method" | "headers" | "idle_timeout" | "ping_timeout"
-                    | "_tls_cfg" | "_sni"
+                "type"
+                    | "host"
+                    | "path"
+                    | "method"
+                    | "headers"
+                    | "idle_timeout"
+                    | "ping_timeout"
+                    | "_tls_cfg"
+                    | "_sni"
             ) {
                 return Err(anyhow!("http transport: unknown field '{k}'"));
             }
@@ -220,7 +242,8 @@ fn h2_client(stream: BoxStream, tc: HttpTransportConfig, host: String) -> BoxStr
                 tokio::spawn(async move {
                     loop {
                         tokio::time::sleep(idle).await;
-                        match tokio::time::timeout(ping_timeout, pp.ping(h2::Ping::opaque())).await {
+                        match tokio::time::timeout(ping_timeout, pp.ping(h2::Ping::opaque())).await
+                        {
                             Ok(Ok(_pong)) => continue,
                             _ => {
                                 conn_abort.abort();
@@ -236,7 +259,11 @@ fn h2_client(stream: BoxStream, tc: HttpTransportConfig, host: String) -> BoxStr
             Ok(r) => r,
             Err(_) => return,
         };
-        let method = if tc.method.is_empty() { "PUT" } else { &tc.method };
+        let method = if tc.method.is_empty() {
+            "PUT"
+        } else {
+            &tc.method
+        };
         let mut req = http::Request::builder()
             .method(method)
             .uri(format!("https://{host}{}", tc.path));
@@ -306,7 +333,9 @@ fn h2_server(stream: BoxStream, tc: HttpTransportConfig) -> BoxStream {
                 return;
             }
         };
-        let Some(accepted) = conn.accept().await else { return };
+        let Some(accepted) = conn.accept().await else {
+            return;
+        };
         let (req, mut respond) = match accepted {
             Ok(v) => v,
             Err(_) => return,
@@ -435,7 +464,11 @@ async fn http1_client(
     tc: HttpTransportConfig,
     host: String,
 ) -> Result<BoxStream> {
-    let method = if tc.method.is_empty() { "PUT" } else { &tc.method };
+    let method = if tc.method.is_empty() {
+        "PUT"
+    } else {
+        &tc.method
+    };
     let mut head = format!("{method} {} HTTP/1.1\r\nHost: {host}\r\n", tc.path);
     for (k, v) in &tc.headers {
         if !k.eq_ignore_ascii_case("host") {
@@ -483,8 +516,7 @@ async fn http1_server(mut stream: BoxStream, tc: HttpTransportConfig) -> Result<
         return Err(anyhow!("http transport server reject: {e}"));
     }
     let mut resp =
-        "HTTP/1.1 200 OK\r\nCache-Control: no-store\r\nTransfer-Encoding: chunked\r\n"
-            .to_string();
+        "HTTP/1.1 200 OK\r\nCache-Control: no-store\r\nTransfer-Encoding: chunked\r\n".to_string();
     for (k, v) in &tc.headers {
         resp.push_str(&format!("{k}: {v}\r\n"));
     }
@@ -578,11 +610,11 @@ fn chunked_bridge(stream: BoxStream, initial: Vec<u8>) -> BoxStream {
                 }
             };
             let size_str = String::from_utf8_lossy(&pending[..line_end]).to_string();
-            let size = match usize::from_str_radix(size_str.trim().split(';').next().unwrap_or(""), 16)
-            {
-                Ok(s) => s,
-                Err(_) => break,
-            };
+            let size =
+                match usize::from_str_radix(size_str.trim().split(';').next().unwrap_or(""), 16) {
+                    Ok(s) => s,
+                    Err(_) => break,
+                };
             pending.drain(..line_end + 2);
             if size == 0 {
                 break;
@@ -657,7 +689,9 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(200)).await;
         });
         let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
-        let mut c = client(Box::pin(tcp), &cfg, &Addr::Socket(addr)).await.unwrap();
+        let mut c = client(Box::pin(tcp), &cfg, &Addr::Socket(addr))
+            .await
+            .unwrap();
         c.write_all(b"hello").await.unwrap();
         c.flush().await.unwrap();
         let mut buf = [0u8; 6];
@@ -686,7 +720,9 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(200)).await;
         });
         let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
-        let mut c = client(Box::pin(tcp), &cfg, &Addr::Socket(addr)).await.unwrap();
+        let mut c = client(Box::pin(tcp), &cfg, &Addr::Socket(addr))
+            .await
+            .unwrap();
         c.write_all(b"hello").await.unwrap();
         c.flush().await.unwrap();
         let mut buf = [0u8; 6];

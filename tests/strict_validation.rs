@@ -106,7 +106,10 @@ fn reject_09_tls_acme_on_inbound() {
         }],
         "outbounds": [{ "type": "direct", "tag": "direct" }]
     });
-    assert_reject(&cfg, "tls.acme not implemented (use certificate_path/key_path)");
+    assert_reject(
+        &cfg,
+        "tls.acme not implemented (use certificate_path/key_path)",
+    );
 }
 
 #[test]
@@ -125,7 +128,10 @@ fn reject_10_tls_acme_enabled_true_on_outbound() {
             }
         }]
     });
-    assert_reject(&cfg, "tls.acme not implemented (use certificate_path/key_path)");
+    assert_reject(
+        &cfg,
+        "tls.acme not implemented (use certificate_path/key_path)",
+    );
 }
 
 #[test]
@@ -558,7 +564,8 @@ fn reject_35_multiplex_unknown_field_and_enabled() {
 
 #[test]
 fn valid_examples_minimal_passes() {
-    let text = std::fs::read_to_string("examples/minimal.json").expect("read examples/minimal.json");
+    let text =
+        std::fs::read_to_string("examples/minimal.json").expect("read examples/minimal.json");
     let cfg: Value = serde_json::from_str(&text).expect("parse minimal.json");
     let lines = check(&cfg).expect("minimal.json must pass check()");
     assert!(!lines.is_empty());
@@ -770,13 +777,28 @@ fn reject_37_route_value_types_and_action_scoped_fields() {
     // Malformed matcher field types
     let bad_rules: &[(&str, Value)] = &[
         ("domain", json!({ "domain": 123, "outbound": "direct" })),
-        ("domain_suffix", json!({ "domain_suffix": [123], "outbound": "direct" })),
+        (
+            "domain_suffix",
+            json!({ "domain_suffix": [123], "outbound": "direct" }),
+        ),
         ("port", json!({ "port": "80", "outbound": "direct" })),
         ("port", json!({ "port": [70000], "outbound": "direct" })),
-        ("invert", json!({ "domain": "a.com", "invert": "yes", "outbound": "direct" })),
-        ("ip_is_private", json!({ "ip_is_private": "true", "outbound": "direct" })),
-        ("clash_mode", json!({ "clash_mode": 123, "outbound": "direct" })),
-        ("rules", json!({ "type": "logical", "mode": "and", "rules": "nope", "outbound": "direct" })),
+        (
+            "invert",
+            json!({ "domain": "a.com", "invert": "yes", "outbound": "direct" }),
+        ),
+        (
+            "ip_is_private",
+            json!({ "ip_is_private": "true", "outbound": "direct" }),
+        ),
+        (
+            "clash_mode",
+            json!({ "clash_mode": 123, "outbound": "direct" }),
+        ),
+        (
+            "rules",
+            json!({ "type": "logical", "mode": "and", "rules": "nope", "outbound": "direct" }),
+        ),
         ("action", json!({ "domain": "a.com", "action": 123 })),
         ("outbound", json!({ "domain": "a.com", "outbound": 123 })),
     ];
@@ -790,15 +812,42 @@ fn reject_37_route_value_types_and_action_scoped_fields() {
 
     // Action-scoped fields on wrong actions
     let scoped_bad: &[(&str, Value)] = &[
-        ("outbound", json!({ "domain": "a.com", "action": "reject", "outbound": "direct" })),
-        ("outbound", json!({ "domain": "a.com", "action": "sniff", "outbound": "direct" })),
-        ("server", json!({ "domain": "a.com", "action": "route", "outbound": "direct", "server": "loc" })),
-        ("strategy", json!({ "domain": "a.com", "action": "route", "outbound": "direct", "strategy": "ipv4_only" })),
-        ("disable_cache", json!({ "domain": "a.com", "action": "route", "outbound": "direct", "disable_cache": true })),
-        ("sniffer", json!({ "domain": "a.com", "action": "route", "outbound": "direct", "sniffer": ["tls"] })),
-        ("override_destination", json!({ "domain": "a.com", "action": "route", "outbound": "direct", "override_destination": true })),
-        ("method", json!({ "domain": "a.com", "action": "route", "outbound": "direct", "method": "drop" })),
-        ("no_drop", json!({ "domain": "a.com", "action": "route", "outbound": "direct", "no_drop": true })),
+        (
+            "outbound",
+            json!({ "domain": "a.com", "action": "reject", "outbound": "direct" }),
+        ),
+        (
+            "outbound",
+            json!({ "domain": "a.com", "action": "sniff", "outbound": "direct" }),
+        ),
+        (
+            "server",
+            json!({ "domain": "a.com", "action": "route", "outbound": "direct", "server": "loc" }),
+        ),
+        (
+            "strategy",
+            json!({ "domain": "a.com", "action": "route", "outbound": "direct", "strategy": "ipv4_only" }),
+        ),
+        (
+            "disable_cache",
+            json!({ "domain": "a.com", "action": "route", "outbound": "direct", "disable_cache": true }),
+        ),
+        (
+            "sniffer",
+            json!({ "domain": "a.com", "action": "route", "outbound": "direct", "sniffer": ["tls"] }),
+        ),
+        (
+            "override_destination",
+            json!({ "domain": "a.com", "action": "route", "outbound": "direct", "override_destination": true }),
+        ),
+        (
+            "method",
+            json!({ "domain": "a.com", "action": "route", "outbound": "direct", "method": "drop" }),
+        ),
+        (
+            "no_drop",
+            json!({ "domain": "a.com", "action": "route", "outbound": "direct", "no_drop": true }),
+        ),
     ];
     for (field, rule) in scoped_bad {
         let cfg = json!({

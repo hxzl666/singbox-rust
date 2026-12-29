@@ -363,12 +363,18 @@ fn parse_h3_response(raw: &[u8]) -> Result<Vec<u8>> {
         None => return Err(anyhow!("doh3: no :status in response")),
     }
     if let Some(ct) = content_type {
-        if !ct.to_ascii_lowercase().starts_with("application/dns-message") {
+        if !ct
+            .to_ascii_lowercase()
+            .starts_with("application/dns-message")
+        {
             return Err(anyhow!("doh3: unexpected content-type {ct}"));
         }
     }
     if body.len() < 12 {
-        return Err(anyhow!("doh3: response body too short ({} bytes)", body.len()));
+        return Err(anyhow!(
+            "doh3: response body too short ({} bytes)",
+            body.len()
+        ));
     }
     Ok(body)
 }
@@ -399,8 +405,7 @@ mod tests {
         assert!(parse_h3_response(&bad).is_err());
     }
     fn test_server(alpn: &[u8]) -> (quinn::Endpoint, SocketAddr) {
-        let certified =
-            rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
         let cert = rustls::pki_types::CertificateDer::from(certified.cert.der().to_vec());
         let key =
             rustls::pki_types::PrivateKeyDer::Pkcs8(certified.key_pair.serialize_der().into());
@@ -455,13 +460,20 @@ mod tests {
             recv.read_exact(&mut req).await.unwrap();
             assert_eq!(&req[..2], &[0, 0], "DoQ message ID must be zeroed");
             let resp = dns_response(&req);
-            send.write_all(&(resp.len() as u16).to_be_bytes()).await.unwrap();
+            send.write_all(&(resp.len() as u16).to_be_bytes())
+                .await
+                .unwrap();
             send.write_all(&resp).await.unwrap();
             send.finish().unwrap();
             tokio::time::sleep(Duration::from_millis(300)).await;
         });
-        let tls = DnsTlsOpts { server_name: None, insecure: true };
-        let resp = query_doq(addr, "localhost", &tls, &dns_query()).await.unwrap();
+        let tls = DnsTlsOpts {
+            server_name: None,
+            insecure: true,
+        };
+        let resp = query_doq(addr, "localhost", &tls, &dns_query())
+            .await
+            .unwrap();
         assert_eq!(&resp[..2], &[0x12, 0x34], "message ID restored");
         assert_eq!(&resp[resp.len() - 4..], &[93, 184, 216, 34]);
     }
@@ -499,7 +511,9 @@ mod tests {
                 }
             }
             assert!(headers.iter().any(|(k, v)| k == ":method" && v == "POST"));
-            assert!(headers.iter().any(|(k, v)| k == ":path" && v == "/dns-query"));
+            assert!(headers
+                .iter()
+                .any(|(k, v)| k == ":path" && v == "/dns-query"));
             let resp = dns_response(&body);
             let mut out = h3_frame(
                 0x01,
@@ -513,11 +527,21 @@ mod tests {
             send.finish().unwrap();
             tokio::time::sleep(Duration::from_millis(300)).await;
         });
-        let tls = DnsTlsOpts { server_name: None, insecure: true };
-        let resp = query_doh3(addr, "localhost", addr.port(), "/dns-query", &[], &tls, &dns_query())
-            .await
-            .unwrap();
+        let tls = DnsTlsOpts {
+            server_name: None,
+            insecure: true,
+        };
+        let resp = query_doh3(
+            addr,
+            "localhost",
+            addr.port(),
+            "/dns-query",
+            &[],
+            &tls,
+            &dns_query(),
+        )
+        .await
+        .unwrap();
         assert_eq!(&resp[resp.len() - 4..], &[93, 184, 216, 34]);
     }
-
 }

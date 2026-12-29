@@ -179,8 +179,7 @@ impl Registry {
 /// Checked seconds -> Duration (negative/NaN/inf are config errors,
 /// never panics).
 pub fn duration_from_secs_f64(secs: f64) -> Result<std::time::Duration> {
-    std::time::Duration::try_from_secs_f64(secs)
-        .map_err(|_| anyhow!("bad duration seconds {secs}"))
+    std::time::Duration::try_from_secs_f64(secs).map_err(|_| anyhow!("bad duration seconds {secs}"))
 }
 
 /// Parse a Go-style duration ("300ms", "5s", "1m30s", "2h45m") or a

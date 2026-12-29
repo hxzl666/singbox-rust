@@ -342,7 +342,9 @@ async fn clash_api_full_tcp_localhost() {
     let probe_addr = probe_listener.local_addr().unwrap();
     let probe_srv = tokio::spawn(async move {
         loop {
-            let Ok((mut s, _)) = probe_listener.accept().await else { break };
+            let Ok((mut s, _)) = probe_listener.accept().await else {
+                break;
+            };
             tokio::spawn(async move {
                 let mut buf = [0u8; 2048];
                 let _ = s.read(&mut buf).await;
@@ -402,7 +404,7 @@ fn clash_api_rejects_unknown_and_unsupported_fields() {
         });
         let err = Engine::new(&cfg)
             .err()
-            .expect(&format!("Engine::new must reject '{expected_field}'"));
+            .unwrap_or_else(|| panic!("Engine::new must reject '{expected_field}'"));
         let msg = err.to_string();
         assert!(
             msg.contains(expected_field),
@@ -464,10 +466,7 @@ fn jsonc_comment_stripping_and_deep_merge() {
     }
     "#;
     let parsed = parse_json_with_comments(input).expect("parse JSONC");
-    assert_eq!(
-        parsed["url"],
-        "https://example.com/a//b/*not-a-comment*/"
-    );
+    assert_eq!(parsed["url"], "https://example.com/a//b/*not-a-comment*/");
     assert_eq!(parsed["escaped"], "quote \" // still string");
     assert_eq!(parsed["log"]["level"], "info");
 
@@ -612,7 +611,14 @@ async fn clash_api_mode_wired_to_router_and_clash_mode_rule() {
     );
 
     // mode=global: clash_mode="global" rule matches -> block
-    let r = http_req(addr2, "PATCH", "/configs", &[], Some(r#"{"mode":"global"}"#)).await;
+    let r = http_req(
+        addr2,
+        "PATCH",
+        "/configs",
+        &[],
+        Some(r#"{"mode":"global"}"#),
+    )
+    .await;
     assert_eq!(r.status, 204);
     assert_eq!(
         eng2.router.route("in", &other).await.unwrap().tag(),
@@ -620,7 +626,14 @@ async fn clash_api_mode_wired_to_router_and_clash_mode_rule() {
     );
 
     // mode=direct: rule-only.example no longer matches rule, routes to direct
-    let r = http_req(addr2, "PATCH", "/configs", &[], Some(r#"{"mode":"direct"}"#)).await;
+    let r = http_req(
+        addr2,
+        "PATCH",
+        "/configs",
+        &[],
+        Some(r#"{"mode":"direct"}"#),
+    )
+    .await;
     assert_eq!(r.status, 204);
     assert_eq!(
         eng2.router
@@ -646,7 +659,14 @@ async fn clash_api_mode_wired_to_router_and_clash_mode_rule() {
     let eng3 = Engine::new(&cfg_nodirect).unwrap();
     let api3 = eng3.clash_api().unwrap();
     let (addr3, handle3) = api3.spawn().await.unwrap();
-    let r = http_req(addr3, "PATCH", "/configs", &[], Some(r#"{"mode":"direct"}"#)).await;
+    let r = http_req(
+        addr3,
+        "PATCH",
+        "/configs",
+        &[],
+        Some(r#"{"mode":"direct"}"#),
+    )
+    .await;
     assert_eq!(r.status, 400);
     handle3.abort();
 }
@@ -698,10 +718,14 @@ fn cli_format_merge_dir_and_unimplemented_commands() {
     assert!(fmt_w.status.success());
     let written = std::fs::read_to_string(&fmt_copy).unwrap();
     assert!(!written.contains("// comment"));
-    assert_eq!(serde_json::from_str::<Value>(&written).unwrap(), json!({"a": 1}));
+    assert_eq!(
+        serde_json::from_str::<Value>(&written).unwrap(),
+        json!({"a": 1})
+    );
 
     // Re-running format -w on an already-formatted file must skip writing (preserve mtime).
-    let old_time = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000);
+    let old_time =
+        std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000);
     std::fs::OpenOptions::new()
         .write(true)
         .open(&fmt_copy)
@@ -715,7 +739,10 @@ fn cli_format_merge_dir_and_unimplemented_commands() {
         .unwrap();
     assert!(fmt_w2.status.success());
     let mtime_after = std::fs::metadata(&fmt_copy).unwrap().modified().unwrap();
-    assert_eq!(mtime_before, mtime_after, "format -w must skip unchanged file");
+    assert_eq!(
+        mtime_before, mtime_after,
+        "format -w must skip unchanged file"
+    );
 
     // 3. merge <output> -c b -c a (globally sorted by path string; earlier scalar wins!)
     let m_out = Command::new(bin)
@@ -758,7 +785,11 @@ fn cli_format_merge_dir_and_unimplemented_commands() {
         ])
         .output()
         .unwrap();
-    assert!(chk_multi.status.success(), "multi -c check failed: {:?}", chk_multi);
+    assert!(
+        chk_multi.status.success(),
+        "multi -c check failed: {:?}",
+        chk_multi
+    );
     let chk_stdout = String::from_utf8(chk_multi.stdout).unwrap();
     assert!(chk_stdout.contains("configuration OK"));
 

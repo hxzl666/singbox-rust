@@ -1602,9 +1602,7 @@ async fn handle_conn(
                         )
                         .await
                     }
-                    None => {
-                        crate::proto_ss::route_and_copy(&router, &cfg.tag, &dest, stream).await
-                    }
+                    None => crate::proto_ss::route_and_copy(&router, &cfg.tag, &dest, stream).await,
                 };
             }
             SnellReq::Connect { dest, reuse: true } => {

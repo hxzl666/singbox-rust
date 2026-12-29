@@ -97,10 +97,7 @@ impl H2ClientConn {
     /// MaxReadFrameSize to SETTINGS_MAX_FRAME_SIZE, header table
     /// sizes to HPACK table limits. MaxConcurrentStreams is a
     /// server-side setting and is applied in `serve_with_params`.
-    pub async fn connect_with_params(
-        stream: BoxStream,
-        params: H2ConnParams,
-    ) -> Result<Self> {
+    pub async fn connect_with_params(stream: BoxStream, params: H2ConnParams) -> Result<Self> {
         let mut builder = h2::client::Builder::new();
         builder
             .enable_push(false)
@@ -353,17 +350,19 @@ pub async fn serve_with_params(
         let recv_body: BoxStream = Box::pin(H2RecvBody::new(req.into_body()));
         let mut guard = RespondGuard(Some(send_resp));
 
-        let respond = Box::new(move |status: u16, headers: Vec<(String, String)>| -> Result<BoxStream> {
-            let mut sr = guard
-                .0
-                .take()
-                .ok_or_else(|| anyhow!("h2 response already sent"))?;
-            let resp = build_h2_response(status, &headers)?;
-            let send_stream = sr
-                .send_response(resp, false)
-                .context("h2 send_response failed")?;
-            Ok(Box::pin(H2SendBody::new(send_stream)))
-        });
+        let respond = Box::new(
+            move |status: u16, headers: Vec<(String, String)>| -> Result<BoxStream> {
+                let mut sr = guard
+                    .0
+                    .take()
+                    .ok_or_else(|| anyhow!("h2 response already sent"))?;
+                let resp = build_h2_response(status, &headers)?;
+                let send_stream = sr
+                    .send_response(resp, false)
+                    .context("h2 send_response failed")?;
+                Ok(Box::pin(H2SendBody::new(send_stream)))
+            },
+        );
 
         handler(ServerExchange {
             request: http_req,
@@ -515,9 +514,7 @@ impl AsyncWrite for H2SendBody {
         }
         self.ended = true;
         if let Some(mut stream) = self.stream.take() {
-            stream
-                .send_data(Bytes::new(), true)
-                .map_err(h2_err_to_io)?;
+            stream.send_data(Bytes::new(), true).map_err(h2_err_to_io)?;
         }
         Poll::Ready(Ok(()))
     }
@@ -770,9 +767,10 @@ mod tests {
         max_header_bytes: usize,
     ) -> (H2ClientConn, tokio::task::JoinHandle<Result<()>>) {
         let (client_io, server_io) = tokio::io::duplex(64 * 1024);
-        let server_task = tokio::spawn(async move {
-            serve(Box::pin(server_io), handler, max_header_bytes).await
-        });
+        let server_task =
+            tokio::spawn(
+                async move { serve(Box::pin(server_io), handler, max_header_bytes).await },
+            );
         let client = H2ClientConn::connect(Box::pin(client_io))
             .await
             .expect("client connect");
@@ -813,10 +811,7 @@ mod tests {
                         if n == 0 {
                             break;
                         }
-                        resp_body
-                            .write_all(&buf[..n])
-                            .await
-                            .expect("server write");
+                        resp_body.write_all(&buf[..n]).await.expect("server write");
                     }
                     resp_body.shutdown().await.expect("server shutdown");
                 });
@@ -854,7 +849,10 @@ mod tests {
             let (head, mut recv_body) = ex.response.await.expect("client response");
             assert_eq!(head.status, 200);
             assert_eq!(head.header("x-echo-padding"), Some(padding.as_str()));
-            assert_eq!(head.header("content-type"), Some("application/octet-stream"));
+            assert_eq!(
+                head.header("content-type"),
+                Some("application/octet-stream")
+            );
             assert!(head.header("content-length").is_none());
 
             let mut got = Vec::new();
@@ -887,11 +885,9 @@ mod tests {
                         .expect("server read empty body");
                     assert!(req_bytes.is_empty());
 
-                    let mut resp_body = (ex.respond)(
-                        200,
-                        vec![("cache-control".into(), "no-store".into())],
-                    )
-                    .expect("server respond");
+                    let mut resp_body =
+                        (ex.respond)(200, vec![("cache-control".into(), "no-store".into())])
+                            .expect("server respond");
 
                     for chunk in server_payload.chunks(128) {
                         resp_body.write_all(chunk).await.expect("server write");
@@ -932,11 +928,7 @@ mod tests {
         timeout(TEST_TIMEOUT, async {
             let handler: ServerHandler = Arc::new(|mut ex: ServerExchange| {
                 tokio::spawn(async move {
-                    let id = ex
-                        .request
-                        .header("x-stream-idx")
-                        .unwrap_or("")
-                        .to_string();
+                    let id = ex.request.header("x-stream-idx").unwrap_or("").to_string();
                     let mut body = Vec::new();
                     ex.recv_body
                         .read_to_end(&mut body)
@@ -1146,20 +1138,18 @@ mod tests {
             }
 
             assert!(client.ping().await.is_err());
-            assert!(
-                client
-                    .request(
-                        HttpRequest {
-                            method: "GET".into(),
-                            path: "/after-close".into(),
-                            authority: "dead.example.com".into(),
-                            headers: vec![],
-                        },
-                        true,
-                    )
-                    .await
-                    .is_err()
-            );
+            assert!(client
+                .request(
+                    HttpRequest {
+                        method: "GET".into(),
+                        path: "/after-close".into(),
+                        authority: "dead.example.com".into(),
+                        headers: vec![],
+                    },
+                    true,
+                )
+                .await
+                .is_err());
         })
         .await
         .expect("test timed out");
@@ -1183,10 +1173,7 @@ mod tests {
                         if n == 0 {
                             break;
                         }
-                        resp_body
-                            .write_all(&buf[..n])
-                            .await
-                            .expect("server write");
+                        resp_body.write_all(&buf[..n]).await.expect("server write");
                     }
                     resp_body.shutdown().await.expect("server shutdown");
                 });

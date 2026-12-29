@@ -694,9 +694,7 @@ fn validate_experimental(v: &Value) -> Result<()> {
                     if sobj.get("enabled") == Some(&Value::Bool(true))
                         || sobj.values().any(is_non_default)
                     {
-                        return Err(anyhow!(
-                            "experimental.v2ray_api.stats is not implemented"
-                        ));
+                        return Err(anyhow!("experimental.v2ray_api.stats is not implemented"));
                     }
                 }
             }
@@ -785,9 +783,7 @@ fn validate_wireguard_endpoint(obj: &serde_json::Map<String, Value>, ctx: &str) 
         }
         if matches!(ks, "gso" | "network" | "interface_name") {
             if is_non_default(val) {
-                return Err(anyhow!(
-                    "{ctx} (wireguard): field '{k}' is not implemented"
-                ));
+                return Err(anyhow!("{ctx} (wireguard): field '{k}' is not implemented"));
             }
             continue;
         }
@@ -842,7 +838,9 @@ fn validate_port_val(v: &Value, ctx: &str) -> Result<()> {
             }
             Ok(())
         }
-        _ => Err(anyhow!("{ctx} must be a port number or array of port numbers")),
+        _ => Err(anyhow!(
+            "{ctx} must be a port number or array of port numbers"
+        )),
     }
 }
 
@@ -1218,7 +1216,11 @@ fn validate_tls(v: &Value, ctx: &str) -> Result<()> {
             let has_config = ["config", "config_path", "key", "key_path"]
                 .iter()
                 .any(|f| eobj.get(*f).is_some_and(is_non_default));
-            if !disabled && (eobj.get("enabled") == Some(&Value::Bool(true)) || has_config || !eobj.is_empty()) {
+            if !disabled
+                && (eobj.get("enabled") == Some(&Value::Bool(true))
+                    || has_config
+                    || !eobj.is_empty())
+            {
                 return Err(anyhow!("{ctx}.ech not implemented"));
             }
             continue;
@@ -1329,9 +1331,7 @@ fn validate_transport_obj(v: &Value, ctx: &str) -> Result<()> {
         }
         if unwired.contains(&ks) {
             if is_non_default(val) {
-                return Err(anyhow!(
-                    "{ctx} ({ttype}): field '{k}' is not implemented"
-                ));
+                return Err(anyhow!("{ctx} ({ttype}): field '{k}' is not implemented"));
             }
             continue;
         }
@@ -1383,7 +1383,11 @@ fn validate_obfs(v: &Value, ctx: &str) -> Result<()> {
             return Err(anyhow!("{ctx}: unknown field '{k}'"));
         }
     }
-    if let Some(t) = obj.get("type").and_then(|x| x.as_str()).filter(|s| !s.is_empty()) {
+    if let Some(t) = obj
+        .get("type")
+        .and_then(|x| x.as_str())
+        .filter(|s| !s.is_empty())
+    {
         if t != "salamander" {
             return Err(anyhow!("{ctx}: unsupported obfs type '{t}'"));
         }
@@ -1719,7 +1723,14 @@ fn validate_inbounds(v: &Value) -> Result<()> {
                 false,
                 false,
             ),
-            "redirect" => (&["type", "tag", "listen", "listen_port"], &[], None, false, false, false),
+            "redirect" => (
+                &["type", "tag", "listen", "listen_port"],
+                &[],
+                None,
+                false,
+                false,
+                false,
+            ),
             "hysteria2" => (
                 &[
                     "type",
@@ -1940,7 +1951,14 @@ fn validate_outbounds(v: &Value, seen_tags: &mut HashSet<String>) -> Result<()> 
                 false,
             ),
             "http" => (
-                &["type", "tag", "server", "server_port", "username", "password"],
+                &[
+                    "type",
+                    "tag",
+                    "server",
+                    "server_port",
+                    "username",
+                    "password",
+                ],
                 &["path", "headers", "tls"],
                 true,
                 false,

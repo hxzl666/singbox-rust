@@ -60,9 +60,7 @@ pub struct ClientExchange {
 pub struct ServerExchange {
     pub request: HttpRequest,
     pub recv_body: BoxStream,
-    pub respond: Box<
-        dyn FnOnce(u16, Vec<(String, String)>) -> Result<BoxStream> + Send,
-    >,
+    pub respond: Box<dyn FnOnce(u16, Vec<(String, String)>) -> Result<BoxStream> + Send>,
 }
 
 /// Server request handler: invoked once per request stream.

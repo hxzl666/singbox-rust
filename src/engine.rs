@@ -58,7 +58,8 @@ impl Engine {
             if kind_of(v) != "naive" {
                 crate::reality::validate_outbound(v)?;
             }
-            if crate::xhttp::is_xhttp_transport(&v.get("transport").cloned().unwrap_or(Value::Null)) {
+            if crate::xhttp::is_xhttp_transport(&v.get("transport").cloned().unwrap_or(Value::Null))
+            {
                 crate::xhttp::validate(
                     &v.get("transport").cloned().unwrap_or(Value::Null),
                     &v.get("tls").cloned().unwrap_or(Value::Null),
@@ -80,7 +81,8 @@ impl Engine {
                 }
             }
             crate::reality::validate_inbound(v)?;
-            if crate::xhttp::is_xhttp_transport(&v.get("transport").cloned().unwrap_or(Value::Null)) {
+            if crate::xhttp::is_xhttp_transport(&v.get("transport").cloned().unwrap_or(Value::Null))
+            {
                 crate::xhttp::validate(
                     &v.get("transport").cloned().unwrap_or(Value::Null),
                     &v.get("tls").cloned().unwrap_or(Value::Null),
@@ -168,12 +170,14 @@ impl Engine {
         let inbounds = arr(cfg, "inbounds").into_iter().cloned().collect();
         // Single Clash API: dns-branch server + vmess cache_file/
         // external_ui/providers/dns-query grafted in clash_api.rs.
-        let clash_api = crate::clash_api::ClashApi::from_config_with_router(
-            cfg,
-            reg.clone(),
-            router.clone(),
-        )?;
-        Ok(Self { router, registry: reg, inbounds, clash_api })
+        let clash_api =
+            crate::clash_api::ClashApi::from_config_with_router(cfg, reg.clone(), router.clone())?;
+        Ok(Self {
+            router,
+            registry: reg,
+            inbounds,
+            clash_api,
+        })
     }
 
     pub fn clash_api(&self) -> Option<Arc<crate::clash_api::ClashApi>> {
@@ -268,8 +272,7 @@ fn outbound_deps(v: &Value) -> Vec<String> {
 
 fn build_outbound(v: &Value, reg: &Registry) -> Result<OutboundRef> {
     let kind = kind_of(v);
-    if s(v, "detour").filter(|x| !x.is_empty()).is_some()
-        && !DETOUR_KINDS.contains(&kind.as_str())
+    if s(v, "detour").filter(|x| !x.is_empty()).is_some() && !DETOUR_KINDS.contains(&kind.as_str())
     {
         return Err(anyhow!(
             "detour unsupported for outbound type {kind} in this kernel"
@@ -346,13 +349,18 @@ async fn serve_inbound(
         "snell" => crate::proto_snell::serve_inbound(v, router).await,
         "mieru" => crate::proto_mieru::serve_inbound(v, router).await,
         "naive" => crate::proto_naive::serve_inbound(v, router).await,
-        "vmess" => crate::proto_vmess::serve_inbound(v, router).await.map(|_| ()),
-        "tun" | "tproxy" | "redirect" => {
-            crate::tun_in::serve_inbound(v, router).await.map(|_| ())
-        }
-        "hysteria2" | "tuic" => crate::quic_proto::serve_inbound(v, router).await.map(|_| ()),
+        "vmess" => crate::proto_vmess::serve_inbound(v, router)
+            .await
+            .map(|_| ()),
+        "tun" | "tproxy" | "redirect" => crate::tun_in::serve_inbound(v, router).await.map(|_| ()),
+        "hysteria2" | "tuic" => crate::quic_proto::serve_inbound(v, router)
+            .await
+            .map(|_| ()),
         _ => {
-            if crate::proto_vless_trojan::serve_inbound(v.clone(), router).await?.is_some() {
+            if crate::proto_vless_trojan::serve_inbound(v.clone(), router)
+                .await?
+                .is_some()
+            {
                 Ok(())
             } else {
                 Err(anyhow!("unsupported inbound type: {}", kind_of(&v)))
@@ -368,7 +376,10 @@ pub fn check(cfg: &Value) -> Result<Vec<String>> {
         let ob = eng.registry.get(tag)?;
         lines.push(format!("outbound {} ({})", ob.tag(), ob.kind()));
     }
-    for v in arr(cfg, "outbounds").into_iter().chain(arr(cfg, "endpoints")) {
+    for v in arr(cfg, "outbounds")
+        .into_iter()
+        .chain(arr(cfg, "endpoints"))
+    {
         crate::reality::validate_outbound(v)?;
     }
     let inbound_tags: Vec<String> = arr(cfg, "inbounds").iter().map(|v| tag_of(v)).collect();
@@ -391,8 +402,8 @@ pub fn check(cfg: &Value) -> Result<Vec<String>> {
             "shadowsocks" => crate::proto_ss::validate_inbound(v)?,
             "anytls" => crate::proto_vless_trojan::validate_anytls_inbound(v)?,
             "tun" => crate::tun_in::validate_tun_inbound(v)?,
-            "socks" | "http" | "mixed" | "vmess" | "vless" | "trojan"
-            | "hysteria2" | "tuic" | "tproxy" | "redirect" => {}
+            "socks" | "http" | "mixed" | "vmess" | "vless" | "trojan" | "hysteria2" | "tuic"
+            | "tproxy" | "redirect" => {}
             other => return Err(anyhow!("unsupported inbound type: {other}")),
         }
         lines.push(format!("inbound {} ({})", tag_of(v), kind_of(v)));
@@ -402,7 +413,11 @@ pub fn check(cfg: &Value) -> Result<Vec<String>> {
             lines.push(format!(
                 "clash_api {} (cache_file {})",
                 api.external_controller,
-                if api.cache.enabled { "enabled" } else { "disabled" }
+                if api.cache.enabled {
+                    "enabled"
+                } else {
+                    "disabled"
+                }
             ));
         } else if api.cache.enabled {
             lines.push(format!("cache_file {} enabled", api.cache.path));
@@ -453,7 +468,10 @@ mod tests {
             ]
         });
         let err = check(&bogus).unwrap_err().to_string();
-        assert!(err.contains("unknown quic congestion control: bogus"), "{err}");
+        assert!(
+            err.contains("unknown quic congestion control: bogus"),
+            "{err}"
+        );
     }
 
     #[test]

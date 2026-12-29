@@ -224,7 +224,8 @@ fn snake_alias(camel: &str) -> String {
     let mut out = String::new();
     for (i, c) in chars.iter().enumerate() {
         if c.is_ascii_uppercase() {
-            let prev_lower = i > 0 && (chars[i - 1].is_ascii_lowercase() || chars[i - 1].is_ascii_digit());
+            let prev_lower =
+                i > 0 && (chars[i - 1].is_ascii_lowercase() || chars[i - 1].is_ascii_digit());
             let acronym_end = i > 0
                 && chars[i - 1].is_ascii_uppercase()
                 && chars.get(i + 1).is_some_and(|n| n.is_ascii_lowercase());
@@ -241,7 +242,10 @@ fn snake_alias(camel: &str) -> String {
 
 /// Field lookup accepting camelCase or snake_case; both present with
 /// different values is an error rather than a silent pick.
-fn get_field<'a>(obj: &'a serde_json::Map<String, Value>, camel: &str) -> Result<Option<&'a Value>> {
+fn get_field<'a>(
+    obj: &'a serde_json::Map<String, Value>,
+    camel: &str,
+) -> Result<Option<&'a Value>> {
     let snake = snake_alias(camel);
     match (obj.get(camel), obj.get(&snake)) {
         (Some(a), Some(b)) if a != b => Err(anyhow!(
@@ -292,9 +296,7 @@ const KNOWN_FIELDS: &[&str] = &[
 
 fn check_unknown(obj: &serde_json::Map<String, Value>, ctx: &str) -> Result<()> {
     for k in obj.keys() {
-        let known = KNOWN_FIELDS
-            .iter()
-            .any(|f| *f == k || snake_alias(f) == *k);
+        let known = KNOWN_FIELDS.iter().any(|f| *f == k || snake_alias(f) == *k);
         if !known {
             return Err(anyhow!("xhttp {ctx}: unknown field {k:?}"));
         }
@@ -378,7 +380,11 @@ fn parse_xmux(v: Option<&Value>) -> Result<Xmux> {
         ("hMaxReusableSecs", xmux.h_max_reusable_secs),
     ] {
         if r.from < 0 || r.to < 0 || r.to < r.from {
-            return Err(anyhow!("xhttp xmux.{name}: invalid range {}-{}", r.from, r.to));
+            return Err(anyhow!(
+                "xhttp xmux.{name}: invalid range {}-{}",
+                r.from,
+                r.to
+            ));
         }
     }
     if xmux.h_keep_alive_period < 0 || xmux.h_keep_alive_period > 86_400 {
@@ -432,7 +438,9 @@ fn parse_h2_params(v: Option<&Value>) -> Result<Option<H2Params>> {
             "MaxConcurrentStreams" => p.max_concurrent_streams = u32v(val)?,
             "MaxDecoderHeaderTableSize" => {
                 p.max_decoder_header_table_size = u32v(val)?;
-                if p.max_decoder_header_table_size.is_some_and(|n| n > 16 * 1024 * 1024) {
+                if p.max_decoder_header_table_size
+                    .is_some_and(|n| n > 16 * 1024 * 1024)
+                {
                     return Err(anyhow!(
                         "xhttp h2Params.MaxDecoderHeaderTableSize: too large (max 16MiB)"
                     ));
@@ -612,8 +620,7 @@ pub fn parse_config(cfg: &Value) -> Result<XhttpConfig> {
         "cookie" | "header" | "query" | "queryInHeader" => {}
         other => return Err(anyhow!("xhttp: unsupported padding placement: {other}")),
     }
-    let x_padding_method =
-        opt_string(obj, "xPaddingMethod")?.unwrap_or_else(|| "repeat-x".into());
+    let x_padding_method = opt_string(obj, "xPaddingMethod")?.unwrap_or_else(|| "repeat-x".into());
     match x_padding_method.as_str() {
         "repeat-x" | "tokenish" => {}
         other => return Err(anyhow!("xhttp: unsupported padding method: {other}")),
@@ -680,8 +687,8 @@ pub fn parse_config(cfg: &Value) -> Result<XhttpConfig> {
         // room >= 2^31 possibilities (Xray: 2<<30); the largest
         // length dominates the sum, so checking it alone is enough
         // up to a factor of the range width.
-        let room: f64 = (session_id_table.len() as f64)
-            .powi(session_id_length.to.min(i32::MAX as i64) as i32);
+        let room: f64 =
+            (session_id_table.len() as f64).powi(session_id_length.to.min(i32::MAX as i64) as i32);
         if room < (2u64 << 30) as f64 {
             return Err(anyhow!(
                 "xhttp sessionIDTable or sessionIDLength is too small"
@@ -703,7 +710,8 @@ pub fn parse_config(cfg: &Value) -> Result<XhttpConfig> {
         return Err(anyhow!("xhttp scMaxEachPostBytes must be greater than 0"));
     }
     let sc_min_posts_interval_ms = opt_range(obj, "scMinPostsIntervalMs")?;
-    if sc_min_posts_interval_ms.from < 0 || sc_min_posts_interval_ms.to < sc_min_posts_interval_ms.from
+    if sc_min_posts_interval_ms.from < 0
+        || sc_min_posts_interval_ms.to < sc_min_posts_interval_ms.from
     {
         return Err(anyhow!("xhttp scMinPostsIntervalMs: invalid range"));
     }
@@ -721,25 +729,23 @@ pub fn parse_config(cfg: &Value) -> Result<XhttpConfig> {
     if uplink_chunk_size.from < 0 || uplink_chunk_size.to < uplink_chunk_size.from {
         return Err(anyhow!("xhttp uplinkChunkSize: invalid range"));
     }
-    let session_id_key = opt_string(obj, "sessionIDKey")?.unwrap_or_else(|| {
-        match session_id_placement.as_str() {
+    let session_id_key =
+        opt_string(obj, "sessionIDKey")?.unwrap_or_else(|| match session_id_placement.as_str() {
             "header" => "X-Session".into(),
             "cookie" | "query" => "x_session".into(),
             _ => String::new(),
-        }
-    });
+        });
     let seq_key = opt_string(obj, "seqKey")?.unwrap_or_else(|| match seq_placement.as_str() {
         "header" => "X-Seq".into(),
         "cookie" | "query" => "x_seq".into(),
         _ => String::new(),
     });
-    let uplink_data_key = opt_string(obj, "uplinkDataKey")?.unwrap_or_else(|| {
-        match uplink_data_placement.as_str() {
+    let uplink_data_key =
+        opt_string(obj, "uplinkDataKey")?.unwrap_or_else(|| match uplink_data_placement.as_str() {
             "cookie" => "x_data".into(),
             "auto" | "header" => "X-Data".into(),
             _ => String::new(),
-        }
-    });
+        });
     if x_padding_bytes.to > 1_000_000 {
         return Err(anyhow!("xhttp xPaddingBytes: too large (max 1000000)"));
     }
@@ -845,7 +851,10 @@ impl XhttpConfig {
     }
     pub fn padding_range(&self) -> Range {
         if self.x_padding_bytes.to == 0 {
-            Range { from: 100, to: 1000 }
+            Range {
+                from: 100,
+                to: 1000,
+            }
         } else {
             self.x_padding_bytes
         }
@@ -881,8 +890,14 @@ impl XhttpConfig {
     pub fn uplink_chunk(&self) -> Range {
         if self.uplink_chunk_size.to == 0 {
             match self.uplink_data_placement.as_str() {
-                "cookie" => Range { from: 2048, to: 3072 },
-                "header" => Range { from: 3000, to: 4000 },
+                "cookie" => Range {
+                    from: 2048,
+                    to: 3072,
+                },
+                "header" => Range {
+                    from: 3000,
+                    to: 4000,
+                },
                 _ => self.sc_max_each_post(),
             }
         } else if self.uplink_chunk_size.from < 64 {
@@ -986,18 +1001,19 @@ fn parse_download_settings(v: &Value) -> Result<DownloadSettings> {
     let address = s(v, "address")
         .filter(|x| !x.is_empty())
         .ok_or_else(|| anyhow!("xhttp downloadSettings.address: missing"))?;
-    let port = v
-        .get("port")
-        .and_then(|x| x.as_u64())
-        .filter(|p| (1..=65535).contains(p))
-        .ok_or_else(|| anyhow!("xhttp downloadSettings.port: missing/invalid"))?
-        as u16;
+    let port =
+        v.get("port")
+            .and_then(|x| x.as_u64())
+            .filter(|p| (1..=65535).contains(p))
+            .ok_or_else(|| anyhow!("xhttp downloadSettings.port: missing/invalid"))? as u16;
     if s(v, "method").is_some() && s(v, "network").is_some() {
         return Err(anyhow!(
             "xhttp downloadSettings: both method and network set; pick one"
         ));
     }
-    let method = s(v, "method").or_else(|| s(v, "network")).unwrap_or("xhttp");
+    let method = s(v, "method")
+        .or_else(|| s(v, "network"))
+        .unwrap_or("xhttp");
     if method != "xhttp" && method != "splithttp" {
         return Err(anyhow!(
             "xhttp downloadSettings.method: only xhttp download is supported, got {method:?}"
@@ -1139,10 +1155,24 @@ fn xray_reality_to_singbox(r: &Value) -> Result<Value> {
 // ---------------------------------------------------------------------------
 
 /// HPACK Huffman code lengths, RFC 7541 Appendix B (also QPACK).
-const HUFFMAN_LENGTHS: [u8; 256] = [13, 23, 28, 28, 28, 28, 28, 28, 28, 24, 30, 28, 28, 30, 28, 28, 28, 28, 28, 28, 28, 28, 30, 28, 28, 28, 28, 28, 28, 28, 28, 28, 6, 10, 10, 12, 13, 6, 8, 11, 10, 10, 8, 11, 8, 6, 6, 6, 5, 5, 5, 6, 6, 6, 6, 6, 6, 6, 7, 8, 15, 6, 12, 10, 13, 6, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 8, 7, 8, 13, 19, 13, 14, 6, 15, 5, 6, 5, 6, 5, 6, 6, 6, 5, 7, 7, 6, 6, 6, 5, 6, 7, 6, 5, 5, 6, 7, 7, 7, 7, 7, 15, 11, 14, 13, 28, 20, 22, 20, 20, 22, 22, 22, 23, 22, 23, 23, 23, 23, 23, 24, 23, 24, 24, 22, 23, 24, 23, 23, 23, 23, 21, 22, 23, 22, 23, 23, 24, 22, 21, 20, 22, 22, 23, 23, 21, 23, 22, 22, 24, 21, 22, 23, 23, 21, 21, 22, 21, 23, 22, 23, 23, 20, 22, 22, 22, 23, 22, 22, 23, 26, 26, 20, 19, 22, 23, 22, 25, 26, 26, 26, 27, 27, 26, 24, 25, 19, 21, 26, 27, 27, 26, 27, 24, 21, 21, 26, 26, 28, 27, 27, 27, 20, 24, 20, 21, 22, 21, 21, 23, 22, 22, 25, 25, 24, 24, 26, 23, 26, 27, 26, 26, 27, 27, 27, 27, 27, 28, 27, 27, 27, 27, 27, 26];
+const HUFFMAN_LENGTHS: [u8; 256] = [
+    13, 23, 28, 28, 28, 28, 28, 28, 28, 24, 30, 28, 28, 30, 28, 28, 28, 28, 28, 28, 28, 28, 30, 28,
+    28, 28, 28, 28, 28, 28, 28, 28, 6, 10, 10, 12, 13, 6, 8, 11, 10, 10, 8, 11, 8, 6, 6, 6, 5, 5,
+    5, 6, 6, 6, 6, 6, 6, 6, 7, 8, 15, 6, 12, 10, 13, 6, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7,
+    7, 7, 7, 7, 7, 7, 7, 7, 8, 7, 8, 13, 19, 13, 14, 6, 15, 5, 6, 5, 6, 5, 6, 6, 6, 5, 7, 7, 6, 6,
+    6, 5, 6, 7, 6, 5, 5, 6, 7, 7, 7, 7, 7, 15, 11, 14, 13, 28, 20, 22, 20, 20, 22, 22, 22, 23, 22,
+    23, 23, 23, 23, 23, 24, 23, 24, 24, 22, 23, 24, 23, 23, 23, 23, 21, 22, 23, 22, 23, 23, 24, 22,
+    21, 20, 22, 22, 23, 23, 21, 23, 22, 22, 24, 21, 22, 23, 23, 21, 21, 22, 21, 23, 22, 23, 23, 20,
+    22, 22, 22, 23, 22, 22, 23, 26, 26, 20, 19, 22, 23, 22, 25, 26, 26, 26, 27, 27, 26, 24, 25, 19,
+    21, 26, 27, 27, 26, 27, 24, 21, 21, 26, 26, 28, 27, 27, 27, 20, 24, 20, 21, 22, 21, 21, 23, 22,
+    22, 25, 25, 24, 24, 26, 23, 26, 27, 26, 26, 27, 27, 27, 27, 27, 28, 27, 27, 27, 27, 27, 26,
+];
 
 pub fn huffman_encode_length(s: &str) -> usize {
-    let bits: usize = s.bytes().map(|b| HUFFMAN_LENGTHS[b as usize] as usize).sum();
+    let bits: usize = s
+        .bytes()
+        .map(|b| HUFFMAN_LENGTHS[b as usize] as usize)
+        .sum();
     bits.div_ceil(8)
 }
 
@@ -1563,7 +1593,8 @@ fn build_request(
         .map(|(_, v)| v.clone())
         .collect();
     if cookies.len() > 1 {
-        req.headers.retain(|(k, _)| !k.eq_ignore_ascii_case("cookie"));
+        req.headers
+            .retain(|(k, _)| !k.eq_ignore_ascii_case("cookie"));
         req.headers.push(("cookie".into(), cookies.join("; ")));
     }
     req
@@ -1828,10 +1859,7 @@ impl ChanStream {
     /// Signal a framing/truncation error to the read side instead
     /// of a clean EOF.
     pub fn fail(&mut self, msg: &str) {
-        *self
-            .fail_out
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some(msg.to_string());
+        *self.fail_out.lock().unwrap_or_else(|e| e.into_inner()) = Some(msg.to_string());
         if let Some(tx) = self.tx.as_mut() {
             let _ = tx.try_send(Err(std::io::Error::new(
                 std::io::ErrorKind::UnexpectedEof,
@@ -1892,9 +1920,10 @@ impl tokio::io::AsyncWrite for ChanStream {
         match self.tx.as_mut() {
             Some(tx) => match std::pin::Pin::new(tx).poll_flush(cx) {
                 std::task::Poll::Ready(Ok(())) => std::task::Poll::Ready(Ok(())),
-                std::task::Poll::Ready(Err(_)) => std::task::Poll::Ready(Err(
-                    std::io::Error::new(std::io::ErrorKind::BrokenPipe, "chan stream peer dropped"),
-                )),
+                std::task::Poll::Ready(Err(_)) => std::task::Poll::Ready(Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "chan stream peer dropped",
+                ))),
                 std::task::Poll::Pending => std::task::Poll::Pending,
             },
             None => std::task::Poll::Ready(Ok(())),
@@ -1959,7 +1988,10 @@ impl tokio::io::AsyncWrite for GuardStream {
 // ---------------------------------------------------------------------------
 
 fn h1_request_head(req: &HttpRequest, body: H1BodyKind) -> String {
-    let mut out = format!("{} {} HTTP/1.1\r\nHost: {}\r\n", req.method, req.path, req.authority);
+    let mut out = format!(
+        "{} {} HTTP/1.1\r\nHost: {}\r\n",
+        req.method, req.path, req.authority
+    );
     for (k, v) in &req.headers {
         if k.eq_ignore_ascii_case("host")
             || k.eq_ignore_ascii_case("content-length")
@@ -2003,7 +2035,10 @@ fn parse_h1_head(head: &str) -> Result<(String, Vec<(String, String)>)> {
     Ok((first, headers))
 }
 
-async fn read_h1_head<R: tokio::io::AsyncRead + Unpin>(r: &mut R, max_bytes: usize) -> Result<String> {
+async fn read_h1_head<R: tokio::io::AsyncRead + Unpin>(
+    r: &mut R,
+    max_bytes: usize,
+) -> Result<String> {
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
     let mut buf = Vec::with_capacity(1024);
     let mut byte = [0u8; 1];
@@ -2045,15 +2080,23 @@ async fn pump_h1_body<R: tokio::io::AsyncRead + Unpin>(
         'outer: loop {
             line.clear();
             loop {
-                match tokio::time::timeout(std::time::Duration::from_secs(60), r.read(&mut byte)).await {
-                    Ok(Ok(0)) | Ok(Err(_)) | Err(_) => { out.fail("h1 response body truncated/framing error"); return false; }
+                match tokio::time::timeout(std::time::Duration::from_secs(60), r.read(&mut byte))
+                    .await
+                {
+                    Ok(Ok(0)) | Ok(Err(_)) | Err(_) => {
+                        out.fail("h1 response body truncated/framing error");
+                        return false;
+                    }
                     Ok(Ok(_)) => {
                         line.push(byte[0]);
                         if line.ends_with(b"\r\n") {
                             break;
                         }
                         if line.len() > 128 {
-                            { out.fail("h1 response body truncated/framing error"); return false; }
+                            {
+                                out.fail("h1 response body truncated/framing error");
+                                return false;
+                            }
                         }
                     }
                 }
@@ -2068,21 +2111,35 @@ async fn pump_h1_body<R: tokio::io::AsyncRead + Unpin>(
             )
             .unwrap_or(usize::MAX);
             if size == usize::MAX {
-                { out.fail("h1 response body truncated/framing error"); return false; }
+                {
+                    out.fail("h1 response body truncated/framing error");
+                    return false;
+                }
             }
             if size == 0 {
                 // trailers until empty line
                 let mut tail = Vec::new();
                 loop {
-                    match tokio::time::timeout(std::time::Duration::from_secs(60), r.read(&mut byte)).await {
-                        Ok(Ok(0)) | Ok(Err(_)) | Err(_) => { out.fail("h1 chunked trailer truncated"); return false; }
+                    match tokio::time::timeout(
+                        std::time::Duration::from_secs(60),
+                        r.read(&mut byte),
+                    )
+                    .await
+                    {
+                        Ok(Ok(0)) | Ok(Err(_)) | Err(_) => {
+                            out.fail("h1 chunked trailer truncated");
+                            return false;
+                        }
                         Ok(_) => {
                             tail.push(byte[0]);
                             if tail.ends_with(b"\r\n\r\n") || tail == b"\r\n" {
                                 break 'outer;
                             }
                             if tail.len() > 8192 {
-                                { out.fail("h1 response body truncated/framing error"); return false; }
+                                {
+                                    out.fail("h1 response body truncated/framing error");
+                                    return false;
+                                }
                             }
                         }
                     }
@@ -2092,11 +2149,22 @@ async fn pump_h1_body<R: tokio::io::AsyncRead + Unpin>(
             let mut buf = vec![0u8; 16384];
             while remain > 0 {
                 let want = remain.min(buf.len());
-                match tokio::time::timeout(std::time::Duration::from_secs(3600), r.read(&mut buf[..want])).await {
-                    Ok(Ok(0)) | Ok(Err(_)) | Err(_) => { out.fail("h1 response body truncated/framing error"); return false; }
+                match tokio::time::timeout(
+                    std::time::Duration::from_secs(3600),
+                    r.read(&mut buf[..want]),
+                )
+                .await
+                {
+                    Ok(Ok(0)) | Ok(Err(_)) | Err(_) => {
+                        out.fail("h1 response body truncated/framing error");
+                        return false;
+                    }
                     Ok(Ok(n)) => {
                         if out.write_all(&buf[..n]).await.is_err() {
-                            { out.fail("h1 response body truncated/framing error"); return false; }
+                            {
+                                out.fail("h1 response body truncated/framing error");
+                                return false;
+                            }
                         }
                         remain -= n;
                     }
@@ -2108,24 +2176,38 @@ async fn pump_h1_body<R: tokio::io::AsyncRead + Unpin>(
                 .map(|x| x.is_err())
                 .unwrap_or(true)
             {
-                { out.fail("h1 response body truncated/framing error"); return false; }
+                {
+                    out.fail("h1 response body truncated/framing error");
+                    return false;
+                }
             }
         }
         let _ = out.shutdown().await;
         return !conn_close;
     }
-    if let Some(cl) = header_get(headers, "content-length")
-        .and_then(|v| v.trim().parse::<u64>().ok())
+    if let Some(cl) =
+        header_get(headers, "content-length").and_then(|v| v.trim().parse::<u64>().ok())
     {
         let mut remain = cl;
         let mut buf = vec![0u8; 16384];
         while remain > 0 {
             let want = (remain as usize).min(buf.len());
-            match tokio::time::timeout(std::time::Duration::from_secs(3600), r.read(&mut buf[..want])).await {
-                Ok(Ok(0)) | Ok(Err(_)) | Err(_) => { out.fail("h1 response body truncated/framing error"); return false; }
+            match tokio::time::timeout(
+                std::time::Duration::from_secs(3600),
+                r.read(&mut buf[..want]),
+            )
+            .await
+            {
+                Ok(Ok(0)) | Ok(Err(_)) | Err(_) => {
+                    out.fail("h1 response body truncated/framing error");
+                    return false;
+                }
                 Ok(Ok(n)) => {
                     if out.write_all(&buf[..n]).await.is_err() {
-                        { out.fail("h1 response body truncated/framing error"); return false; }
+                        {
+                            out.fail("h1 response body truncated/framing error");
+                            return false;
+                        }
                     }
                     remain -= n as u64;
                 }
@@ -2330,7 +2412,10 @@ impl H1Dialer {
                     .ok_or_else(|| anyhow!("bad http/1.1 response: {first}"))?;
                 if let Some(tx) = head_tx.take() {
                     let _ = tx.send(Ok((
-                        HttpResponseHead { status, headers: headers.clone() },
+                        HttpResponseHead {
+                            status,
+                            headers: headers.clone(),
+                        },
                         Box::pin(resp_far) as BoxStream,
                     )));
                 }
@@ -2597,8 +2682,7 @@ impl XmuxManager {
                 let (clients, pending) = &mut *guard;
                 clients.retain(|c| {
                     if c.exhausted() {
-                        c.not_used
-                            .store(true, std::sync::atomic::Ordering::SeqCst);
+                        c.not_used.store(true, std::sync::atomic::Ordering::SeqCst);
                         c.maybe_close();
                         false
                     } else {
@@ -2616,8 +2700,7 @@ impl XmuxManager {
                         clients
                             .iter()
                             .filter(|c| {
-                                (c.running.load(std::sync::atomic::Ordering::SeqCst)
-                                    as i64)
+                                (c.running.load(std::sync::atomic::Ordering::SeqCst) as i64)
                                     < self.concurrency
                             })
                             .cloned()
@@ -2633,9 +2716,7 @@ impl XmuxManager {
                             Decision::Dial
                         }
                     } else {
-                        Decision::Pick(
-                            eligible[rand::random::<usize>() % eligible.len()].clone(),
-                        )
+                        Decision::Pick(eligible[rand::random::<usize>() % eligible.len()].clone())
                     }
                 }
             };
@@ -2646,8 +2727,7 @@ impl XmuxManager {
                 }
                 Decision::Pick(pick) => {
                     {
-                        let mut lu =
-                            pick.left_usage.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut lu = pick.left_usage.lock().unwrap_or_else(|e| e.into_inner());
                         if *lu > 0 {
                             *lu -= 1;
                         }
@@ -2661,8 +2741,7 @@ impl XmuxManager {
                     struct PendingGuard<'a>(&'a Mutex<(Vec<Arc<XmuxClient>>, usize)>);
                     impl Drop for PendingGuard<'_> {
                         fn drop(&mut self) {
-                            let mut g =
-                                self.0.lock().unwrap_or_else(|e| e.into_inner());
+                            let mut g = self.0.lock().unwrap_or_else(|e| e.into_inner());
                             g.1 = g.1.saturating_sub(1);
                         }
                     }
@@ -2670,8 +2749,7 @@ impl XmuxManager {
                     let dialed = self.new_client().await;
                     let client = dialed?;
                     {
-                        let mut guard =
-                            self.clients.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut guard = self.clients.lock().unwrap_or_else(|e| e.into_inner());
                         guard.0.push(client.clone());
                     }
                     client.add_running();
@@ -2720,11 +2798,7 @@ fn xmux_registry() -> &'static Mutex<HashMap<String, Arc<XmuxManager>>> {
     REG.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn get_manager(
-    transport_cfg: &Value,
-    tls_cfg: &Value,
-    server: &Addr,
-) -> Result<Arc<XmuxManager>> {
+fn get_manager(transport_cfg: &Value, tls_cfg: &Value, server: &Addr) -> Result<Arc<XmuxManager>> {
     let cfg = parse_config(transport_cfg)?;
     let version = decide_version(tls_cfg)?;
     let key = format!(
@@ -2761,7 +2835,9 @@ async fn dial_client_conn(
     match version {
         HttpVersion::H3 => {
             let conn = quic_dial(cfg, tls_cfg, server).await?;
-            Ok(ClientConn::H3(crate::h3conn::H3ClientConn::connect(conn).await?))
+            Ok(ClientConn::H3(
+                crate::h3conn::H3ClientConn::connect(conn).await?,
+            ))
         }
         HttpVersion::H1 => Ok(ClientConn::H1(Arc::new(H1Dialer {
             server: server.clone(),
@@ -2780,7 +2856,8 @@ async fn dial_client_conn(
             };
             if negotiated_h2 {
                 Ok(ClientConn::H2(
-                    crate::h2conn::H2ClientConn::connect_with_params(stream, cfg.h2_conn_params()).await?,
+                    crate::h2conn::H2ClientConn::connect_with_params(stream, cfg.h2_conn_params())
+                        .await?,
                 ))
             } else {
                 // ALPN picked http/1.1 (or none): this connection is
@@ -2834,7 +2911,9 @@ async fn quic_dial(cfg: &XhttpConfig, tls_cfg: &Value, server: &Addr) -> Result<
     } else {
         let mut roots = rustls::RootCertStore::empty();
         roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        if let Some(pem) = crate::tls_util::pem_from_cfg(tls_cfg, "certificate", "certificate_path")? {
+        if let Some(pem) =
+            crate::tls_util::pem_from_cfg(tls_cfg, "certificate", "certificate_path")?
+        {
             for (label, der) in crate::tls_util::parse_pem(&pem) {
                 if label == "CERTIFICATE" {
                     roots
@@ -3032,18 +3111,22 @@ pub async fn dial(transport_cfg: &Value, tls_cfg: &Value, server: &Addr) -> Resu
     };
 
     // Download leg may go to a different server (downloadSettings).
-    let (down_manager, down_cfg, down_tls, down_server) =
-        if let Some(d) = &cfg.download_settings {
-            let dcfg = parse_config(&d.transport)?;
-            (
-                get_manager(&d.transport, &d.tls, &d.server)?,
-                dcfg,
-                d.tls.clone(),
-                d.server.clone(),
-            )
-        } else {
-            (manager.clone(), cfg.clone(), tls_cfg.clone(), server.clone())
-        };
+    let (down_manager, down_cfg, down_tls, down_server) = if let Some(d) = &cfg.download_settings {
+        let dcfg = parse_config(&d.transport)?;
+        (
+            get_manager(&d.transport, &d.tls, &d.server)?,
+            dcfg,
+            d.tls.clone(),
+            d.server.clone(),
+        )
+    } else {
+        (
+            manager.clone(),
+            cfg.clone(),
+            tls_cfg.clone(),
+            server.clone(),
+        )
+    };
 
     match mode {
         Mode::StreamOne => {
@@ -3132,15 +3215,7 @@ pub async fn dial(transport_cfg: &Value, tls_cfg: &Value, server: &Addr) -> Resu
             let authority2 = authority.clone();
             let session2 = session.clone();
             let packet_task = tokio::spawn(async move {
-                packet_up_loop(
-                    cfg2,
-                    manager2,
-                    authority2,
-                    scheme,
-                    session2,
-                    &mut up_far,
-                )
-                .await;
+                packet_up_loop(cfg2, manager2, authority2, scheme, session2, &mut up_far).await;
             });
             let packet_abort = packet_task.abort_handle();
             let up_near: BoxStream = Box::pin(GuardStream {
@@ -3338,8 +3413,7 @@ async fn post_packet_inner(
     let mut body: Vec<u8> = Vec::new();
     match cfg.uplink_data_placement.as_str() {
         "header" | "cookie" => {
-            let encoded =
-                base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(data);
+            let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(data);
             let chunk_size = cfg.uplink_chunk().rand().max(64) as usize;
             let mut i = 0;
             let mut rest = encoded.as_str();
@@ -3383,7 +3457,10 @@ async fn post_packet_inner(
         &extra,
     );
     let is_h1 = matches!(client.conn, ClientConn::H1(_));
-    let packet_len = if is_h1 && cfg.uplink_data_placement != "header" && cfg.uplink_data_placement != "cookie" {
+    let packet_len = if is_h1
+        && cfg.uplink_data_placement != "header"
+        && cfg.uplink_data_placement != "cookie"
+    {
         Some(body.len())
     } else if is_h1 {
         Some(0)
@@ -3475,7 +3552,10 @@ pub async fn wrap_client(stream: BoxStream, cfg_value: &Value, server: &Addr) ->
                     pool: Mutex::new(vec![stream]),
                 }))
             } else {
-                ClientConn::H2(crate::h2conn::H2ClientConn::connect_with_params(stream, cfg.h2_conn_params()).await?)
+                ClientConn::H2(
+                    crate::h2conn::H2ClientConn::connect_with_params(stream, cfg.h2_conn_params())
+                        .await?,
+                )
             }
         }
         _ => ClientConn::H1(Arc::new(H1Dialer {
@@ -3495,15 +3575,29 @@ pub async fn wrap_client(stream: BoxStream, cfg_value: &Value, server: &Addr) ->
     client.add_running();
     match mode {
         Mode::StreamOne => {
-            let req = build_request(&cfg, &cfg.uplink_http_method, &authority, scheme, "", None, true, &[]);
+            let req = build_request(
+                &cfg,
+                &cfg.uplink_http_method,
+                &authority,
+                scheme,
+                "",
+                None,
+                true,
+                &[],
+            );
             let ex = client
                 .request_counted(req, false, None)
                 .await?
                 .ok_or_else(|| anyhow!("xhttp: wrap_client request budget exhausted"))?;
-            Ok(bridge_exchange(ex.send_body, ex.response, vec![RunningGuard(client)]))
+            Ok(bridge_exchange(
+                ex.send_body,
+                ex.response,
+                vec![RunningGuard(client)],
+            ))
         }
         Mode::StreamUp => {
-            let down_req = build_request(&cfg, "GET", &authority, scheme, &session, None, false, &[]);
+            let down_req =
+                build_request(&cfg, "GET", &authority, scheme, &session, None, false, &[]);
             let down_ex = client
                 .request_counted(down_req, true, None)
                 .await?
@@ -3538,10 +3632,15 @@ pub async fn wrap_client(stream: BoxStream, cfg_value: &Value, server: &Addr) ->
                     .await;
                 }
             });
-            Ok(bridge_exchange(up_ex.send_body, down_ex.response, vec![RunningGuard(client)]))
+            Ok(bridge_exchange(
+                up_ex.send_body,
+                down_ex.response,
+                vec![RunningGuard(client)],
+            ))
         }
         Mode::PacketUp => {
-            let down_req = build_request(&cfg, "GET", &authority, scheme, &session, None, false, &[]);
+            let down_req =
+                build_request(&cfg, "GET", &authority, scheme, &session, None, false, &[]);
             let down_ex = client
                 .request_counted(down_req, true, None)
                 .await?
@@ -3565,7 +3664,11 @@ pub async fn wrap_client(stream: BoxStream, cfg_value: &Value, server: &Addr) ->
                 inner: Box::pin(up_near),
                 on_drop: Some(Box::new(move || packet_abort.abort())),
             });
-            Ok(bridge_exchange(up_near, down_ex.response, vec![RunningGuard(client)]))
+            Ok(bridge_exchange(
+                up_near,
+                down_ex.response,
+                vec![RunningGuard(client)],
+            ))
         }
         Mode::Auto => unreachable!(),
     }
@@ -3709,8 +3812,8 @@ async fn reserve_chunk_wait(
         }
         // Also wake periodically: failure may be the global relay
         // budget, whose releases do not notify this session.
-        let wake = (tokio::time::Instant::now() + std::time::Duration::from_millis(50))
-            .min(deadline);
+        let wake =
+            (tokio::time::Instant::now() + std::time::Duration::from_millis(50)).min(deadline);
         let _ = tokio::time::timeout_at(wake, notified).await;
     }
 }
@@ -3724,7 +3827,11 @@ fn get_or_create_session(
     if let Some(entry) = reg.get_mut(key) {
         return Some(SessionHandle {
             up_tx: entry.up_tx.clone(),
-            down_rx: if take_down { entry.down_rx.take() } else { None },
+            down_rx: if take_down {
+                entry.down_rx.take()
+            } else {
+                None
+            },
             near: entry.near.take(),
             queued_bytes: entry.queued_bytes.clone(),
             queued_notify: entry.queued_notify.clone(),
@@ -3737,8 +3844,7 @@ fn get_or_create_session(
         return None;
     }
     let (up_tx, mut up_rx) = tokio::sync::mpsc::channel::<SessionEvent>(64);
-    let (down_tx, down_rx) =
-        tokio::sync::mpsc::channel::<(Vec<u8>, ChunkReservation)>(64);
+    let (down_tx, down_rx) = tokio::sync::mpsc::channel::<(Vec<u8>, ChunkReservation)>(64);
     let (near, far) = tokio::io::duplex(SLICE_BYTES);
     let token = Arc::new(());
     let queued_bytes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -3867,8 +3973,7 @@ fn get_or_create_session(
                         download_done = true;
                         if upload_done
                             || (!upload_started
-                                && !stream_up_taken
-                                    .load(std::sync::atomic::Ordering::SeqCst))
+                                && !stream_up_taken.load(std::sync::atomic::Ordering::SeqCst))
                         {
                             // Download ended and no upload leg ever
                             // arrived: nothing can revive this
@@ -3902,10 +4007,8 @@ fn get_or_create_session(
                                 last_drain = tokio::time::Instant::now();
                             }
                             pending.insert(seq, (data, reservation));
-                            pending_posts.store(
-                                pending.len(),
-                                std::sync::atomic::Ordering::Relaxed,
-                            );
+                            pending_posts
+                                .store(pending.len(), std::sync::atomic::Ordering::Relaxed);
                             if pending.len() > max_buffered_posts {
                                 // scMaxBufferedPosts exceeded: tear
                                 // down (Xray uploadQueue behaviour).
@@ -3924,10 +4027,8 @@ fn get_or_create_session(
                                 drop(r);
                                 queued_notify.notify_waiters();
                             }
-                            pending_posts.store(
-                                pending.len(),
-                                std::sync::atomic::Ordering::Relaxed,
-                            );
+                            pending_posts
+                                .store(pending.len(), std::sync::atomic::Ordering::Relaxed);
                             if let Some(eseq) = pending_eof {
                                 if next_seq > eseq {
                                     pending_eof = None;
@@ -3977,7 +4078,11 @@ fn get_or_create_session(
     let entry = reg.get_mut(key)?;
     Some(SessionHandle {
         up_tx: entry.up_tx.clone(),
-        down_rx: if take_down { entry.down_rx.take() } else { None },
+        down_rx: if take_down {
+            entry.down_rx.take()
+        } else {
+            None
+        },
         near: entry.near.take(),
         queued_bytes: entry.queued_bytes.clone(),
         queued_notify: entry.queued_notify.clone(),
@@ -4064,9 +4169,7 @@ async fn handle_request_inner(
     let base = cfg.normalized_path();
     let path_only = req.path.split('?').next().unwrap_or("/");
     let base_trimmed = base.trim_end_matches('/');
-    if path_only != base_trimmed
-        && !path_only.starts_with(&format!("{base_trimmed}/"))
-    {
+    if path_only != base_trimmed && !path_only.starts_with(&format!("{base_trimmed}/")) {
         respond_status(ex, &cfg, 404);
         return;
     }
@@ -4090,9 +4193,7 @@ async fn handle_request_inner(
     }
     let obfs_accepted = cfg.x_padding_obfs_mode && !padding.is_empty();
     let (session_id, seq_str) = extract_meta(&cfg, req);
-    if session_id.is_empty()
-        && !matches!(cfg.mode, Mode::Auto | Mode::StreamOne | Mode::StreamUp)
-    {
+    if session_id.is_empty() && !matches!(cfg.mode, Mode::Auto | Mode::StreamOne | Mode::StreamUp) {
         respond_status(ex, &cfg, 400);
         return;
     }
@@ -4138,8 +4239,7 @@ async fn handle_request_inner(
             // scStreamUpServerSecs periodic padding on the
             // stream-up response (discarded by client).
             let secs = cfg.sc_stream_up_secs();
-            let pad_task = if (header_get(&request.headers, "referer").is_some()
-                || obfs_accepted)
+            let pad_task = if (header_get(&request.headers, "referer").is_some() || obfs_accepted)
                 && secs.to > 0
             {
                 let cfg2 = cfg.clone();
@@ -4147,10 +4247,8 @@ async fn handle_request_inner(
                     loop {
                         let wait = secs.rand().max(1) as u64;
                         tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
-                        let pad = generate_padding(
-                            &cfg2.x_padding_method,
-                            cfg2.padding_range().rand(),
-                        );
+                        let pad =
+                            generate_padding(&cfg2.x_padding_method, cfg2.padding_range().rand());
                         if resp_body.write_all(pad.as_bytes()).await.is_err()
                             || resp_body.flush().await.is_err()
                         {
@@ -4170,12 +4268,9 @@ async fn handle_request_inner(
             let mut fatal = false;
             let mut buf = vec![0u8; SLICE_BYTES];
             loop {
-                let Some(reservation) = reserve_chunk_wait(
-                    &handle.queued_bytes,
-                    &handle.queued_notify,
-                    SLICE_BYTES,
-                )
-                .await
+                let Some(reservation) =
+                    reserve_chunk_wait(&handle.queued_bytes, &handle.queued_notify, SLICE_BYTES)
+                        .await
                 else {
                     fatal = true;
                     break;
@@ -4212,11 +4307,8 @@ async fn handle_request_inner(
                 t.abort();
             }
             if clean_eof {
-                let _ = tokio::time::timeout(
-                    STALL_TIMEOUT,
-                    handle.up_tx.send(SessionEvent::Eof),
-                )
-                .await;
+                let _ =
+                    tokio::time::timeout(STALL_TIMEOUT, handle.up_tx.send(SessionEvent::Eof)).await;
             } else if fatal {
                 let _ = delivered_any;
                 let _ = handle.up_tx.send(SessionEvent::Kill).await;
@@ -4532,10 +4624,7 @@ struct BufferedReader {
 }
 
 impl BufferedReader {
-    fn new(
-        inner: std::pin::Pin<Box<dyn tokio::io::AsyncRead + Send>>,
-        prefix: Vec<u8>,
-    ) -> Self {
+    fn new(inner: std::pin::Pin<Box<dyn tokio::io::AsyncRead + Send>>, prefix: Vec<u8>) -> Self {
         Self {
             inner,
             buf: prefix,
@@ -4594,11 +4683,7 @@ impl BufferedReader {
         Ok(Some(String::from_utf8_lossy(&head).into_owned()))
     }
     /// Pump framed request body into chan; Ok(true) = clean framing end.
-    async fn pump_body(
-        &mut self,
-        headers: &[(String, String)],
-        out: &mut ChanStream,
-    ) -> bool {
+    async fn pump_body(&mut self, headers: &[(String, String)], out: &mut ChanStream) -> bool {
         let te_chunked = header_get(headers, "transfer-encoding")
             .map(|v| v.to_lowercase().contains("chunked"))
             .unwrap_or(false);
@@ -4609,14 +4694,20 @@ impl BufferedReader {
                 line.clear();
                 loop {
                     match tokio::time::timeout(STALL_TIMEOUT, self.read_some(&mut byte)).await {
-                        Ok(Ok(0)) | Ok(Err(_)) | Err(_) => { out.fail("h1 request body truncated/framing error"); return false; }
+                        Ok(Ok(0)) | Ok(Err(_)) | Err(_) => {
+                            out.fail("h1 request body truncated/framing error");
+                            return false;
+                        }
                         Ok(Ok(_)) => {
                             line.push(byte[0]);
                             if line.ends_with(b"\r\n") {
                                 break;
                             }
                             if line.len() > 128 {
-                                { out.fail("h1 request body truncated/framing error"); return false; }
+                                {
+                                    out.fail("h1 request body truncated/framing error");
+                                    return false;
+                                }
                             }
                         }
                     }
@@ -4631,20 +4722,29 @@ impl BufferedReader {
                 )
                 .unwrap_or(usize::MAX);
                 if size == usize::MAX {
-                    { out.fail("h1 request body truncated/framing error"); return false; }
+                    {
+                        out.fail("h1 request body truncated/framing error");
+                        return false;
+                    }
                 }
                 if size == 0 {
                     let mut tail = Vec::new();
                     loop {
                         match tokio::time::timeout(STALL_TIMEOUT, self.read_some(&mut byte)).await {
-                            Ok(Ok(0)) | Ok(Err(_)) | Err(_) => { out.fail("h1 chunked trailer truncated"); return false; }
+                            Ok(Ok(0)) | Ok(Err(_)) | Err(_) => {
+                                out.fail("h1 chunked trailer truncated");
+                                return false;
+                            }
                             Ok(_) => {
                                 tail.push(byte[0]);
                                 if tail.ends_with(b"\r\n\r\n") || tail == b"\r\n" {
                                     break 'outer;
                                 }
                                 if tail.len() > 8192 {
-                                    { out.fail("h1 request body truncated/framing error"); return false; }
+                                    {
+                                        out.fail("h1 request body truncated/framing error");
+                                        return false;
+                                    }
                                 }
                             }
                         }
@@ -4657,10 +4757,16 @@ impl BufferedReader {
                     match tokio::time::timeout(STALL_TIMEOUT, self.read_some(&mut buf[..want]))
                         .await
                     {
-                        Ok(Ok(0)) | Ok(Err(_)) | Err(_) => { out.fail("h1 request body truncated/framing error"); return false; }
+                        Ok(Ok(0)) | Ok(Err(_)) | Err(_) => {
+                            out.fail("h1 request body truncated/framing error");
+                            return false;
+                        }
                         Ok(Ok(n)) => {
                             if out.write_all(&buf[..n]).await.is_err() {
-                                { out.fail("h1 request body truncated/framing error"); return false; }
+                                {
+                                    out.fail("h1 request body truncated/framing error");
+                                    return false;
+                                }
                             }
                             remain -= n;
                         }
@@ -4672,25 +4778,33 @@ impl BufferedReader {
                     .map(|r| r.is_err())
                     .unwrap_or(true)
                 {
-                    { out.fail("h1 request body truncated/framing error"); return false; }
+                    {
+                        out.fail("h1 request body truncated/framing error");
+                        return false;
+                    }
                 }
             }
             let _ = out.shutdown().await;
             return true;
         }
-        if let Some(cl) = header_get(headers, "content-length")
-            .and_then(|v| v.trim().parse::<u64>().ok())
+        if let Some(cl) =
+            header_get(headers, "content-length").and_then(|v| v.trim().parse::<u64>().ok())
         {
             let mut remain = cl;
             let mut buf = vec![0u8; SLICE_BYTES];
             while remain > 0 {
                 let want = (remain as usize).min(buf.len());
-                match tokio::time::timeout(STALL_TIMEOUT, self.read_some(&mut buf[..want])).await
-                {
-                    Ok(Ok(0)) | Ok(Err(_)) | Err(_) => { out.fail("h1 request body truncated/framing error"); return false; }
+                match tokio::time::timeout(STALL_TIMEOUT, self.read_some(&mut buf[..want])).await {
+                    Ok(Ok(0)) | Ok(Err(_)) | Err(_) => {
+                        out.fail("h1 request body truncated/framing error");
+                        return false;
+                    }
                     Ok(Ok(n)) => {
                         if out.write_all(&buf[..n]).await.is_err() {
-                            { out.fail("h1 request body truncated/framing error"); return false; }
+                            {
+                                out.fail("h1 request body truncated/framing error");
+                                return false;
+                            }
                         }
                         remain -= n as u64;
                     }
@@ -4716,8 +4830,7 @@ async fn serve_h1_conn(
 ) -> Result<()> {
     let (read_half, write_half) = tokio::io::split(stream);
     let mut reader = BufferedReader::new(Box::pin(read_half), prefix);
-    let mut writer: std::pin::Pin<Box<dyn tokio::io::AsyncWrite + Send>> =
-        Box::pin(write_half);
+    let mut writer: std::pin::Pin<Box<dyn tokio::io::AsyncWrite + Send>> = Box::pin(write_half);
     loop {
         let head = match reader.read_head(cfg.server_max_header()).await? {
             Some(h) => h,
@@ -4808,9 +4921,7 @@ async fn serve_h1_conn(
                             if has_cl {
                                 writer.write_all(&buf[..n]).await?;
                             } else {
-                                writer
-                                    .write_all(format!("{n:x}\r\n").as_bytes())
-                                    .await?;
+                                writer.write_all(format!("{n:x}\r\n").as_bytes()).await?;
                                 writer.write_all(&buf[..n]).await?;
                                 writer.write_all(b"\r\n").await?;
                             }
@@ -4860,7 +4971,13 @@ pub async fn serve_conn(
     };
     match negotiated_alpn.as_deref() {
         Some(b"h2") => {
-            return crate::h2conn::serve_with_params(stream, handler, cfg.server_max_header(), cfg.h2_conn_params()).await;
+            return crate::h2conn::serve_with_params(
+                stream,
+                handler,
+                cfg.server_max_header(),
+                cfg.h2_conn_params(),
+            )
+            .await;
         }
         Some(b"http/1.1") => {
             return serve_h1_conn(stream, Vec::new(), cfg, scope, on_session).await;
@@ -4882,7 +4999,13 @@ pub async fn serve_conn(
         if prefix.len() <= H2_PREFACE.len() && H2_PREFACE.starts_with(&prefix) {
             if prefix.len() == H2_PREFACE.len() {
                 let replay = crate::transport::PrefixStream::new(prefix, stream);
-                return crate::h2conn::serve_with_params(replay, handler, cfg.server_max_header(), cfg.h2_conn_params()).await;
+                return crate::h2conn::serve_with_params(
+                    replay,
+                    handler,
+                    cfg.server_max_header(),
+                    cfg.h2_conn_params(),
+                )
+                .await;
             }
             continue;
         }
@@ -4984,16 +5107,10 @@ pub async fn serve_inbound(
                         let handler: crate::http_types::ServerHandler = {
                             let cfg = cfg.clone();
                             Arc::new(move |ex| {
-                                handle_request(
-                                    cfg.clone(),
-                                    scope.clone(),
-                                    on_session.clone(),
-                                    ex,
-                                );
+                                handle_request(cfg.clone(), scope.clone(), on_session.clone(), ex);
                             })
                         };
-                        let _ = crate::h3conn::serve(conn, handler, cfg.server_max_header())
-                            .await;
+                        let _ = crate::h3conn::serve(conn, handler, cfg.server_max_header()).await;
                     }
                     Err(e) => tracing::debug!("xhttp h3 accept failed: {e}"),
                 }
@@ -5024,8 +5141,7 @@ pub async fn serve_inbound(
             let _established = established;
             let result: Result<()> = async {
                 let (stream, alpn) =
-                    crate::tls_util::tls_accept_alpn(Box::pin(tcp) as BoxStream, &tls_cfg)
-                        .await?;
+                    crate::tls_util::tls_accept_alpn(Box::pin(tcp) as BoxStream, &tls_cfg).await?;
                 match stream {
                     Some(stream) => {
                         // Established: disarm the pending-handshake
@@ -5045,16 +5161,21 @@ pub async fn serve_inbound(
     }
 }
 
-
 /// Probe whether UDP loopback actually delivers packets. Some
 /// sandboxes block UDP syscalls (seccomp), which makes QUIC/H3
 /// tests hang on handshake; tests use this to skip honestly.
 #[cfg(test)]
 pub(crate) fn udp_loopback_available() -> bool {
     use std::net::UdpSocket;
-    let Ok(a) = UdpSocket::bind("127.0.0.1:0") else { return false };
-    let Ok(b) = UdpSocket::bind("127.0.0.1:0") else { return false };
-    let Ok(addr) = a.local_addr() else { return false };
+    let Ok(a) = UdpSocket::bind("127.0.0.1:0") else {
+        return false;
+    };
+    let Ok(b) = UdpSocket::bind("127.0.0.1:0") else {
+        return false;
+    };
+    let Ok(addr) = a.local_addr() else {
+        return false;
+    };
     if b.send_to(b"probe", addr).is_err() {
         return false;
     }
@@ -5072,7 +5193,13 @@ mod tests {
     fn config_defaults_and_extra() {
         let cfg = parse_config(&json!({"type":"xhttp","path":"/xh"})).unwrap();
         assert_eq!(cfg.mode, Mode::Auto);
-        assert_eq!(cfg.padding_range(), Range { from: 100, to: 1000 });
+        assert_eq!(
+            cfg.padding_range(),
+            Range {
+                from: 100,
+                to: 1000
+            }
+        );
         assert_eq!(cfg.sc_max_each_post(), Range::fixed(1_000_000));
         assert_eq!(cfg.sc_min_posts_interval(), Range::fixed(30));
         assert_eq!(cfg.sc_max_buffered(), 30);
@@ -5110,26 +5237,74 @@ mod tests {
             ("unknown", json!({"type":"xhttp","bogusField":1})),
             ("unknown extra", json!({"type":"xhttp","extra":{"bogus":1}})),
             ("bad mode", json!({"type":"xhttp","mode":"turbo"})),
-            ("host header", json!({"type":"xhttp","headers":{"Host":"x"}})),
+            (
+                "host header",
+                json!({"type":"xhttp","headers":{"Host":"x"}}),
+            ),
             ("padding zero", json!({"type":"xhttp","xPaddingBytes":0})),
-            ("bad placement", json!({"type":"xhttp","xPaddingPlacement":"body"})),
-            ("bad method", json!({"type":"xhttp","xPaddingMethod":"random"})),
-            ("get stream-up", json!({"type":"xhttp","mode":"stream-up","uplinkHTTPMethod":"GET"})),
-            ("header data stream-one", json!({"type":"xhttp","mode":"stream-one","uplinkDataPlacement":"header"})),
-            ("xmux conflict", json!({"type":"xhttp","xmux":{"maxConnections":2,"maxConcurrency":2}})),
+            (
+                "bad placement",
+                json!({"type":"xhttp","xPaddingPlacement":"body"}),
+            ),
+            (
+                "bad method",
+                json!({"type":"xhttp","xPaddingMethod":"random"}),
+            ),
+            (
+                "get stream-up",
+                json!({"type":"xhttp","mode":"stream-up","uplinkHTTPMethod":"GET"}),
+            ),
+            (
+                "header data stream-one",
+                json!({"type":"xhttp","mode":"stream-one","uplinkDataPlacement":"header"}),
+            ),
+            (
+                "xmux conflict",
+                json!({"type":"xhttp","xmux":{"maxConnections":2,"maxConcurrency":2}}),
+            ),
             ("xmux unknown", json!({"type":"xhttp","xmux":{"bogus":1}})),
-            ("neg header bytes", json!({"type":"xhttp","serverMaxHeaderBytes":-1})),
-            ("sc post zero-from", json!({"type":"xhttp","scMaxEachPostBytes":"0-100"})),
-            ("download stream-one", json!({"type":"xhttp","mode":"stream-one",
+            (
+                "neg header bytes",
+                json!({"type":"xhttp","serverMaxHeaderBytes":-1}),
+            ),
+            (
+                "sc post zero-from",
+                json!({"type":"xhttp","scMaxEachPostBytes":"0-100"}),
+            ),
+            (
+                "download stream-one",
+                json!({"type":"xhttp","mode":"stream-one",
                 "downloadSettings":{"server":"127.0.0.1","server_port":443,
-                "transport":{"type":"xhttp","path":"/xh"}}})),
-            ("h2params unknown", json!({"type":"xhttp","h2Params":{"Bogus":1}})),
-            ("h2params unsupported", json!({"type":"xhttp","h2Params":{"WriteByteTimeout":1000}})),
-            ("session table small", json!({"type":"xhttp","sessionIDTable":"hex","sessionIDLength":4})),
-            ("extra host", json!({"type":"xhttp","path":"/xh","extra":{"host":"h"}})),
-            ("outer ignored by extra", json!({"type":"xhttp","path":"/xh","xPaddingBytes":"1-2","extra":{}})),
-            ("h2params encoder table", json!({"type":"xhttp","h2Params":{"MaxEncoderHeaderTableSize":4096}})),
-            ("h2params bool type", json!({"type":"xhttp","h2Params":{"StrictMaxConcurrentRequests":"yes"}})),
+                "transport":{"type":"xhttp","path":"/xh"}}}),
+            ),
+            (
+                "h2params unknown",
+                json!({"type":"xhttp","h2Params":{"Bogus":1}}),
+            ),
+            (
+                "h2params unsupported",
+                json!({"type":"xhttp","h2Params":{"WriteByteTimeout":1000}}),
+            ),
+            (
+                "session table small",
+                json!({"type":"xhttp","sessionIDTable":"hex","sessionIDLength":4}),
+            ),
+            (
+                "extra host",
+                json!({"type":"xhttp","path":"/xh","extra":{"host":"h"}}),
+            ),
+            (
+                "outer ignored by extra",
+                json!({"type":"xhttp","path":"/xh","xPaddingBytes":"1-2","extra":{}}),
+            ),
+            (
+                "h2params encoder table",
+                json!({"type":"xhttp","h2Params":{"MaxEncoderHeaderTableSize":4096}}),
+            ),
+            (
+                "h2params bool type",
+                json!({"type":"xhttp","h2Params":{"StrictMaxConcurrentRequests":"yes"}}),
+            ),
         ] {
             assert!(parse_config(&v).is_err(), "{name} must be rejected");
         }
@@ -5182,8 +5357,18 @@ mod tests {
 
     #[test]
     fn padding_roundtrip_and_validation() {
-        let cfg = parse_config(&json!({"type":"xhttp","path":"/xh","xPaddingBytes":"100-1000"})).unwrap();
-        let mut req = build_request(&cfg, "GET", "example.com", "https", "sess", None, false, &[]);
+        let cfg =
+            parse_config(&json!({"type":"xhttp","path":"/xh","xPaddingBytes":"100-1000"})).unwrap();
+        let mut req = build_request(
+            &cfg,
+            "GET",
+            "example.com",
+            "https",
+            "sess",
+            None,
+            false,
+            &[],
+        );
         let pad = extract_padding(&cfg, &req);
         assert!(padding_valid(&cfg, &pad), "pad len {}", pad.len());
         req.headers.retain(|(k, _)| k != "referer");
@@ -5191,18 +5376,23 @@ mod tests {
         // tokenish
         let cfg = parse_config(&json!({"type":"xhttp","path":"/xh",
             "xPaddingBytes":"100-1000","xPaddingObfsMode":true,
-            "xPaddingPlacement":"header","xPaddingMethod":"tokenish"})).unwrap();
-        let req = build_request(&cfg, "GET", "example.com", "https", "sess", None, false, &[]);
+            "xPaddingPlacement":"header","xPaddingMethod":"tokenish"}))
+        .unwrap();
+        let req = build_request(
+            &cfg,
+            "GET",
+            "example.com",
+            "https",
+            "sess",
+            None,
+            false,
+            &[],
+        );
         let pad = extract_padding(&cfg, &req);
         assert!(padding_valid(&cfg, &pad), "tokenish pad {pad:?}");
     }
 
-    async fn echo_roundtrip(
-        transport: Value,
-        tls_client: Value,
-        tls_server: Value,
-        port: u16,
-    ) {
+    async fn echo_roundtrip(transport: Value, tls_client: Value, tls_server: Value, port: u16) {
         let inbound = json!({
             "type":"vless","tag":"in","listen":"127.0.0.1","listen_port":port,
             "transport":transport,"tls":tls_server
@@ -5239,10 +5429,13 @@ mod tests {
         client.write_all(&payload).await.unwrap();
         client.flush().await.unwrap();
         let mut got = vec![0u8; payload.len()];
-        tokio::time::timeout(std::time::Duration::from_secs(15), client.read_exact(&mut got))
-            .await
-            .expect("echo timeout")
-            .expect("echo read failed");
+        tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            client.read_exact(&mut got),
+        )
+        .await
+        .expect("echo timeout")
+        .expect("echo read failed");
         assert_eq!(got, payload);
         drop(client);
         server.abort();

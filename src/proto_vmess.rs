@@ -449,7 +449,9 @@ fn validate_vmess_common_cfg(v: &Value) -> Result<()> {
         }
     }
     if b(v, "global_padding") {
-        return Err(anyhow!("vmess global_padding is unsupported in this kernel"));
+        return Err(anyhow!(
+            "vmess global_padding is unsupported in this kernel"
+        ));
     }
     if b(v, "authenticated_length") {
         return Err(anyhow!(
@@ -859,8 +861,7 @@ async fn handle_vmess(
     // a legacy HMAC-MD5 match takes the legacy path; anything else is
     // treated as an AEAD AuthID (and rejected there if invalid).
     if !legacy_users.is_empty() {
-        if let Some((id, ts)) = crate::proto_vmess_legacy::identify_auth(&legacy_users, &auth_id)
-        {
+        if let Some((id, ts)) = crate::proto_vmess_legacy::identify_auth(&legacy_users, &auth_id) {
             let req = crate::proto_vmess_legacy::server_handshake(stream, id, ts).await?;
             if req.cmd == 1 {
                 return crate::proto_ss::route_and_copy(
@@ -1057,7 +1058,9 @@ pub async fn serve_inbound(v: Value, router: Arc<crate::route::Router>) -> Resul
         uuids.push(uuid);
         let alter = u(&v, "alter_id").or_else(|| u(&v, "alterId")).unwrap_or(0);
         if alter > 1024 {
-            return Err(anyhow!("vmess inbound alter_id {alter} too large (max 1024)"));
+            return Err(anyhow!(
+                "vmess inbound alter_id {alter} too large (max 1024)"
+            ));
         }
         if alter > 0 {
             legacy_users.push((uuid, alter as u32));
@@ -1067,9 +1070,13 @@ pub async fn serve_inbound(v: Value, router: Arc<crate::route::Router>) -> Resul
         if let Some(x) = s(user, "uuid") {
             let uuid = parse_uuid(x)?;
             uuids.push(uuid);
-            let alter = u(user, "alter_id").or_else(|| u(user, "alterId")).unwrap_or(0);
+            let alter = u(user, "alter_id")
+                .or_else(|| u(user, "alterId"))
+                .unwrap_or(0);
             if alter > 1024 {
-                return Err(anyhow!("vmess inbound alter_id {alter} too large (max 1024)"));
+                return Err(anyhow!(
+                    "vmess inbound alter_id {alter} too large (max 1024)"
+                ));
             }
             if alter > 0 {
                 legacy_users.push((uuid, alter as u32));
@@ -1147,7 +1154,6 @@ pub async fn serve_inbound(v: Value, router: Arc<crate::route::Router>) -> Resul
     }
 }
 
-
 /// Handle one already-accepted stream as a vmess inbound connection
 /// (used for shadowtls inbound `detour` injection).
 pub async fn handle_stream(
@@ -1162,7 +1168,9 @@ pub async fn handle_stream(
         uuids.push(uuid);
         let alter = u(v, "alter_id").or_else(|| u(v, "alterId")).unwrap_or(0);
         if alter > 1024 {
-            return Err(anyhow!("vmess inbound alter_id {alter} too large (max 1024)"));
+            return Err(anyhow!(
+                "vmess inbound alter_id {alter} too large (max 1024)"
+            ));
         }
         if alter > 0 {
             legacy_users.push((uuid, alter as u32));
@@ -1172,9 +1180,13 @@ pub async fn handle_stream(
         if let Some(x) = s(user, "uuid") {
             let uuid = parse_uuid(x)?;
             uuids.push(uuid);
-            let alter = u(user, "alter_id").or_else(|| u(user, "alterId")).unwrap_or(0);
+            let alter = u(user, "alter_id")
+                .or_else(|| u(user, "alterId"))
+                .unwrap_or(0);
             if alter > 1024 {
-                return Err(anyhow!("vmess inbound alter_id {alter} too large (max 1024)"));
+                return Err(anyhow!(
+                    "vmess inbound alter_id {alter} too large (max 1024)"
+                ));
             }
             if alter > 0 {
                 legacy_users.push((uuid, alter as u32));
@@ -1592,9 +1604,21 @@ mod tests {
         let ck = cmd_key(&parse_uuid(uuid_str).unwrap());
 
         let cases = [
-            ("aes-128-gcm", SEC_AES128GCM, Addr::Socket("1.2.3.4:443".parse().unwrap())),
-            ("chacha20-poly1305", SEC_CHACHA, Addr::Domain("example.com".into(), 443)),
-            ("aes-128-gcm", SEC_AES128GCM, Addr::Socket("[2001:db8::1]:53".parse().unwrap())),
+            (
+                "aes-128-gcm",
+                SEC_AES128GCM,
+                Addr::Socket("1.2.3.4:443".parse().unwrap()),
+            ),
+            (
+                "chacha20-poly1305",
+                SEC_CHACHA,
+                Addr::Domain("example.com".into(), 443),
+            ),
+            (
+                "aes-128-gcm",
+                SEC_AES128GCM,
+                Addr::Socket("[2001:db8::1]:53".parse().unwrap()),
+            ),
         ];
         let total = 24usize;
 

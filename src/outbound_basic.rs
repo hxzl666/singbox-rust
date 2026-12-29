@@ -105,10 +105,16 @@ impl Outbound for Block {
         "block"
     }
     async fn dial_tcp(&self, dest: &Addr) -> Result<BoxStream> {
-        Err(anyhow!("blocked by outbound '{}' (tcp -> {dest})", self.tag))
+        Err(anyhow!(
+            "blocked by outbound '{}' (tcp -> {dest})",
+            self.tag
+        ))
     }
     async fn dial_udp(&self, dest: &Addr) -> Result<Box<dyn UdpSession>> {
-        Err(anyhow!("blocked by outbound '{}' (udp -> {dest})", self.tag))
+        Err(anyhow!(
+            "blocked by outbound '{}' (udp -> {dest})",
+            self.tag
+        ))
     }
 }
 
@@ -157,10 +163,9 @@ impl Selector {
         let tag = tag_of(v);
         let members = resolve_group_members(v, reg, &tag)?;
         let default_idx = if let Some(def) = s(v, "default") {
-            members
-                .iter()
-                .position(|(t, _)| t == def)
-                .ok_or_else(|| anyhow!("selector '{tag}': default outbound '{def}' not in outbounds"))?
+            members.iter().position(|(t, _)| t == def).ok_or_else(|| {
+                anyhow!("selector '{tag}': default outbound '{def}' not in outbounds")
+            })?
         } else {
             0
         };
@@ -428,7 +433,10 @@ impl SocksOutbound {
         let mut resp = [0u8; 2];
         stream.read_exact(&mut resp).await?;
         if resp[0] != 0x05 {
-            return Err(anyhow!("socks5 server returned invalid version {}", resp[0]));
+            return Err(anyhow!(
+                "socks5 server returned invalid version {}",
+                resp[0]
+            ));
         }
         match resp[1] {
             0x00 => Ok(()),
@@ -460,7 +468,9 @@ impl SocksOutbound {
                 Ok(())
             }
             0xFF => Err(anyhow!("socks5 server rejected all offered auth methods")),
-            other => Err(anyhow!("socks5 server chose unsupported auth method 0x{other:02x}")),
+            other => Err(anyhow!(
+                "socks5 server chose unsupported auth method 0x{other:02x}"
+            )),
         }
     }
 }
@@ -546,7 +556,10 @@ impl Outbound for SocksOutbound {
         let mut hdr = [0u8; 3];
         ctrl.read_exact(&mut hdr).await?;
         if hdr[0] != 0x05 {
-            return Err(anyhow!("socks5 UDP ASSOCIATE reply invalid version {}", hdr[0]));
+            return Err(anyhow!(
+                "socks5 UDP ASSOCIATE reply invalid version {}",
+                hdr[0]
+            ));
         }
         if hdr[1] != 0x00 {
             return Err(anyhow!(
@@ -625,7 +638,9 @@ impl Outbound for HttpOutbound {
         loop {
             let n = stream.read(&mut byte).await?;
             if n == 0 {
-                return Err(anyhow!("http CONNECT: unexpected EOF reading response header"));
+                return Err(anyhow!(
+                    "http CONNECT: unexpected EOF reading response header"
+                ));
             }
             hdr.push(byte[0]);
             if hdr.len() >= 4 && &hdr[hdr.len() - 4..] == b"\r\n\r\n" {

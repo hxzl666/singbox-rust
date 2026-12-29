@@ -19,7 +19,8 @@ use anyhow::{anyhow, Result};
 use serde_json::Value;
 use std::sync::Once;
 
-pub const UPSTREAM_LOCK: &str = "sing-box v1.14.11 (revision dd41fd809165ededc39f55d8017713cc7a223b30)";
+pub const UPSTREAM_LOCK: &str =
+    "sing-box v1.14.11 (revision dd41fd809165ededc39f55d8017713cc7a223b30)";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SupportStatus {
@@ -44,7 +45,8 @@ pub const UNSUPPORTED: &[FieldSupport] = &[
     FieldSupport {
         field: "endpoints[type=tailscale]",
         status: SupportStatus::UnsupportedFeature,
-        note: "no pure-Rust Tailscale control plane/DERP/MagicDNS equivalent; use external tailscaled",
+        note:
+            "no pure-Rust Tailscale control plane/DERP/MagicDNS equivalent; use external tailscaled",
     },
     FieldSupport {
         field: "inbounds[type=tun].stack=gvisor|mixed",
@@ -292,7 +294,10 @@ pub fn parse_experimental(cfg: &Value) -> Result<Option<ClashApiConfig>> {
     }
 
     // --- merge with conflict detection ---
-    let merge_str = |sec: Option<String>, legacy: Option<String>, name: &str| -> Result<Option<String>> {
+    let merge_str = |sec: Option<String>,
+                     legacy: Option<String>,
+                     name: &str|
+     -> Result<Option<String>> {
         match (sec, legacy) {
             (Some(a), Some(b)) if !a.is_empty() && !b.is_empty() && a != b => Err(anyhow!(
                 "experimental: conflicting {name}: cache_file section '{a}' vs deprecated clash_api field '{b}'"
@@ -321,7 +326,10 @@ pub fn parse_experimental(cfg: &Value) -> Result<Option<ClashApiConfig>> {
     }
     // Legacy clash_api.cache_file path (or store_*=true) implies enabled,
     // matching pre-1.8 behaviour where the path alone turned the cache on.
-    if legacy_path.as_deref().map(|p| !p.is_empty()).unwrap_or(false)
+    if legacy_path
+        .as_deref()
+        .map(|p| !p.is_empty())
+        .unwrap_or(false)
         || legacy_store_mode == Some(true)
         || legacy_store_selected == Some(true)
         || legacy_fakeip == Some(true)
@@ -444,24 +452,54 @@ mod tests {
             "cache_file": {"enabled": true, "path": "a.db"},
             "clash_api": {"cache_file": "b.db"}
         }});
-        assert!(parse_experimental(&conflict).unwrap_err().to_string().contains("conflicting"));
+        assert!(parse_experimental(&conflict)
+            .unwrap_err()
+            .to_string()
+            .contains("conflicting"));
         // 1.15-only field must not be silently accepted under the 1.14 lock.
         let future = json!({"experimental": {"clash_api": {"external_ui_update_interval": "1d"}}});
-        assert!(parse_experimental(&future).unwrap_err().to_string().contains("unknown field"));
+        assert!(parse_experimental(&future)
+            .unwrap_err()
+            .to_string()
+            .contains("unknown field"));
         let rdrc = json!({"experimental": {"cache_file": {"enabled": true, "store_dns": true}}});
-        assert!(parse_experimental(&rdrc).unwrap_err().to_string().contains("unsupported"));
+        assert!(parse_experimental(&rdrc)
+            .unwrap_err()
+            .to_string()
+            .contains("unsupported"));
     }
 
     #[test]
     fn unsupported_features_fail_loudly() {
-        assert!(validate_unsupported(&json!({"endpoints":[{"type":"tailscale","tag":"ts"}]}))
-            .unwrap_err().to_string().contains("tailscale endpoint unsupported"));
-        assert!(validate_unsupported(&json!({"inbounds":[{"type":"tun","tag":"tun","stack":"gvisor"}]}))
-            .unwrap_err().to_string().contains("not behaviour-equivalent"));
-        assert!(validate_unsupported(&json!({"inbounds":[{"type":"tun","tag":"tun","stack":"mixed"}]})).is_err());
-        assert!(validate_unsupported(&json!({"inbounds":[{"type":"tun","tag":"tun","stack":"system"}]})).is_ok());
-        assert!(validate_unsupported(&json!({"outbounds":[{"type":"hysteria2","tag":"h","disable_chrome_parrot":false}]}))
-            .unwrap_err().to_string().contains("Chrome QUIC parrot unsupported"));
-        assert!(validate_unsupported(&json!({"outbounds":[{"type":"hysteria2","tag":"h","disable_chrome_parrot":true}]})).is_ok());
+        assert!(
+            validate_unsupported(&json!({"endpoints":[{"type":"tailscale","tag":"ts"}]}))
+                .unwrap_err()
+                .to_string()
+                .contains("tailscale endpoint unsupported")
+        );
+        assert!(validate_unsupported(
+            &json!({"inbounds":[{"type":"tun","tag":"tun","stack":"gvisor"}]})
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("not behaviour-equivalent"));
+        assert!(validate_unsupported(
+            &json!({"inbounds":[{"type":"tun","tag":"tun","stack":"mixed"}]})
+        )
+        .is_err());
+        assert!(validate_unsupported(
+            &json!({"inbounds":[{"type":"tun","tag":"tun","stack":"system"}]})
+        )
+        .is_ok());
+        assert!(validate_unsupported(
+            &json!({"outbounds":[{"type":"hysteria2","tag":"h","disable_chrome_parrot":false}]})
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("Chrome QUIC parrot unsupported"));
+        assert!(validate_unsupported(
+            &json!({"outbounds":[{"type":"hysteria2","tag":"h","disable_chrome_parrot":true}]})
+        )
+        .is_ok());
     }
 }

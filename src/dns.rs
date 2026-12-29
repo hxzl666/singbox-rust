@@ -782,7 +782,9 @@ impl FakeIpPool {
         let mut restored = 0;
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         for (host, ip_s) in map {
-            let Ok(ip) = ip_s.parse::<Ipv4Addr>() else { continue };
+            let Ok(ip) = ip_s.parse::<Ipv4Addr>() else {
+                continue;
+            };
             if !self.contains(ip) || st.reverse.contains_key(&ip) {
                 continue;
             }
@@ -2029,11 +2031,7 @@ impl DnsServer {
                 path,
                 headers,
             } => query_https(s, *port, path, headers, &req).await?,
-            ServerKind::Quic {
-                host: s,
-                port,
-                tls,
-            } => {
+            ServerKind::Quic { host: s, port, tls } => {
                 let target = resolve_server(s, *port).await?;
                 crate::dns_quic::query_doq(target, s, tls, &req).await?
             }
@@ -2293,9 +2291,7 @@ fn parse_server(
     ] {
         // tls.* is wired for quic/h3 servers (parse_dns_tls); for other
         // kinds it remains an explicit not-implemented error.
-        if unimpl_field == "tls"
-            && matches!(kind_tag, ParsedKindTag::Quic | ParsedKindTag::H3)
-        {
+        if unimpl_field == "tls" && matches!(kind_tag, ParsedKindTag::Quic | ParsedKindTag::H3) {
             continue;
         }
         if let Some(fv) = obj.get(unimpl_field) {
@@ -3236,7 +3232,9 @@ pub fn parse_answers_pub(buf: &[u8]) -> Vec<Value> {
         }
     }
     for _ in 0..an {
-        let Ok((name, next)) = read_dns_name_full(buf, pos) else { break };
+        let Ok((name, next)) = read_dns_name_full(buf, pos) else {
+            break;
+        };
         pos = next;
         if pos + 10 > buf.len() {
             break;
@@ -6081,6 +6079,9 @@ mod tests {
         }))
         .err()
         .expect("dhcp scheme must error");
-        assert!(err.to_string().contains("unsupported dns server type"), "{err}");
+        assert!(
+            err.to_string().contains("unsupported dns server type"),
+            "{err}"
+        );
     }
 }

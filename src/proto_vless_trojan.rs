@@ -3354,9 +3354,7 @@ fn anytls_padding_scheme(v: &Value) -> Result<Option<String>> {
                     .parse()
                     .map_err(|_| anyhow!("anytls padding_scheme bad range '{line}'"))?;
                 if lo > hi {
-                    return Err(anyhow!(
-                        "anytls padding_scheme range min>max '{line}'"
-                    ));
+                    return Err(anyhow!("anytls padding_scheme range min>max '{line}'"));
                 }
             }
         }
@@ -3464,7 +3462,9 @@ async fn anytls_read_frame<R: tokio::io::AsyncRead + Unpin>(
 }
 
 /// Parse a pushed padding scheme into (stop, index -> (min,max)).
-fn anytls_parse_scheme(text: &str) -> Option<(u32, std::collections::HashMap<u32, (usize, usize)>)> {
+fn anytls_parse_scheme(
+    text: &str,
+) -> Option<(u32, std::collections::HashMap<u32, (usize, usize)>)> {
     let mut stop = 0u32;
     let mut rules = std::collections::HashMap::new();
     for line in text.lines() {
@@ -3498,8 +3498,9 @@ fn anytls_bridge(wire: BoxStream, first_payload: Vec<u8>, prefix: Vec<u8>) -> Bo
         // Padding scheme pushed by the server (cmd 6) shapes
         // padding frames inserted before PSH frames for record
         // indices < stop.
-        let scheme: Arc<tokio::sync::Mutex<Option<(u32, std::collections::HashMap<u32, (usize, usize)>)>>> =
-            Arc::new(tokio::sync::Mutex::new(None));
+        let scheme: Arc<
+            tokio::sync::Mutex<Option<(u32, std::collections::HashMap<u32, (usize, usize)>)>>,
+        > = Arc::new(tokio::sync::Mutex::new(None));
         let ww = wire_w.clone();
         let scheme_up = scheme.clone();
         let up = tokio::spawn(async move {
@@ -3535,8 +3536,7 @@ fn anytls_bridge(wire: BoxStream, first_payload: Vec<u8>, prefix: Vec<u8>) -> Bo
                                         *min + (rand::random::<usize>() % (span + 1))
                                     };
                                     let pad = vec![0u8; pad_len.min(0xffff)];
-                                    let _ =
-                                        anytls_write_frame(&mut *w, 0, 0, &pad).await;
+                                    let _ = anytls_write_frame(&mut *w, 0, 0, &pad).await;
                                 }
                             }
                         }
@@ -3684,12 +3684,12 @@ pub fn build_outbound(v: &Value) -> Result<Option<OutboundRef>> {
         "anytls" => {
             validate_anytls_outbound(v)?;
             Ok(Some(Arc::new(AnyTlsOutbound {
-            tag: tag_of(v),
-            cfg: v.clone(),
-            server: server_addr(v)?,
-            password: s(v, "password")
-                .ok_or_else(|| anyhow!("anytls: missing password"))?
-                .to_string(),
+                tag: tag_of(v),
+                cfg: v.clone(),
+                server: server_addr(v)?,
+                password: s(v, "password")
+                    .ok_or_else(|| anyhow!("anytls: missing password"))?
+                    .to_string(),
             })))
         }
         _ => Ok(None),
@@ -4218,8 +4218,7 @@ async fn handle_anytls_with_pool_deadline(
                 let bridged_stream = anytls_bridge(stream, Vec::new(), rest);
                 if let Some(version) = crate::uot::magic_version(&dest) {
                     let _permit = established;
-                    return crate::uot::serve(bridged_stream, version, router, inbound_tag)
-                        .await;
+                    return crate::uot::serve(bridged_stream, version, router, inbound_tag).await;
                 }
                 return crate::proto_ss::route_and_copy_with_permit(
                     &router,
@@ -4309,20 +4308,13 @@ pub async fn serve_inbound(v: Value, router: Arc<crate::route::Router>) -> Resul
                                 let users = vless_users_cfg.unwrap();
                                 let mut wire = VisionWire::boxed(stream);
                                 if let Some(ref dec) = vless_dec_cfg {
-                                    wire = VisionWire::boxed(
-                                        dec.handshake(Box::pin(wire)).await?,
-                                    );
+                                    wire = VisionWire::boxed(dec.handshake(Box::pin(wire)).await?);
                                 }
                                 handle_vless(wire, &inbound_tag, users, router).await
                             }
                             "trojan" => {
-                                handle_trojan(
-                                    stream,
-                                    &inbound_tag,
-                                    user_passwords(&v),
-                                    router,
-                                )
-                                .await
+                                handle_trojan(stream, &inbound_tag, user_passwords(&v), router)
+                                    .await
                             }
                             _ => {
                                 handle_anytls(
@@ -4393,7 +4385,14 @@ pub async fn serve_inbound(v: Value, router: Arc<crate::route::Router>) -> Resul
                             Some(s) => s,
                             None => return Ok(()),
                         };
-                        handle_anytls(stream, &tag_of(&v), user_passwords(&v), router, anytls_padding_scheme(&v)?).await
+                        handle_anytls(
+                            stream,
+                            &tag_of(&v),
+                            user_passwords(&v),
+                            router,
+                            anytls_padding_scheme(&v)?,
+                        )
+                        .await
                     }
                 }
             }
@@ -4474,7 +4473,14 @@ pub async fn handle_stream(
                 Some(s) => s,
                 None => return Ok(()),
             };
-            handle_anytls(stream, &tag_of(v), passwords, router, anytls_padding_scheme(v)?).await
+            handle_anytls(
+                stream,
+                &tag_of(v),
+                passwords,
+                router,
+                anytls_padding_scheme(v)?,
+            )
+            .await
         }
         other => Err(anyhow!("handle_stream unsupported inbound type: {other}")),
     }
@@ -6941,12 +6947,21 @@ mod tests {
     #[tokio::test]
     async fn anytls_udp_uot_loopback_and_param_validation() {
         // padding_scheme validation
-        assert!(anytls_padding_scheme(&json!({"padding_scheme": ["stop=8", "0=30-30", "2=400-500,c,500-1000"]})).unwrap().is_some());
+        assert!(anytls_padding_scheme(
+            &json!({"padding_scheme": ["stop=8", "0=30-30", "2=400-500,c,500-1000"]})
+        )
+        .unwrap()
+        .is_some());
         assert!(anytls_padding_scheme(&json!({"padding_scheme": ["bogus"]})).is_err());
         assert!(anytls_padding_scheme(&json!({"padding_scheme": ["0=500-100"]})).is_err());
-        assert!(anytls_padding_scheme(&json!({"padding_scheme": []})).unwrap().is_none());
+        assert!(anytls_padding_scheme(&json!({"padding_scheme": []}))
+            .unwrap()
+            .is_none());
         // idle pool params: defaults ok, non-default explicit error
-        assert!(validate_anytls_outbound(&json!({"idle_session_timeout": "30s", "min_idle_session": 0})).is_ok());
+        assert!(validate_anytls_outbound(
+            &json!({"idle_session_timeout": "30s", "min_idle_session": 0})
+        )
+        .is_ok());
         assert!(validate_anytls_outbound(&json!({"min_idle_session": 2})).is_err());
         assert!(validate_anytls_outbound(&json!({"idle_session_timeout": "60s"})).is_err());
 
@@ -6968,19 +6983,25 @@ mod tests {
         let ob = build_outbound(&json!({
             "type": "anytls", "tag": "anytls-out", "server": "127.0.0.1",
             "server_port": port, "password": "pw-anytls"
-        })).unwrap().unwrap();
+        }))
+        .unwrap()
+        .unwrap();
         let dest = Addr::Socket("127.0.0.1:5301".parse().unwrap());
         let sess = ob.dial_udp(&dest).await.unwrap();
         sess.send(&dest, b"anytls-udp-1").await.unwrap();
         let (from, got) = tokio::time::timeout(Duration::from_secs(3), sess.recv())
-            .await.unwrap().unwrap();
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(from, dest);
         assert_eq!(got, b"anytls-udp-1");
         // second destination over same UoT session (non-connect)
         let dest2 = Addr::Domain("echo.example.test".into(), 53);
         sess.send(&dest2, b"anytls-udp-2").await.unwrap();
         let (from2, got2) = tokio::time::timeout(Duration::from_secs(3), sess.recv())
-            .await.unwrap().unwrap();
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(from2, dest2);
         assert_eq!(got2, b"anytls-udp-2");
         srv.abort();
