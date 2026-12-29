@@ -1712,16 +1712,19 @@ fn validate_rule_set_entry(v: &Value, idx: usize, seen_tags: &mut HashSet<String
     if let Some(tls) = obj.get("tls").filter(|x| !x.is_null()) {
         validate_tls(tls, &format!("route.rule_set[{idx}].tls"))?;
     }
-    if rs_type == "local"
-        && obj
+    if rs_type == "local" {
+        if obj
             .get("path")
             .and_then(|x| x.as_str())
             .filter(|s| !s.is_empty())
             .is_none()
-    {
-        return Err(anyhow!(
-            "route.rule_set[{idx}]: local rule_set missing path"
-        ));
+        {
+            return Err(anyhow!(
+                "route.rule_set[{idx}]: local rule_set missing path"
+            ));
+        }
+        crate::route::validate_local_rule_set(tag, v)
+            .map_err(|e| anyhow!("route.rule_set[{idx}]: {e}"))?;
     }
     if rs_type == "remote" {
         if let Some(detour) = obj
@@ -6283,5 +6286,196 @@ mod tests {
             assert_all_paths_agree(&wrap(rs), true, label);
         }
         let _ = srv.join();
+    }
+
+    #[test]
+    fn route_local_rule_set_file_and_content_agree_all_paths() {
+        use flate2::{write::ZlibEncoder, Compression};
+        use std::io::Write;
+
+        let wrap = |rs: Value| {
+            json!({
+                "outbounds": [{"type": "direct", "tag": "d"}],
+                "route": {"rule_set": [rs]}
+            })
+        };
+        let pid = std::process::id();
+
+        // 1. Nonexistent path fails validate_config, Engine::new, and check,
+        //    with error naming both tag and path.
+        let missing_json = std::env::temp_dir()
+            .join(format!("singbox_missing_rs_{pid}.json"))
+            .to_string_lossy()
+            .into_owned();
+        let missing_srs = std::env::temp_dir()
+            .join(format!("singbox_missing_rs_{pid}.srs"))
+            .to_string_lossy()
+            .into_owned();
+        let _ = std::fs::remove_file(&missing_json);
+        let _ = std::fs::remove_file(&missing_srs);
+
+        for (rs, tag, path, label) in [
+            (
+                json!({"tag": "miss-src", "type": "local", "format": "source", "path": &missing_json}),
+                "miss-src",
+                missing_json.as_str(),
+                "nonexistent explicit source",
+            ),
+            (
+                json!({"tag": "miss-inf", "type": "local", "path": &missing_json}),
+                "miss-inf",
+                missing_json.as_str(),
+                "nonexistent inferred source",
+            ),
+            (
+                json!({"tag": "miss-bin", "type": "local", "format": "binary", "path": &missing_srs}),
+                "miss-bin",
+                missing_srs.as_str(),
+                "nonexistent explicit binary",
+            ),
+            (
+                json!({"tag": "miss-srs", "type": "local", "path": &missing_srs}),
+                "miss-srs",
+                missing_srs.as_str(),
+                "nonexistent inferred binary",
+            ),
+        ] {
+            let cfg = wrap(rs);
+            assert_all_paths_agree(&cfg, false, label);
+            let err = validate_config(&cfg).unwrap_err().to_string();
+            assert!(
+                err.contains(tag) && err.contains(path),
+                "{label}: expected error naming tag '{tag}' and path '{path}', got: {err}"
+            );
+        }
+
+        // 2. Unreadable path (directory) fails all paths with tag and path in error.
+        let dir_path = std::env::temp_dir().to_string_lossy().into_owned();
+        let dir_cfg = wrap(json!({
+            "tag": "dir-rs",
+            "type": "local",
+            "format": "source",
+            "path": &dir_path
+        }));
+        assert_all_paths_agree(&dir_cfg, false, "directory as local rule_set");
+        let err = validate_config(&dir_cfg).unwrap_err().to_string();
+        assert!(
+            err.contains("dir-rs") && err.contains(&dir_path),
+            "directory error should name tag and path, got: {err}"
+        );
+
+        // 3. Existing-but-invalid source content fails all paths with tag and path in error.
+        let bad_src_path = std::env::temp_dir().join(format!("singbox_bad_src_rs_{pid}.json"));
+        let bad_src_str = bad_src_path.to_str().unwrap().to_string();
+        for (bytes, label) in [
+            (b"{not valid json".as_slice(), "invalid JSON"),
+            (
+                br#"{"version": 2, "bogus": 1, "rules": []}"#.as_slice(),
+                "unknown top-level key",
+            ),
+            (
+                br#"{"version": 2, "rules": [{"unknown_matcher": "x"}]}"#.as_slice(),
+                "unknown rule field",
+            ),
+            (
+                br#"{"version": 2, "rules": [{"domain_regex": "[unclosed"}]}"#.as_slice(),
+                "invalid domain_regex",
+            ),
+            (b"\xff\xfe\xfd".as_slice(), "non-UTF-8 source"),
+        ] {
+            std::fs::write(&bad_src_path, bytes).unwrap();
+            let cfg = wrap(json!({
+                "tag": "bad-src",
+                "type": "local",
+                "format": "source",
+                "path": &bad_src_str
+            }));
+            assert_all_paths_agree(&cfg, false, label);
+            let err = validate_config(&cfg).unwrap_err().to_string();
+            assert!(
+                err.contains("bad-src") && err.contains(&bad_src_str),
+                "{label}: expected error naming tag and path, got: {err}"
+            );
+        }
+        let _ = std::fs::remove_file(&bad_src_path);
+
+        // 4. Existing-but-invalid binary .srs content fails all paths with tag and path in error.
+        let bad_bin_path = std::env::temp_dir().join(format!("singbox_bad_bin_rs_{pid}.srs"));
+        let bad_bin_str = bad_bin_path.to_str().unwrap().to_string();
+        for (bytes, label) in [
+            (b"NOPE".as_slice(), "bad srs magic"),
+            (b"SRS\x09".as_slice(), "unsupported srs version"),
+            (b"SRS\x03not-zlib".as_slice(), "corrupt srs zlib"),
+        ] {
+            std::fs::write(&bad_bin_path, bytes).unwrap();
+            let cfg = wrap(json!({
+                "tag": "bad-bin",
+                "type": "local",
+                "path": &bad_bin_str
+            }));
+            assert_all_paths_agree(&cfg, false, label);
+            let err = validate_config(&cfg).unwrap_err().to_string();
+            assert!(
+                err.contains("bad-bin") && err.contains(&bad_bin_str),
+                "{label}: expected error naming tag and path, got: {err}"
+            );
+        }
+        let _ = std::fs::remove_file(&bad_bin_path);
+
+        // 5. Valid source file passes validate_config, Engine::new, and check.
+        let ok_src_path = std::env::temp_dir().join(format!("singbox_ok_src_rs_{pid}.json"));
+        let ok_src_str = ok_src_path.to_str().unwrap().to_string();
+        std::fs::write(
+            &ok_src_path,
+            r#"{"version": 2, "rules": [{"domain_suffix": ["example.com"]}]}"#,
+        )
+        .unwrap();
+        for (rs, label) in [
+            (
+                json!({"tag": "ok-src", "type": "local", "format": "source", "path": &ok_src_str}),
+                "valid explicit source",
+            ),
+            (
+                json!({"tag": "ok-src", "type": "local", "path": &ok_src_str}),
+                "valid inferred source",
+            ),
+        ] {
+            assert_all_paths_agree(&wrap(rs), true, label);
+        }
+        let _ = std::fs::remove_file(&ok_src_path);
+
+        // 6. Valid binary .srs file passes validate_config, Engine::new, and check.
+        let ok_bin_path = std::env::temp_dir().join(format!("singbox_ok_bin_rs_{pid}.srs"));
+        let ok_bin_str = ok_bin_path.to_str().unwrap().to_string();
+        let mut srs = vec![b'S', b'R', b'S', 3];
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(&[0u8]).unwrap(); // 0 rules
+        srs.extend_from_slice(&enc.finish().unwrap());
+        std::fs::write(&ok_bin_path, &srs).unwrap();
+        for (rs, label) in [
+            (
+                json!({"tag": "ok-bin", "type": "local", "format": "binary", "path": &ok_bin_str}),
+                "valid explicit binary",
+            ),
+            (
+                json!({"tag": "ok-bin", "type": "local", "path": &ok_bin_str}),
+                "valid inferred binary",
+            ),
+        ] {
+            assert_all_paths_agree(&wrap(rs), true, label);
+        }
+        let _ = std::fs::remove_file(&ok_bin_path);
+
+        // 7. Remote rule_sets are NOT fetched by validate_config.
+        let remote_cfg = wrap(json!({
+            "tag": "rem-nofetch",
+            "type": "remote",
+            "format": "source",
+            "url": "http://127.0.0.1:1/does-not-fetch.json"
+        }));
+        assert!(
+            validate_config(&remote_cfg).is_ok(),
+            "validate_config must not fetch remote rule_set"
+        );
     }
 }

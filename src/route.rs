@@ -2062,6 +2062,47 @@ fn infer_format(v: &Value, loc: &str) -> Result<String> {
     }
 }
 
+fn wrap_local_rule_set_err(tag: &str, path: &str, e: anyhow::Error) -> anyhow::Error {
+    let msg = e.to_string();
+    let prefix = format!("rule_set '{tag}': ");
+    if let Some(rest) = msg.strip_prefix(&prefix) {
+        anyhow!("rule_set '{tag}' ('{path}'): {rest}")
+    } else {
+        anyhow!("rule_set '{tag}' ('{path}'): {msg}")
+    }
+}
+
+/// Load and parse a `local` rule_set file (`source` JSON or `binary` `.srs`).
+/// Shared with `validate::validate_rule_set_entry` so `validate_config`,
+/// `Engine::new`, and `check` enforce identical existence, readability, and
+/// content checks.
+fn load_local_rule_set(tag: &str, v: &Value) -> Result<Vec<HeadlessRule>> {
+    let path = s_strict(v, "path", "rule_set")?
+        .filter(|p| !p.is_empty())
+        .ok_or_else(|| anyhow!("rule_set '{tag}': missing path"))?;
+    let fmt = infer_format(v, path)?;
+    match fmt.as_str() {
+        "binary" => {
+            let bytes = std::fs::read(path)
+                .map_err(|e| anyhow!("rule_set '{tag}': read '{path}' failed: {e}"))?;
+            parse_srs_binary(tag, &bytes).map_err(|e| wrap_local_rule_set_err(tag, path, e))
+        }
+        "source" => {
+            let text = std::fs::read_to_string(path)
+                .map_err(|e| anyhow!("rule_set '{tag}': read '{path}' failed: {e}"))?;
+            parse_source_rule_set(tag, &text).map_err(|e| wrap_local_rule_set_err(tag, path, e))
+        }
+        other => Err(anyhow!("rule_set '{tag}': unsupported format '{other}'")),
+    }
+}
+
+/// `validate_config` entry point: read and parse a `local` rule_set using the
+/// builder's loader so nonexistent, unreadable, or invalid-content files fail
+/// `validate_config` with a clear error naming the tag and path.
+pub(crate) fn validate_local_rule_set(tag: &str, v: &Value) -> Result<()> {
+    load_local_rule_set(tag, v).map(|_| ())
+}
+
 fn load_rule_set(
     tag: &str,
     rs_type: &str,
@@ -2075,25 +2116,7 @@ fn load_rule_set(
             }
             Ok((rules, None))
         }
-        "local" => {
-            let path = s_strict(v, "path", "rule_set")?
-                .filter(|p| !p.is_empty())
-                .ok_or_else(|| anyhow!("rule_set '{tag}': missing path"))?;
-            let fmt = infer_format(v, path)?;
-            match fmt.as_str() {
-                "binary" => {
-                    let bytes = std::fs::read(path)
-                        .map_err(|e| anyhow!("rule_set '{tag}': read '{path}' failed: {e}"))?;
-                    Ok((parse_srs_binary(tag, &bytes)?, None))
-                }
-                "source" => {
-                    let text = std::fs::read_to_string(path)
-                        .map_err(|e| anyhow!("rule_set '{tag}': read '{path}' failed: {e}"))?;
-                    Ok((parse_source_rule_set(tag, &text)?, None))
-                }
-                other => Err(anyhow!("rule_set '{tag}': unsupported format '{other}'")),
-            }
-        }
+        "local" => Ok((load_local_rule_set(tag, v)?, None)),
         "remote" => {
             if let Some(detour) =
                 s_strict(v, "download_detour", "rule_set")?.filter(|d| !d.is_empty())
