@@ -1356,25 +1356,28 @@ fn parse_wg_duration(v: &Value, key: &str) -> Result<Option<Duration>> {
 
 /// Parse a WireGuard peer `endpoint` (`host:port` or
 /// `[v6]:port`, port 1..=65535). Unbracketed IPv6 is ambiguous
-/// (would misparse the last group as the port): reject. Shared
-/// by the builder and `validate_config`
+/// (would misparse the last group as the port): reject. The host
+/// must be non-empty and the bracketed form must hold a valid
+/// IPv6 address (`:51820`, `[]:51820`, `[not-v6]:51820` are not
+/// endpoints). Shared by the builder and `validate_config`
 /// (VALIDATE-WIREGUARD-ENDPOINT-SEMANTICS-01).
 fn parse_wg_endpoint(ep: &str) -> Result<Addr> {
-    let (h, port) = if let Some(rest) = ep.strip_prefix('[') {
+    let (h, port, bracketed) = if let Some(rest) = ep.strip_prefix('[') {
         let (host, tail) = rest
             .split_once(']')
             .ok_or_else(|| anyhow!("bad wg endpoint '{ep}'"))?;
         let port = tail
             .strip_prefix(':')
             .ok_or_else(|| anyhow!("bad wg endpoint '{ep}'"))?;
-        (host, port)
+        (host, port, true)
     } else {
         if ep.matches(':').count() != 1 {
             return Err(anyhow!(
                 "bad wg endpoint '{ep}' (expected host:port or [v6]:port)"
             ));
         }
-        ep.rsplit_once(':').unwrap()
+        let (host, port) = ep.rsplit_once(':').unwrap();
+        (host, port, false)
     };
     let port: u16 = port
         .parse()
@@ -1382,9 +1385,32 @@ fn parse_wg_endpoint(ep: &str) -> Result<Addr> {
     if port == 0 {
         return Err(anyhow!("bad wg endpoint port 0 in '{ep}'"));
     }
+    if bracketed {
+        let ip: std::net::Ipv6Addr = h
+            .parse()
+            .map_err(|_| anyhow!("bad wg endpoint '{ep}' (bracketed host must be IPv6)"))?;
+        return Ok(Addr::Socket(SocketAddr::new(IpAddr::V6(ip), port)));
+    }
+    if h.is_empty() || h.contains(['[', ']']) {
+        return Err(anyhow!("bad wg endpoint '{ep}' (empty or bracketed host)"));
+    }
     Ok(match h.parse::<IpAddr>() {
         Ok(ip) => Addr::Socket(SocketAddr::new(ip, port)),
         Err(_) => Addr::Domain(h.to_string(), port),
+    })
+}
+
+/// Peer `address` + `port` form (no `endpoint`): `address` is a
+/// bare host (IP or domain, no brackets, non-empty). Shared by
+/// the builder and `validate_config` so an empty/bracketed host
+/// cannot slip through as an empty domain.
+fn parse_wg_peer_address(host: &str, port: u16, ctx: &str) -> Result<Addr> {
+    if host.is_empty() || host.contains(['[', ']']) {
+        return Err(anyhow!("{ctx} address '{host}' is not a valid host"));
+    }
+    Ok(match host.parse::<IpAddr>() {
+        Ok(ip) => Addr::Socket(SocketAddr::new(ip, port)),
+        Err(_) => Addr::Domain(host.to_string(), port),
     })
 }
 
@@ -1393,11 +1419,13 @@ fn parse_wg_endpoint(ep: &str) -> Result<Addr> {
 /// `server_port` range, `reserved` shape, `allowed_ips` and
 /// `address`/`local_address` CIDR formats -- all via the
 /// builder's parsers. Mirrors builder aliasing exactly: with a
-/// non-empty `peers` list the legacy `server`/`server_port` are
-/// not read (explicit `server_port: 0` is inert there); a peer
-/// `endpoint` makes `address`/`port` inert (port 0 accepted);
-/// `address` without `endpoint` requires a non-zero `port`.
-/// Key material / completeness stays with the builder.
+/// non-empty `peers` list the legacy top-level fields (`server`,
+/// `server_port`, `allowed_ips`, `peer_public_key`,
+/// `pre_shared_key`, `persistent_keepalive_interval`) are not
+/// read, so they are not checked here either; a peer `endpoint`
+/// makes `address`/`port` inert (port 0 accepted); `address`
+/// without `endpoint` requires a non-zero `port` and a valid
+/// host. Key material / completeness stays with the builder.
 pub(crate) fn validate_wireguard_semantics(v: &Value) -> Result<()> {
     for key in ["local_address", "address"] {
         for s in wg_str_list(v, key, "wireguard")? {
@@ -1405,13 +1433,21 @@ pub(crate) fn validate_wireguard_semantics(v: &Value) -> Result<()> {
         }
     }
     parse_reserved(v, "reserved")?;
-    parse_allowed_ips(v, "wireguard")?;
     let peers_arr = core::arr_strict(v, "peers", "wireguard")?;
     if peers_arr.is_empty() {
-        // Legacy outbound form: explicit server_port must be a
-        // real port (absent is completeness, left to the builder).
+        // Legacy outbound form only: top-level allowed_ips is the
+        // single peer's list there; with peers it is inert.
+        parse_allowed_ips(v, "wireguard")?;
+        // Explicit server_port must be a real port and an explicit
+        // server a real host (absent is completeness, left to the
+        // builder; `core::server_addr` rejects empty/bracketed).
         if v.get("server_port").is_some_and(|x| !x.is_null()) {
             core::u_strict_range(v, "server_port", "wireguard", 1, u16::MAX as u64)?;
+        }
+        if let Some(server) = core::s_strict(v, "server", "wireguard")? {
+            if server.is_empty() || server.contains(['[', ']']) {
+                return Err(anyhow!("wireguard server '{server}' is not a valid host"));
+            }
         }
     }
     for (idx, p) in peers_arr.into_iter().enumerate() {
@@ -1424,11 +1460,12 @@ pub(crate) fn validate_wireguard_semantics(v: &Value) -> Result<()> {
         let p_port = core::u16_strict(p, "port", &pctx)?;
         if let Some(ep) = p_endpoint {
             parse_wg_endpoint(ep)?;
-        } else if p_address.is_some() {
+        } else if let Some(host) = p_address {
             let port = p_port.ok_or_else(|| anyhow!("{pctx} address set but port missing"))?;
             if port == 0 {
                 return Err(anyhow!("{pctx} port must be in 1..=65535, got 0"));
             }
+            parse_wg_peer_address(host, port, &pctx)?;
         }
         parse_allowed_ips(p, &pctx)?;
         parse_reserved(p, "reserved")?;
@@ -1518,10 +1555,7 @@ fn parse_wireguard(v: &Value) -> Result<OutboundRef> {
             if port == 0 {
                 return Err(anyhow!("{pctx} port must be in 1..=65535, got 0"));
             }
-            Some(match host.parse::<IpAddr>() {
-                Ok(ip) => Addr::Socket(SocketAddr::new(ip, port)),
-                Err(_) => Addr::Domain(host.to_string(), port),
-            })
+            Some(parse_wg_peer_address(host, port, &pctx)?)
         } else {
             None // server-side peer, endpoint learned from handshake
         };

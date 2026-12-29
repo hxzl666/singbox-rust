@@ -452,6 +452,11 @@ fn parse_outbound_config(v: &Value, reg: &Registry) -> Result<OutboundConfig> {
         .ok_or_else(|| anyhow!("mieru outbound: missing password"))?;
 
     let server = match s_strict(v, "server", "mieru outbound")?.filter(|x| !x.is_empty()) {
+        Some(host) if host.contains(['[', ']']) => {
+            return Err(anyhow!(
+                "mieru outbound: server '{host}' is not a valid host"
+            ));
+        }
         Some(host) => host.to_string(),
         None if detour.is_some() => "0.0.0.0".to_string(),
         None => return Err(anyhow!("mieru outbound: missing server")),
@@ -520,9 +525,21 @@ pub(crate) fn validate_semantics(v: &Value, inbound: bool) -> Result<()> {
             parse_ports_list(sps, "server_ports")?;
         }
     }
-    // Parses every binding's protocol/port/portRange regardless of
-    // transport match, exactly like the runtime.
-    parse_port_bindings(v, transport, false)?;
+    // Mirror the runtime exactly: inbound parses every binding,
+    // outbound stops at the first transport match, so bindings
+    // after it are inert and not checked.
+    parse_port_bindings(v, transport, !inbound)?;
+    // Bracketed server host rejects like the builder (empty is
+    // completeness / detour-omitted, left to the builder).
+    if !inbound {
+        if let Some(host) = s_strict(v, "server", "mieru outbound")? {
+            if host.contains(['[', ']']) {
+                return Err(anyhow!(
+                    "mieru outbound: server '{host}' is not a valid host"
+                ));
+            }
+        }
+    }
     Ok(())
 }
 

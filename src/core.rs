@@ -348,6 +348,13 @@ pub fn u16_strict(v: &Value, k: &str, ctx: &str) -> Result<Option<u16>> {
 
 pub fn server_addr(v: &Value) -> Result<Addr> {
     let host = s_strict(v, "server", "outbound")?.ok_or_else(|| anyhow!("missing server"))?;
+    // `server` is a bare host (IP or domain): empty or bracketed
+    // forms would only fail at dial time as an empty/garbage
+    // domain, so reject at parse time like the WG endpoint and
+    // urltest URL host rules.
+    if host.is_empty() || host.contains(['[', ']']) {
+        return Err(anyhow!("server '{host}' is not a valid host"));
+    }
     let port =
         u16_strict(v, "server_port", "outbound")?.ok_or_else(|| anyhow!("missing server_port"))?;
     if let Ok(ip) = host.parse::<std::net::IpAddr>() {

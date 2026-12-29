@@ -953,7 +953,7 @@ fn parse_host_port(authority: &str, default_port: Option<u16>) -> Result<Addr> {
     if authority.is_empty() {
         return Err(anyhow!("empty host:port"));
     }
-    let (host, port) = if let Some(rest) = authority.strip_prefix('[') {
+    let (host, port, bracketed) = if let Some(rest) = authority.strip_prefix('[') {
         let close = rest
             .find(']')
             .ok_or_else(|| anyhow!("invalid ipv6 authority: {authority}"))?;
@@ -966,16 +966,26 @@ fn parse_host_port(authority: &str, default_port: Option<u16>) -> Result<Addr> {
         } else {
             return Err(anyhow!("invalid ipv6 authority tail: {authority}"));
         };
-        (host, port)
+        (host, port, true)
     } else if let Some((h, p)) = authority.rsplit_once(':') {
         let port = p.parse::<u16>()?;
-        (h, port)
+        (h, port, false)
     } else {
         let port = default_port.ok_or_else(|| anyhow!("missing port in authority: {authority}"))?;
-        (authority, port)
+        (authority, port, false)
     };
-    if host.is_empty() {
-        return Err(anyhow!("empty host in authority: {authority}"));
+    if port == 0 {
+        return Err(anyhow!("port 0 in authority: {authority}"));
+    }
+    if bracketed {
+        // Bracketed authority must hold a valid IPv6 address.
+        let ip: std::net::Ipv6Addr = host
+            .parse()
+            .map_err(|_| anyhow!("invalid ipv6 authority: {authority}"))?;
+        return Ok(Addr::Socket(SocketAddr::new(IpAddr::V6(ip), port)));
+    }
+    if host.is_empty() || host.contains(['[', ']']) {
+        return Err(anyhow!("empty or bracketed host in authority: {authority}"));
     }
     if let Ok(ip) = host.parse::<IpAddr>() {
         Ok(Addr::Socket(SocketAddr::new(ip, port)))

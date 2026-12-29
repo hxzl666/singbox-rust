@@ -2806,13 +2806,35 @@ fn hy2_udp_encode(session: u32, packet: u16, addr: &Addr, data: &[u8]) -> Vec<u8
 }
 fn parse_host_port(s: &str) -> Result<Addr> {
     if let Ok(sa) = s.parse::<SocketAddr>() {
+        if sa.port() == 0 {
+            return Err(anyhow!("bad host:port {s} (port 0)"));
+        }
         return Ok(Addr::Socket(sa));
     }
     let (host, port) = s
         .rsplit_once(':')
         .ok_or_else(|| anyhow!("bad host:port {s}"))?;
-    let host = host.trim_matches(|c| c == '[' || c == ']');
-    Ok(Addr::Domain(host.to_string(), port.parse()?))
+    let port: u16 = port.parse().map_err(|_| anyhow!("bad host:port {s}"))?;
+    if port == 0 {
+        return Err(anyhow!("bad host:port {s} (port 0)"));
+    }
+    if let Some(rest) = host.strip_prefix('[') {
+        // Bracketed form must hold a valid IPv6 address (the
+        // SocketAddr parse above already accepted valid ones, so
+        // anything reaching here bracketed is malformed).
+        let inner = rest
+            .strip_suffix(']')
+            .ok_or_else(|| anyhow!("bad host:port {s}"))?;
+        let ip: std::net::Ipv6Addr = inner.parse().map_err(|_| anyhow!("bad host:port {s}"))?;
+        return Ok(Addr::Socket(SocketAddr::new(
+            std::net::IpAddr::V6(ip),
+            port,
+        )));
+    }
+    if host.is_empty() || host.contains(['[', ']']) {
+        return Err(anyhow!("bad host:port {s} (empty or bracketed host)"));
+    }
+    Ok(Addr::Domain(host.to_string(), port))
 }
 fn hy2_udp_decode(buf: &[u8]) -> Option<(u32, Addr, Vec<u8>)> {
     if buf.len() < 8 {

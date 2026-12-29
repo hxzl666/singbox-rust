@@ -802,6 +802,13 @@ fn parse_socks_addr_slice(buf: &[u8]) -> Result<(Addr, usize)> {
     }
 }
 
+/// Probe target from a urltest `url`: URL authority rules --
+/// optional userinfo, non-empty host, bracketed host must be a
+/// valid IPv6 address, unbracketed host carries no brackets or
+/// extra colons, port 1..=65535. Empty-host forms (`:443`,
+/// `http://:80/`, `http://[]/`) reject here instead of failing
+/// at probe time (ENUM-URLTEST-URL-HOST-01). Shared by the
+/// builder and `validate_config`.
 fn parse_url_addr(url: &str) -> Result<Addr> {
     let (default_port, rest) = if let Some(r) = url.strip_prefix("https://") {
         (443u16, r)
@@ -811,30 +818,55 @@ fn parse_url_addr(url: &str) -> Result<Addr> {
         (80u16, url)
     };
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    // Strip userinfo (`user[:pass]@host`): the probe dials the
+    // host only, exactly like Go's url.Parse + Hostname().
+    let authority = match authority.rsplit_once('@') {
+        Some((_, host_port)) => host_port,
+        None => authority,
+    };
     if authority.is_empty() {
         return Err(anyhow!("invalid probe url: {url}"));
     }
-    let (host, port) = if let Some(after_open) = authority.strip_prefix('[') {
+    let (host, port, bracketed) = if let Some(after_open) = authority.strip_prefix('[') {
         let close = after_open
             .find(']')
             .ok_or_else(|| anyhow!("invalid ipv6 in url: {url}"))?;
         let host = &after_open[..close];
         let tail = &after_open[close + 1..];
         let port = if let Some(p_str) = tail.strip_prefix(':') {
-            p_str.parse::<u16>()?
+            p_str
+                .parse::<u16>()
+                .map_err(|_| anyhow!("invalid port in url: {url}"))?
         } else if tail.is_empty() {
             default_port
         } else {
             return Err(anyhow!("invalid ipv6 authority in url: {url}"));
         };
-        (host, port)
+        (host, port, true)
     } else if let Some(colon) = authority.rfind(':') {
         let host = &authority[..colon];
-        let port = authority[colon + 1..].parse::<u16>()?;
-        (host, port)
+        let port = authority[colon + 1..]
+            .parse::<u16>()
+            .map_err(|_| anyhow!("invalid port in url: {url}"))?;
+        (host, port, false)
     } else {
-        (authority, default_port)
+        (authority, default_port, false)
     };
+    if port == 0 {
+        return Err(anyhow!("invalid port 0 in url: {url}"));
+    }
+    if bracketed {
+        let ip: std::net::Ipv6Addr = host
+            .parse()
+            .map_err(|_| anyhow!("invalid ipv6 in url: {url}"))?;
+        return Ok(Addr::Socket(SocketAddr::new(IpAddr::V6(ip), port)));
+    }
+    if host.is_empty()
+        || host.contains(['[', ']', ':'])
+        || host.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(anyhow!("invalid host in url: {url}"));
+    }
     if let Ok(ip) = host.parse::<IpAddr>() {
         Ok(Addr::Socket(SocketAddr::new(ip, port)))
     } else {
@@ -906,6 +938,21 @@ mod tests {
             parse_url_addr("http://[::1]:8080/test").unwrap(),
             Addr::Socket("[::1]:8080".parse().unwrap())
         );
+        assert_eq!(
+            parse_url_addr("https://user:pass@example.com/generate_204").unwrap(),
+            Addr::Domain("example.com".into(), 443)
+        );
+        for bad in [
+            ":443",
+            "http://:80/",
+            "https://[]/",
+            "http://[not-v6]/",
+            "http://[127.0.0.1]/",
+            "http://host:0/",
+            "http://::1:8080/",
+        ] {
+            assert!(parse_url_addr(bad).is_err(), "url {bad:?} must reject");
+        }
     }
 
     #[tokio::test]

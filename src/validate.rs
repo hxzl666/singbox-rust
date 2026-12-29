@@ -1367,30 +1367,36 @@ fn validate_wireguard_endpoint(v: &Value, ctx: &str) -> Result<()> {
     let obj = v
         .as_object()
         .ok_or_else(|| anyhow!("{ctx} must be a JSON object"))?;
-    validate_field_types(
-        v,
-        ctx,
-        &["system", "gso"],
-        &[
-            "mtu",
-            "listen_port",
-            "workers",
-            "udp_nat_max",
-            "server_port",
-            "persistent_keepalive_interval",
-        ],
-        &[
-            "name",
-            "interface_name",
-            "network",
-            "server",
-            "private_key",
-            "peer_public_key",
-            "pre_shared_key",
-            "udp_mapping",
-            "udp_filtering",
-        ],
-    )?;
+    // With a non-empty `peers` list the builder never reads the
+    // legacy top-level fields, so validate must not type/range
+    // check them either (inert-field parity,
+    // VALIDATE-WIREGUARD-ENDPOINT-SEMANTICS-01).
+    let peers_nonempty = obj
+        .get("peers")
+        .and_then(|p| p.as_array())
+        .is_some_and(|a| !a.is_empty());
+    const WG_LEGACY_KEYS: &[&str] = &[
+        "server",
+        "server_port",
+        "allowed_ips",
+        "peer_public_key",
+        "pre_shared_key",
+        "persistent_keepalive_interval",
+    ];
+    let mut uints: Vec<&str> = vec!["mtu", "listen_port", "workers", "udp_nat_max"];
+    let mut strings: Vec<&str> = vec![
+        "name",
+        "interface_name",
+        "network",
+        "private_key",
+        "udp_mapping",
+        "udp_filtering",
+    ];
+    if !peers_nonempty {
+        uints.extend(["server_port", "persistent_keepalive_interval"]);
+        strings.extend(["server", "peer_public_key", "pre_shared_key"]);
+    }
+    validate_field_types(v, ctx, &["system", "gso"], &uints, &strings)?;
     if obj.get("system") == Some(&Value::Bool(true)) {
         return Err(anyhow!(
             "{ctx}: wireguard system: true is not implemented (userspace stack only)"
@@ -1444,12 +1450,17 @@ fn validate_wireguard_endpoint(v: &Value, ctx: &str) -> Result<()> {
         return Err(anyhow!("{ctx} (wireguard): unknown field '{k}'"));
     }
     for (k, val) in obj {
+        if peers_nonempty && WG_LEGACY_KEYS.contains(&k.as_str()) {
+            continue;
+        }
         if let Some(ty) = wired_field_type("wireguard", k) {
             check_field_type(ctx, k, val, ty)?;
         }
     }
     crate::core::u16_strict(v, "listen_port", ctx)?;
-    crate::core::u16_strict(v, "server_port", ctx)?;
+    if !peers_nonempty {
+        crate::core::u16_strict(v, "server_port", ctx)?;
+    }
     validate_numeric_ranges("wireguard", v, ctx)?;
     // udp_timeout duration format/range, mirroring vpn's parser.
     match obj.get("udp_timeout") {
@@ -2029,6 +2040,13 @@ fn validate_handshake_obj(v: &Value, ctx: &str) -> Result<()> {
     }
     if v.get("server_port").is_some_and(|x| !x.is_null()) {
         crate::core::u_strict_range(v, "server_port", ctx, 1, u16::MAX as u64)?;
+    }
+    // Explicit handshake server must be a real host, mirroring
+    // `core::server_addr` in the shadowtls/reality builders.
+    if let Some(server) = v.get("server").and_then(|x| x.as_str()) {
+        if server.is_empty() || server.contains(['[', ']']) {
+            return Err(anyhow!("{ctx}: server '{server}' is not a valid host"));
+        }
     }
     Ok(())
 }
@@ -2817,8 +2835,16 @@ fn validate_inbounds(v: &Value) -> Result<()> {
         for (k, val) in obj {
             let ks = k.as_str();
             if wired.contains(&ks) {
-                if let Some(ty) = wired_field_type(kind, ks) {
-                    check_field_type(&ctx, ks, val, ty)?;
+                // Mieru: `portBindings` wins over `port_bindings`;
+                // the inert alias is not type-checked either
+                // (VALIDATE-MIERU-PORT-BINDINGS-ALIAS-02).
+                let inert_mieru_alias = kind == "mieru"
+                    && ks == "port_bindings"
+                    && obj.get("portBindings").is_some_and(|x| !x.is_null());
+                if !inert_mieru_alias {
+                    if let Some(ty) = wired_field_type(kind, ks) {
+                        check_field_type(&ctx, ks, val, ty)?;
+                    }
                 }
                 continue;
             }
@@ -3417,8 +3443,16 @@ fn validate_outbounds(v: &Value, seen_tags: &mut HashSet<String>) -> Result<()> 
         for (k, val) in obj {
             let ks = k.as_str();
             if wired.contains(&ks) {
-                if let Some(ty) = wired_field_type(kind, ks) {
-                    check_field_type(&ctx, ks, val, ty)?;
+                // Mieru: `portBindings` wins over `port_bindings`;
+                // the inert alias is not type-checked either
+                // (VALIDATE-MIERU-PORT-BINDINGS-ALIAS-02).
+                let inert_mieru_alias = kind == "mieru"
+                    && ks == "port_bindings"
+                    && obj.get("portBindings").is_some_and(|x| !x.is_null());
+                if !inert_mieru_alias {
+                    if let Some(ty) = wired_field_type(kind, ks) {
+                        check_field_type(&ctx, ks, val, ty)?;
+                    }
                 }
                 continue;
             }
@@ -3510,6 +3544,23 @@ fn validate_outbounds(v: &Value, seen_tags: &mut HashSet<String>) -> Result<()> 
                 crate::core::u16_strict(item, "server_port", &ctx)?;
             } else {
                 crate::core::u_strict_range(item, "server_port", &ctx, 1, u16::MAX as u64)?;
+            }
+        }
+        // Explicit `server` must be a real host (empty/bracketed
+        // reject, mirroring `core::server_addr`), except mieru /
+        // snell with a detour, whose builders treat an empty
+        // server as omitted. Absent/null is completeness.
+        if wired.contains(&"server") {
+            if let Some(server) = obj.get("server").and_then(|x| x.as_str()) {
+                let detour_omits_empty = matches!(kind, "mieru" | "snell")
+                    && server.is_empty()
+                    && obj
+                        .get("detour")
+                        .and_then(|x| x.as_str())
+                        .is_some_and(|s| !s.is_empty());
+                if !detour_omits_empty && (server.is_empty() || server.contains(['[', ']'])) {
+                    return Err(anyhow!("{ctx}: server '{server}' is not a valid host"));
+                }
             }
         }
         validate_numeric_ranges(kind, item, &ctx)?;
@@ -4614,5 +4665,216 @@ mod tests {
         let mut cfg = vless_out.clone();
         cfg["outbounds"][0]["transport"] = json!({"type": "http", "host": "example.com"});
         assert_all_paths_agree(&cfg, true, "http transport ok");
+    }
+
+    /// Eight-round rereview P2x3/P3x1 + same-class sweep (empty
+    /// host parsing, inert-field over-checks): validate_config,
+    /// Engine::new (build) and check must agree on every case.
+    #[test]
+    fn rereview8_semantics_agree_all_paths() {
+        let wg_key = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+        // ---- #1 WG endpoint empty host / bracketed non-IPv6 ----
+        let wg = json!({"endpoints": [{"type": "wireguard", "tag": "wg",
+                "address": ["10.0.0.2/32"], "private_key": wg_key,
+                "peers": [{"public_key": wg_key, "endpoint": "127.0.0.1:51820",
+                    "allowed_ips": ["0.0.0.0/0"]}]}],
+            "outbounds": [{"type": "direct", "tag": "d"}]});
+        assert_all_paths_agree(&wg, true, "wg endpoint ok");
+        for ep in [
+            ":51820",
+            "[]:51820",
+            "[not-v6]:51820",
+            "[127.0.0.1]:51820",
+            "host]:51820",
+        ] {
+            let mut cfg = wg.clone();
+            cfg["endpoints"][0]["peers"][0]["endpoint"] = json!(ep);
+            assert_all_paths_agree(&cfg, false, &format!("wg endpoint {ep:?}"));
+        }
+        for ep in ["[::1]:51820", "example.com:51820"] {
+            let mut cfg = wg.clone();
+            cfg["endpoints"][0]["peers"][0]["endpoint"] = json!(ep);
+            assert_all_paths_agree(&cfg, true, &format!("wg endpoint {ep:?} ok"));
+        }
+        // Peer address form: empty/bracketed host rejects, bare
+        // IPv6 accepts, endpoint present makes address inert.
+        for (addr, ok) in [("", false), ("[::1]", false), ("::1", true)] {
+            let mut cfg = wg.clone();
+            cfg["endpoints"][0]["peers"][0] = json!({"public_key": wg_key,
+                "address": addr, "port": 51820, "allowed_ips": ["0.0.0.0/0"]});
+            assert_all_paths_agree(&cfg, ok, &format!("wg peer address {addr:?}"));
+        }
+        let mut cfg = wg.clone();
+        cfg["endpoints"][0]["peers"][0]["address"] = json!("");
+        assert_all_paths_agree(&cfg, true, "wg endpoint wins over empty address");
+
+        // ---- #2 peers non-empty: legacy top-level fields inert ----
+        let mut cfg = wg.clone();
+        for (field, value) in [
+            ("server", json!(123)),
+            ("server_port", json!("abc")),
+            ("allowed_ips", json!(["bogus"])),
+            ("peer_public_key", json!(123)),
+            ("pre_shared_key", json!(123)),
+            ("persistent_keepalive_interval", json!("x")),
+        ] {
+            cfg["endpoints"][0][field] = value;
+        }
+        assert_all_paths_agree(&cfg, true, "wg peers form legacy fields inert");
+        let mut cfg = wg.clone();
+        cfg["endpoints"][0]["server"] = json!("");
+        cfg["endpoints"][0]["server_port"] = json!(65536);
+        cfg["endpoints"][0]["allowed_ips"] = json!(123);
+        assert_all_paths_agree(&cfg, true, "wg peers form legacy values inert");
+        // Legacy form still checks them.
+        let wg_legacy = json!({"outbounds": [{"type": "wireguard", "tag": "wg",
+            "private_key": wg_key, "peer_public_key": wg_key,
+            "server": "127.0.0.1", "server_port": 51820,
+            "allowed_ips": ["0.0.0.0/0"]}]});
+        assert_all_paths_agree(&wg_legacy, true, "wg legacy ok");
+        for (field, value) in [
+            ("server", json!("")),
+            ("server", json!("[::1]")),
+            ("server", json!(123)),
+            ("server_port", json!("abc")),
+            ("allowed_ips", json!(["bogus"])),
+            ("allowed_ips", json!(123)),
+            ("peer_public_key", json!(123)),
+            ("pre_shared_key", json!(123)),
+            ("persistent_keepalive_interval", json!("x")),
+        ] {
+            let mut cfg = wg_legacy.clone();
+            cfg["outbounds"][0][field] = value;
+            assert_all_paths_agree(&cfg, false, &format!("wg legacy bad {field}"));
+        }
+
+        // ---- #3 urltest URL empty host / authority rules ----
+        let urltest = json!({"outbounds": [
+            {"type": "direct", "tag": "d"},
+            {"type": "urltest", "tag": "ut", "outbounds": ["d"],
+             "url": "https://example.com/generate_204"}]});
+        assert_all_paths_agree(&urltest, true, "urltest url ok");
+        for url in [
+            ":443",
+            "http://:80/",
+            "https://[]/",
+            "http://[not-v6]/",
+            "http://[127.0.0.1]/",
+            "http://host:0/",
+            "http://::1:8080/",
+            "http:///path",
+            "https://user@:443/",
+        ] {
+            let mut cfg = urltest.clone();
+            cfg["outbounds"][1]["url"] = json!(url);
+            assert_all_paths_agree(&cfg, false, &format!("urltest url {url:?}"));
+        }
+        for url in [
+            "https://user:pass@example.com/generate_204",
+            "http://[::1]:8080/",
+            "example.com:8080",
+        ] {
+            let mut cfg = urltest.clone();
+            cfg["outbounds"][1]["url"] = json!(url);
+            assert_all_paths_agree(&cfg, true, &format!("urltest url {url:?} ok"));
+        }
+
+        // ---- #4 mieru inert alias not type-checked ----
+        let mieru_out = json!({"outbounds": [{"type": "mieru", "tag": "m",
+            "server": "127.0.0.1", "server_port": 8000,
+            "username": "u", "password": "p"}]});
+        let mieru_in = json!({"inbounds": [{"type": "mieru", "tag": "m",
+                "listen": "127.0.0.1", "listen_port": 8000,
+                "users": [{"name": "u", "password": "p"}]}],
+            "outbounds": [{"type": "direct", "tag": "d"}]});
+        for (base, section) in [(&mieru_out, "outbounds"), (&mieru_in, "inbounds")] {
+            for inert in [json!("x"), json!(123), json!({})] {
+                let mut cfg = base.clone();
+                cfg[section][0]["portBindings"] = json!([{"protocol": "TCP", "port": 8001}]);
+                cfg[section][0]["port_bindings"] = inert;
+                assert_all_paths_agree(&cfg, true, "mieru inert alias wrong type");
+            }
+            // Effective alias wrong type still rejects both ways.
+            let mut cfg = base.clone();
+            cfg[section][0]["portBindings"] = json!("x");
+            cfg[section][0]["port_bindings"] = json!([{"protocol": "TCP", "port": 8001}]);
+            assert_all_paths_agree(&cfg, false, "mieru effective alias wrong type");
+            let mut cfg = base.clone();
+            cfg[section][0]["port_bindings"] = json!("x");
+            assert_all_paths_agree(&cfg, false, "mieru snake-only wrong type");
+        }
+        // Outbound stops at the first matching binding; inbound
+        // parses all of them.
+        let mut cfg = mieru_out.clone();
+        cfg["outbounds"][0]["portBindings"] = json!([
+            {"protocol": "TCP", "port": 8001},
+            {"protocol": "TCP", "port": "abc"}]);
+        assert_all_paths_agree(&cfg, true, "mieru outbound later binding inert");
+        let mut cfg = mieru_in.clone();
+        cfg["inbounds"][0]["portBindings"] = json!([
+            {"protocol": "TCP", "port": 8001},
+            {"protocol": "TCP", "port": "abc"}]);
+        assert_all_paths_agree(&cfg, false, "mieru inbound later binding checked");
+
+        // ---- sweep: generic empty/bracketed server host ----
+        for base in [
+            json!({"outbounds": [{"type": "socks", "tag": "s",
+                "server": "127.0.0.1", "server_port": 1080}]}),
+            json!({"outbounds": [{"type": "vmess", "tag": "v",
+                "server": "127.0.0.1", "server_port": 443,
+                "uuid": "00000000-0000-0000-0000-000000000001"}]}),
+            json!({"outbounds": [{"type": "shadowsocks", "tag": "ss",
+                "server": "127.0.0.1", "server_port": 8388,
+                "method": "aes-128-gcm", "password": "pw"}]}),
+        ] {
+            assert_all_paths_agree(&base, true, "server host base");
+            for server in ["", "[::1]"] {
+                let mut cfg = base.clone();
+                cfg["outbounds"][0]["server"] = json!(server);
+                assert_all_paths_agree(&cfg, false, &format!("server {server:?}"));
+            }
+        }
+        // SS detour does not make an explicit empty server inert.
+        assert_all_paths_agree(
+            &json!({"outbounds": [
+                {"type": "direct", "tag": "d"},
+                {"type": "shadowsocks", "tag": "ss", "detour": "d",
+                 "server": "", "server_port": 8388,
+                 "method": "aes-128-gcm", "password": "pw"}]}),
+            false,
+            "ss detour empty server",
+        );
+        // Mieru/snell detour treats empty server as omitted.
+        assert_all_paths_agree(
+            &json!({"outbounds": [
+                {"type": "direct", "tag": "d"},
+                {"type": "mieru", "tag": "m", "detour": "d", "server": "",
+                 "server_port": 8000, "username": "u", "password": "p"}]}),
+            true,
+            "mieru detour empty server omitted",
+        );
+        assert_all_paths_agree(
+            &json!({"outbounds": [
+                {"type": "direct", "tag": "d"},
+                {"type": "snell", "tag": "s", "detour": "d", "server": "",
+                 "psk": "k"}]}),
+            true,
+            "snell detour empty server omitted",
+        );
+        let mut cfg = mieru_out.clone();
+        cfg["outbounds"][0]["server"] = json!("[::1]");
+        assert_all_paths_agree(&cfg, false, "mieru bracketed server");
+        // Handshake server empty host.
+        assert_all_paths_agree(
+            &json!({"inbounds": [
+                {"type": "socks", "tag": "in", "listen": "127.0.0.1", "listen_port": 1080},
+                {"type": "shadowtls", "tag": "st", "listen": "127.0.0.1",
+                 "listen_port": 8443, "version": 3, "password": "pw",
+                 "handshake": {"server": "", "server_port": 443},
+                 "detour": "in"}],
+                "outbounds": [{"type": "direct", "tag": "d"}]}),
+            false,
+            "shadowtls handshake empty server",
+        );
     }
 }
