@@ -272,8 +272,8 @@ fn validate_vision_transport(v: &Value, has_vision: bool, has_encryption: bool) 
 }
 
 fn validate_no_multiplex(v: &Value, proto: &str) -> Result<()> {
-    if let Some(m) = v.get("multiplex") {
-        if b(m, "enabled") {
+    if let Some(m) = v.get("multiplex").filter(|x| !x.is_null()) {
+        if b_strict(m, "enabled", &format!("{proto} multiplex"))? {
             return Err(anyhow!("{proto} multiplex is unsupported in this kernel"));
         }
     }
@@ -3637,17 +3637,18 @@ pub fn build_outbound(v: &Value) -> Result<Option<OutboundRef>> {
     match kind_of(v).as_str() {
         "vless" => {
             validate_no_multiplex(v, "vless")?;
-            let flow = validate_flow(s(v, "flow").unwrap_or(""))?;
-            let encryption = VlessEncClient::from_config(s(v, "encryption").unwrap_or(""))?;
+            let flow = validate_flow(s_strict(v, "flow", "vless")?.unwrap_or(""))?;
+            let encryption =
+                VlessEncClient::from_config(s_strict(v, "encryption", "vless")?.unwrap_or(""))?;
             validate_vision_transport(v, flow == FLOW_VISION, encryption.is_some())?;
-            if let Some(ec) = s(v, "encryption_cipher") {
+            if let Some(ec) = s_strict(v, "encryption_cipher", "vless")? {
                 if !ec.trim().is_empty() {
                     return Err(anyhow!(
                         "vless encryption_cipher '{ec}' is not a standard Xray VLESS encryption field"
                     ));
                 }
             }
-            if let Some(pe) = s(v, "packet_encoding") {
+            if let Some(pe) = s_strict(v, "packet_encoding", "vless")? {
                 if !pe.trim().is_empty() {
                     return Err(anyhow!(
                         "vless packet_encoding '{pe}' unsupported (XUDP/PacketAddr not implemented; omit packet_encoding for cmd=2 UDP)"
@@ -3666,7 +3667,7 @@ pub fn build_outbound(v: &Value) -> Result<Option<OutboundRef>> {
         }
         "trojan" => {
             validate_no_multiplex(v, "trojan")?;
-            if let Some(fl) = s(v, "flow") {
+            if let Some(fl) = s_strict(v, "flow", "trojan")? {
                 if !fl.trim().is_empty() {
                     return Err(anyhow!("trojan flow '{fl}' unsupported"));
                 }
@@ -4436,13 +4437,13 @@ pub async fn handle_stream(
         }
         "trojan" => {
             validate_no_multiplex(v, "trojan")?;
-            if let Some(fl) = s(v, "flow") {
+            if let Some(fl) = s_strict(v, "flow", "trojan")? {
                 if !fl.trim().is_empty() {
                     return Err(anyhow!("trojan inbound flow '{fl}' unsupported"));
                 }
             }
             for user in arr(v, "users") {
-                if let Some(fl) = s(user, "flow") {
+                if let Some(fl) = s_strict(user, "flow", "trojan user")? {
                     if !fl.trim().is_empty() {
                         return Err(anyhow!("trojan inbound user flow '{fl}' unsupported"));
                     }

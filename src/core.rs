@@ -233,6 +233,75 @@ pub fn u(v: &Value, k: &str) -> Option<u64> {
 pub fn b(v: &Value, k: &str) -> bool {
     v.get(k).and_then(|x| x.as_bool()).unwrap_or(false)
 }
+
+fn json_type_name(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+
+/// Strict variants of `b`/`u`/`s` for config validation: absent or
+/// `null` keeps the default, but a present field of the wrong JSON
+/// type is a loud error instead of being silently treated as the
+/// default. This matters most for unimplemented-field gates, where
+/// e.g. `"auto_redirect": "true"` (string) must not bypass the
+/// loud-fail that `"auto_redirect": true` triggers (upstream Go JSON
+/// decoding would reject the wrong type outright). `ctx` names the
+/// owning config object for the error message (e.g. `"tun"`).
+pub fn b_strict(v: &Value, k: &str, ctx: &str) -> Result<bool> {
+    if !v.is_object() && !v.is_null() {
+        return Err(anyhow!(
+            "{ctx} must be an object, got {} {v}",
+            json_type_name(v)
+        ));
+    }
+    match v.get(k) {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(x)) => Ok(*x),
+        Some(other) => Err(anyhow!(
+            "{ctx} {k} must be a boolean, got {} {other}",
+            json_type_name(other)
+        )),
+    }
+}
+pub fn u_strict(v: &Value, k: &str, ctx: &str) -> Result<Option<u64>> {
+    if !v.is_object() && !v.is_null() {
+        return Err(anyhow!(
+            "{ctx} must be an object, got {} {v}",
+            json_type_name(v)
+        ));
+    }
+    match v.get(k) {
+        None | Some(Value::Null) => Ok(None),
+        Some(x) => x.as_u64().map(Some).ok_or_else(|| {
+            anyhow!(
+                "{ctx} {k} must be a non-negative integer, got {} {x}",
+                json_type_name(x)
+            )
+        }),
+    }
+}
+pub fn s_strict<'a>(v: &'a Value, k: &str, ctx: &str) -> Result<Option<&'a str>> {
+    if !v.is_object() && !v.is_null() {
+        return Err(anyhow!(
+            "{ctx} must be an object, got {} {v}",
+            json_type_name(v)
+        ));
+    }
+    match v.get(k) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(x)) => Ok(Some(x.as_str())),
+        Some(other) => Err(anyhow!(
+            "{ctx} {k} must be a string, got {} {other}",
+            json_type_name(other)
+        )),
+    }
+}
 pub fn arr<'a>(v: &'a Value, k: &str) -> Vec<&'a Value> {
     v.get(k)
         .and_then(|x| x.as_array())

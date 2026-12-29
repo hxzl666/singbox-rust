@@ -1481,10 +1481,13 @@ pub(crate) fn parse_tun_config(v: &Value) -> Result<TunConfig> {
         }
     }
     // Fields that exist upstream but are not implemented here:
-    // explicit error when set, never swallowed.
+    // explicit error when set, never swallowed. Type is validated
+    // first (b_strict/u_strict/s_strict): a wrong-typed value such
+    // as "auto_redirect": "true" must loud-fail too, not fall
+    // through to the boolean/number/string default.
     let unsupported_bool = ["auto_redirect", "multi_queue", "exclude_mptcp", "gso"];
     for key in unsupported_bool {
-        if core::b(v, key) {
+        if core::b_strict(v, key, "tun")? {
             return Err(anyhow!(
                 "tun {key}=true unsupported in this kernel (Linux userspace stack)"
             ));
@@ -1503,7 +1506,7 @@ pub(crate) fn parse_tun_config(v: &Value) -> Result<TunConfig> {
             return Err(anyhow!("tun {key} unsupported in this kernel"));
         }
     }
-    if core::u(v, "udp_nat_max").unwrap_or(0) != 0 {
+    if core::u_strict(v, "udp_nat_max", "tun")?.unwrap_or(0) != 0 {
         return Err(anyhow!("tun udp_nat_max unsupported in this kernel"));
     }
     for key in [
@@ -1529,20 +1532,26 @@ pub(crate) fn parse_tun_config(v: &Value) -> Result<TunConfig> {
             return Err(anyhow!("tun {key} unsupported in this kernel"));
         }
     }
-    if core::s(v, "netns").is_some_and(|s| !s.is_empty()) {
+    if core::s_strict(v, "netns", "tun")?.is_some_and(|s| !s.is_empty()) {
         return Err(anyhow!("tun netns unsupported in this kernel"));
     }
-    if v.get("platform")
-        .is_some_and(|x| x.as_object().is_some_and(|o| !o.is_empty()))
-    {
-        return Err(anyhow!(
-            "tun platform options unsupported in this kernel (no platform http_proxy)"
-        ));
+    match v.get("platform") {
+        None | Some(Value::Null) => {}
+        Some(Value::Object(o)) if o.is_empty() => {}
+        Some(Value::Object(_)) => {
+            return Err(anyhow!(
+                "tun platform options unsupported in this kernel (no platform http_proxy)"
+            ));
+        }
+        Some(other) => {
+            return Err(anyhow!("tun platform must be an object, got {other}"));
+        }
     }
-    if core::u(v, "listen_port").is_some() {
+
+    if v.get("listen_port").is_some_and(|x| !x.is_null()) {
         return Err(anyhow!("tun listen_port is not a tun field"));
     }
-    match core::s(v, "stack").unwrap_or("") {
+    match core::s_strict(v, "stack", "tun")?.unwrap_or("") {
         "" | "system" => {}
         "gvisor" | "mixed" => {
             return Err(anyhow!(
@@ -1560,14 +1569,14 @@ pub(crate) fn parse_tun_config(v: &Value) -> Result<TunConfig> {
             ));
         }
     }
-    let name = core::s(v, "interface_name")
+    let name = core::s_strict(v, "interface_name", "tun")?
         .filter(|s| !s.is_empty())
         .unwrap_or("tun0")
         .to_string();
     if name.len() > 15 || name.contains(|c: char| c.is_whitespace() || c == '/') {
         return Err(anyhow!("tun interface_name '{name}' invalid"));
     }
-    let mtu = core::u(v, "mtu").unwrap_or(9000) as u32;
+    let mtu = core::u_strict(v, "mtu", "tun")?.unwrap_or(9000) as u32;
     if !(576..=65535).contains(&mtu) {
         return Err(anyhow!("tun mtu {mtu} out of range"));
     }
@@ -1583,8 +1592,8 @@ pub(crate) fn parse_tun_config(v: &Value) -> Result<TunConfig> {
             return Err(anyhow!("tun address '{a}' invalid prefix"));
         }
     }
-    let auto_route = core::b(v, "auto_route");
-    let strict_route = core::b(v, "strict_route");
+    let auto_route = core::b_strict(v, "auto_route", "tun")?;
+    let strict_route = core::b_strict(v, "strict_route", "tun")?;
     let mut route_address = tun_str_list(v, "route_address")?;
     route_address.extend(tun_str_list(v, "inet4_route_address")?);
     route_address.extend(tun_str_list(v, "inet6_route_address")?);
@@ -1611,7 +1620,7 @@ pub(crate) fn parse_tun_config(v: &Value) -> Result<TunConfig> {
         ));
     }
     // DNS hijack wiring.
-    let dns_mode = core::s(v, "dns_mode").unwrap_or("");
+    let dns_mode = core::s_strict(v, "dns_mode", "tun")?.unwrap_or("");
     if !matches!(dns_mode, "" | "hijack" | "disabled" | "native") {
         return Err(anyhow!("tun dns_mode '{dns_mode}' invalid"));
     }
@@ -1665,7 +1674,7 @@ pub(crate) fn parse_tun_config(v: &Value) -> Result<TunConfig> {
         route_exclude_address,
         opts: TunOptions {
             udp_timeout,
-            endpoint_independent_nat: core::b(v, "endpoint_independent_nat"),
+            endpoint_independent_nat: core::b_strict(v, "endpoint_independent_nat", "tun")?,
             dns_hijack_addrs,
         },
     })
@@ -3428,6 +3437,74 @@ mod tests {
                 "{name}: error '{err}' must mention param"
             );
         }
+    }
+
+    #[test]
+    fn tun_wrong_typed_fields_loud_fail() {
+        // TUN-LOUD-01: unimplemented (and implemented) fields given
+        // the wrong JSON type must not read as their default and
+        // bypass loud-fail, e.g. "auto_redirect": "true".
+        let base = |extra: serde_json::Value| {
+            let mut v = serde_json::json!({"type":"tun","address":["172.18.0.1/30"]});
+            v.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            v
+        };
+        for (extra, name) in [
+            (serde_json::json!({"auto_redirect":"true"}), "auto_redirect"),
+            (serde_json::json!({"auto_redirect":1}), "auto_redirect"),
+            (serde_json::json!({"auto_redirect":""}), "auto_redirect"),
+            (serde_json::json!({"multi_queue":"true"}), "multi_queue"),
+            (serde_json::json!({"exclude_mptcp":0}), "exclude_mptcp"),
+            (serde_json::json!({"gso":"true"}), "gso"),
+            (serde_json::json!({"udp_nat_max":"1024"}), "udp_nat_max"),
+            (serde_json::json!({"udp_nat_max":true}), "udp_nat_max"),
+            (serde_json::json!({"udp_nat_max":-1}), "udp_nat_max"),
+            (serde_json::json!({"udp_nat_max":1.5}), "udp_nat_max"),
+            (serde_json::json!({"netns":123}), "netns"),
+            (serde_json::json!({"platform":"x"}), "platform"),
+            (serde_json::json!({"listen_port":"1080"}), "listen_port"),
+            (serde_json::json!({"stack":123}), "stack"),
+            (serde_json::json!({"strict_route":"true"}), "strict_route"),
+            (serde_json::json!({"auto_route":"true"}), "auto_route"),
+            (
+                serde_json::json!({"endpoint_independent_nat":"true"}),
+                "endpoint_independent_nat",
+            ),
+            (serde_json::json!({"mtu":"1400"}), "mtu"),
+            (serde_json::json!({"interface_name":123}), "interface_name"),
+            (serde_json::json!({"dns_mode":123}), "dns_mode"),
+        ] {
+            let err = parse_tun_config(&base(extra))
+                .err()
+                .unwrap_or_else(|| panic!("{name} wrong type must be rejected"));
+            assert!(
+                err.to_string().contains(name),
+                "{name}: error '{err}' must mention param"
+            );
+        }
+        // Correct-typed unimplemented fields still loud-fail.
+        for extra in [
+            serde_json::json!({"auto_redirect":true}),
+            serde_json::json!({"udp_nat_max":1024}),
+            serde_json::json!({"netns":"ns1"}),
+            serde_json::json!({"strict_route":true}),
+        ] {
+            assert!(parse_tun_config(&base(extra)).is_err());
+        }
+        // Correct-typed defaults / nulls and implemented fields are
+        // unaffected.
+        let cfg = parse_tun_config(&base(serde_json::json!({
+            "auto_redirect": false, "multi_queue": false,
+            "udp_nat_max": 0, "netns": "", "platform": {},
+            "stack": "system", "mtu": 1400, "auto_route": true,
+            "endpoint_independent_nat": true, "gso": null
+        })))
+        .unwrap();
+        assert_eq!(cfg.mtu, 1400);
+        assert!(cfg.auto_route);
+        assert!(cfg.opts.endpoint_independent_nat);
     }
 
     #[test]

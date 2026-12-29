@@ -1310,7 +1310,19 @@ fn parse_reserved(v: &Value, key: &str) -> Result<Option<[u8; 3]>> {
     }
 }
 
+/// String-or-array config fields must not swallow wrong JSON types
+/// (e.g. `"address": 123` silently becoming "no addresses").
+fn check_str_or_array(v: &Value, key: &str, ctx: &str) -> Result<()> {
+    match v.get(key) {
+        None | Some(Value::Null) | Some(Value::String(_)) | Some(Value::Array(_)) => Ok(()),
+        Some(other) => Err(anyhow!(
+            "{ctx} {key} must be a string or array, got {other}"
+        )),
+    }
+}
+
 fn parse_allowed_ips(v: &Value) -> Result<Vec<(IpAddr, u8)>> {
+    check_str_or_array(v, "allowed_ips", "wireguard")?;
     let mut out = Vec::new();
     for a in core::arr(v, "allowed_ips") {
         let s = a
@@ -1340,17 +1352,17 @@ fn parse_wg_duration(v: &Value, key: &str) -> Result<Option<Duration>> {
 
 fn parse_wireguard(v: &Value) -> Result<OutboundRef> {
     let tag = core::tag_of(v);
-    if core::b(v, "system") {
+    if core::b_strict(v, "system", "wireguard")? {
         return Err(anyhow!(
             "wireguard system=true unsupported in this kernel (userspace stack only)"
         ));
     }
-    if core::s(v, "name").is_some_and(|s| !s.is_empty()) {
+    if core::s_strict(v, "name", "wireguard")?.is_some_and(|s| !s.is_empty()) {
         return Err(anyhow!(
             "wireguard name is only for system interface (system=false here)"
         ));
     }
-    if core::u(v, "workers").is_some_and(|n| n != 0) {
+    if core::u_strict(v, "workers", "wireguard")?.is_some_and(|n| n != 0) {
         return Err(anyhow!(
             "wireguard workers unsupported in this kernel (single worker)"
         ));
@@ -1360,10 +1372,18 @@ fn parse_wireguard(v: &Value) -> Result<OutboundRef> {
             return Err(anyhow!("wireguard {key} unsupported in this kernel"));
         }
     }
-    if core::u(v, "udp_nat_max").unwrap_or(0) != 0 {
+    if core::u_strict(v, "udp_nat_max", "wireguard")?.unwrap_or(0) != 0 {
         return Err(anyhow!("wireguard udp_nat_max unsupported in this kernel"));
     }
-    let endpoint_form = !core::arr(v, "peers").is_empty() || v.get("address").is_some();
+    match v.get("peers") {
+        None | Some(Value::Null) | Some(Value::Array(_)) => {}
+        Some(other) => return Err(anyhow!("wireguard peers must be an array, got {other}")),
+    }
+    for key in ["local_address", "address"] {
+        check_str_or_array(v, key, "wireguard")?;
+    }
+    let endpoint_form =
+        !core::arr(v, "peers").is_empty() || v.get("address").is_some_and(|x| !x.is_null());
     let private_key = b64_key(
         core::s(v, "private_key").ok_or_else(|| anyhow!("wireguard missing private_key"))?,
     )?;
@@ -1390,7 +1410,7 @@ fn parse_wireguard(v: &Value) -> Result<OutboundRef> {
     let top_reserved = parse_reserved(v, "reserved")?.unwrap_or([0; 3]);
     let mut peers = Vec::new();
     for p in core::arr(v, "peers") {
-        if core::s(p, "tag").is_some_and(|s| !s.is_empty()) {
+        if core::s_strict(p, "tag", "wireguard peer")?.is_some_and(|s| !s.is_empty()) {
             return Err(anyhow!(
                 "wireguard peers[].tag route selection unsupported in this kernel"
             ));
@@ -1428,7 +1448,7 @@ fn parse_wireguard(v: &Value) -> Result<OutboundRef> {
                 Err(_) => Addr::Domain(h.to_string(), port),
             })
         } else if let Some(host) = core::s(p, "address") {
-            let port = core::u(p, "port").unwrap_or(0) as u16;
+            let port = core::u_strict(p, "port", "wireguard peer")?.unwrap_or(0) as u16;
             if port == 0 {
                 return Err(anyhow!("wg peer address set but port missing/0"));
             }
@@ -1439,7 +1459,8 @@ fn parse_wireguard(v: &Value) -> Result<OutboundRef> {
         } else {
             None // server-side peer, endpoint learned from handshake
         };
-        let keepalive = match core::u(p, "persistent_keepalive_interval") {
+        let keepalive = match core::u_strict(p, "persistent_keepalive_interval", "wireguard peer")?
+        {
             Some(n) if n > u16::MAX as u64 => {
                 return Err(anyhow!("wireguard persistent_keepalive_interval too large"))
             }
@@ -1464,7 +1485,7 @@ fn parse_wireguard(v: &Value) -> Result<OutboundRef> {
             core::s(v, "peer_public_key")
                 .ok_or_else(|| anyhow!("wireguard missing peer_public_key/peers"))?,
         )?;
-        let keepalive = match core::u(v, "persistent_keepalive_interval") {
+        let keepalive = match core::u_strict(v, "persistent_keepalive_interval", "wireguard")? {
             Some(n) if n > u16::MAX as u64 => {
                 return Err(anyhow!("wireguard persistent_keepalive_interval too large"))
             }
@@ -1480,7 +1501,7 @@ fn parse_wireguard(v: &Value) -> Result<OutboundRef> {
             reserved: top_reserved,
         });
     }
-    let listen_port = core::u(v, "listen_port").unwrap_or(0);
+    let listen_port = core::u_strict(v, "listen_port", "wireguard")?.unwrap_or(0);
     if listen_port > u16::MAX as u64 {
         return Err(anyhow!("wireguard listen_port too large"));
     }
@@ -1489,7 +1510,9 @@ fn parse_wireguard(v: &Value) -> Result<OutboundRef> {
             "wireguard peer without address requires listen_port (server endpoint)"
         ));
     }
-    let mtu = core::u(v, "mtu").unwrap_or(if endpoint_form { 1408 } else { 1280 }) as usize;
+    let mtu =
+        core::u_strict(v, "mtu", "wireguard")?.unwrap_or(if endpoint_form { 1408 } else { 1280 })
+            as usize;
     if !(576..=65535).contains(&mtu) {
         return Err(anyhow!("wireguard mtu {mtu} out of range"));
     }
@@ -2879,6 +2902,7 @@ impl Outbound for OvpnOutbound {
 }
 
 fn parse_openvpn(v: &Value) -> Result<OutboundRef> {
+    let key_direction = core::u_strict(v, "key_direction", "openvpn")?.unwrap_or(1) as u8;
     let read_key = |path_key: &str, inline_key: &str| -> Result<Option<[u8; 256]>> {
         if let Some(s) = core::s(v, inline_key) {
             return Ok(Some(parse_static_key(s)?));
@@ -2895,7 +2919,7 @@ fn parse_openvpn(v: &Value) -> Result<OutboundRef> {
     } else if let Some(key) = read_key("tls_auth_path", "tls_auth")? {
         OvpnTlsWrap::Auth {
             key,
-            direction: core::u(v, "key_direction").unwrap_or(1) as u8,
+            direction: key_direction,
         }
     } else {
         OvpnTlsWrap::None
@@ -2957,7 +2981,7 @@ fn parse_openvpn(v: &Value) -> Result<OutboundRef> {
             .find_map(|k| core::s(v, k))
             .map(|s| s.to_string()),
         tcp,
-        mtu: core::u(v, "mtu").unwrap_or(1400) as usize,
+        mtu: core::u_strict(v, "mtu", "openvpn")?.unwrap_or(1400) as usize,
         stack: Mutex::new(None),
     }))
 }
@@ -3724,6 +3748,60 @@ mod tests {
             "server peer needs listen_port"
         );
         v["listen_port"] = serde_json::json!(51821);
+        assert!(parse_wireguard(&v).is_ok());
+    }
+
+    #[test]
+    fn wireguard_wrong_typed_fields_loud_fail() {
+        // Same class as TUN-LOUD-01: wrong JSON type must not read
+        // as the default and bypass unimplemented-field gates.
+        let (priv_key, _pub) = wg_keys();
+        let priv_b64 = {
+            use base64::Engine;
+            base64::engine::general_purpose::STANDARD.encode(priv_key)
+        };
+        let base = serde_json::json!({
+            "type": "wireguard", "tag": "wg", "address": ["10.0.0.1/32"],
+            "private_key": priv_b64,
+            "peers": [{"public_key": priv_b64, "address": "127.0.0.1", "port": 51820,
+                       "allowed_ips": ["0.0.0.0/0"]}]
+        });
+        assert!(parse_wireguard(&base).is_ok());
+        for (key, val) in [
+            ("system", serde_json::json!("true")),
+            ("system", serde_json::json!(1)),
+            ("workers", serde_json::json!("2")),
+            ("udp_nat_max", serde_json::json!("1024")),
+            ("name", serde_json::json!(123)),
+            ("mtu", serde_json::json!("1400")),
+            ("listen_port", serde_json::json!("51820")),
+            ("address", serde_json::json!(123)),
+            ("peers", serde_json::json!("x")),
+            // correct-typed unimplemented fields still loud-fail
+            ("system", serde_json::json!(true)),
+            ("workers", serde_json::json!(2)),
+            ("udp_nat_max", serde_json::json!(1024)),
+        ] {
+            let mut v = base.clone();
+            v[key] = val;
+            assert!(parse_wireguard(&v).is_err(), "{key} must be rejected");
+        }
+        for (key, val) in [
+            ("port", serde_json::json!("51820")),
+            ("persistent_keepalive_interval", serde_json::json!("25")),
+            ("allowed_ips", serde_json::json!(123)),
+            ("tag", serde_json::json!(123)),
+        ] {
+            let mut v = base.clone();
+            v["peers"][0][key] = val;
+            assert!(parse_wireguard(&v).is_err(), "peers.{key} must be rejected");
+        }
+        // Correct-typed defaults and implemented fields unaffected.
+        let mut v = base.clone();
+        v["system"] = serde_json::json!(false);
+        v["workers"] = serde_json::json!(0);
+        v["udp_nat_max"] = serde_json::json!(0);
+        v["mtu"] = serde_json::json!(1400);
         assert!(parse_wireguard(&v).is_ok());
     }
 

@@ -508,20 +508,21 @@ fn parse_client_tls(v: &Value, default_sni: &str) -> Result<ClientTlsCfg> {
             if !tls.is_object() {
                 return Err(anyhow!("shadowtls outbound: tls must be an object"));
             }
+            b_strict(tls, "enabled", "shadowtls tls")?;
             if tls.get("enabled").and_then(|x| x.as_bool()) == Some(false) {
                 return Err(anyhow!(
                     "shadowtls outbound: tls.enabled=false unsupported (shadowtls requires TLS camouflage)"
                 ));
             }
-            if let Some(r) = tls.get("reality") {
-                if b(r, "enabled") {
+            if let Some(r) = tls.get("reality").filter(|x| !x.is_null()) {
+                if b_strict(r, "enabled", "shadowtls tls.reality")? {
                     return Err(anyhow!(
                         "shadowtls outbound: tls.reality unsupported in shadowtls"
                     ));
                 }
             }
-            if let Some(e) = tls.get("ech") {
-                if b(e, "enabled") {
+            if let Some(e) = tls.get("ech").filter(|x| !x.is_null()) {
+                if b_strict(e, "enabled", "shadowtls tls.ech")? {
                     return Err(anyhow!(
                         "shadowtls outbound: tls.ech unsupported in this kernel"
                     ));

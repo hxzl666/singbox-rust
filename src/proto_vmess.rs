@@ -440,22 +440,22 @@ fn security_of(v: &Value) -> Result<u8> {
 }
 
 fn validate_vmess_common_cfg(v: &Value) -> Result<()> {
-    if let Some(m) = v.get("multiplex") {
-        if b(m, "enabled") {
+    if let Some(m) = v.get("multiplex").filter(|x| !x.is_null()) {
+        if b_strict(m, "enabled", "vmess multiplex")? {
             return Err(anyhow!("vmess multiplex is unsupported in this kernel"));
         }
     }
-    if b(v, "global_padding") {
+    if b_strict(v, "global_padding", "vmess")? {
         return Err(anyhow!(
             "vmess global_padding is unsupported in this kernel"
         ));
     }
-    if b(v, "authenticated_length") {
+    if b_strict(v, "authenticated_length", "vmess")? {
         return Err(anyhow!(
             "vmess authenticated_length is unsupported in this kernel"
         ));
     }
-    if let Some(pe) = s(v, "packet_encoding") {
+    if let Some(pe) = s_strict(v, "packet_encoding", "vmess")? {
         if !pe.trim().is_empty() {
             return Err(anyhow!(
                 "vmess packet_encoding '{pe}' unsupported (XUDP/PacketAddr not implemented; omit packet_encoding for cmd=2 UDP)"

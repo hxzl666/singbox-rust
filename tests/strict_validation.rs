@@ -1096,3 +1096,50 @@ fn naive_and_ss_udp_over_tcp_accepted_socks_rejected() {
         "udp_over_tcp",
     );
 }
+
+#[test]
+fn reject_tun_wrong_typed_unimplemented_fields() {
+    // TUN-LOUD-01: wrong JSON type must not bypass loud-fail.
+    for (extra, name) in [
+        (json!({"auto_redirect": "true"}), "auto_redirect"),
+        (json!({"auto_redirect": 1}), "auto_redirect"),
+        (json!({"udp_nat_max": "1024"}), "udp_nat_max"),
+        (json!({"strict_route": "true"}), "strict_route"),
+        (json!({"mtu": "1400"}), "mtu"),
+        // correct-typed unimplemented field still rejected
+        (json!({"auto_redirect": true}), "auto_redirect"),
+    ] {
+        let mut tun = json!({"type": "tun", "tag": "tun-in",
+                             "address": ["172.18.0.1/30"]});
+        tun.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let cfg = json!({
+            "inbounds": [tun],
+            "outbounds": [{ "type": "direct", "tag": "direct" }]
+        });
+        assert_reject(&cfg, name);
+    }
+    // Implemented fields with correct types still pass check().
+    let cfg = json!({
+        "inbounds": [{"type": "tun", "tag": "tun-in",
+                      "address": ["172.18.0.1/30"], "mtu": 1400,
+                      "auto_route": false}],
+        "outbounds": [{ "type": "direct", "tag": "direct" }]
+    });
+    assert!(
+        check(&cfg).is_ok(),
+        "valid tun config must pass: {:?}",
+        check(&cfg).err()
+    );
+}
+
+#[test]
+fn reject_wireguard_wrong_typed_system() {
+    let cfg = json!({
+        "endpoints": [{"type": "wireguard", "tag": "wg", "system": "true",
+                       "address": ["10.0.0.1/32"]}],
+        "outbounds": [{ "type": "direct", "tag": "direct" }]
+    });
+    assert_reject(&cfg, "system");
+}

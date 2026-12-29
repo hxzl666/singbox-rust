@@ -2012,7 +2012,7 @@ fn user_values_is_empty(v: &Value) -> bool {
 fn config_from_value(v: &Value, need_server: bool) -> Result<SsConfig> {
     let method = s(v, "method").ok_or_else(|| anyhow!("shadowsocks: missing method"))?;
     let (cipher, is2022) = parse_method(method)?;
-    if b(v, "managed") {
+    if b_strict(v, "managed", "shadowsocks")? {
         return Err(anyhow!(
             "shadowsocks managed (SSM API dynamic users) unsupported in this kernel"
         ));
@@ -2057,13 +2057,13 @@ fn config_from_value(v: &Value, need_server: bool) -> Result<SsConfig> {
                     return Err(anyhow!("shadowsocks udp_over_tcp unknown field '{key}'"));
                 }
             }
-            let version = u(uot, "version").unwrap_or(2);
+            let version = u_strict(uot, "version", "shadowsocks udp_over_tcp")?.unwrap_or(2);
             if version != 1 && version != 2 {
                 return Err(anyhow!(
                     "shadowsocks udp_over_tcp version {version} unsupported (1 or 2)"
                 ));
             }
-            if b(uot, "enabled") {
+            if b_strict(uot, "enabled", "shadowsocks udp_over_tcp")? {
                 if !need_server {
                     return Err(anyhow!(
                         "shadowsocks inbound udp_over_tcp is not a sing-box inbound field (UoT is accepted on the magic destination regardless)"
@@ -2080,14 +2080,14 @@ fn config_from_value(v: &Value, need_server: bool) -> Result<SsConfig> {
             ))
         }
     };
-    if let Some(m) = v.get("multiplex") {
-        if b(m, "enabled") {
+    if let Some(m) = v.get("multiplex").filter(|x| !x.is_null()) {
+        if b_strict(m, "enabled", "shadowsocks multiplex")? {
             return Err(anyhow!(
                 "shadowsocks multiplex is unsupported in this kernel"
             ));
         }
     }
-    let network = match s(v, "network") {
+    let network = match s_strict(v, "network", "shadowsocks")? {
         None | Some("") => None,
         Some(net @ ("tcp" | "udp")) => Some(net.to_string()),
         Some(net) => {
@@ -2134,11 +2134,52 @@ fn config_from_value(v: &Value, need_server: bool) -> Result<SsConfig> {
         ]
     };
     for key in loud_fields {
+        // Validate the JSON type first: a wrong-typed value (e.g.
+        // "reuse_addr": "true", "routing_mark": "") must loud-fail,
+        // not read as the field's default and slip through.
         let set = match v.get(key) {
-            None | Some(Value::Null) | Some(Value::Bool(false)) => false,
-            Some(Value::String(s)) => !s.is_empty(),
-            Some(Value::Number(n)) => n.as_u64().unwrap_or(0) != 0,
-            Some(_) => true,
+            None | Some(Value::Null) => false,
+            Some(val) => match *key {
+                "bind_address_no_port"
+                | "reuse_addr"
+                | "tcp_fast_open"
+                | "tcp_multi_path"
+                | "udp_fragment"
+                | "udp_gso"
+                | "disable_tcp_keep_alive" => b_strict(v, key, "shadowsocks")?,
+                "routing_mark" | "tcp_keep_alive_count" => {
+                    u_strict(v, key, "shadowsocks")?.unwrap_or(0) != 0
+                }
+                "connect_timeout"
+                | "fallback_delay"
+                | "tcp_keep_alive"
+                | "tcp_keep_alive_interval" => match val {
+                    Value::String(s) => !s.is_empty(),
+                    Value::Number(n) => n.as_f64().is_some_and(|f| f != 0.0),
+                    other => {
+                        return Err(anyhow!("shadowsocks {key} must be a duration, got {other}"))
+                    }
+                },
+                "domain_resolver" => match val {
+                    Value::String(s) => !s.is_empty(),
+                    Value::Object(o) => !o.is_empty(),
+                    other => {
+                        return Err(anyhow!(
+                            "shadowsocks {key} must be a string or object, got {other}"
+                        ))
+                    }
+                },
+                "network_type" | "fallback_network_type" => match val {
+                    Value::String(s) => !s.is_empty(),
+                    Value::Array(a) => !a.is_empty(),
+                    other => {
+                        return Err(anyhow!(
+                            "shadowsocks {key} must be a string or array, got {other}"
+                        ))
+                    }
+                },
+                _ => s_strict(v, key, "shadowsocks")?.is_some_and(|s| !s.is_empty()),
+            },
         };
         if set {
             return Err(anyhow!(

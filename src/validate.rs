@@ -417,6 +417,31 @@ fn is_non_default(v: &Value) -> bool {
     }
 }
 
+/// JSON type check for known bool/uint/string fields: a present
+/// field of the wrong type (e.g. `"auto_redirect": "true"`,
+/// `"udp_nat_max": "1024"`) must loud-fail instead of reading as
+/// the field default and bypassing the unimplemented-field gates
+/// below (`is_non_default` alone accepts default-like wrong types
+/// such as `0`/`""`/`false` for any field).
+fn validate_field_types(
+    v: &Value,
+    ctx: &str,
+    bools: &[&str],
+    uints: &[&str],
+    strings: &[&str],
+) -> Result<()> {
+    for k in bools {
+        crate::core::b_strict(v, k, ctx)?;
+    }
+    for k in uints {
+        crate::core::u_strict(v, k, ctx)?;
+    }
+    for k in strings {
+        crate::core::s_strict(v, k, ctx)?;
+    }
+    Ok(())
+}
+
 /// Top-level strict configuration validation. Called from `Engine::new` (enforced
 /// by both `check` and `run`).
 pub fn validate_config(cfg: &Value) -> Result<()> {
@@ -753,7 +778,7 @@ fn validate_endpoints(v: &Value, seen_tags: &mut HashSet<String>) -> Result<()> 
         }
         let kind = obj.get("type").and_then(|x| x.as_str()).unwrap_or("");
         match kind {
-            "wireguard" => validate_wireguard_endpoint(obj, &format!("endpoints[{idx}]"))?,
+            "wireguard" => validate_wireguard_endpoint(ep, &format!("endpoints[{idx}]"))?,
             "tailscale" => return Err(anyhow!("tailscale endpoint not implemented")),
             other => return Err(anyhow!("unsupported endpoint type: '{other}'")),
         }
@@ -761,7 +786,34 @@ fn validate_endpoints(v: &Value, seen_tags: &mut HashSet<String>) -> Result<()> 
     Ok(())
 }
 
-fn validate_wireguard_endpoint(obj: &serde_json::Map<String, Value>, ctx: &str) -> Result<()> {
+fn validate_wireguard_endpoint(v: &Value, ctx: &str) -> Result<()> {
+    let obj = v
+        .as_object()
+        .ok_or_else(|| anyhow!("{ctx} must be a JSON object"))?;
+    validate_field_types(
+        v,
+        ctx,
+        &["system", "gso"],
+        &[
+            "mtu",
+            "listen_port",
+            "workers",
+            "udp_nat_max",
+            "server_port",
+            "persistent_keepalive_interval",
+        ],
+        &[
+            "name",
+            "interface_name",
+            "network",
+            "server",
+            "private_key",
+            "peer_public_key",
+            "pre_shared_key",
+            "udp_mapping",
+            "udp_filtering",
+        ],
+    )?;
     if obj.get("system") == Some(&Value::Bool(true)) {
         return Err(anyhow!(
             "{ctx}: wireguard system: true is not implemented (userspace stack only)"
@@ -798,6 +850,13 @@ fn validate_wireguard_endpoint(obj: &serde_json::Map<String, Value>, ctx: &str) 
                     return Err(anyhow!("{ctx}.peers[{pi}]: unknown field '{pk}'"));
                 }
             }
+            validate_field_types(
+                peer,
+                &format!("{ctx}.peers[{pi}]"),
+                &[],
+                &["port", "persistent_keepalive_interval"],
+                &["public_key", "endpoint", "address", "pre_shared_key"],
+            )?;
         }
     }
     Ok(())
@@ -1543,6 +1602,46 @@ fn validate_inbounds(v: &Value) -> Result<()> {
         if !SUPPORTED_INBOUND_TYPES.contains(&kind) {
             return Err(anyhow!("unsupported inbound type: {kind}"));
         }
+        if kind == "tun" {
+            // Wrong-typed tun fields must not bypass the
+            // unimplemented-field gates (see validate_field_types);
+            // tun_in::parse_tun_config enforces the same on the
+            // engine check/serve path.
+            validate_field_types(
+                item,
+                &ctx,
+                &[
+                    "auto_route",
+                    "strict_route",
+                    "auto_redirect",
+                    "multi_queue",
+                    "exclude_mptcp",
+                    "gso",
+                    "endpoint_independent_nat",
+                ],
+                &[
+                    "mtu",
+                    "listen_port",
+                    "udp_nat_max",
+                    "auto_redirect_input_mark",
+                    "auto_redirect_output_mark",
+                    "auto_redirect_reset_mark",
+                    "auto_redirect_nfqueue",
+                    "auto_redirect_iproute2_fallback_rule_index",
+                    "iproute2_table_index",
+                    "iproute2_rule_index",
+                ],
+                &[
+                    "interface_name",
+                    "stack",
+                    "dns_mode",
+                    "netns",
+                    "udp_mapping",
+                    "udp_filtering",
+                    "listen",
+                ],
+            )?;
+        }
 
         type InboundSpec = (
             &'static [&'static str],
@@ -1989,7 +2088,7 @@ fn validate_outbounds(v: &Value, seen_tags: &mut HashSet<String>) -> Result<()> 
         }
 
         if kind == "wireguard" {
-            validate_wireguard_endpoint(obj, &ctx)?;
+            validate_wireguard_endpoint(item, &ctx)?;
             continue;
         }
 

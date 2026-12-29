@@ -4644,9 +4644,15 @@ fn validate_hy2_fields(v: &Value) -> Result<()> {
     if v.get("server_ports").is_some() || v.get("hop_interval").is_some() {
         bail!("hysteria2 port hopping (server_ports/hop_interval) unsupported in this kernel");
     }
-    if core::b(v, "brutal_debug") {
+    if core::b_strict(v, "brutal_debug", "hysteria2")? {
         bail!("hysteria2 brutal_debug unsupported in this kernel");
     }
+    // Wired numeric/bool fields: wrong JSON type must not silently
+    // become 0/false on the direct build/serve path (validate.rs
+    // checks these too, but only via validate_config).
+    core::u_strict(v, "up_mbps", "hysteria2")?;
+    core::u_strict(v, "down_mbps", "hysteria2")?;
+    core::b_strict(v, "ignore_client_bandwidth", "hysteria2")?;
     Ok(())
 }
 
@@ -4867,6 +4873,28 @@ mod tests {
     use super::*;
     use crate::core::Registry;
     use std::collections::HashMap;
+
+    #[test]
+    fn hy2_wrong_typed_fields_loud_fail() {
+        // Same class as TUN-LOUD-01 on the direct build/serve path.
+        for bad in [
+            serde_json::json!({"brutal_debug":"true"}),
+            serde_json::json!({"brutal_debug":1}),
+            serde_json::json!({"brutal_debug":true}),
+            serde_json::json!({"up_mbps":"100"}),
+            serde_json::json!({"down_mbps":"100"}),
+            serde_json::json!({"ignore_client_bandwidth":"true"}),
+        ] {
+            assert!(validate_hy2_fields(&bad).is_err(), "{bad} must be rejected");
+        }
+        for good in [
+            serde_json::json!({}),
+            serde_json::json!({"brutal_debug":false,"up_mbps":100,"down_mbps":0,
+                                "ignore_client_bandwidth":true}),
+        ] {
+            assert!(validate_hy2_fields(&good).is_ok(), "{good} must pass");
+        }
+    }
 
     struct DirectOutbound;
     struct DirectUdp {
