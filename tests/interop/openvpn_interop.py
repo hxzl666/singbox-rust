@@ -431,7 +431,9 @@ def run_live_combo(label, pki, mode, use_tun, expect_fail=False, server_name="ov
 
         tls_ok = "VERIFY OK" in srv_txt or "openvpn TLS handshake completed" in cli_txt
         push_ok = "openvpn push:" in cli_txt and "PUSH_REPLY" in cli_txt
-        data_ready = "Data Channel:" in srv_txt and "AES-256-GCM" in srv_txt
+        # OpenVPN 2.7 server log has no "Data Channel: ... AES-256-GCM"
+        # line (only MTU parms); negotiated cipher is in PUSH_REPLY.
+        data_ready = "cipher AES-256-GCM" in srv_txt or "cipher AES-256-GCM" in cli_txt
         aead_err = "AEAD Decrypt error" in srv_txt or "openvpn data decrypt failed" in cli_txt
 
         if expect_fail:
@@ -442,7 +444,7 @@ def run_live_combo(label, pki, mode, use_tun, expect_fail=False, server_name="ov
         if not (tls_ok and push_ok and data_ready):
             return False, (
                 f"handshake incomplete: tls_ok={tls_ok} push_ok={push_ok} "
-                f"data_ready={data_ready} dial_err={dial_err}"
+                f"data_ready={data_ready} echo_ok={echo_ok} dial_err={dial_err}"
             )
         if aead_err:
             return False, "AEAD Decrypt error observed on data channel!"
