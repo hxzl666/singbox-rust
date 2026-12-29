@@ -325,7 +325,9 @@ mod tests {
         assert_eq!(single.download, 5678);
 
         let snap = snapshot();
-        assert!(snap.iter().any(|c| c.id == id && c.upload == 1234 && c.download == 5678));
+        assert!(snap
+            .iter()
+            .any(|c| c.id == id && c.upload == 1234 && c.download == 5678));
 
         assert!(!guard.entry().is_close_requested());
         assert!(close(&id));
@@ -353,10 +355,7 @@ mod tests {
 
     #[test]
     fn rfc3339_utc_formatting_known_dates() {
-        assert_eq!(
-            format_rfc3339_utc(UNIX_EPOCH),
-            "1970-01-01T00:00:00.000Z"
-        );
+        assert_eq!(format_rfc3339_utc(UNIX_EPOCH), "1970-01-01T00:00:00.000Z");
         // 2000-02-29T12:34:56.789Z = 951827696.789s
         let leap = UNIX_EPOCH + Duration::new(951_827_696, 789_000_000);
         assert_eq!(format_rfc3339_utc(leap), "2000-02-29T12:34:56.789Z");

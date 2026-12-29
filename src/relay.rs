@@ -1564,9 +1564,10 @@ mod tests {
         // Locate our newly registered live connection and assert directional bytes.
         let mut found = None;
         for _ in 0..50 {
-            if let Some(c) = crate::traffic::snapshot().into_iter().find(|c| {
-                !before_ids.contains(&c.id) && c.upload == 1357 && c.download == 2468
-            }) {
+            if let Some(c) = crate::traffic::snapshot()
+                .into_iter()
+                .find(|c| !before_ids.contains(&c.id) && c.upload == 1357 && c.download == 2468)
+            {
                 found = Some(c);
                 break;
             }

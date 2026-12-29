@@ -1962,8 +1962,7 @@ async fn handle_ws_upgrade(
 
     // Auth BEFORE upgrade (Bearer header or ?token=<secret> fallback for WS).
     if !api.check_ws_auth(req) {
-        let mut resp =
-            HttpResponse::json(401, "Unauthorized", &json!({"message": "Unauthorized"}));
+        let mut resp = HttpResponse::json(401, "Unauthorized", &json!({"message": "Unauthorized"}));
         resp.extra_headers = cors;
         resp.extra_headers
             .push(("WWW-Authenticate".to_string(), "Bearer".to_string()));
@@ -2252,7 +2251,10 @@ mod tests {
                 ],
                 b"",
             ));
-            assert_eq!(resp.status, 501, "{path} must not fake a WS stream in sync dispatch");
+            assert_eq!(
+                resp.status, 501,
+                "{path} must not fake a WS stream in sync dispatch"
+            );
         }
         // Non-WS /logs and /memory stay 501 as well.
         for path in ["/logs", "/memory"] {
@@ -2291,7 +2293,10 @@ mod tests {
                 assert_eq!(frame.len(), 4 + len);
             } else {
                 assert_eq!(frame[1], 127);
-                assert_eq!(u64::from_be_bytes(frame[2..10].try_into().unwrap()) as usize, len);
+                assert_eq!(
+                    u64::from_be_bytes(frame[2..10].try_into().unwrap()) as usize,
+                    len
+                );
                 assert_eq!(frame.len(), 10 + len);
             }
         }
@@ -2569,7 +2574,10 @@ mod tests {
         // Plain GET without auth -> 401.
         for ep in ["/traffic", "/connections", "/traffic?token=s3cr3t"] {
             let resp = api.dispatch(&req("GET", ep, &[], b""));
-            assert_eq!(resp.status, 401, "{ep} must require Bearer auth on plain REST");
+            assert_eq!(
+                resp.status, 401,
+                "{ep} must require Bearer auth on plain REST"
+            );
         }
 
         // WS upgrade without auth -> 401 BEFORE 101.

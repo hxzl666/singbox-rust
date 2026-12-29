@@ -374,7 +374,11 @@ async fn clash_api_full_tcp_localhost() {
 
     // GET /traffic returns numeric up/down rates; /logs and /memory remain 501.
     let traffic_r = http_req(addr, "GET", "/traffic", &auth, None).await;
-    assert_eq!(traffic_r.status, 200, "GET /traffic failed: {}", traffic_r.body);
+    assert_eq!(
+        traffic_r.status, 200,
+        "GET /traffic failed: {}",
+        traffic_r.body
+    );
     let tj: Value = serde_json::from_str(&traffic_r.body).expect("traffic body must be JSON");
     assert!(tj["up"].is_u64(), "traffic up must be numeric: {tj}");
     assert!(tj["down"].is_u64(), "traffic down must be numeric: {tj}");

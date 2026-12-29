@@ -2939,8 +2939,7 @@ pub(crate) async fn relay_bidi<AW: AsyncWrite + Unpin>(
     // half-closed peer, pinning the QUIC stream (and its flow-control
     // buffers) indefinitely.
     crate::relay::release_pending();
-    let _ =
-        crate::relay::relay_split_counted(&mut a_recv, &mut a_send, &mut up_r, &mut up_w).await;
+    let _ = crate::relay::relay_split_counted(&mut a_recv, &mut a_send, &mut up_r, &mut up_w).await;
     // relay_split propagates shutdown(Write) on EOF; the explicit
     // finish() the concrete SendStream version did is subsumed.
 }
@@ -11180,6 +11179,21 @@ mod tests {
         // Userspace UDP forwarder simulating DNAT/REDIRECT on a second port:
         // forwards client <-> server_addr and counts forwarded packets.
         // Uses bind_reuse_udp + connected peer fallback when send_to gets EPERM.
+        // On Linux, once a connected reply socket is bound to `fwd_addr` for
+        // `client_addr`, its 4-tuple shadows the unconnected `fwd_in` socket
+        // for subsequent client->forwarder datagrams, so we must also pump
+        // inbound packets from that connected socket to `fwd_up`.
+        struct ReplyPeer {
+            addr: SocketAddr,
+            sock: Arc<tokio::net::UdpSocket>,
+            rx_task: tokio::task::JoinHandle<()>,
+        }
+        impl Drop for ReplyPeer {
+            fn drop(&mut self) {
+                self.rx_task.abort();
+            }
+        }
+
         let fwd_std = bind_reuse_udp("127.0.0.1:0".parse().unwrap(), None).unwrap();
         let fwd_addr = fwd_std.local_addr().unwrap();
         let fwd_port = fwd_addr.port();
@@ -11188,8 +11202,6 @@ mod tests {
         let fwd_up = Arc::new(tokio::net::UdpSocket::from_std(fwd_up_std).unwrap());
         let fwd_count = Arc::new(AtomicUsize::new(0));
         let last_client: Arc<std::sync::Mutex<Option<SocketAddr>>> =
-            Arc::new(std::sync::Mutex::new(None));
-        let reply_sock: Arc<std::sync::Mutex<Option<(SocketAddr, Arc<tokio::net::UdpSocket>)>>> =
             Arc::new(std::sync::Mutex::new(None));
 
         let fwd_c2s = {
@@ -11209,35 +11221,48 @@ mod tests {
         let fwd_s2c = {
             let fwd_in = fwd_in.clone();
             let fwd_up = fwd_up.clone();
+            let fwd_count = fwd_count.clone();
             let last_client = last_client.clone();
-            let reply_sock = reply_sock.clone();
             tokio::spawn(async move {
                 let mut buf = vec![0u8; 65536];
+                let mut reply_peer: Option<ReplyPeer> = None;
                 while let Ok(n) = fwd_up.recv(&mut buf).await {
                     let Some(client_addr) = *last_client.lock().unwrap() else {
                         continue;
                     };
                     if let Err(e) = fwd_in.send_to(&buf[..n], client_addr).await {
                         if e.kind() == io::ErrorKind::PermissionDenied {
-                            let sock = {
-                                let mut guard = reply_sock.lock().unwrap();
-                                match guard.as_ref() {
-                                    Some((addr, s)) if *addr == client_addr => s.clone(),
-                                    _ => {
-                                        let Ok(st) = bind_reuse_udp(fwd_addr, Some(client_addr))
-                                        else {
-                                            continue;
-                                        };
-                                        let Ok(s) = tokio::net::UdpSocket::from_std(st) else {
-                                            continue;
-                                        };
-                                        let s = Arc::new(s);
-                                        *guard = Some((client_addr, s.clone()));
-                                        s
+                            let need_new = !matches!(
+                                reply_peer.as_ref(),
+                                Some(peer) if peer.addr == client_addr
+                            );
+                            if need_new {
+                                let Ok(st) = bind_reuse_udp(fwd_addr, Some(client_addr)) else {
+                                    continue;
+                                };
+                                let Ok(s) = tokio::net::UdpSocket::from_std(st) else {
+                                    continue;
+                                };
+                                let sock = Arc::new(s);
+                                let rx_sock = sock.clone();
+                                let rx_up = fwd_up.clone();
+                                let rx_count = fwd_count.clone();
+                                let rx_task = tokio::spawn(async move {
+                                    let mut rbuf = vec![0u8; 65536];
+                                    while let Ok(rn) = rx_sock.recv(&mut rbuf).await {
+                                        rx_count.fetch_add(1, Ordering::Relaxed);
+                                        let _ = rx_up.send(&rbuf[..rn]).await;
                                     }
-                                }
-                            };
-                            let _ = sock.send(&buf[..n]).await;
+                                });
+                                reply_peer = Some(ReplyPeer {
+                                    addr: client_addr,
+                                    sock,
+                                    rx_task,
+                                });
+                            }
+                            if let Some(peer) = reply_peer.as_ref() {
+                                let _ = peer.sock.send(&buf[..n]).await;
+                            }
                         }
                     }
                 }
