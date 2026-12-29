@@ -31,6 +31,7 @@ const KNOWN_INBOUND_KINDS: &[&str] = &[
     "tun",
     "tproxy",
     "redirect",
+    "hysteria",
     "hysteria2",
     "tuic",
     "vless",
@@ -123,6 +124,7 @@ impl Engine {
                 "socks" | "http" | "mixed" => crate::inbound_local::validate_inbound(v)?,
                 "tproxy" => crate::tun_in::validate_transparent_inbound(v, true)?,
                 "redirect" => crate::tun_in::validate_transparent_inbound(v, false)?,
+                "hysteria" => crate::proto_hysteria::validate_inbound(v)?,
                 "hysteria2" | "tuic" => crate::quic_proto::validate_inbound(v)?,
                 "shadowtls" => {
                     crate::proto_shadowtls::validate_inbound(v)?;
@@ -206,7 +208,7 @@ impl Engine {
         for v in &all {
             if let Some(tls) = v.get("tls").filter(|x| !x.is_null()) {
                 match s_strict(v, "type", "outbound")?.unwrap_or("") {
-                    "hysteria2" | "tuic" | "masque" => {
+                    "hysteria" | "hysteria2" | "tuic" | "masque" => {
                         crate::tls_util::warn_utls_quic_if_enabled(tls);
                     }
                     "shadowtls" => {
@@ -371,6 +373,9 @@ fn build_outbound(v: &Value, reg: &Registry) -> Result<OutboundRef> {
     if let Some(o) = crate::proto_vmess::build_outbound(v)? {
         return Ok(o);
     }
+    if let Some(o) = crate::proto_hysteria::build_outbound(v)? {
+        return Ok(o);
+    }
     if let Some(o) = crate::quic_proto::build_outbound(v)? {
         return Ok(o);
     }
@@ -423,6 +428,7 @@ async fn serve_inbound(
             .await
             .map(|_| ()),
         "tun" | "tproxy" | "redirect" => crate::tun_in::serve_inbound(v, router).await.map(|_| ()),
+        "hysteria" => crate::proto_hysteria::serve_inbound(v, router).await,
         "hysteria2" | "tuic" => crate::quic_proto::serve_inbound(v, router)
             .await
             .map(|_| ()),

@@ -134,6 +134,7 @@ pub const SUPPORTED_INBOUND_TYPES: &[&str] = &[
     "tun",
     "tproxy",
     "redirect",
+    "hysteria",
     "hysteria2",
     "tuic",
     "naive",
@@ -157,6 +158,7 @@ pub const SUPPORTED_OUTBOUND_TYPES: &[&str] = &[
     "anytls",
     "naive",
     "vmess",
+    "hysteria",
     "hysteria2",
     "tuic",
     "masque",
@@ -2420,7 +2422,8 @@ fn validate_users(v: &Value, allowed: &[&str], ctx: &str) -> Result<()> {
                 continue;
             }
             match ks {
-                "username" | "password" | "name" | "uuid" | "flow" | "psk" | "security" => {
+                "username" | "password" | "name" | "uuid" | "flow" | "psk" | "security" | "auth"
+                | "auth_str" => {
                     if !val.is_string() {
                         return Err(anyhow!("{ctx}[{i}].{k} must be a string"));
                     }
@@ -2909,6 +2912,30 @@ pub(crate) fn validate_inbound_schema_for_kind(kind: &str, item: &Value, ctx: &s
                 false,
                 false,
             ),
+            "hysteria" => (
+                &[
+                    "type",
+                    "tag",
+                    "listen",
+                    "listen_port",
+                    "up",
+                    "down",
+                    "up_mbps",
+                    "down_mbps",
+                    "obfs",
+                    "users",
+                    "recv_window_conn",
+                    "recv_window_client",
+                    "max_conn_client",
+                    "disable_mtu_discovery",
+                    "tls",
+                ],
+                &[],
+                Some(&["name", "auth", "auth_str"]),
+                true,
+                false,
+                false,
+            ),
             "hysteria2" => (
                 &[
                     "type",
@@ -3109,6 +3136,9 @@ pub(crate) fn validate_inbound_schema_for_kind(kind: &str, item: &Value, ctx: &s
             validate_users(users, ukeys, &format!("{ctx}.users"))?;
         }
     }
+    if kind == "hysteria" {
+        crate::proto_hysteria::validate_hysteria_fields(item, ctx, true)?;
+    }
     if kind == "hysteria2" {
         validate_hy2_bandwidth(obj, ctx, true)?;
         if let Some(obfs) = obj.get("obfs").filter(|x| !x.is_null()) {
@@ -3195,6 +3225,7 @@ fn validate_inbounds(v: &Value) -> Result<()> {
             "socks" | "http" | "mixed" => crate::inbound_local::validate_inbound_semantics(item)?,
             "tproxy" => crate::tun_in::validate_transparent_inbound(item, true)?,
             "redirect" => crate::tun_in::validate_transparent_inbound(item, false)?,
+            "hysteria" => crate::proto_hysteria::validate_inbound(item)?,
             "hysteria2" | "tuic" => crate::quic_proto::validate_inbound(item)?,
             "shadowtls" => {
                 crate::proto_shadowtls::validate_inbound_semantics(item)?;
@@ -3491,6 +3522,31 @@ pub(crate) fn validate_outbound_schema_for_kind(kind: &str, item: &Value, ctx: &
             true,
             true,
         ),
+        "hysteria" => (
+            &[
+                "type",
+                "tag",
+                "server",
+                "server_port",
+                "up",
+                "down",
+                "up_mbps",
+                "down_mbps",
+                "obfs",
+                "auth",
+                "auth_str",
+                "network",
+                "tls",
+                "recv_window_conn",
+                "recv_window",
+                "disable_mtu_discovery",
+            ],
+            &["server_ports", "hop_interval"],
+            true,
+            true,
+            false,
+            false,
+        ),
         "hysteria2" => (
             &[
                 "type",
@@ -3767,6 +3823,9 @@ pub(crate) fn validate_outbound_schema_for_kind(kind: &str, item: &Value, ctx: &
         if let Some(mux) = obj.get("multiplex").filter(|x| !x.is_null()) {
             validate_multiplex(mux, &format!("{ctx}.multiplex"))?;
         }
+    }
+    if kind == "hysteria" {
+        crate::proto_hysteria::validate_hysteria_fields(item, ctx, false)?;
     }
     if kind == "hysteria2" {
         if obj.get("disable_chrome_parrot") == Some(&Value::Bool(false)) {

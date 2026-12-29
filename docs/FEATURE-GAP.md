@@ -59,7 +59,7 @@ branch (named), not duplicated here.
 | ACME (`tls.acme`, certificate providers) | P1 | TODO/OTHER (group3); must ERR, not swallow |
 | WireGuard multi-peer | P1 | OTHER (group2) |
 | V2Ray QUIC transport | P1 | TODO; ERR as unsupported transport type |
-| Hysteria v1 | P1 | TODO; must not be faked with Hysteria2 |
+| Hysteria v1 | P1 | WIRED (interop pending): `src/proto_hysteria.rs` implements Hysteria v1 (protocol v3) outbound + inbound (TCP + UDP with datagram fragmentation/reassembly, xplus obfs, `up`/`down`/`up_mbps`/`down_mbps`, `auth`/`auth_str`/`users`, `recv_window*`/`max_conn_client`/`disable_mtu_discovery`, `network` string, TLS required). CC reuses this kernel's Brutal-like approximation (`docs/hysteria2-brutal.md`, MinSpeedBPS=16384 floor) — not official Brutal equivalent. `server_ports`/`hop_interval` and array `network` = ERR. Loopback-tested only; **not** interop-verified against official sing-box 1.14.11 or official hysteria v1 yet. |
 | TUN system stack / strict_route / auto_redirect | P1 | OTHER (group2 TUN scope); Linux-first |
 | Route process/package/Wi-Fi matchers | P2 | Rules with these filters never match today (labelled in route.rs); platform adapters TODO. `clash_mode` matcher is wired (this branch). |
 | uTLS TLS 1.2 fingerprint | P2 | APPROX pre-existing (ClientHello profile imitation, labelled; not a browser TLS stack) |

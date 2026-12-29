@@ -1397,6 +1397,7 @@ fn clash_proxy_type(kind: &str) -> &str {
         "vmess" => "VMess",
         "vless" => "VLESS",
         "trojan" => "Trojan",
+        "hysteria" => "Hysteria",
         "hysteria2" => "Hysteria2",
         "tuic" => "TUIC",
         "wireguard" => "WireGuard",
