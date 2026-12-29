@@ -74,6 +74,21 @@
 //! so large frame/reassembly buffers additionally reserve against a
 //! global 64MiB budget (`try_reserve_buffer`); xhttp, tun and mieru
 //! queues have their own global byte budgets (32MiB each).
+//!
+//! Traffic accounting (`crate::traffic`):
+//! - Direction convention across all metered callers: `a` is the
+//!   client/inbound side and `b` is the upstream side, so `ab` = upload
+//!   and `ba` = download.
+//! - Counted: bytes transferred through metered TCP relays
+//!   (`relay_bidirectional_with_permit`, `relay_split_with_permit`,
+//!   and `relay_split_counted` for QUIC/hy2/tuic streams whose permit
+//!   rides inside `PermitStream`).
+//! - NOT counted: UDP datagram paths, protocol-internal unmetered
+//!   pumps (`relay_split_unmetered`, by design to avoid double
+//!   counting), handshake/leftover bytes written before relay starts
+//!   (e.g. `inbound_local` leftover `write_all`), and DNS hijack.
+//! - Approximation: ShadowTLS unauthenticated probe splice is metered,
+//!   so its bytes count as traffic.
 
 use std::cell::RefCell;
 use std::future::Future;
@@ -637,6 +652,7 @@ fn poll_dir<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
 async fn run<F>(
     limits: RelayLimits,
     permit: Option<OwnedSemaphorePermit>,
+    counted: bool,
     mut step: F,
 ) -> io::Result<(u64, u64)>
 where
@@ -650,8 +666,15 @@ where
     ) -> io::Result<bool>,
 {
     let _permit = permit; // held for the relay's lifetime (RAII release)
+    let conn_guard = if counted {
+        Some(crate::traffic::register_guard())
+    } else {
+        None
+    };
     let mut ab = Dir::new();
     let mut ba = Dir::new();
+    let mut reported_ab: u64 = 0;
+    let mut reported_ba: u64 = 0;
     let mut prog = Progress {
         last: Instant::now(),
         half_since: None,
@@ -660,6 +683,18 @@ where
     let mut sleep = Box::pin(tokio::time::sleep(limits.idle));
     let mut sleep_deadline = prog.last + limits.idle;
     std::future::poll_fn(move |cx| {
+        if let Some(ref guard) = conn_guard {
+            guard.entry().set_waker(cx.waker());
+            if guard.entry().is_close_requested() {
+                tracing::debug!(
+                    id = %guard.entry().id,
+                    ab = ab.total,
+                    ba = ba.total,
+                    "relay closed on request"
+                );
+                return Poll::Ready(Ok((ab.total, ba.total)));
+            }
+        }
         // Per-direction byte budgets for this poll: a flooding
         // direction gets at most half, so the other direction is
         // always polled with budget left in the same task poll.
@@ -667,16 +702,36 @@ where
         let mut ba_budget = POLL_BYTE_BUDGET / 2;
         loop {
             let before = ab.total + ba.total;
-            match step(
+            let step_res = step(
                 cx,
                 &mut ab,
                 &mut ba,
                 &mut prog,
                 &mut ab_budget,
                 &mut ba_budget,
-            ) {
-                Ok(_) => {}
-                Err(e) => return Poll::Ready(Err(e)),
+            );
+            if let Some(ref guard) = conn_guard {
+                let ab_delta = ab.total.saturating_sub(reported_ab);
+                let ba_delta = ba.total.saturating_sub(reported_ba);
+                if ab_delta > 0 || ba_delta > 0 {
+                    crate::traffic::add(guard.entry(), ab_delta, ba_delta);
+                    reported_ab = ab.total;
+                    reported_ba = ba.total;
+                }
+            }
+            if let Err(e) = step_res {
+                return Poll::Ready(Err(e));
+            }
+            if let Some(ref guard) = conn_guard {
+                if guard.entry().is_close_requested() {
+                    tracing::debug!(
+                        id = %guard.entry().id,
+                        ab = ab.total,
+                        ba = ba.total,
+                        "relay closed on request"
+                    );
+                    return Poll::Ready(Ok((ab.total, ba.total)));
+                }
             }
             let delta = (ab.total + ba.total) - before;
             if ab.done() && ba.done() {
@@ -743,9 +798,11 @@ where
     A: AsyncRead + AsyncWrite + Unpin,
     B: AsyncRead + AsyncWrite + Unpin,
 {
+    let counted = permit.is_some();
     run(
         limits,
         permit,
+        counted,
         move |cx, ab, ba, prog, ab_budget, ba_budget| {
             let m1 = poll_dir(cx, &mut *a, &mut *b, ab, prog, ab_budget)?;
             let m2 = poll_dir(cx, &mut *b, &mut *a, ba, prog, ba_budget)?;
@@ -773,6 +830,7 @@ where
     run(
         RelayLimits::default(),
         Some(permit),
+        true,
         move |cx, ab, ba, prog, ab_budget, ba_budget| {
             let m1 = poll_dir(cx, &mut *a_r, &mut *b_w, ab, prog, ab_budget)?;
             let m2 = poll_dir(cx, &mut *b_r, &mut *a_w, ba, prog, ba_budget)?;
@@ -824,10 +882,41 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for PermitStream<S> {
     }
 }
 
+/// Counted split relay for callers whose established permit already
+/// rides inside one of the streams (e.g. `PermitStream` in `quic_proto`).
+/// Does not acquire a second permit and does not call `release_pending`;
+/// registers in `crate::traffic` and accounts bytes (`a -> b` = upload,
+/// `b -> a` = download).
+pub async fn relay_split_counted<AR, AW, BR, BW>(
+    a_r: &mut AR,
+    a_w: &mut AW,
+    b_r: &mut BR,
+    b_w: &mut BW,
+) -> io::Result<(u64, u64)>
+where
+    AR: AsyncRead + Unpin,
+    AW: AsyncWrite + Unpin,
+    BR: AsyncRead + Unpin,
+    BW: AsyncWrite + Unpin,
+{
+    run(
+        RelayLimits::default(),
+        None,
+        true,
+        move |cx, ab, ba, prog, ab_budget, ba_budget| {
+            let m1 = poll_dir(cx, &mut *a_r, &mut *b_w, ab, prog, ab_budget)?;
+            let m2 = poll_dir(cx, &mut *b_r, &mut *a_w, ba, prog, ba_budget)?;
+            Ok(m1 || m2)
+        },
+    )
+    .await
+}
+
 /// Unmetered variant for protocol-internal pumps inside an already
-/// metered connection. Same lifetime bounds, no quota slot, and it
-/// does not release the pending permit (the inner metered relay
-/// does, once the inner connection is actually established).
+/// metered connection. Same lifetime bounds, no quota slot, no traffic
+/// registration/counting (avoids double counting), and it does not
+/// release the pending permit (the inner metered relay does, once the
+/// inner connection is actually established).
 pub async fn relay_split_unmetered<AR, AW, BR, BW>(
     a_r: &mut AR,
     a_w: &mut AW,
@@ -843,6 +932,7 @@ where
     run(
         RelayLimits::default(),
         None,
+        false,
         move |cx, ab, ba, prog, ab_budget, ba_budget| {
             let m1 = poll_dir(cx, &mut *a_r, &mut *b_w, ab, prog, ab_budget)?;
             let m2 = poll_dir(cx, &mut *b_r, &mut *a_w, ba, prog, ba_budget)?;
@@ -1440,5 +1530,129 @@ mod tests {
         let r = try_reserve_buffer(1024 * 1024).expect("1MiB within budget");
         drop(r);
         assert!(try_reserve_buffer(1024 * 1024).is_some());
+    }
+
+    #[tokio::test]
+    async fn counted_relay_accounts_directions_and_deregisters_on_exit_and_drop() {
+        // 1. Metered relay counts a->b as upload and b->a as download.
+        let before_ids: std::collections::HashSet<String> = crate::traffic::snapshot()
+            .into_iter()
+            .map(|c| c.id)
+            .collect();
+        let (up0, down0) = crate::traffic::totals();
+        let permit = try_acquire_established().expect("established permit");
+        let (mut a, mut b, task) = spawn_relay(
+            RelayLimits {
+                idle: Duration::from_secs(30),
+                ..fast_limits()
+            },
+            Some(permit),
+        );
+
+        let up_payload = vec![b'u'; 1357];
+        let down_payload = vec![b'd'; 2468];
+        a.write_all(&up_payload).await.unwrap();
+        let mut got_up = vec![0u8; up_payload.len()];
+        b.read_exact(&mut got_up).await.unwrap();
+        assert_eq!(got_up, up_payload);
+
+        b.write_all(&down_payload).await.unwrap();
+        let mut got_down = vec![0u8; down_payload.len()];
+        a.read_exact(&mut got_down).await.unwrap();
+        assert_eq!(got_down, down_payload);
+
+        // Locate our newly registered live connection and assert directional bytes.
+        let mut found = None;
+        for _ in 0..50 {
+            if let Some(c) = crate::traffic::snapshot().into_iter().find(|c| {
+                !before_ids.contains(&c.id) && c.upload == 1357 && c.download == 2468
+            }) {
+                found = Some(c);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let conn = found.expect("live counted relay must appear with exact up/down bytes");
+        let (up1, down1) = crate::traffic::totals();
+        assert!(up1 - up0 >= 1357, "global upload delta too small");
+        assert!(down1 - down0 >= 2468, "global download delta too small");
+
+        // Close both ends -> relay exits and deregisters.
+        a.shutdown().await.unwrap();
+        b.shutdown().await.unwrap();
+        let (ab, ba) = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!((ab, ba), (1357, 2468));
+        assert!(
+            crate::traffic::get(&conn.id).is_none(),
+            "relay must deregister on completion"
+        );
+
+        // 2. relay_split_counted also registers/counts and deregisters on future drop.
+        let before_ids2: std::collections::HashSet<String> = crate::traffic::snapshot()
+            .into_iter()
+            .map(|c| c.id)
+            .collect();
+        let (mut ca, ra) = tokio::io::duplex(4096);
+        let (mut cb, rb) = tokio::io::duplex(4096);
+        let (mut ra_r, mut ra_w) = tokio::io::split(ra);
+        let (mut rb_r, mut rb_w) = tokio::io::split(rb);
+        let task2 = tokio::spawn(async move {
+            relay_split_counted(&mut ra_r, &mut ra_w, &mut rb_r, &mut rb_w).await
+        });
+        ca.write_all(b"hello-quic").await.unwrap();
+        let mut buf = [0u8; 10];
+        cb.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"hello-quic");
+
+        let mut found2 = None;
+        for _ in 0..50 {
+            if let Some(c) = crate::traffic::snapshot()
+                .into_iter()
+                .find(|c| !before_ids2.contains(&c.id) && c.upload == 10 && c.download == 0)
+            {
+                found2 = Some(c);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let conn2 = found2.expect("relay_split_counted must register and count");
+
+        // Abort/drop the future -> RAII guard must deregister promptly.
+        task2.abort();
+        let _ = task2.await;
+        assert!(
+            crate::traffic::get(&conn2.id).is_none(),
+            "relay_split_counted must deregister on future cancel/drop"
+        );
+        drop((ca, cb));
+    }
+
+    #[tokio::test]
+    async fn unmetered_split_relay_does_not_register_or_count() {
+        let (mut ca, ra) = tokio::io::duplex(4096);
+        let (mut cb, rb) = tokio::io::duplex(4096);
+        let (mut ra_r, mut ra_w) = tokio::io::split(ra);
+        let (mut rb_r, mut rb_w) = tokio::io::split(rb);
+        let task = tokio::spawn(async move {
+            relay_split_unmetered(&mut ra_r, &mut ra_w, &mut rb_r, &mut rb_w).await
+        });
+        ca.write_all(b"internal-pump").await.unwrap();
+        let mut buf = [0u8; 13];
+        cb.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"internal-pump");
+        // No connection should have upload == 13 && download == 0 from this relay;
+        // verify clean shutdown returns accurate counts regardless.
+        ca.shutdown().await.unwrap();
+        cb.shutdown().await.unwrap();
+        let (ab, ba) = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!((ab, ba), (13, 0));
     }
 }
