@@ -64,7 +64,9 @@
 //!   socket pretending to be a stream)
 
 use crate::compat::ClashApiConfig as CompatClashConfig;
-use crate::core::{arr, is_valid_bare_host, kind_of, s, u, Addr, Registry};
+use crate::core::{
+    arr_strict, is_valid_bare_host, parse_listen_ip, s_strict, u16_strict, Addr, Registry,
+};
 use crate::route::Router;
 use anyhow::{anyhow, Result};
 use base64::Engine as _;
@@ -455,7 +457,20 @@ struct ConfigSnapshot {
 }
 
 impl ConfigSnapshot {
-    fn from_config(cfg: &Value) -> Self {
+    fn from_config(cfg: &Value) -> Result<Self> {
+        if !cfg.is_object() {
+            return Err(anyhow!("config must be a JSON object"));
+        }
+        let log_level = match cfg.get("log").filter(|v| !v.is_null()) {
+            Some(log) => {
+                crate::validate::validate_log(log)?;
+                s_strict(log, "level", "log")?
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("info")
+                    .to_string()
+            }
+            None => "info".to_string(),
+        };
         let mut snap = Self {
             port: 0,
             socks_port: 0,
@@ -464,18 +479,30 @@ impl ConfigSnapshot {
             mixed_port: 0,
             allow_lan: false,
             bind_address: "*".to_string(),
-            log_level: cfg
-                .get("log")
-                .and_then(|l| l.get("level"))
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
-                .unwrap_or("info")
-                .to_string(),
+            log_level,
             ipv6: false,
         };
-        for inb in arr(cfg, "inbounds") {
-            let lp = u(inb, "listen_port").unwrap_or(0);
-            match kind_of(inb).as_str() {
+        for (idx, inb) in arr_strict(cfg, "inbounds", "config")?
+            .into_iter()
+            .enumerate()
+        {
+            let ctx = format!("inbounds[{idx}]");
+            if !inb.is_object() {
+                return Err(anyhow!("{ctx} must be a JSON object, got {inb}"));
+            }
+            let kind = s_strict(inb, "type", &ctx)?.unwrap_or("");
+            if kind == "tun" {
+                if inb.get("listen").is_some_and(|v| !v.is_null()) {
+                    let _ = s_strict(inb, "listen", &ctx)?;
+                    return Err(anyhow!("{ctx}: field 'listen' is not a tun field"));
+                }
+                if inb.get("listen_port").is_some_and(|v| !v.is_null()) {
+                    let _ = u16_strict(inb, "listen_port", &ctx)?;
+                    return Err(anyhow!("{ctx}: field 'listen_port' is not a tun field"));
+                }
+            }
+            let lp = u16_strict(inb, "listen_port", &ctx)?.unwrap_or(0) as u64;
+            match kind {
                 "http" if snap.port == 0 => snap.port = lp,
                 "socks" if snap.socks_port == 0 => snap.socks_port = lp,
                 "redirect" if snap.redir_port == 0 => snap.redir_port = lp,
@@ -483,16 +510,17 @@ impl ConfigSnapshot {
                 "mixed" if snap.mixed_port == 0 => snap.mixed_port = lp,
                 _ => {}
             }
-            if let Some(listen) = s(inb, "listen") {
-                if listen == "0.0.0.0" || listen == "::" {
+            if s_strict(inb, "listen", &ctx)?.is_some_and(|x| !x.is_empty()) {
+                let ip = parse_listen_ip(inb, &ctx, "0.0.0.0")?;
+                if ip.is_unspecified() {
                     snap.allow_lan = true;
                 }
-                if listen.contains(':') {
+                if ip.is_ipv6() {
                     snap.ipv6 = true;
                 }
             }
         }
-        snap
+        Ok(snap)
     }
 }
 
@@ -522,8 +550,11 @@ pub struct ClashApi {
 }
 
 impl ClashApi {
-    /// Build a `ClashApi` instance if `experimental.clash_api` is present in `cfg`.
-    /// Validates all `clash_api` fields eagerly even when `external_controller` is omitted.
+    /// Build a `ClashApi` instance if `experimental.clash_api` (or
+    /// `experimental.cache_file`) is present in `cfg`.
+    /// Validates `clash_api`, `cache_file`, and all `inbounds`/`log`/`route`
+    /// fields read by Clash API strictly even when constructed directly outside
+    /// `Engine::new`.
     pub fn from_config(cfg: &Value, registry: Registry) -> Result<Option<Arc<Self>>> {
         let mode = Arc::new(RwLock::new("rule".to_string()));
         Self::from_config_with_mode(cfg, registry, mode)
@@ -556,6 +587,9 @@ impl ClashApi {
         mode: Arc<RwLock<String>>,
         router: Option<Arc<Router>>,
     ) -> Result<Option<Arc<Self>>> {
+        if !cfg.is_object() {
+            return Err(anyhow!("config must be a JSON object"));
+        }
         // Typed experimental AST: clash_api + cache_file + legacy migration.
         // Present when either section exists (cache-only mode included).
         let Some(compat) = crate::compat::parse_experimental(cfg)? else {
@@ -574,6 +608,21 @@ impl ClashApi {
                 allow_origin: Vec::new(),
                 allow_private_network: false,
             },
+        };
+        // Parse snapshot, rules, and route.final strictly before opening any
+        // cache file or mutating shared `mode` so malformed config fails cleanly
+        // without side effects.
+        let snapshot = ConfigSnapshot::from_config(cfg)?;
+        let (rules, final_outbound) = match cfg.get("route").filter(|v| !v.is_null()) {
+            Some(route) => {
+                if !route.is_object() {
+                    return Err(anyhow!("route must be a JSON object, got {route}"));
+                }
+                let rules = build_rules_list(route)?;
+                let final_outbound = s_strict(route, "final", "route")?.unwrap_or("").to_string();
+                (rules, final_outbound)
+            }
+            None => (Vec::new(), String::new()),
         };
         let store = if compat.cache.enabled {
             Some(CacheStore::open(
@@ -628,13 +677,6 @@ impl ClashApi {
             }
         }
         *mode.write().unwrap() = initial_mode;
-        let snapshot = ConfigSnapshot::from_config(cfg);
-        let rules = build_rules_list(cfg);
-        let final_outbound = cfg
-            .get("route")
-            .and_then(|r| s(r, "final"))
-            .unwrap_or("")
-            .to_string();
         Ok(Some(Arc::new(Self {
             cfg: parsed,
             compat,
@@ -1481,14 +1523,8 @@ fn clash_proxy_type(kind: &str) -> &str {
     }
 }
 
-fn build_rules_list(cfg: &Value) -> Vec<Value> {
-    let Some(rules_arr) = cfg
-        .get("route")
-        .and_then(|r| r.get("rules"))
-        .and_then(|r| r.as_array())
-    else {
-        return Vec::new();
-    };
+fn build_rules_list(route: &Value) -> Result<Vec<Value>> {
+    let rules_arr = arr_strict(route, "rules", "route")?;
     const MATCHER_KEYS: &[&str] = &[
         "domain",
         "domain_suffix",
@@ -1510,19 +1546,18 @@ fn build_rules_list(cfg: &Value) -> Vec<Value> {
         "clash_mode",
     ];
     let mut out = Vec::with_capacity(rules_arr.len());
-    for r in rules_arr {
-        let Some(obj) = r.as_object() else {
-            continue;
-        };
-        let proxy = obj
-            .get("outbound")
-            .and_then(|v| v.as_str())
-            .or_else(|| obj.get("action").and_then(|v| v.as_str()))
-            .unwrap_or("")
-            .to_string();
+    for (idx, r) in rules_arr.into_iter().enumerate() {
+        let rctx = format!("route.rules[{idx}]");
+        let obj = r
+            .as_object()
+            .ok_or_else(|| anyhow!("{rctx} must be a JSON object, got {r}"))?;
+        let outbound = s_strict(r, "outbound", &rctx)?;
+        let action = s_strict(r, "action", &rctx)?;
+        let proxy = outbound.or(action).unwrap_or("").to_string();
 
-        let (rule_type, payload) = if obj.get("type").and_then(|v| v.as_str()) == Some("logical") {
-            let mode = obj.get("mode").and_then(|v| v.as_str()).unwrap_or("and");
+        let rule_kind = s_strict(r, "type", &rctx)?;
+        let (rule_type, payload) = if rule_kind == Some("logical") {
+            let mode = s_strict(r, "mode", &rctx)?.unwrap_or("and");
             ("Logical".to_string(), format!("mode={mode}"))
         } else {
             let mut matched: Vec<(&str, String)> = Vec::new();
@@ -1551,7 +1586,7 @@ fn build_rules_list(cfg: &Value) -> Vec<Value> {
             "proxy": proxy
         }));
     }
-    out
+    Ok(out)
 }
 
 fn format_rule_value(v: &Value) -> String {
@@ -2629,5 +2664,179 @@ mod tests {
         );
 
         handle.abort();
+    }
+
+    #[test]
+    fn from_config_and_snapshot_reject_malformed_types_and_ranges() {
+        let with_clash = |extra: Value| -> Value {
+            let mut obj = json!({
+                "experimental": { "clash_api": { "external_controller": "127.0.0.1:0" } }
+            });
+            if let (Some(dst), Some(src)) = (obj.as_object_mut(), extra.as_object()) {
+                for (k, v) in src {
+                    dst.insert(k.clone(), v.clone());
+                }
+            }
+            obj
+        };
+
+        // Non-object top-level config rejects on both ConfigSnapshot and ClashApi.
+        for bad_root in [json!(null), json!([]), json!("cfg"), json!(42)] {
+            assert!(
+                ConfigSnapshot::from_config(&bad_root).is_err(),
+                "ConfigSnapshot must reject non-object root {bad_root}"
+            );
+            assert!(
+                ClashApi::from_config(&bad_root, Registry::default()).is_err(),
+                "ClashApi::from_config must reject non-object root {bad_root}"
+            );
+        }
+
+        // Malformed inbounds / listen_port / type / listen / log / route must all
+        // fail loud on direct ClashApi::from_config (matching Engine::new).
+        let bad_cases: &[(&str, Value)] = &[
+            ("inbounds object", json!({ "inbounds": {} })),
+            ("inbounds string", json!({ "inbounds": "socks" })),
+            ("inbounds int", json!({ "inbounds": 123 })),
+            ("inbounds item int", json!({ "inbounds": [123] })),
+            ("inbounds item string", json!({ "inbounds": ["socks"] })),
+            ("inbounds item null", json!({ "inbounds": [null] })),
+            (
+                "listen_port string",
+                json!({ "inbounds": [{ "type": "socks", "listen_port": "1080" }] }),
+            ),
+            (
+                "listen_port negative",
+                json!({ "inbounds": [{ "type": "socks", "listen_port": -1 }] }),
+            ),
+            (
+                "listen_port bool",
+                json!({ "inbounds": [{ "type": "http", "listen_port": true }] }),
+            ),
+            (
+                "listen_port overflow u16",
+                json!({ "inbounds": [{ "type": "mixed", "listen_port": 70000 }] }),
+            ),
+            (
+                "listen_port 65536",
+                json!({ "inbounds": [{ "type": "socks", "listen_port": 65536 }] }),
+            ),
+            (
+                "inbound type int",
+                json!({ "inbounds": [{ "type": 123, "listen_port": 1080 }] }),
+            ),
+            (
+                "inbound listen int",
+                json!({ "inbounds": [{ "type": "socks", "listen": 123, "listen_port": 1080 }] }),
+            ),
+            (
+                "inbound listen bad ip",
+                json!({ "inbounds": [{ "type": "socks", "listen": "not-an-ip", "listen_port": 1080 }] }),
+            ),
+            (
+                "tun with listen_port",
+                json!({ "inbounds": [{ "type": "tun", "listen_port": 1080 }] }),
+            ),
+            (
+                "tun with listen",
+                json!({ "inbounds": [{ "type": "tun", "listen": "127.0.0.1" }] }),
+            ),
+            ("log non-object", json!({ "log": "info" })),
+            ("log.level non-string", json!({ "log": { "level": 123 } })),
+            (
+                "log.level unknown",
+                json!({ "log": { "level": "verbose" } }),
+            ),
+            ("route non-object", json!({ "route": [] })),
+            ("route.final non-string", json!({ "route": { "final": 1 } })),
+            ("route.rules non-array", json!({ "route": { "rules": {} } })),
+            (
+                "route.rules item non-object",
+                json!({ "route": { "rules": [123] } }),
+            ),
+            (
+                "route.rules outbound non-string",
+                json!({ "route": { "rules": [{ "outbound": 123 }] } }),
+            ),
+            (
+                "route.rules action non-string",
+                json!({ "route": { "rules": [{ "action": true }] } }),
+            ),
+            (
+                "route.rules type non-string",
+                json!({ "route": { "rules": [{ "type": 99 }] } }),
+            ),
+            (
+                "route.rules mode non-string",
+                json!({ "route": { "rules": [{ "type": "logical", "mode": 1 }] } }),
+            ),
+        ];
+
+        for (label, extra) in bad_cases {
+            let cfg = with_clash(extra.clone());
+            // Verify shared `mode` is not mutated on failure.
+            let mode = Arc::new(RwLock::new("direct".to_string()));
+            let res = ClashApi::from_config_with_mode(&cfg, Registry::default(), mode.clone());
+            assert!(
+                res.is_err(),
+                "ClashApi::from_config_with_mode must reject {label}: {cfg}"
+            );
+            assert_eq!(
+                *mode.read().unwrap(),
+                "direct",
+                "failed ClashApi build must not mutate shared mode ({label})"
+            );
+            // Engine::new must also reject the exact same malformed config.
+            assert!(
+                crate::engine::Engine::new(&cfg).is_err(),
+                "Engine::new must reject {label}: {cfg}"
+            );
+        }
+
+        // Valid direct construction populates ConfigSnapshot & /configs & /rules accurately.
+        let good = json!({
+            "log": { "level": "debug" },
+            "experimental": {
+                "clash_api": { "external_controller": "127.0.0.1:0", "default_mode": "global" }
+            },
+            "inbounds": [
+                { "type": "http", "tag": "http-in", "listen": "127.0.0.1", "listen_port": 8080 },
+                { "type": "socks", "tag": "socks-in", "listen": "::", "listen_port": 1080 },
+                { "type": "mixed", "tag": "mixed-in", "listen": "", "listen_port": 7890 },
+                { "type": "tun", "tag": "tun-in" }
+            ],
+            "route": {
+                "final": "direct",
+                "rules": [
+                    { "domain_suffix": ["example.com"], "outbound": "direct" }
+                ]
+            }
+        });
+        let snap = ConfigSnapshot::from_config(&good).expect("valid snapshot");
+        assert_eq!(snap.port, 8080);
+        assert_eq!(snap.socks_port, 1080);
+        assert_eq!(snap.mixed_port, 7890);
+        assert!(snap.allow_lan);
+        assert!(snap.ipv6);
+        assert_eq!(snap.log_level, "debug");
+
+        let api = ClashApi::from_config(&good, Registry::default())
+            .expect("valid clash api")
+            .expect("clash api present");
+        let resp = api.dispatch(&req("GET", "/configs", &[], b""));
+        assert_eq!(resp.status, 200);
+        let body: Value = serde_json::from_slice(resp.body.as_ref().unwrap()).unwrap();
+        assert_eq!(body["port"], 8080);
+        assert_eq!(body["socks-port"], 1080);
+        assert_eq!(body["mixed-port"], 7890);
+        assert_eq!(body["allow-lan"], true);
+        assert_eq!(body["ipv6"], true);
+        assert_eq!(body["log-level"], "debug");
+        assert_eq!(body["mode"], "global");
+
+        let rules_resp = api.dispatch(&req("GET", "/rules", &[], b""));
+        assert_eq!(rules_resp.status, 200);
+        let rules_body: Value = serde_json::from_slice(rules_resp.body.as_ref().unwrap()).unwrap();
+        assert_eq!(rules_body["rules"].as_array().unwrap().len(), 1);
     }
 }

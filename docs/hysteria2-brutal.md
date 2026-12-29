@@ -138,9 +138,13 @@ a no-op, to avoid compensating into a stalled/dead path).
   fd usage.
 - Inbound `masquerade` (`file`, `proxy`, `string`, and string URL
   shorthands) is implemented for HTTP/3 responses on unauthenticated/failed-auth
-  requests (approximations: `file` mode does not generate directory listings and
-  buffers files up to 64 MiB; `proxy` mode uses HTTP/1.1 upstream with a 64 MiB
-  buffered response cap and 16 MiB request body cap).
+  requests (approximations: `file` mode is Unix-only at serve startup /
+  runtime prepare using a startup-pinned directory fd + `openat`/`O_NOFOLLOW`
+  to prevent symlink TOCTOU — non-Unix rejects `file` masquerade with a loud
+  error at serve startup while offline `check`/`validate` remains
+  cross-platform shape-only — does not generate directory listings, and caps
+  files at 64 MiB; `proxy` mode uses HTTP/1.1 upstream with a 64 MiB streamed
+  response cap and 2 MiB request body cap).
 - Impairment results (see `scripts/hy2-impairment-matrix.py`) are
   loopback with userspace simulated UDP loss/delay injection, not
   netem and not a real WAN path, unless a result row says otherwise.

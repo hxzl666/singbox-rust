@@ -3572,12 +3572,17 @@ impl Outbound for Hy2Outbound {
 //   buffers, bounded well under 64 MiB total).
 // - Skipped unknown/trailer H3 frames are bounded to 1 MiB per frame
 //   and 2 MiB total per request.
-// - `file` mode opens targets via fd-relative `openat` + `O_NOFOLLOW` on
-//   Unix (no symlink TOCTOU escape) and streams responses in 16 KiB H3
-//   DATA chunks up to a 64 MiB file cap (HEAD skips reading the file
-//   body). Directory listing is intentionally NOT implemented
-//   (approximation vs upstream Go http.FileServer: directory without
-//   index.html returns 404).
+// - `file` mode is Unix-only at runtime: `serve_inbound` /
+//   `Hy2MasqueradeRuntime::prepare` pins the root directory fd once at
+//   startup and opens targets via fd-relative `openat` + `O_NOFOLLOW`
+//   (no symlink TOCTOU escape), streaming responses in 16 KiB H3 DATA
+//   chunks up to a 64 MiB file cap (HEAD skips reading the file body).
+//   On non-Unix platforms, `file` masquerade is rejected with a loud
+//   error at serve startup / runtime prepare (no canonicalize-then-open
+//   fallback). Config `check`/`validate` remains cross-platform
+//   shape-only validation. Directory listing is intentionally NOT
+//   implemented (approximation vs upstream Go http.FileServer:
+//   directory without index.html returns 404).
 // - `proxy` mode streams HTTP/1.1 upstream response bodies in 16 KiB H3
 //   DATA chunks up to a 64 MiB transfer cap (64 KiB header buffer cap)
 //   with bounded connect/IO timeouts.
@@ -3587,7 +3592,9 @@ const MASQ_MAX_REQ_BODY: usize = 2 * 1024 * 1024;
 const MASQ_MAX_SKIP_BYTES: usize = 2 * 1024 * 1024;
 const MASQ_MAX_UNKNOWN_FRAME: u64 = 1 << 20;
 const MASQ_REQ_BODY_TIMEOUT: Duration = Duration::from_secs(30);
+#[cfg(unix)]
 const MASQ_MAX_FILE_BYTES: usize = 64 * 1024 * 1024;
+#[cfg(unix)]
 const MASQ_FILE_STREAM_TIMEOUT: Duration = Duration::from_secs(60);
 const MASQ_MAX_PROXY_RESP_HEADERS: usize = 64 * 1024;
 const MASQ_MAX_PROXY_RESP_BODY: usize = 64 * 1024 * 1024;
@@ -3628,19 +3635,24 @@ enum Hy2Masquerade {
     },
 }
 
-/// Masquerade file root pinned at serve startup: canonicalized once and (on
-/// Unix) held open as a directory descriptor so every request uses `openat`
+/// Masquerade file root pinned at serve startup on Unix: canonicalized once
+/// and held open as a directory descriptor so every request uses `openat`
 /// relative to the pinned root inode and post-startup path/symlink swaps
 /// cannot redirect serving outside the startup root.
+#[cfg(unix)]
 #[derive(Debug, Clone)]
 struct PinnedMasqRoot {
     directory: std::path::PathBuf,
-    #[cfg(unix)]
     dir_fd: Arc<std::os::fd::OwnedFd>,
 }
 
+#[cfg(unix)]
 impl PinnedMasqRoot {
     fn open(directory: &std::path::Path) -> Result<Self> {
+        use std::ffi::CString;
+        use std::os::fd::{FromRawFd, OwnedFd};
+        use std::os::unix::ffi::OsStrExt;
+
         let meta = std::fs::metadata(directory).map_err(|e| {
             anyhow!(
                 "hysteria2 inbound masquerade file directory '{}' not accessible: {e}",
@@ -3659,45 +3671,37 @@ impl PinnedMasqRoot {
                 directory.display()
             )
         })?;
-        #[cfg(unix)]
-        let dir_fd = {
-            use std::ffi::CString;
-            use std::os::fd::{FromRawFd, OwnedFd};
-            use std::os::unix::ffi::OsStrExt;
-
-            let canon_c = CString::new(canon.as_os_str().as_bytes()).map_err(|_| {
-                anyhow!(
-                    "hysteria2 inbound masquerade file directory '{}' contains NUL byte",
-                    directory.display()
-                )
-            })?;
-            // `canon` has already resolved any configured symlink root once at
-            // startup; O_NOFOLLOW rejects a race swapping `canon` to a symlink
-            // between canonicalize() and open().
-            let raw = unsafe {
-                libc::open(
-                    canon_c.as_ptr(),
-                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-                )
-            };
-            if raw < 0 {
-                let err = io::Error::last_os_error();
-                if err.raw_os_error() == Some(libc::ENOTDIR) {
-                    bail!(
-                        "hysteria2 inbound masquerade file directory '{}' is not a directory",
-                        directory.display()
-                    );
-                }
+        let canon_c = CString::new(canon.as_os_str().as_bytes()).map_err(|_| {
+            anyhow!(
+                "hysteria2 inbound masquerade file directory '{}' contains NUL byte",
+                directory.display()
+            )
+        })?;
+        // `canon` has already resolved any configured symlink root once at
+        // startup; O_NOFOLLOW rejects a race swapping `canon` to a symlink
+        // between canonicalize() and open().
+        let raw = unsafe {
+            libc::open(
+                canon_c.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if raw < 0 {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ENOTDIR) {
                 bail!(
-                    "hysteria2 inbound masquerade file directory '{}' open failed: {err}",
+                    "hysteria2 inbound masquerade file directory '{}' is not a directory",
                     directory.display()
                 );
             }
-            Arc::new(unsafe { OwnedFd::from_raw_fd(raw) })
-        };
+            bail!(
+                "hysteria2 inbound masquerade file directory '{}' open failed: {err}",
+                directory.display()
+            );
+        }
+        let dir_fd = Arc::new(unsafe { OwnedFd::from_raw_fd(raw) });
         Ok(Self {
             directory: canon,
-            #[cfg(unix)]
             dir_fd,
         })
     }
@@ -3705,6 +3709,7 @@ impl PinnedMasqRoot {
 
 #[derive(Debug, Clone)]
 enum Hy2MasqueradeRuntime {
+    #[cfg(unix)]
     File(PinnedMasqRoot),
     Proxy {
         target: Hy2ProxyTarget,
@@ -3720,7 +3725,19 @@ enum Hy2MasqueradeRuntime {
 impl Hy2MasqueradeRuntime {
     fn prepare(cfg: Hy2Masquerade) -> Result<Self> {
         match cfg {
-            Hy2Masquerade::File { directory } => Ok(Self::File(PinnedMasqRoot::open(&directory)?)),
+            Hy2Masquerade::File { directory } => {
+                #[cfg(unix)]
+                {
+                    Ok(Self::File(PinnedMasqRoot::open(&directory)?))
+                }
+                #[cfg(not(unix))]
+                {
+                    bail!(
+                        "hysteria2 inbound masquerade file mode ('{}') is not supported on non-Unix platforms (requires Unix fd-pinned openat + O_NOFOLLOW to prevent symlink TOCTOU)",
+                        directory.display()
+                    );
+                }
+            }
             Hy2Masquerade::Proxy {
                 target,
                 rewrite_host,
@@ -3932,10 +3949,13 @@ fn parse_http_proxy_url(url: &str) -> Result<Hy2ProxyTarget> {
 /// Parse and strictly validate Hysteria2 inbound `masquerade`.
 ///
 /// Shape/format validation happens here (shared by `validate_config`,
-/// `validate_inbound`, and `serve_inbound`), while filesystem existence
-/// of `file.directory` is checked in `serve_inbound` before binding the
-/// UDP socket (consistent with TLS `certificate_path`/`key_path`, so
-/// offline config checking on another host still succeeds).
+/// `validate_inbound`, `check`, and `serve_inbound`) so offline config
+/// checks of Unix server configs succeed cross-platform (consistent with
+/// TLS `certificate_path`/`key_path`). Runtime preparation in
+/// `serve_inbound` / `Hy2MasqueradeRuntime::prepare` pins the `file`
+/// directory fd on Unix before binding the UDP socket, and rejects `file`
+/// masquerade with a loud error on non-Unix platforms (no
+/// canonicalize-then-open symlink TOCTOU path).
 fn parse_hy2_masquerade(v: &Value) -> Result<Option<Hy2Masquerade>> {
     let Some(m) = v.get("masquerade") else {
         return Ok(None);
@@ -4154,6 +4174,7 @@ async fn h3_write_plain_response<W: AsyncWrite + Unpin>(
     h3_write_full_response(send, status, &headers, send_body).await
 }
 
+#[cfg(unix)]
 fn masquerade_content_type(path: &std::path::Path) -> &'static str {
     let ext = path
         .extension()
@@ -4184,6 +4205,7 @@ fn masquerade_content_type(path: &std::path::Path) -> &'static str {
     }
 }
 
+#[cfg(unix)]
 struct OpenedMasqFile {
     file: tokio::fs::File,
     size: u64,
@@ -4341,49 +4363,7 @@ async fn open_masquerade_file(
     })
 }
 
-#[cfg(not(unix))]
-async fn open_masquerade_file(
-    root: &PinnedMasqRoot,
-    segments: &[String],
-) -> std::result::Result<OpenedMasqFile, u16> {
-    let mut rel = std::path::PathBuf::new();
-    for seg in segments {
-        rel.push(seg);
-    }
-    let root_canon = &root.directory;
-    let candidate = root_canon.join(&rel);
-    let mut target_canon = tokio::fs::canonicalize(&candidate)
-        .await
-        .map_err(|_| 404u16)?;
-    if !target_canon.starts_with(root_canon) {
-        return Err(403);
-    }
-    let meta = tokio::fs::metadata(&target_canon)
-        .await
-        .map_err(|_| 404u16)?;
-    if meta.is_dir() {
-        let idx = target_canon.join("index.html");
-        let idx_canon = tokio::fs::canonicalize(&idx).await.map_err(|_| 404u16)?;
-        if !idx_canon.starts_with(root_canon) {
-            return Err(403);
-        }
-        target_canon = idx_canon;
-    }
-    let file = tokio::fs::File::open(&target_canon)
-        .await
-        .map_err(|_| 404u16)?;
-    let fmeta = file.metadata().await.map_err(|_| 404u16)?;
-    if !fmeta.is_file() {
-        return Err(404);
-    }
-    let content_type = masquerade_content_type(&target_canon);
-    Ok(OpenedMasqFile {
-        file,
-        size: fmeta.len(),
-        content_type,
-    })
-}
-
+#[cfg(unix)]
 async fn masquerade_file_stream<W: AsyncWrite + Unpin>(
     root: &PinnedMasqRoot,
     method: &str,
@@ -5085,6 +5065,7 @@ async fn masquerade_write_response<W: AsyncWrite + Unpin>(
             };
             h3_write_full_response(send, *status_code, &out_headers, body).await
         }
+        #[cfg(unix)]
         Hy2MasqueradeRuntime::File(root) => {
             drop(req_body);
             masquerade_file_stream(root, method, path, send).await
@@ -7468,9 +7449,11 @@ pub async fn serve_inbound(v: Value, router: Arc<crate::route::Router>) -> Resul
         "hysteria2" => {
             crate::validate::validate_inbound_schema_for("hysteria2", &v, "hysteria2 inbound")?;
             let cfg = parse_hy2_inbound_cfg(&v)?;
-            // Validate, canonicalize once, and pin file masquerade root fd
-            // before binding (parse_hy2_masquerade validates shape only so
-            // offline config checks succeed, consistent with TLS paths).
+            // Prepare masquerade runtime before binding: on Unix, validate,
+            // canonicalize once, and pin file masquerade root fd; on non-Unix,
+            // reject file masquerade with a loud error (parse_hy2_masquerade
+            // validates shape only so offline cross-platform config checks
+            // succeed, consistent with TLS paths).
             let masquerade = cfg
                 .masquerade
                 .map(Hy2MasqueradeRuntime::prepare)
@@ -10002,6 +9985,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn hy2_masquerade_serve_inbound_missing_file_dir_fails_loud() {
         let missing = std::env::temp_dir().join(format!(
@@ -10133,6 +10117,51 @@ mod tests {
         assert_eq!(header_get(&head.headers, "content-length"), Some("18"));
     }
 
+    #[cfg(not(unix))]
+    #[tokio::test]
+    async fn hy2_masquerade_file_rejected_on_non_unix() {
+        let dir = std::env::temp_dir().join(format!(
+            "hy2-masq-nonunix-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Offline shape validation still accepts valid file masquerade config.
+        let cfg_obj = serde_json::json!({
+            "type": "hysteria2",
+            "tag": "hy2-nonunix-file",
+            "listen": "127.0.0.1",
+            "listen_port": 0,
+            "password": "secret",
+            "masquerade": {"type": "file", "directory": dir.to_string_lossy()}
+        });
+        assert!(validate_inbound(&cfg_obj).is_ok());
+
+        // Runtime prepare and serve_inbound reject file masquerade loudly.
+        let prep_err = Hy2MasqueradeRuntime::prepare(Hy2Masquerade::File {
+            directory: dir.clone(),
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(
+            prep_err.contains("not supported on non-Unix"),
+            "unexpected prepare error: {prep_err}"
+        );
+
+        let serve_err = serve_inbound(cfg_obj, test_router())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            serve_err.contains("not supported on non-Unix"),
+            "unexpected serve_inbound error: {serve_err}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
     async fn hy2_masquerade_file_handler() {
         let root = std::env::temp_dir().join(format!(
