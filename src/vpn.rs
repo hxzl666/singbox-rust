@@ -3046,19 +3046,25 @@ fn parse_openvpn_tls_wrap(v: &Value) -> Result<OvpnTlsWrap> {
     let tls_auth_path = core::s_strict(v, "tls_auth_path", "openvpn")?.filter(|s| !s.is_empty());
     let load_key =
         |inline: Option<String>, path: Option<&str>, path_key: &str| -> Result<Option<[u8; 256]>> {
-            if let Some(s) = inline {
-                return Ok(Some(parse_static_key(&s)?));
-            }
-            if let Some(p) = path {
-                let text =
-                    std::fs::read_to_string(p).map_err(|e| anyhow!("read {path_key} {p}: {e}"))?;
-                return Ok(Some(parse_static_key(&text)?));
-            }
-            Ok(None)
+            let from_inline = match inline {
+                Some(s) => Some(parse_static_key(&s)?),
+                None => None,
+            };
+            let from_path = match path {
+                Some(p) => {
+                    let text = std::fs::read_to_string(p)
+                        .map_err(|e| anyhow!("openvpn read {path_key} {p}: {e}"))?;
+                    Some(parse_static_key(&text)?)
+                }
+                None => None,
+            };
+            Ok(from_inline.or(from_path))
         };
-    if let Some(key) = load_key(tls_crypt_inline, tls_crypt_path, "tls_crypt_path")? {
+    let crypt_key = load_key(tls_crypt_inline, tls_crypt_path, "tls_crypt_path")?;
+    let auth_key = load_key(tls_auth_inline, tls_auth_path, "tls_auth_path")?;
+    if let Some(key) = crypt_key {
         Ok(OvpnTlsWrap::Crypt { key })
-    } else if let Some(key) = load_key(tls_auth_inline, tls_auth_path, "tls_auth_path")? {
+    } else if let Some(key) = auth_key {
         Ok(OvpnTlsWrap::Auth {
             key,
             direction: key_direction,
@@ -3068,42 +3074,21 @@ fn parse_openvpn_tls_wrap(v: &Value) -> Result<OvpnTlsWrap> {
     }
 }
 
-/// `validate_config` entry point (openvpn): required server/port,
-/// protocol alias enum, verify name, and tls_crypt/tls_auth static
-/// key format/file via the builder's parsers.
-pub(crate) fn validate_openvpn_semantics(v: &Value) -> Result<()> {
-    let server = core::server_addr(v)?;
-    if server.port() == 0 {
-        return Err(anyhow!("openvpn server_port must be in 1..=65535, got 0"));
-    }
-    parse_openvpn_proto(v)?;
-    parse_openvpn_server_name(v)?;
-    parse_openvpn_tls_wrap(v)?;
-    Ok(())
-}
-
-/// `validate_config` entry point (psiphon): protocols enum and
-/// server-entry decoding via the builder's parser (no file or
-/// network access in that parser).
-pub(crate) fn validate_psiphon_semantics(v: &Value) -> Result<()> {
-    parse_psiphon_outbound(v).map(|_| ())
-}
-
-fn parse_openvpn(v: &Value) -> Result<OutboundRef> {
-    if !v.is_object() {
-        return Err(anyhow!("openvpn must be an object, got {v}"));
-    }
-    crate::validate::validate_outbound_schema_for("openvpn", v, "openvpn")?;
-    let wrap = parse_openvpn_tls_wrap(v)?;
+/// Read OpenVPN inline PEM or `*_path` fields (`ca`/`ca_path`,
+/// `cert`/`certificate`/`client_cert` + `*_path`,
+/// `key`/`private_key`/`client_key` + `*_path`).
+/// Every non-empty `*_path` field must exist and be readable; I/O errors
+/// fail loudly instead of being swallowed or deferred to dial time.
+fn parse_openvpn_pems(v: &Value) -> Result<(Option<String>, Option<String>, Option<String>)> {
     let read_pem = |keys: &[&str]| -> Result<Option<String>> {
         let mut chosen: Option<String> = None;
         for k in keys {
             if k.ends_with("_path") {
                 if let Some(val) = core::s_strict(v, k, "openvpn")?.filter(|s| !s.is_empty()) {
+                    let text = std::fs::read_to_string(val)
+                        .map_err(|e| anyhow!("openvpn read {k} {val}: {e}"))?;
                     if chosen.is_none() {
-                        if let Ok(text) = std::fs::read_to_string(val) {
-                            chosen = Some(text);
-                        }
+                        chosen = Some(text);
                     }
                 }
             } else if let Some(val) = ovpn_str_or_list(v, k)? {
@@ -3131,6 +3116,39 @@ fn parse_openvpn(v: &Value) -> Result<OutboundRef> {
         "private_key_path",
         "client_key_path",
     ])?;
+    Ok((ca_pem, cert_pem, key_pem))
+}
+
+/// `validate_config` entry point (openvpn): required server/port,
+/// protocol alias enum, verify name, tls_crypt/tls_auth static
+/// key format/file, and CA/cert/key path readability via the
+/// builder's shared parsers.
+pub(crate) fn validate_openvpn_semantics(v: &Value) -> Result<()> {
+    let server = core::server_addr(v)?;
+    if server.port() == 0 {
+        return Err(anyhow!("openvpn server_port must be in 1..=65535, got 0"));
+    }
+    parse_openvpn_proto(v)?;
+    parse_openvpn_server_name(v)?;
+    parse_openvpn_tls_wrap(v)?;
+    parse_openvpn_pems(v)?;
+    Ok(())
+}
+
+/// `validate_config` entry point (psiphon): protocols enum and
+/// server-entry decoding via the builder's parser (no file or
+/// network access in that parser).
+pub(crate) fn validate_psiphon_semantics(v: &Value) -> Result<()> {
+    parse_psiphon_outbound(v).map(|_| ())
+}
+
+fn parse_openvpn(v: &Value) -> Result<OutboundRef> {
+    if !v.is_object() {
+        return Err(anyhow!("openvpn must be an object, got {v}"));
+    }
+    crate::validate::validate_outbound_schema_for("openvpn", v, "openvpn")?;
+    let wrap = parse_openvpn_tls_wrap(v)?;
+    let (ca_pem, cert_pem, key_pem) = parse_openvpn_pems(v)?;
     let tcp = parse_openvpn_proto(v)?;
     let tag = core::s_strict(v, "tag", "openvpn")?
         .unwrap_or("")
@@ -4119,6 +4137,81 @@ mod tests {
                 .to_string();
             assert!(err.contains(field), "openvpn {field}: {err}");
         }
+
+        // OPENVPN-PATH-01: nonexistent or unreadable PEM/key paths must loud-fail in
+        // BOTH validate_openvpn_semantics (`check -c`) and parse_openvpn (`run -c`).
+        let missing = "/nonexistent/singbox-ovpn-missing-file.pem";
+        for path_field in [
+            "ca_path",
+            "cert_path",
+            "certificate_path",
+            "client_cert_path",
+            "key_path",
+            "private_key_path",
+            "client_key_path",
+            "tls_auth_path",
+            "tls_crypt_path",
+        ] {
+            let mut v = ovpn_base.clone();
+            v[path_field] = serde_json::json!(missing);
+            let err_sem = validate_openvpn_semantics(&v)
+                .err()
+                .unwrap_or_else(|| panic!("validate_openvpn_semantics must reject missing {path_field}"))
+                .to_string();
+            assert!(
+                err_sem.contains(path_field),
+                "validate_openvpn_semantics {path_field}: {err_sem}"
+            );
+            let err_parse = parse_openvpn(&v)
+                .err()
+                .unwrap_or_else(|| panic!("parse_openvpn must reject missing {path_field}"))
+                .to_string();
+            assert!(
+                err_parse.contains(path_field),
+                "parse_openvpn {path_field}: {err_parse}"
+            );
+            // Also verify full validate_config (`sing-box check`) rejects it
+            let full_cfg = serde_json::json!({"outbounds": [v]});
+            assert!(
+                crate::validate::validate_config(&full_cfg).is_err(),
+                "validate_config must reject missing {path_field}"
+            );
+        }
+
+        // Existing directory (unreadable as file) must also fail loudly
+        let dir_path = std::env::temp_dir();
+        let mut v_dir = ovpn_base.clone();
+        v_dir["ca_path"] = serde_json::json!(dir_path.to_str().unwrap());
+        assert!(validate_openvpn_semantics(&v_dir).is_err());
+        assert!(parse_openvpn(&v_dir).is_err());
+
+        // Existing readable files for ca_path / cert_path / key_path pass both check and parse
+        let tmp_base = std::env::temp_dir().join(format!("singbox_ovpn_path_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp_base);
+        let ca_f = tmp_base.join("ca.crt");
+        let cert_f = tmp_base.join("client.crt");
+        let key_f = tmp_base.join("client.key");
+        let ta_f = tmp_base.join("ta.key");
+        std::fs::write(&ca_f, "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n").unwrap();
+        std::fs::write(&cert_f, "-----BEGIN CERTIFICATE-----\nBBBB\n-----END CERTIFICATE-----\n").unwrap();
+        std::fs::write(&key_f, "-----BEGIN PRIVATE KEY-----\nCCCC\n-----END PRIVATE KEY-----\n").unwrap();
+        let mut ta_text = String::from("-----BEGIN OpenVPN Static key V1-----\n");
+        for _ in 0..16 {
+            ta_text.push_str("00112233445566778899aabbccddeeff\n");
+        }
+        ta_text.push_str("-----END OpenVPN Static key V1-----\n");
+        std::fs::write(&ta_f, &ta_text).unwrap();
+
+        let mut v_ok = ovpn_base.clone();
+        v_ok["ca_path"] = serde_json::json!(ca_f.to_str().unwrap());
+        v_ok["cert_path"] = serde_json::json!(cert_f.to_str().unwrap());
+        v_ok["key_path"] = serde_json::json!(key_f.to_str().unwrap());
+        v_ok["tls_auth_path"] = serde_json::json!(ta_f.to_str().unwrap());
+        v_ok["key_direction"] = serde_json::json!(1);
+        assert!(validate_openvpn_semantics(&v_ok).is_ok());
+        assert!(parse_openvpn(&v_ok).is_ok());
+        assert!(crate::validate::validate_config(&serde_json::json!({"outbounds": [v_ok]})).is_ok());
+        let _ = std::fs::remove_dir_all(&tmp_base);
 
         // Psiphon strict fields: strings, arrays, array items
         let psi_base = serde_json::json!({"type": "psiphon", "tag": "psi"});
