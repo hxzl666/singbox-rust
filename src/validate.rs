@@ -2397,28 +2397,7 @@ fn validate_hy2_bandwidth(
 }
 
 fn validate_obfs(v: &Value, ctx: &str) -> Result<()> {
-    let obj = v
-        .as_object()
-        .ok_or_else(|| anyhow!("{ctx} must be a JSON object"))?;
-    for (k, val) in obj {
-        if !matches!(k.as_str(), "type" | "password") {
-            return Err(anyhow!("{ctx}: unknown field '{k}'"));
-        }
-        check_field_type(ctx, k, val, FieldType::Str)?;
-    }
-    let ty = obj
-        .get("type")
-        .and_then(|x| x.as_str())
-        .filter(|s| !s.is_empty());
-    let has_password = obj.get("password").is_some_and(|x| !x.is_null());
-    match ty {
-        Some("salamander") => Ok(()),
-        Some(t) => Err(anyhow!("{ctx}: unsupported obfs type '{t}'")),
-        None if has_password => Err(anyhow!(
-            "{ctx}: obfs.type is required when obfs.password is set (supported: 'salamander')"
-        )),
-        None => Ok(()),
-    }
+    crate::quic_proto::parse_hy2_obfs_object(v, ctx).map(|_| ())
 }
 
 fn validate_users(v: &Value, allowed: &[&str], ctx: &str) -> Result<()> {
@@ -6753,11 +6732,27 @@ mod tests {
             json!({"type": null, "password": null}),
             json!({"type": ""}),
             json!({"type": "salamander", "password": "secret"}),
-            json!({"type": "salamander"}),
         ] {
             assert!(
                 validate_obfs(&ok, "outbounds[0](hysteria2).obfs").is_ok(),
                 "expected ok for {ok}"
+            );
+        }
+
+        // Salamander requires a non-empty password: missing, null, and "" must all fail consistently.
+        for bad in [
+            json!({"type": "salamander"}),
+            json!({"type": "salamander", "password": null}),
+            json!({"type": "salamander", "password": ""}),
+        ] {
+            let err = validate_obfs(&bad, "outbounds[0](hysteria2).obfs")
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("outbounds[0](hysteria2).obfs")
+                    && err.contains("missing obfs password")
+                    && err.contains("salamander"),
+                "unexpected error for {bad}: {err}"
             );
         }
 
@@ -6804,6 +6799,21 @@ mod tests {
                 "empty password without type",
             ),
             (json!({}), true, "empty obfs object"),
+            (
+                json!({"type": "salamander"}),
+                false,
+                "salamander missing password",
+            ),
+            (
+                json!({"type": "salamander", "password": null}),
+                false,
+                "salamander null password",
+            ),
+            (
+                json!({"type": "salamander", "password": ""}),
+                false,
+                "salamander empty password",
+            ),
             (
                 json!({"type": "salamander", "password": "secret"}),
                 true,

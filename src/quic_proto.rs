@@ -2566,22 +2566,25 @@ impl quinn::AsyncUdpSocket for FallbackUdpSocket {
     }
 }
 
-fn obfs_password(v: &Value, ctx: &str) -> Result<Option<Vec<u8>>> {
-    let (obfs, obj) = match v.get("obfs") {
-        None | Some(Value::Null) => return Ok(None),
-        Some(o) => match o.as_object() {
-            Some(obj) => (o, obj),
-            None => return Err(anyhow!("{ctx} obfs must be an object, got {o}")),
-        },
-    };
-    let octx = format!("{ctx} obfs");
+/// Shared Hysteria2 `obfs` object parser used by both config validation
+/// (`validate::validate_obfs`) and runtime builders (`build_hy2_outbound`,
+/// `parse_hy2_inbound_cfg`, `validate_outbound_semantics`).
+///
+/// Matches upstream sing-box `protocol/hysteria2`: when `type == "salamander"`,
+/// a non-empty `password` is required (missing, null, and explicit empty `""`
+/// are all rejected consistently rather than diverging between no-obfs and
+/// empty-key obfs).
+pub(crate) fn parse_hy2_obfs_object(obfs: &Value, octx: &str) -> Result<Option<Vec<u8>>> {
+    let obj = obfs
+        .as_object()
+        .ok_or_else(|| anyhow!("{octx} must be a JSON object, got {obfs}"))?;
     for k in obj.keys() {
         if !matches!(k.as_str(), "type" | "password") {
             return Err(anyhow!("{octx}: unknown field '{k}'"));
         }
     }
-    let ty = core::s_strict(obfs, "type", &octx)?;
-    let pw = core::s_strict(obfs, "password", &octx)?;
+    let ty = core::s_strict(obfs, "type", octx)?;
+    let pw = core::s_strict(obfs, "password", octx)?;
     match ty {
         None | Some("") => {
             if pw.is_some() {
@@ -2591,9 +2594,23 @@ fn obfs_password(v: &Value, ctx: &str) -> Result<Option<Vec<u8>>> {
             }
             Ok(None)
         }
-        Some("salamander") => Ok(pw.map(|p| p.as_bytes().to_vec())),
-        Some(other) => Err(anyhow!("{octx} unsupported type '{other}'")),
+        Some("salamander") => match pw {
+            None | Some("") => Err(anyhow!(
+                "{octx}: missing obfs password (obfs.password must be non-empty when obfs.type is 'salamander')"
+            )),
+            Some(p) => Ok(Some(p.as_bytes().to_vec())),
+        },
+        Some(other) => Err(anyhow!("{octx}: unsupported obfs type '{other}'")),
     }
+}
+
+fn obfs_password(v: &Value, ctx: &str) -> Result<Option<Vec<u8>>> {
+    let obfs = match v.get("obfs") {
+        None | Some(Value::Null) => return Ok(None),
+        Some(o) => o,
+    };
+    let octx = format!("{ctx} obfs");
+    parse_hy2_obfs_object(obfs, &octx)
 }
 
 /// Probe whether unconnected UDP `sendto` is permitted in this
@@ -3611,6 +3628,119 @@ enum Hy2Masquerade {
     },
 }
 
+/// Masquerade file root pinned at serve startup: canonicalized once and (on
+/// Unix) held open as a directory descriptor so every request uses `openat`
+/// relative to the pinned root inode and post-startup path/symlink swaps
+/// cannot redirect serving outside the startup root.
+#[derive(Debug, Clone)]
+struct PinnedMasqRoot {
+    directory: std::path::PathBuf,
+    #[cfg(unix)]
+    dir_fd: Arc<std::os::fd::OwnedFd>,
+}
+
+impl PinnedMasqRoot {
+    fn open(directory: &std::path::Path) -> Result<Self> {
+        let meta = std::fs::metadata(directory).map_err(|e| {
+            anyhow!(
+                "hysteria2 inbound masquerade file directory '{}' not accessible: {e}",
+                directory.display()
+            )
+        })?;
+        if !meta.is_dir() {
+            bail!(
+                "hysteria2 inbound masquerade file directory '{}' is not a directory",
+                directory.display()
+            );
+        }
+        let canon = std::fs::canonicalize(directory).map_err(|e| {
+            anyhow!(
+                "hysteria2 inbound masquerade file directory '{}' canonicalize failed: {e}",
+                directory.display()
+            )
+        })?;
+        #[cfg(unix)]
+        let dir_fd = {
+            use std::ffi::CString;
+            use std::os::fd::{FromRawFd, OwnedFd};
+            use std::os::unix::ffi::OsStrExt;
+
+            let canon_c = CString::new(canon.as_os_str().as_bytes()).map_err(|_| {
+                anyhow!(
+                    "hysteria2 inbound masquerade file directory '{}' contains NUL byte",
+                    directory.display()
+                )
+            })?;
+            // `canon` has already resolved any configured symlink root once at
+            // startup; O_NOFOLLOW rejects a race swapping `canon` to a symlink
+            // between canonicalize() and open().
+            let raw = unsafe {
+                libc::open(
+                    canon_c.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            };
+            if raw < 0 {
+                let err = io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::ENOTDIR) {
+                    bail!(
+                        "hysteria2 inbound masquerade file directory '{}' is not a directory",
+                        directory.display()
+                    );
+                }
+                bail!(
+                    "hysteria2 inbound masquerade file directory '{}' open failed: {err}",
+                    directory.display()
+                );
+            }
+            Arc::new(unsafe { OwnedFd::from_raw_fd(raw) })
+        };
+        Ok(Self {
+            directory: canon,
+            #[cfg(unix)]
+            dir_fd,
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+enum Hy2MasqueradeRuntime {
+    File(PinnedMasqRoot),
+    Proxy {
+        target: Hy2ProxyTarget,
+        rewrite_host: bool,
+    },
+    String {
+        status_code: u16,
+        headers: Vec<(String, String)>,
+        content: String,
+    },
+}
+
+impl Hy2MasqueradeRuntime {
+    fn prepare(cfg: Hy2Masquerade) -> Result<Self> {
+        match cfg {
+            Hy2Masquerade::File { directory } => Ok(Self::File(PinnedMasqRoot::open(&directory)?)),
+            Hy2Masquerade::Proxy {
+                target,
+                rewrite_host,
+            } => Ok(Self::Proxy {
+                target,
+                rewrite_host,
+            }),
+            Hy2Masquerade::String {
+                status_code,
+                headers,
+                content,
+            } => Ok(Self::String {
+                status_code,
+                headers,
+                content,
+            }),
+        }
+    }
+}
+
 #[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct MasqueradeResponse {
@@ -4079,13 +4209,13 @@ fn fstat_fd(fd: &std::os::fd::OwnedFd) -> std::result::Result<libc::stat, u16> {
 }
 
 #[cfg(unix)]
-fn open_index_html_fd(
-    dir_fd: &std::os::fd::OwnedFd,
+fn open_index_html_raw_fd(
+    dir_raw_fd: std::os::fd::RawFd,
 ) -> std::result::Result<(std::fs::File, u64, &'static str), u16> {
-    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::fd::{FromRawFd, OwnedFd};
     let idx_raw = unsafe {
         libc::openat(
-            dir_fd.as_raw_fd(),
+            dir_raw_fd,
             c"index.html".as_ptr(),
             libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
         )
@@ -4106,40 +4236,34 @@ fn open_index_html_fd(
     ))
 }
 
-/// Open a masquerade target file relative to `root` without following any
-/// symlinks inside `root` (eliminating canonicalize-then-open TOCTOU escapes).
-/// Type and size are verified via `fstat` on the opened descriptor itself.
+/// Open a masquerade target file relative to the startup-pinned `root_fd`
+/// without following any symlinks inside `root_fd` (eliminating both root-swap
+/// and intra-tree TOCTOU escapes). Type and size are verified via `fstat` on
+/// the opened descriptor itself.
 #[cfg(unix)]
 fn open_masquerade_file_unix(
-    root: &std::path::Path,
+    root_fd: &std::os::fd::OwnedFd,
     segments: &[String],
 ) -> std::result::Result<(std::fs::File, u64, &'static str), u16> {
     use std::ffi::CString;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-    use std::os::unix::ffi::OsStrExt;
-
-    let root_c = CString::new(root.as_os_str().as_bytes()).map_err(|_| 404u16)?;
-    let root_raw = unsafe {
-        libc::open(
-            root_c.as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
-        )
-    };
-    if root_raw < 0 {
-        return Err(map_openat_errno(io::Error::last_os_error().raw_os_error()));
-    }
-    let mut dir_fd = unsafe { OwnedFd::from_raw_fd(root_raw) };
 
     if segments.is_empty() {
-        return open_index_html_fd(&dir_fd);
+        return open_index_html_raw_fd(root_fd.as_raw_fd());
     }
 
-    // Walk intermediate directories with openat + O_DIRECTORY | O_NOFOLLOW.
+    // Walk intermediate directories from the pinned `root_fd` with
+    // openat + O_DIRECTORY | O_NOFOLLOW. `held_dir` owns any intermediate fd
+    // opened during traversal; `root_fd` remains borrowed and open.
+    let mut held_dir: Option<OwnedFd> = None;
     for seg in &segments[..segments.len() - 1] {
+        let cur_raw = held_dir
+            .as_ref()
+            .map_or_else(|| root_fd.as_raw_fd(), |f| f.as_raw_fd());
         let seg_c = CString::new(seg.as_bytes()).map_err(|_| 403u16)?;
         let next_raw = unsafe {
             libc::openat(
-                dir_fd.as_raw_fd(),
+                cur_raw,
                 seg_c.as_ptr(),
                 libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
             )
@@ -4152,12 +4276,7 @@ fn open_masquerade_file_unix(
             if errno == Some(libc::ENOTDIR) {
                 let mut st: libc::stat = unsafe { std::mem::zeroed() };
                 if unsafe {
-                    libc::fstatat(
-                        dir_fd.as_raw_fd(),
-                        seg_c.as_ptr(),
-                        &mut st,
-                        libc::AT_SYMLINK_NOFOLLOW,
-                    )
+                    libc::fstatat(cur_raw, seg_c.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW)
                 } == 0
                     && (st.st_mode & libc::S_IFMT) == libc::S_IFLNK
                 {
@@ -4166,16 +4285,19 @@ fn open_masquerade_file_unix(
             }
             return Err(map_openat_errno(errno));
         }
-        dir_fd = unsafe { OwnedFd::from_raw_fd(next_raw) };
+        held_dir = Some(unsafe { OwnedFd::from_raw_fd(next_raw) });
     }
 
-    // Open final component relative to parent dir_fd with O_NOFOLLOW + O_NONBLOCK
+    // Open final component relative to parent dir fd with O_NOFOLLOW + O_NONBLOCK
     // (O_NONBLOCK prevents blocking indefinitely on FIFOs before fstat rejects them).
+    let parent_raw = held_dir
+        .as_ref()
+        .map_or_else(|| root_fd.as_raw_fd(), |f| f.as_raw_fd());
     let last = &segments[segments.len() - 1];
     let last_c = CString::new(last.as_bytes()).map_err(|_| 403u16)?;
     let target_raw = unsafe {
         libc::openat(
-            dir_fd.as_raw_fd(),
+            parent_raw,
             last_c.as_ptr(),
             libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
         )
@@ -4196,20 +4318,20 @@ fn open_masquerade_file_unix(
         }
         // Approximation vs upstream Go http.FileServer: serve index.html
         // when present, otherwise 404 (no directory listing).
-        libc::S_IFDIR => open_index_html_fd(&target_fd),
+        libc::S_IFDIR => open_index_html_raw_fd(target_fd.as_raw_fd()),
         _ => Err(404),
     }
 }
 
 #[cfg(unix)]
 async fn open_masquerade_file(
-    directory: &std::path::Path,
+    root: &PinnedMasqRoot,
     segments: &[String],
 ) -> std::result::Result<OpenedMasqFile, u16> {
-    let dir = directory.to_path_buf();
+    let root_fd = Arc::clone(&root.dir_fd);
     let segs = segments.to_vec();
     let (file, size, content_type) =
-        tokio::task::spawn_blocking(move || open_masquerade_file_unix(&dir, &segs))
+        tokio::task::spawn_blocking(move || open_masquerade_file_unix(&root_fd, &segs))
             .await
             .map_err(|_| 500u16)??;
     Ok(OpenedMasqFile {
@@ -4221,21 +4343,19 @@ async fn open_masquerade_file(
 
 #[cfg(not(unix))]
 async fn open_masquerade_file(
-    directory: &std::path::Path,
+    root: &PinnedMasqRoot,
     segments: &[String],
 ) -> std::result::Result<OpenedMasqFile, u16> {
     let mut rel = std::path::PathBuf::new();
     for seg in segments {
         rel.push(seg);
     }
-    let root_canon = tokio::fs::canonicalize(directory)
-        .await
-        .map_err(|_| 404u16)?;
+    let root_canon = &root.directory;
     let candidate = root_canon.join(&rel);
     let mut target_canon = tokio::fs::canonicalize(&candidate)
         .await
         .map_err(|_| 404u16)?;
-    if !target_canon.starts_with(&root_canon) {
+    if !target_canon.starts_with(root_canon) {
         return Err(403);
     }
     let meta = tokio::fs::metadata(&target_canon)
@@ -4244,7 +4364,7 @@ async fn open_masquerade_file(
     if meta.is_dir() {
         let idx = target_canon.join("index.html");
         let idx_canon = tokio::fs::canonicalize(&idx).await.map_err(|_| 404u16)?;
-        if !idx_canon.starts_with(&root_canon) {
+        if !idx_canon.starts_with(root_canon) {
             return Err(403);
         }
         target_canon = idx_canon;
@@ -4265,7 +4385,7 @@ async fn open_masquerade_file(
 }
 
 async fn masquerade_file_stream<W: AsyncWrite + Unpin>(
-    directory: &std::path::Path,
+    root: &PinnedMasqRoot,
     method: &str,
     path: &str,
     send: &mut W,
@@ -4307,7 +4427,7 @@ async fn masquerade_file_stream<W: AsyncWrite + Unpin>(
         segments.push(seg.to_string());
     }
 
-    let opened = match open_masquerade_file(directory, &segments).await {
+    let opened = match open_masquerade_file(root, &segments).await {
         Ok(f) => f,
         Err(403) => return h3_write_plain_response(send, 403, b"403 forbidden\n", is_head).await,
         Err(500) => return h3_write_plain_response(send, 500, b"file read error\n", is_head).await,
@@ -4320,7 +4440,7 @@ async fn masquerade_file_stream<W: AsyncWrite + Unpin>(
         tracing::warn!(
             "hy2 masquerade file exceeds {}B cap: {}/{}",
             MASQ_MAX_FILE_BYTES,
-            directory.display(),
+            root.directory.display(),
             segments.join("/")
         );
         return h3_write_plain_response(send, 500, b"file too large\n", is_head).await;
@@ -4935,7 +5055,7 @@ async fn masquerade_proxy_stream<W: AsyncWrite + Unpin>(
 }
 
 async fn masquerade_write_response<W: AsyncWrite + Unpin>(
-    cfg: &Hy2Masquerade,
+    cfg: &Hy2MasqueradeRuntime,
     method: &str,
     path: &str,
     authority: &str,
@@ -4944,7 +5064,7 @@ async fn masquerade_write_response<W: AsyncWrite + Unpin>(
     send: &mut W,
 ) -> std::result::Result<(), MasqWriteErr> {
     match cfg {
-        Hy2Masquerade::String {
+        Hy2MasqueradeRuntime::String {
             status_code,
             headers,
             content,
@@ -4965,11 +5085,11 @@ async fn masquerade_write_response<W: AsyncWrite + Unpin>(
             };
             h3_write_full_response(send, *status_code, &out_headers, body).await
         }
-        Hy2Masquerade::File { directory } => {
+        Hy2MasqueradeRuntime::File(root) => {
             drop(req_body);
-            masquerade_file_stream(directory, method, path, send).await
+            masquerade_file_stream(root, method, path, send).await
         }
-        Hy2Masquerade::Proxy {
+        Hy2MasqueradeRuntime::Proxy {
             target,
             rewrite_host,
         } => match masquerade_proxy_stream(
@@ -5084,7 +5204,7 @@ async fn h3_read_request_frames<R: AsyncRead + Unpin>(
 #[allow(clippy::too_many_arguments)]
 async fn serve_masquerade_h3_stream<R, W>(
     sem: &Arc<tokio::sync::Semaphore>,
-    masq: &Hy2Masquerade,
+    masq: &Hy2MasqueradeRuntime,
     method: &str,
     path: &str,
     authority: &str,
@@ -5111,7 +5231,7 @@ where
     if let Some(flag) = masquerade_active {
         flag.store(true, Ordering::Relaxed);
     }
-    let collect_body = matches!(masq, Hy2Masquerade::Proxy { .. });
+    let collect_body = matches!(masq, Hy2MasqueradeRuntime::Proxy { .. });
     match h3_read_request_frames(recv, collect_body, MASQ_MAX_REQ_BODY).await {
         Ok(req_body) => {
             masquerade_write_response(masq, method, path, authority, headers, req_body, send)
@@ -5148,7 +5268,7 @@ async fn hy2_serve_conn(
     udp_dial: UdpDialer,
     pending: Option<tokio::sync::OwnedSemaphorePermit>,
     nego: Hy2ServerNego,
-    masquerade: Option<Arc<Hy2Masquerade>>,
+    masquerade: Option<Arc<Hy2MasqueradeRuntime>>,
 ) {
     let authed = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let masquerade_active = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -7348,29 +7468,14 @@ pub async fn serve_inbound(v: Value, router: Arc<crate::route::Router>) -> Resul
         "hysteria2" => {
             crate::validate::validate_inbound_schema_for("hysteria2", &v, "hysteria2 inbound")?;
             let cfg = parse_hy2_inbound_cfg(&v)?;
-            // Validate file masquerade directory existence before binding
-            // (parse_hy2_masquerade validates shape only so offline config
-            // checks succeed, consistent with TLS certificate_path/key_path).
-            if let Some(Hy2Masquerade::File { ref directory }) = cfg.masquerade {
-                let meta = std::fs::metadata(directory).map_err(|e| {
-                    anyhow!(
-                        "hysteria2 inbound masquerade file directory '{}' not accessible: {e}",
-                        directory.display()
-                    )
-                })?;
-                if !meta.is_dir() {
-                    bail!(
-                        "hysteria2 inbound masquerade file directory '{}' is not a directory",
-                        directory.display()
-                    );
-                }
-                let _ = std::fs::canonicalize(directory).map_err(|e| {
-                    anyhow!(
-                        "hysteria2 inbound masquerade file directory '{}' canonicalize failed: {e}",
-                        directory.display()
-                    )
-                })?;
-            }
+            // Validate, canonicalize once, and pin file masquerade root fd
+            // before binding (parse_hy2_masquerade validates shape only so
+            // offline config checks succeed, consistent with TLS paths).
+            let masquerade = cfg
+                .masquerade
+                .map(Hy2MasqueradeRuntime::prepare)
+                .transpose()?
+                .map(Arc::new);
             let base_server_cfg = server_config(&v, "h3", "hysteria2 inbound")?;
             let endpoint = make_endpoint(cfg.listen, Some(base_server_cfg.clone()), cfg.obfs)?;
             // Server point of view: up_mbps = server send rate,
@@ -7381,7 +7486,6 @@ pub async fn serve_inbound(v: Value, router: Arc<crate::route::Router>) -> Resul
             let nego_up = cfg.up_mbps;
             let nego_down = cfg.down_mbps;
             let nego_ignore = cfg.ignore_client_bandwidth;
-            let masquerade = cfg.masquerade.map(Arc::new);
             let inbound_cfg = v.clone();
             let (tcp_dial, udp_dial) = router_dialers(router, tag);
             {
@@ -9261,7 +9365,24 @@ mod tests {
             );
         }
 
-        // Salamander + password returns Ok(Some(bytes)).
+        // Salamander requires a non-empty password (missing, null, and "" all fail consistently).
+        for bad_sal in [
+            serde_json::json!({"type": "salamander"}),
+            serde_json::json!({"type": "salamander", "password": null}),
+            serde_json::json!({"type": "salamander", "password": ""}),
+        ] {
+            let err = obfs_password(&serde_json::json!({"obfs": bad_sal}), "hysteria2")
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("hysteria2 obfs")
+                    && err.contains("missing obfs password")
+                    && err.contains("salamander"),
+                "unexpected error for {bad_sal}: {err}"
+            );
+        }
+
+        // Salamander + non-empty password returns Ok(Some(bytes)).
         assert_eq!(
             obfs_password(
                 &serde_json::json!({"obfs": {"type": "salamander", "password": "secret"}}),
@@ -9278,7 +9399,7 @@ mod tests {
         )
         .unwrap_err()
         .to_string();
-        assert!(err.contains("unsupported type"), "got: {err}");
+        assert!(err.contains("unsupported obfs type"), "got: {err}");
 
         // Direct build paths (build_outbound & parse_hy2_inbound_cfg) match validate.
         let hy2_out = serde_json::json!({
@@ -9296,6 +9417,15 @@ mod tests {
             (serde_json::json!({"password": "secret"}), false),
             (serde_json::json!({"type": "", "password": "secret"}), false),
             (serde_json::json!({}), true),
+            (serde_json::json!({"type": "salamander"}), false),
+            (
+                serde_json::json!({"type": "salamander", "password": null}),
+                false,
+            ),
+            (
+                serde_json::json!({"type": "salamander", "password": ""}),
+                false,
+            ),
             (
                 serde_json::json!({"type": "salamander", "password": "secret"}),
                 true,
@@ -9309,6 +9439,11 @@ mod tests {
                 expect_ok,
                 "build_outbound obfs={obfs}"
             );
+            assert_eq!(
+                validate_outbound_semantics("hysteria2", &out_v).is_ok(),
+                expect_ok,
+                "validate_outbound_semantics obfs={obfs}"
+            );
 
             let mut in_v = hy2_in.clone();
             in_v["obfs"] = obfs.clone();
@@ -9316,6 +9451,11 @@ mod tests {
                 parse_hy2_inbound_cfg(&in_v).is_ok(),
                 expect_ok,
                 "parse_hy2_inbound_cfg obfs={obfs}"
+            );
+            assert_eq!(
+                validate_inbound(&in_v).is_ok(),
+                expect_ok,
+                "validate_inbound obfs={obfs}"
             );
         }
     }
@@ -9943,7 +10083,7 @@ mod tests {
     }
 
     async fn masquerade_respond(
-        cfg: &Hy2Masquerade,
+        cfg: &Hy2MasqueradeRuntime,
         method: &str,
         path: &str,
         authority: &str,
@@ -9967,14 +10107,15 @@ mod tests {
 
     #[tokio::test]
     async fn hy2_masquerade_string_handler() {
-        let cfg = Hy2Masquerade::String {
+        let cfg = Hy2MasqueradeRuntime::prepare(Hy2Masquerade::String {
             status_code: 403,
             headers: vec![
                 ("content-type".into(), "text/html; charset=utf-8".into()),
                 ("x-server".into(), "nginx".into()),
             ],
             content: "<h1>Forbidden</h1>".into(),
-        };
+        })
+        .unwrap();
         let resp = masquerade_respond(&cfg, "GET", "/anything?k=1", "example.com", &[], &[]).await;
         assert_eq!(resp.status, 403);
         assert_eq!(resp.body, b"<h1>Forbidden</h1>");
@@ -10017,9 +10158,10 @@ mod tests {
         #[cfg(unix)]
         let _ = std::os::unix::fs::symlink(&outside, root.join("escape.txt"));
 
-        let cfg = Hy2Masquerade::File {
+        let cfg = Hy2MasqueradeRuntime::prepare(Hy2Masquerade::File {
             directory: root.clone(),
-        };
+        })
+        .unwrap();
 
         // Directory -> index.html.
         let r = masquerade_respond(&cfg, "GET", "/", "example.com", &[], &[]).await;
@@ -10216,7 +10358,7 @@ mod tests {
 
         let target = parse_http_proxy_url(&format!("http://{addr}/base?a=1")).unwrap();
         // rewrite_host = false preserves incoming :authority, drops hop-by-hop headers.
-        let cfg_preserve = Hy2Masquerade::Proxy {
+        let cfg_preserve = Hy2MasqueradeRuntime::Proxy {
             target: target.clone(),
             rewrite_host: false,
         };
@@ -10245,7 +10387,7 @@ mod tests {
         assert!(header_get(&resp.headers, "keep-alive").is_none());
 
         // rewrite_host = true rewrites Host to target authority.
-        let cfg_rewrite = Hy2Masquerade::Proxy {
+        let cfg_rewrite = Hy2MasqueradeRuntime::Proxy {
             target: target.clone(),
             rewrite_host: true,
         };
@@ -10317,7 +10459,7 @@ mod tests {
         let dead_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let dead_addr = dead_listener.local_addr().unwrap();
         drop(dead_listener);
-        let dead_cfg = Hy2Masquerade::Proxy {
+        let dead_cfg = Hy2MasqueradeRuntime::Proxy {
             target: parse_http_proxy_url(&format!("http://{dead_addr}")).unwrap(),
             rewrite_host: true,
         };
@@ -10369,7 +10511,7 @@ mod tests {
     #[tokio::test]
     async fn hy2_masquerade_concurrency_permit_exhaustion_fast_503() {
         let sem = Arc::new(tokio::sync::Semaphore::new(2));
-        let cfg = Hy2Masquerade::String {
+        let cfg = Hy2MasqueradeRuntime::String {
             status_code: 200,
             headers: vec![("content-type".into(), "text/plain".into())],
             content: "ok".into(),
@@ -10564,9 +10706,10 @@ mod tests {
         // 4. Same-root internal symlink (also rejected by O_NOFOLLOW to prevent TOCTOU swap).
         symlink(root.join("index.html"), root.join("internal_link.html")).unwrap();
 
-        let cfg = Hy2Masquerade::File {
+        let cfg = Hy2MasqueradeRuntime::prepare(Hy2Masquerade::File {
             directory: root.clone(),
-        };
+        })
+        .unwrap();
 
         for blocked_path in [
             "/escape_file.txt",
@@ -10610,10 +10753,12 @@ mod tests {
             Some(multi_chunk.len().to_string().as_str())
         );
 
-        // Configured root directory being a symlink works, while symlinks inside it stay blocked.
-        let cfg_via_root_link = Hy2Masquerade::File {
+        // Configured root directory being a symlink at startup resolves once and
+        // pins the target dir fd, while symlinks inside it stay blocked.
+        let cfg_via_root_link = Hy2MasqueradeRuntime::prepare(Hy2Masquerade::File {
             directory: root_link.clone(),
-        };
+        })
+        .unwrap();
         let r_ok =
             masquerade_respond(&cfg_via_root_link, "GET", "/", "example.com", &[], &[]).await;
         assert_eq!(r_ok.status, 200);
@@ -10629,6 +10774,194 @@ mod tests {
         .await;
         assert_eq!(r_blk.status, 403);
 
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn hy2_masquerade_file_root_swap_after_startup_pinned() {
+        use std::os::unix::fs::symlink;
+
+        let base = std::env::temp_dir().join(format!(
+            "hy2-masq-swap-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let root_real = base.join("root_real");
+        let root_moved = base.join("root_moved");
+        let root_a = base.join("root_a");
+        let root_link = base.join("root_link");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(root_real.join("sub")).unwrap();
+        std::fs::create_dir_all(&root_a).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        std::fs::write(root_real.join("index.html"), b"PINNED-REAL").unwrap();
+        std::fs::write(root_real.join("sub/page.txt"), b"PINNED-SUB").unwrap();
+        std::fs::write(root_a.join("index.html"), b"PINNED-SYMLINK-TARGET").unwrap();
+        std::fs::write(outside.join("index.html"), b"OUTSIDE-INDEX").unwrap();
+        std::fs::write(outside.join("secret.txt"), b"OUTSIDE-SECRET").unwrap();
+        symlink(&root_a, &root_link).unwrap();
+
+        // 1. Configured real directory pinned at startup; swapping the path to a
+        //    symlink pointing to `outside` afterwards must NOT change served root.
+        let cfg_real = Hy2MasqueradeRuntime::prepare(Hy2Masquerade::File {
+            directory: root_real.clone(),
+        })
+        .unwrap();
+        std::fs::rename(&root_real, &root_moved).unwrap();
+        symlink(&outside, &root_real).unwrap();
+
+        let r_idx = masquerade_respond(&cfg_real, "GET", "/", "example.com", &[], &[]).await;
+        assert_eq!(r_idx.status, 200);
+        assert_eq!(r_idx.body, b"PINNED-REAL");
+        let r_sub =
+            masquerade_respond(&cfg_real, "GET", "/sub/page.txt", "example.com", &[], &[]).await;
+        assert_eq!(r_sub.status, 200);
+        assert_eq!(r_sub.body, b"PINNED-SUB");
+        let r_sec =
+            masquerade_respond(&cfg_real, "GET", "/secret.txt", "example.com", &[], &[]).await;
+        assert_eq!(r_sec.status, 404);
+        assert!(!String::from_utf8_lossy(&r_sec.body).contains("OUTSIDE"));
+
+        // 2. Configured symlink root resolved once at startup; retargeting the
+        //    symlink to `outside` afterwards must NOT change served root.
+        let cfg_link = Hy2MasqueradeRuntime::prepare(Hy2Masquerade::File {
+            directory: root_link.clone(),
+        })
+        .unwrap();
+        let r_before = masquerade_respond(&cfg_link, "GET", "/", "example.com", &[], &[]).await;
+        assert_eq!(r_before.status, 200);
+        assert_eq!(r_before.body, b"PINNED-SYMLINK-TARGET");
+
+        std::fs::remove_file(&root_link).unwrap();
+        symlink(&outside, &root_link).unwrap();
+
+        let r_after = masquerade_respond(&cfg_link, "GET", "/", "example.com", &[], &[]).await;
+        assert_eq!(r_after.status, 200);
+        assert_eq!(r_after.body, b"PINNED-SYMLINK-TARGET");
+        let r_after_sec =
+            masquerade_respond(&cfg_link, "GET", "/secret.txt", "example.com", &[], &[]).await;
+        assert_eq!(r_after_sec.status, 404);
+        assert!(!String::from_utf8_lossy(&r_after_sec.body).contains("OUTSIDE"));
+
+        // 3. End-to-end serve_inbound check: pin root_link at startup, then swap
+        //    root_link -> outside and verify an H3 masquerade request still gets
+        //    the startup-pinned root_a content.
+        std::fs::remove_file(&root_link).unwrap();
+        symlink(&root_a, &root_link).unwrap();
+        let port = free_udp_port();
+        let server_task = tokio::spawn(serve_inbound(
+            serde_json::json!({
+                "type": "hysteria2",
+                "tag": "hy2-masq-swap-in",
+                "listen": "127.0.0.1",
+                "listen_port": port,
+                "password": "right-secret",
+                "obfs": {"type": "salamander", "password": "obfs-pw"},
+                "masquerade": {
+                    "type": "file",
+                    "directory": root_link.to_string_lossy()
+                }
+            }),
+            test_router(),
+        ));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        // Swap the configured symlink root after serve_inbound has started.
+        std::fs::remove_file(&root_link).unwrap();
+        symlink(&outside, &root_link).unwrap();
+
+        let client_cfg = client_config(
+            &serde_json::json!({
+                "type": "hysteria2",
+                "tls": {"insecure": true, "server_name": "localhost"}
+            }),
+            "h3",
+            "hysteria2",
+        )
+        .unwrap()
+        .0;
+        if let Ok(ep) = make_endpoint(
+            "127.0.0.1:0".parse().unwrap(),
+            None,
+            Some(ObfsKind::Salamander(b"obfs-pw".to_vec())),
+        ) {
+            if let Ok(Ok(conn)) = tokio::time::timeout(
+                Duration::from_secs(10),
+                ep.connect_with(
+                    client_cfg,
+                    SocketAddr::from(([127, 0, 0, 1], port)),
+                    "localhost",
+                )
+                .unwrap(),
+            )
+            .await
+            {
+                let (mut send, mut recv) =
+                    tokio::time::timeout(Duration::from_secs(5), conn.open_bi())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                let req = h3_frame(
+                    0x01,
+                    &qpack_encode(&[
+                        (":method".into(), "GET".into()),
+                        (":scheme".into(), "https".into()),
+                        (":authority".into(), "localhost".into()),
+                        (":path".into(), "/".into()),
+                    ]),
+                );
+                send.write_all(&req).await.unwrap();
+                send.finish().unwrap();
+                let resp_headers =
+                    tokio::time::timeout(Duration::from_secs(5), h3_read_headers(&mut recv))
+                        .await
+                        .unwrap()
+                        .unwrap();
+                let mut body = Vec::new();
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while let Ok(Some(ty)) = read_varint_opt(&mut recv).await {
+                        let len = read_varint(&mut recv).await.unwrap() as usize;
+                        let mut chunk = vec![0u8; len];
+                        recv.read_exact(&mut chunk).await.unwrap();
+                        if ty == 0x00 {
+                            body.extend_from_slice(&chunk);
+                        }
+                    }
+                })
+                .await
+                .unwrap();
+                assert_eq!(header_get(&resp_headers, ":status"), Some("200"));
+                assert_eq!(body, b"PINNED-SYMLINK-TARGET");
+
+                // Also verify /secret.txt from the swapped `outside` dir is NOT served.
+                let (mut send2, mut recv2) =
+                    tokio::time::timeout(Duration::from_secs(5), conn.open_bi())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                let req2 = h3_frame(
+                    0x01,
+                    &qpack_encode(&[
+                        (":method".into(), "GET".into()),
+                        (":scheme".into(), "https".into()),
+                        (":authority".into(), "localhost".into()),
+                        (":path".into(), "/secret.txt".into()),
+                    ]),
+                );
+                send2.write_all(&req2).await.unwrap();
+                send2.finish().unwrap();
+                let resp_headers2 =
+                    tokio::time::timeout(Duration::from_secs(5), h3_read_headers(&mut recv2))
+                        .await
+                        .unwrap()
+                        .unwrap();
+                assert_eq!(header_get(&resp_headers2, ":status"), Some("404"));
+                conn.close(0u32.into(), b"done");
+            }
+        }
+        server_task.abort();
         let _ = std::fs::remove_dir_all(&base);
     }
 
