@@ -815,8 +815,14 @@ async fn handle_http(mut stream: TcpStream, ctx: Arc<InboundCtx>) -> Result<()> 
             ));
         };
 
-        let split_pos = rest.find(['/', '?']).unwrap_or(rest.len());
-        let authority = &rest[..split_pos];
+        let split_pos = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        // URL authority: strip userinfo (`user[:pass]@host`)
+        // before host validation; the dialed/Host authority is
+        // the host[:port] part only.
+        let authority = match rest[..split_pos].rsplit_once('@') {
+            Some((_, host_port)) => host_port,
+            None => &rest[..split_pos],
+        };
         let raw_path = &rest[split_pos..];
         let origin_target = if raw_path.is_empty() {
             "/".to_string()
@@ -984,10 +990,10 @@ fn parse_host_port(authority: &str, default_port: Option<u16>) -> Result<Addr> {
             .map_err(|_| anyhow!("invalid ipv6 authority: {authority}"))?;
         return Ok(Addr::Socket(SocketAddr::new(IpAddr::V6(ip), port)));
     }
-    if !is_valid_bare_host(host) {
-        return Err(anyhow!(
-            "empty, bracketed or whitespace/control host in authority: {authority}"
-        ));
+    // Unbracketed IPv6 leaves a bare-IPv6 host part after the
+    // port split; authority form requires `[v6]:port`.
+    if !is_valid_bare_host(host) || host.contains(':') {
+        return Err(anyhow!("invalid host in authority: {authority}"));
     }
     if let Ok(ip) = host.parse::<IpAddr>() {
         Ok(Addr::Socket(SocketAddr::new(ip, port)))

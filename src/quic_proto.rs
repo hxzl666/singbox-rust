@@ -2831,10 +2831,10 @@ fn parse_host_port(s: &str) -> Result<Addr> {
             port,
         )));
     }
-    if !core::is_valid_bare_host(host) {
-        return Err(anyhow!(
-            "bad host:port {s} (empty, bracketed or whitespace/control host)"
-        ));
+    // Unbracketed IPv6 leaves a bare-IPv6 host part after the
+    // port split; wire form requires `[v6]:port`.
+    if !core::is_valid_bare_host(host) || host.contains(':') {
+        return Err(anyhow!("bad host:port {s} (invalid host)"));
     }
     Ok(Addr::Domain(host.to_string(), port))
 }

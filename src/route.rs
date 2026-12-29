@@ -2298,6 +2298,14 @@ struct ParsedUrl {
     path: String,
 }
 
+/// `validate_config` entry point: remote rule_set `url` syntax
+/// (scheme/authority/host/port) without fetching, mirroring the
+/// builder's `fetch_url_blocking` parse so a garbage host
+/// rejects on all three paths instead of at fetch time.
+pub(crate) fn validate_http_url(url: &str) -> Result<()> {
+    parse_http_url(url).map(|_| ())
+}
+
 fn parse_http_url(url: &str) -> Result<ParsedUrl> {
     let (scheme, default_port, rest) = if let Some(r) = url.strip_prefix("https://") {
         ("https", 443u16, r)
@@ -2308,37 +2316,57 @@ fn parse_http_url(url: &str) -> Result<ParsedUrl> {
             "only http:// and https:// URLs are supported: {url}"
         ));
     };
-    let split = rest.find(['/', '?']).unwrap_or(rest.len());
-    let authority = &rest[..split];
+    let split = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    // URL authority: split userinfo (`user[:pass]@host`) first,
+    // then brackets/port, and validate only the host part
+    // (HOST-FORMAT-01). The stored authority (Host header,
+    // redirect base) is the host[:port] part, never userinfo.
+    let authority = match rest[..split].rsplit_once('@') {
+        Some((_, host_port)) => host_port,
+        None => &rest[..split],
+    };
     let tail = &rest[split..];
-    let path = if tail.is_empty() {
+    let path = if tail.is_empty() || tail.starts_with('#') {
         "/".to_string()
     } else if tail.starts_with('?') {
         format!("/{tail}")
     } else {
-        tail.to_string()
+        tail.split('#').next().unwrap_or("/").to_string()
     };
 
-    let (host, port) = if let Some(after_open) = authority.strip_prefix('[') {
+    let (host, port, bracketed) = if let Some(after_open) = authority.strip_prefix('[') {
         let close = after_open
             .find(']')
             .ok_or_else(|| anyhow!("invalid ipv6 host in url: {url}"))?;
         let host = &after_open[..close];
         let port_tail = &after_open[close + 1..];
         let port = if let Some(p) = port_tail.strip_prefix(':') {
-            p.parse::<u16>()?
+            p.parse::<u16>()
+                .map_err(|_| anyhow!("invalid port in url: {url}"))?
         } else if port_tail.is_empty() {
             default_port
         } else {
             return Err(anyhow!("invalid ipv6 authority in url: {url}"));
         };
-        (host.to_string(), port)
+        (host.to_string(), port, true)
     } else if let Some((h, p)) = authority.rsplit_once(':') {
-        (h.to_string(), p.parse::<u16>()?)
+        let port = p
+            .parse::<u16>()
+            .map_err(|_| anyhow!("invalid port in url: {url}"))?;
+        (h.to_string(), port, false)
     } else {
-        (authority.to_string(), default_port)
+        (authority.to_string(), default_port, false)
     };
-    if host.is_empty() || host_contains_ws_or_control(&host) {
+    if port == 0 {
+        return Err(anyhow!("invalid port 0 in url: {url}"));
+    }
+    if bracketed {
+        // Bracketed authority must hold a valid IPv6 address.
+        host.parse::<std::net::Ipv6Addr>()
+            .map_err(|_| anyhow!("invalid ipv6 host in url: {url}"))?;
+    } else if !is_valid_bare_host(&host) || host.contains(':') {
+        // Unbracketed IPv6 leaves a bare-IPv6 host part after the
+        // port split; URL form requires `[v6]`.
         return Err(anyhow!("invalid host in url: {url}"));
     }
 

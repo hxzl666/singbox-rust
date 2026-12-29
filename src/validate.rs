@@ -1695,6 +1695,12 @@ fn validate_rule_set_entry(v: &Value, idx: usize, seen_tags: &mut HashSet<String
     if let Some(tls) = obj.get("tls").filter(|x| !x.is_null()) {
         validate_tls(tls, &format!("route.rule_set[{idx}].tls"))?;
     }
+    if rs_type == "remote" {
+        if let Some(url) = obj.get("url").and_then(|x| x.as_str()) {
+            crate::route::validate_http_url(url)
+                .map_err(|e| anyhow!("route.rule_set[{idx}].url: {e}"))?;
+        }
+    }
     if rs_type == "inline" {
         if let Some(rules_val) = obj.get("rules").filter(|x| !x.is_null()) {
             let rules = rules_val
@@ -5129,6 +5135,228 @@ mod tests {
             let mut cfg = mieru_in.clone();
             cfg["inbounds"][0]["portBindings"] = bindings;
             assert_all_paths_agree(&cfg, false, "mieru inbound later binding checked");
+        }
+    }
+    /// Ten-round rereview P2 (HOST-FORMAT-01): bare host fields
+    /// validate IP/domain syntax, URL authorities split
+    /// userinfo/port/brackets first; all three paths agree.
+    #[test]
+    fn rereview10_host_format_agree_all_paths() {
+        // Core syntax table.
+        for host in [
+            "example.com",
+            "example.com.",
+            "localhost",
+            "xn--nxasmq6b.example",
+            "127.0.0.1",
+            "::1",
+            "2001:db8::1",
+            "a-b.c-d.example",
+        ] {
+            assert!(crate::core::is_valid_bare_host(host), "{host:?} ok");
+        }
+        for host in [
+            "user@example.com",
+            "example.com/path",
+            "example.com:bad",
+            "example.com:1080",
+            "-bad.com",
+            "bad-.com",
+            "a..b.com",
+            ".example.com",
+            "exam_ple.com",
+            "999.1.1.1",
+            "1.2.3",
+            "[::1]",
+            "",
+        ] {
+            assert!(!crate::core::is_valid_bare_host(host), "{host:?} bad");
+        }
+        assert!(!crate::core::is_valid_bare_host(&format!(
+            "{}.com",
+            "a".repeat(64)
+        )));
+
+        // Generic outbound server: the three defect forms plus
+        // bad labels reject; valid domain/IPv4/bare IPv6 keep.
+        let socks = json!({"outbounds": [{"type": "socks", "tag": "o",
+            "server": "127.0.0.1", "server_port": 1080}]});
+        for server in [
+            "user@example.com",
+            "example.com/path",
+            "example.com:bad",
+            "example.com:1080",
+            "-bad.com",
+            "a..b.com",
+            "999.1.1.1",
+        ] {
+            let mut cfg = socks.clone();
+            cfg["outbounds"][0]["server"] = json!(server);
+            assert_all_paths_agree(&cfg, false, &format!("socks server {server:?}"));
+        }
+        for server in ["example.com", "example.com.", "localhost", "::1"] {
+            let mut cfg = socks.clone();
+            cfg["outbounds"][0]["server"] = json!(server);
+            assert_all_paths_agree(&cfg, true, &format!("socks server {server:?} ok"));
+        }
+
+        // Hysteria2 server (priority outbound) same rules.
+        let hy2 = json!({"outbounds": [{"type": "hysteria2", "tag": "o",
+            "server": "127.0.0.1", "server_port": 443, "password": "pw",
+            "tls": {"enabled": true, "server_name": "example.com", "insecure": true}}]});
+        assert_all_paths_agree(&hy2, true, "hy2 base");
+        for server in ["user@example.com", "example.com/path", "example.com:bad"] {
+            let mut cfg = hy2.clone();
+            cfg["outbounds"][0]["server"] = json!(server);
+            assert_all_paths_agree(&cfg, false, &format!("hy2 server {server:?}"));
+        }
+
+        // DNS: modern server + legacy address forms. Scheme-form
+        // userinfo is URL authority (stripped); bare user@host is
+        // an invalid host. Bracketed must be IPv6 with clean tail.
+        for (server, ok) in [
+            (
+                json!({"type": "udp", "tag": "u", "server": "user@8.8.8.8"}),
+                false,
+            ),
+            (
+                json!({"type": "udp", "tag": "u", "server": "example.com/path"}),
+                false,
+            ),
+            (
+                json!({"type": "udp", "tag": "u", "server": "example.com:bad"}),
+                false,
+            ),
+            (
+                json!({"type": "udp", "tag": "u", "server": "dns.example"}),
+                true,
+            ),
+            (json!({"tag": "u", "address": "user@8.8.8.8"}), false),
+            (json!({"tag": "u", "address": "example.com/path"}), false),
+            (json!({"tag": "u", "address": "host:bad"}), false),
+            (json!({"tag": "u", "address": "[not-v6]:53"}), false),
+            (json!({"tag": "u", "address": "[127.0.0.1]:53"}), false),
+            (json!({"tag": "u", "address": "[::1]junk"}), false),
+            (
+                json!({"tag": "u", "address": "tls://user@dns.example:bad"}),
+                false,
+            ),
+            (
+                json!({"tag": "u", "address": "https://user@dns.example/dns-query"}),
+                true,
+            ),
+            (
+                json!({"tag": "u", "address": "tls://dns.example:853"}),
+                true,
+            ),
+            (json!({"tag": "u", "address": "[::1]:53"}), true),
+        ] {
+            assert_all_paths_agree(
+                &json!({"dns": {"servers": [server]},
+                    "outbounds": [{"type": "direct", "tag": "d"}]}),
+                ok,
+                "dns host format",
+            );
+        }
+
+        // WireGuard endpoint / peer address / legacy server.
+        let wg_key = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+        let wg = json!({"endpoints": [{"type": "wireguard", "tag": "wg",
+                "address": ["10.0.0.2/32"], "private_key": wg_key,
+                "peers": [{"public_key": wg_key, "endpoint": "127.0.0.1:51820",
+                    "allowed_ips": ["0.0.0.0/0"]}]}],
+            "outbounds": [{"type": "direct", "tag": "d"}]});
+        for ep in [
+            "user@host.example:51820",
+            "host.example/path:51820",
+            "host.example:bad",
+        ] {
+            let mut cfg = wg.clone();
+            cfg["endpoints"][0]["peers"][0]["endpoint"] = json!(ep);
+            assert_all_paths_agree(&cfg, false, &format!("wg endpoint {ep:?}"));
+        }
+        let mut cfg = wg.clone();
+        cfg["endpoints"][0]["peers"][0] = json!({"public_key": wg_key,
+            "address": "user@host.example", "port": 51820, "allowed_ips": ["0.0.0.0/0"]});
+        assert_all_paths_agree(&cfg, false, "wg peer address userinfo");
+        assert_all_paths_agree(
+            &json!({"outbounds": [{"type": "wireguard", "tag": "wg",
+                "private_key": wg_key, "peer_public_key": wg_key,
+                "server": "host.example/path", "server_port": 51820,
+                "allowed_ips": ["0.0.0.0/0"]}]}),
+            false,
+            "wg legacy server path",
+        );
+
+        // Handshake server (shadowtls).
+        let st = json!({"inbounds": [
+                {"type": "socks", "tag": "in", "listen": "127.0.0.1", "listen_port": 1080},
+                {"type": "shadowtls", "tag": "st", "listen": "127.0.0.1",
+                 "listen_port": 8443, "version": 3, "password": "pw",
+                 "handshake": {"server": "127.0.0.1", "server_port": 443},
+                 "detour": "in"}],
+            "outbounds": [{"type": "direct", "tag": "d"}]});
+        for server in ["user@example.com", "example.com/path", "example.com:bad"] {
+            let mut cfg = st.clone();
+            cfg["inbounds"][1]["handshake"]["server"] = json!(server);
+            assert_all_paths_agree(&cfg, false, &format!("handshake server {server:?}"));
+        }
+
+        // Clash API external_controller.
+        for (addr, ok) in [
+            ("user@host.example:9090", false),
+            ("host.example/path:9090", false),
+            ("host.example:bad", false),
+            ("::1:9090", false),
+            ("localhost:9090", true),
+            ("[::1]:0", true),
+        ] {
+            assert_all_paths_agree(
+                &json!({"experimental": {"clash_api": {"external_controller": addr}},
+                    "outbounds": [{"type": "direct", "tag": "d"}]}),
+                ok,
+                &format!("clash external_controller {addr:?}"),
+            );
+        }
+
+        // Route remote rule_set URL authority (parse only in
+        // validate; builder fetch rejects before any dial).
+        for url in [
+            "https://user@:443/rules.json",
+            "https://-bad.example/rules.json",
+            "https://host.example:bad/rules.json",
+            "https://[not-v6]/rules.json",
+            "https://::1:8080/rules.json",
+            "https://999.1.1.1/rules.json",
+        ] {
+            assert_all_paths_agree(
+                &json!({"route": {"rule_set": [{"type": "remote", "tag": "rs",
+                        "format": "source", "url": url}]},
+                    "outbounds": [{"type": "direct", "tag": "d"}]}),
+                false,
+                &format!("rule_set url {url:?}"),
+            );
+        }
+        for url in [
+            "https://user:pass@example.com/rules.json",
+            "http://[::1]:8080/rules.json",
+            "https://example.com./rules.json#frag",
+        ] {
+            assert!(
+                crate::route::validate_http_url(url).is_ok(),
+                "route url {url:?} ok"
+            );
+        }
+
+        // urltest URL host syntax (userinfo stripped first).
+        let urltest = json!({"outbounds": [
+            {"type": "direct", "tag": "d"},
+            {"type": "urltest", "tag": "ut", "outbounds": ["d"],
+             "url": "https://example.com/generate_204"}]});
+        for url in ["https://-bad.example/", "https://999.1.1.1/"] {
+            let mut cfg = urltest.clone();
+            cfg["outbounds"][1]["url"] = json!(url);
+            assert_all_paths_agree(&cfg, false, &format!("urltest url {url:?}"));
         }
     }
 }

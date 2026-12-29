@@ -1392,9 +1392,7 @@ fn parse_wg_endpoint(ep: &str) -> Result<Addr> {
         return Ok(Addr::Socket(SocketAddr::new(IpAddr::V6(ip), port)));
     }
     if !core::is_valid_bare_host(h) {
-        return Err(anyhow!(
-            "bad wg endpoint '{ep}' (empty, bracketed or whitespace/control host)"
-        ));
+        return Err(anyhow!("bad wg endpoint '{ep}' (invalid host)"));
     }
     Ok(match h.parse::<IpAddr>() {
         Ok(ip) => Addr::Socket(SocketAddr::new(ip, port)),

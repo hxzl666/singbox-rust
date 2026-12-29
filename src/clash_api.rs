@@ -277,7 +277,10 @@ fn normalize_controller_addr(raw: &str) -> Result<String> {
     let (host, port_s) = normalized.rsplit_once(':').ok_or_else(|| {
         anyhow!("experimental.clash_api.external_controller: invalid address '{raw}'")
     })?;
-    if !is_valid_bare_host(host) {
+    // Unbracketed IPv6 (`::1:9090`) leaves a bare-IPv6 host part
+    // after the port split; only `[v6]:port` (SocketAddr above)
+    // or domain/IPv4 `host:port` is a controller address.
+    if !is_valid_bare_host(host) || host.contains(':') {
         return Err(anyhow!(
             "experimental.clash_api.external_controller: invalid host in '{raw}'"
         ));

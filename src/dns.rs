@@ -2148,14 +2148,26 @@ fn is_non_default_val(v: &Value) -> bool {
 // Server config parsing (new and legacy sing-box formats)
 // ============================================================================
 
-/// Strip a legacy address scheme case-insensitively (RFC 3986 schemes
-/// are case-insensitive; host part keeps its original case).
-fn strip_scheme_ci<'a>(addr: &'a str, scheme: &str) -> &'a str {
-    if addr.len() >= scheme.len() && addr[..scheme.len()].eq_ignore_ascii_case(scheme) {
-        &addr[scheme.len()..]
-    } else {
-        addr
+/// Legacy scheme-form address (`tls://user@host:853/...`): strip
+/// the scheme and any URL userinfo from the authority segment
+/// (before the first `/`) so only host[:port] is host-validated
+/// (HOST-FORMAT-01). Returns None when the scheme is absent --
+/// a bare `user@host` address is not a URL and must reject as an
+/// invalid host downstream, not silently drop the userinfo.
+fn legacy_url_rest(addr: &str, scheme: &str) -> Option<String> {
+    if !addr
+        .get(..scheme.len())
+        .is_some_and(|p| p.eq_ignore_ascii_case(scheme))
+    {
+        return None;
     }
+    let rest = &addr[scheme.len()..];
+    let authority_end = rest.find('/').unwrap_or(rest.len());
+    let authority = match rest[..authority_end].rsplit_once('@') {
+        Some((_, host_port)) => host_port,
+        None => &rest[..authority_end],
+    };
+    Some(format!("{authority}{}", &rest[authority_end..]))
 }
 
 const SERVER_COMMON_FIELDS: &[&str] = &[
@@ -2348,8 +2360,8 @@ fn parse_server(
         ParsedKindTag::Hosts => ServerKind::Hosts(parse_hosts_server(v, &ctx)?),
         ParsedKindTag::Udp => {
             let (host, port) = if let Some(addr) = legacy_addr {
-                let rest = strip_scheme_ci(addr, "udp://");
-                split_host_port(rest, 53)?
+                let rest = legacy_url_rest(addr, "udp://").unwrap_or_else(|| addr.to_string());
+                split_host_port(&rest, 53)?
             } else {
                 let host = parse_opt_str(v, "server", &ctx)?
                     .filter(|h| !h.is_empty())
@@ -2362,8 +2374,8 @@ fn parse_server(
         }
         ParsedKindTag::Tcp => {
             let (host, port) = if let Some(addr) = legacy_addr {
-                let rest = strip_scheme_ci(addr, "tcp://");
-                split_host_port(rest, 53)?
+                let rest = legacy_url_rest(addr, "tcp://").unwrap_or_else(|| addr.to_string());
+                split_host_port(&rest, 53)?
             } else {
                 let host = parse_opt_str(v, "server", &ctx)?
                     .filter(|h| !h.is_empty())
@@ -2376,8 +2388,8 @@ fn parse_server(
         }
         ParsedKindTag::Tls => {
             let (host, port) = if let Some(addr) = legacy_addr {
-                let rest = strip_scheme_ci(addr, "tls://");
-                split_host_port(rest, 853)?
+                let rest = legacy_url_rest(addr, "tls://").unwrap_or_else(|| addr.to_string());
+                split_host_port(&rest, 853)?
             } else {
                 let host = parse_opt_str(v, "server", &ctx)?
                     .filter(|h| !h.is_empty())
@@ -2391,7 +2403,7 @@ fn parse_server(
         ParsedKindTag::Https => {
             let headers = parse_https_headers(v, &ctx)?;
             let (host, port, path) = if let Some(addr) = legacy_addr {
-                let rest = strip_scheme_ci(addr, "https://");
+                let rest = legacy_url_rest(addr, "https://").unwrap_or_else(|| addr.to_string());
                 let split = rest.find('/').unwrap_or(rest.len());
                 let (host, port) = split_host_port(&rest[..split], 443)?;
                 let path = if split < rest.len() {
@@ -2423,8 +2435,8 @@ fn parse_server(
         ParsedKindTag::Quic => {
             let tls = parse_dns_tls(v, &tag)?;
             let (host, port) = if let Some(addr) = legacy_addr {
-                let rest = strip_scheme_ci(addr, "quic://");
-                split_host_port(rest, 853)?
+                let rest = legacy_url_rest(addr, "quic://").unwrap_or_else(|| addr.to_string());
+                split_host_port(&rest, 853)?
             } else {
                 let host = parse_opt_str(v, "server", &ctx)?
                     .filter(|h| !h.is_empty())
@@ -2439,7 +2451,9 @@ fn parse_server(
             let headers = parse_https_headers(v, &ctx)?;
             let tls = parse_dns_tls(v, &tag)?;
             let (host, port, path) = if let Some(addr) = legacy_addr {
-                let rest = strip_scheme_ci(strip_scheme_ci(addr, "h3://"), "http3://");
+                let rest = legacy_url_rest(addr, "h3://")
+                    .or_else(|| legacy_url_rest(addr, "http3://"))
+                    .unwrap_or_else(|| addr.to_string());
                 let split = rest.find('/').unwrap_or(rest.len());
                 let (host, port) = split_host_port(&rest[..split], 443)?;
                 let path = if split < rest.len() {
@@ -2541,11 +2555,33 @@ pub(crate) fn validate_server_hosts(cfg: &Value) -> Result<()> {
                 if addr_low == "local" || addr_low == "fakeip" {
                     continue;
                 }
-                let rest = match addr.split_once("://") {
-                    Some((_, r)) => r,
-                    None => addr,
+                let (rest, has_scheme) = match addr.split_once("://") {
+                    Some((_, r)) => (r, true),
+                    None => (addr, false),
                 };
-                let host_port = rest.split('/').next().unwrap_or("");
+                // Only https/h3 legacy forms carry a path; for
+                // every other form a `/` is part of the host
+                // field and must reject, mirroring `parse_server`
+                // (which only splits the path for https/h3).
+                let path_bearing = ["https://", "h3://", "http3://"]
+                    .iter()
+                    .any(|s| addr_low.starts_with(s));
+                let host_port = if path_bearing {
+                    rest.split('/').next().unwrap_or("")
+                } else {
+                    rest
+                };
+                // URL authority: strip userinfo before host
+                // validation; a bare `user@host` (no scheme)
+                // keeps the `@` and rejects as an invalid host.
+                let host_port = if has_scheme {
+                    match host_port.rsplit_once('@') {
+                        Some((_, hp)) => hp,
+                        None => host_port,
+                    }
+                } else {
+                    host_port
+                };
                 let (host, _) = split_host_port(host_port, 53)
                     .map_err(|e| anyhow!("{ctx}: invalid address '{addr}': {e}"))?;
                 if !crate::core::is_valid_bare_host(&host) {
@@ -3406,11 +3442,18 @@ fn split_host_port(input: &str, default_port: u16) -> Result<(String, u16)> {
             .find(']')
             .ok_or_else(|| anyhow!("invalid ipv6 address: {input}"))?;
         let host = after_open[..close].to_string();
+        // Bracketed form must hold a valid IPv6 address
+        // (`[not-v6]:53`, `[127.0.0.1]:53` are not endpoints)
+        // and carry no tail other than `:port`.
+        host.parse::<Ipv6Addr>()
+            .map_err(|_| anyhow!("invalid ipv6 address: {input}"))?;
         let tail = &after_open[close + 1..];
         let port = if let Some(p) = tail.strip_prefix(':') {
             p.parse::<u16>()?
-        } else {
+        } else if tail.is_empty() {
             default_port
+        } else {
+            return Err(anyhow!("invalid ipv6 address: {input}"));
         };
         return Ok((host, port));
     }

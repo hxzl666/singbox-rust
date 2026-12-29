@@ -353,13 +353,53 @@ pub fn host_contains_ws_or_control(host: &str) -> bool {
     host.chars().any(|c| c.is_whitespace() || c.is_control())
 }
 
-/// Bare config host (IP or domain, no brackets, no port):
-/// non-empty, unbracketed, no whitespace/control. Shared by
-/// `server_addr`, `validate_config`, the WG endpoint/address
-/// parsers, handshake servers and the mieru/DNS server fields so
-/// every path rejects the same garbage hosts (HOST-WS-01).
+/// Bare config host (IP or domain, no brackets, no port, no
+/// userinfo/path): a valid IPv4 or bare IPv6 address, or a
+/// syntactically valid domain name. Shared by `server_addr`,
+/// `validate_config`, the WG endpoint/address parsers, handshake
+/// servers and the mieru/DNS server fields so every path rejects
+/// the same garbage hosts (HOST-WS-01, HOST-FORMAT-01):
+/// `user@host`, `host/path` and `host:bad` (an embedded port in a
+/// bare-host field) reject at parse time instead of failing at
+/// dial time. URL/authority callers must split userinfo, port and
+/// brackets first and pass only the host part; an unbracketed
+/// authority host must additionally carry no `:` (a bare IPv6 is
+/// only valid where the field itself is the whole host).
+///
+/// Domain rules: LDH labels (ASCII letters/digits/hyphen, 1..=63
+/// bytes, no leading/trailing hyphen) joined by dots, total
+/// <= 253 bytes, one optional trailing root dot. The final label
+/// must not be all digits, so malformed IPv4 forms (`999.1.1.1`,
+/// `1.2.3`) reject instead of being dialed as domains. IDN names
+/// must use their punycode (`xn--`) form, as in TLS SNI.
 pub fn is_valid_bare_host(host: &str) -> bool {
-    !host.is_empty() && !host.contains(['[', ']']) && !host_contains_ws_or_control(host)
+    if host.is_empty() || host.contains(['[', ']']) || host_contains_ws_or_control(host) {
+        return false;
+    }
+    if host.parse::<std::net::IpAddr>().is_ok() {
+        return true;
+    }
+    let name = host.strip_suffix('.').unwrap_or(host);
+    if name.is_empty() || name.len() > 253 {
+        return false;
+    }
+    let mut labels = name.split('.').peekable();
+    while let Some(label) = labels.next() {
+        if label.is_empty()
+            || label.len() > 63
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return false;
+        }
+        if labels.peek().is_none() && label.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+    }
+    true
 }
 
 pub fn server_addr(v: &Value) -> Result<Addr> {
