@@ -115,7 +115,10 @@ impl Engine {
                         return Err(anyhow!("inbound transport must be an object, got {tr}"));
                     }
                     if crate::xhttp::is_xhttp_transport(tr) {
-                        crate::xhttp::validate(tr, &v.get("tls").cloned().unwrap_or(Value::Null))?;
+                        crate::xhttp::validate_inbound(
+                            tr,
+                            &v.get("tls").cloned().unwrap_or(Value::Null),
+                        )?;
                     }
                 }
             }

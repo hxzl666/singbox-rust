@@ -3101,7 +3101,7 @@ pub(crate) fn validate_inbound_schema_for_kind(kind: &str, item: &Value, ctx: &s
         if let Some(tr) = obj.get("transport").filter(|x| !x.is_null()) {
             validate_transport_obj(tr, &format!("{ctx}.transport"))?;
             if crate::xhttp::is_xhttp_transport(tr) {
-                crate::xhttp::validate(tr, obj.get("tls").unwrap_or(&Value::Null))?;
+                crate::xhttp::validate_inbound(tr, obj.get("tls").unwrap_or(&Value::Null))?;
             }
         }
     }
@@ -7218,5 +7218,87 @@ mod tests {
         }
 
         let _ = std::fs::remove_file(&ca_path);
+    }
+
+    #[test]
+    fn xhttp_download_settings_all_paths_agree() {
+        let uuid = "b831381d-6324-4d53-ad4f-8cda48b30811";
+        let dl_sb = json!({
+            "server": "127.0.0.1",
+            "server_port": 8443,
+            "tls": {"enabled": true, "server_name": "dl.example"},
+            "transport": {"type": "xhttp", "path": "/dl"}
+        });
+        let dl_xr = json!({
+            "address": "127.0.0.1",
+            "port": 8443,
+            "network": "xhttp",
+            "security": "tls",
+            "tlsSettings": {"serverName": "dl.example"},
+            "xhttpSettings": {"path": "/dl"}
+        });
+
+        // Outbound VLESS & VMess with valid sing-box and Xray downloadSettings: accepted everywhere.
+        for (label, dl) in [("sing-box", &dl_sb), ("xray", &dl_xr)] {
+            for kind in ["vless", "vmess"] {
+                let cfg = json!({"outbounds": [{
+                    "type": kind, "tag": "out",
+                    "server": "127.0.0.1", "server_port": 443, "uuid": uuid,
+                    "transport": {"type": "xhttp", "path": "/up", "mode": "stream-up", "downloadSettings": dl}
+                }]});
+                assert_all_paths_agree(&cfg, true, &format!("{kind} outbound {label} dl ok"));
+            }
+        }
+
+        // Inbound VLESS, Trojan, VMess with downloadSettings: rejected everywhere (client-only).
+        for (label, dl) in [("sing-box", &dl_sb), ("xray", &dl_xr)] {
+            for (kind, extra) in [
+                ("vless", json!({"users": [{"uuid": uuid}]})),
+                ("vmess", json!({"users": [{"uuid": uuid}]})),
+                ("trojan", json!({"users": [{"password": "pw"}]})),
+            ] {
+                let mut inb = json!({
+                    "type": kind, "tag": "in",
+                    "listen": "127.0.0.1", "listen_port": 18445,
+                    "transport": {"type": "xhttp", "path": "/up", "downloadSettings": dl}
+                });
+                for (k, v) in extra.as_object().unwrap() {
+                    inb[k] = v.clone();
+                }
+                let cfg = json!({"inbounds": [inb], "outbounds": [{"type": "direct", "tag": "d"}]});
+                assert_all_paths_agree(&cfg, false, &format!("{kind} inbound {label} dl rejected"));
+            }
+        }
+
+        // Outbound invalid downloadSettings (nested, bad ALPN, omitted Xray network, non-auto mode): rejected everywhere.
+        for (label, dl) in [
+            (
+                "nested",
+                json!({"server": "127.0.0.1", "server_port": 8443,
+                    "transport": {"type": "xhttp", "downloadSettings": dl_sb}}),
+            ),
+            (
+                "bad alpn",
+                json!({"server": "127.0.0.1", "server_port": 8443,
+                    "tls": {"enabled": true, "alpn": ["h3", "h2"]},
+                    "transport": {"type": "xhttp"}}),
+            ),
+            (
+                "xray missing network",
+                json!({"address": "127.0.0.1", "port": 8443}),
+            ),
+            (
+                "download non-auto mode",
+                json!({"address": "127.0.0.1", "port": 8443, "network": "xhttp",
+                    "xhttpSettings": {"mode": "stream-one"}}),
+            ),
+        ] {
+            let cfg = json!({"outbounds": [{
+                "type": "vless", "tag": "out",
+                "server": "127.0.0.1", "server_port": 443, "uuid": uuid,
+                "transport": {"type": "xhttp", "path": "/up", "mode": "stream-up", "downloadSettings": dl}
+            }]});
+            assert_all_paths_agree(&cfg, false, &format!("outbound {label} rejected"));
+        }
     }
 }

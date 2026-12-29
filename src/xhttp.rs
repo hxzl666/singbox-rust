@@ -20,11 +20,22 @@
 //! and invalid values are explicit errors, never silently ignored.
 //!
 //! Honest limits:
-//! - `downloadSettings` accepts the sing-box form
-//!   `{server, server_port, tls, transport}` and a subset of the
-//!   Xray StreamConfig form (`address`/`port`/`method`/`security`/
-//!   `tlsSettings`/`realitySettings`/`xhttpSettings`); other Xray
-//!   stream fields are rejected explicitly.
+//! - `downloadSettings` is client-only (rejected on inbounds) and
+//!   works on both `dial()` and `wrap_client()` (`stream-up` and
+//!   `packet-up`). It accepts the sing-box form
+//!   `{server, server_port, tls, transport}` and the Xray
+//!   StreamConfig subset (`address`, `port`, explicit
+//!   `network`/`method` = `"xhttp"`/`"splithttp"`, `security`,
+//!   `tlsSettings` (`serverName`, `allowInsecure`, `alpn`,
+//!   `fingerprint`, `certificates` with `usage: "verify"` custom
+//!   CA), `realitySettings` (`publicKey`, `shortId`, `serverName`,
+//!   `fingerprint`), `xhttpSettings`/`splithttpSettings`). Nested
+//!   `downloadSettings` and non-default `mode` on the download leg
+//!   are rejected explicitly. Unwired Xray stream/TLS/REALITY fields
+//!   (e.g. `sockopt`, `finalmask`, other transport settings, ECH,
+//!   cert pinning, `spiderX`, `mldsa65Verify`) fail loudly when
+//!   non-zero/non-empty (known zero/null defaults are no-ops;
+//!   unknown fields always error).
 //! - `h2Params` fields with no equivalent here (e.g.
 //!   `PermitProhibitedCipherSuites`, `WriteByteTimeout`) are
 //!   rejected explicitly when non-zero.
@@ -535,10 +546,23 @@ fn parse_h2_params(v: Option<&Value>) -> Result<Option<H2Params>> {
 /// Parse + validate an xhttp transport object (Xray `SplitHTTPConfig`
 /// semantics). `cfg` is the sing-box `transport` value.
 pub fn parse_config(cfg: &Value) -> Result<XhttpConfig> {
+    parse_config_inner(cfg, false)
+}
+
+fn parse_config_inner(cfg: &Value, is_download: bool) -> Result<XhttpConfig> {
     let outer = cfg
         .as_object()
         .ok_or_else(|| anyhow!("xhttp transport: must be an object"))?;
     check_unknown(outer, "transport")?;
+    if is_download {
+        for k in ["_tls_cfg", "_sni"] {
+            if outer.contains_key(k) {
+                return Err(anyhow!(
+                    "xhttp downloadSettings.transport: unknown field {k:?}"
+                ));
+            }
+        }
+    }
     if let Some(ty) = opt_string(outer, "type")? {
         let lower = ty.to_ascii_lowercase();
         if !lower.is_empty() && lower != "xhttp" && lower != "splithttp" {
@@ -595,6 +619,11 @@ pub fn parse_config(cfg: &Value) -> Result<XhttpConfig> {
         "stream-one" => Mode::StreamOne,
         other => return Err(anyhow!("xhttp: unsupported mode: {other}")),
     };
+    if is_download && mode != Mode::Auto {
+        return Err(anyhow!(
+            "xhttp downloadSettings: transport mode {mode_str:?} is not applicable to the download GET leg (omit mode or set \"auto\")"
+        ));
+    }
     let mut headers = Vec::new();
     if let Some(h) = get_field(obj, "headers")? {
         if !h.is_null() {
@@ -783,6 +812,11 @@ pub fn parse_config(cfg: &Value) -> Result<XhttpConfig> {
     let h2_params = parse_h2_params(get_field(obj, "h2Params")?)?;
     let download_settings = match get_field(obj, "downloadSettings")? {
         None | Some(Value::Null) => None,
+        Some(_) if is_download => {
+            return Err(anyhow!(
+                "xhttp downloadSettings: nested downloadSettings unsupported"
+            ));
+        }
         Some(v) => Some(parse_download_settings(v)?),
     };
     if download_settings.is_some() && mode == Mode::StreamOne {
@@ -972,12 +1006,14 @@ fn parse_download_settings(v: &Value) -> Result<DownloadSettings> {
                 return Err(anyhow!("xhttp downloadSettings: unknown field {k:?}"));
             }
         }
-        if let Some(t) = obj.get("tls").filter(|x| !x.is_null()) {
-            crate::tls_util::validate_tls_fields(t)?;
-            if crate::reality::reality_enabled_strict(t)? {
-                crate::reality::parse_client_cfg(t)?;
+        let tls = obj.get("tls").cloned().unwrap_or(Value::Null);
+        if !tls.is_null() {
+            crate::tls_util::validate_tls_fields(&tls)?;
+            if crate::reality::reality_enabled_strict(&tls)? {
+                crate::reality::parse_client_cfg(&tls)?;
             }
         }
+        let _ = decide_version(&tls)?;
         let _ = u_strict_range(v, "server_port", "xhttp downloadSettings", 1, 65535)?;
         let server = crate::core::server_addr(v)?;
         if server.port() == 0 {
@@ -985,22 +1021,13 @@ fn parse_download_settings(v: &Value) -> Result<DownloadSettings> {
                 "xhttp downloadSettings server_port must be in 1..=65535, got 0"
             ));
         }
-        let tls = obj.get("tls").cloned().unwrap_or(Value::Null);
         let transport = obj
             .get("transport")
             .cloned()
             .ok_or_else(|| anyhow!("xhttp downloadSettings.transport: missing"))?;
-        if let Some(tobj) = transport.as_object() {
-            for k in ["_tls_cfg", "_sni"] {
-                if tobj.contains_key(k) {
-                    return Err(anyhow!(
-                        "xhttp downloadSettings.transport: unknown field {k:?}"
-                    ));
-                }
-            }
-        }
-        // Validate nested transport now, not at dial time.
-        let _ = parse_config(&transport)?;
+        // Validate nested transport now, not at dial time (also rejects
+        // internal fields, nested downloadSettings, and non-auto mode).
+        let _ = parse_config_inner(&transport, true)?;
         return Ok(DownloadSettings {
             server,
             tls,
@@ -1008,23 +1035,50 @@ fn parse_download_settings(v: &Value) -> Result<DownloadSettings> {
         });
     }
     // Xray StreamConfig subset.
-    for k in obj.keys() {
-        if ![
-            "address",
-            "port",
-            "method",
-            "network",
-            "security",
-            "tlsSettings",
-            "realitySettings",
-            "xhttpSettings",
-            "splithttpSettings",
-        ]
-        .contains(&k.as_str())
-        {
-            return Err(anyhow!(
-                "xhttp downloadSettings: unsupported Xray stream field {k:?}"
-            ));
+    for (k, val) in obj {
+        match k.as_str() {
+            "address" | "port" | "method" | "network" | "security" | "tlsSettings"
+            | "realitySettings" | "xhttpSettings" | "splithttpSettings" => {}
+            // Transport-agnostic unwired StreamConfig sub-objects:
+            // null and empty {} are Go zero-value no-ops; any populated
+            // object or wrong type fails loudly.
+            "sockopt" | "finalmask" => match val {
+                Value::Null => {}
+                Value::Object(m) if m.is_empty() => {}
+                Value::Object(_) => {
+                    return Err(anyhow!(
+                        "xhttp downloadSettings.{k}: unsupported in this kernel"
+                    ));
+                }
+                _ => {
+                    return Err(anyhow!("xhttp downloadSettings.{k}: must be an object"));
+                }
+            },
+            // Other-transport settings on StreamConfig: null is a Go
+            // serialized nil pointer no-op; any non-null value (including {})
+            // fails loudly because only xhttp/splithttp download is supported.
+            "rawSettings"
+            | "tcpSettings"
+            | "kcpSettings"
+            | "wsSettings"
+            | "httpupgradeSettings"
+            | "grpcSettings"
+            | "hysteriaSettings"
+            | "httpSettings"
+            | "quicSettings"
+            | "dsSettings"
+            | "xtlsSettings" => {
+                if !val.is_null() {
+                    return Err(anyhow!(
+                        "xhttp downloadSettings.{k}: unsupported in this kernel (only xhttpSettings/splithttpSettings is supported)"
+                    ));
+                }
+            }
+            _ => {
+                return Err(anyhow!(
+                    "xhttp downloadSettings: unsupported Xray stream field {k:?}"
+                ));
+            }
         }
     }
     let address = s_strict(v, "address", "xhttp downloadSettings")?
@@ -1044,26 +1098,34 @@ fn parse_download_settings(v: &Value) -> Result<DownloadSettings> {
             "xhttp downloadSettings: both method and network set; pick one"
         ));
     }
-    let method = method_opt.or(network_opt).unwrap_or("xhttp");
-    if method != "xhttp" && method != "splithttp" {
+    let method = match method_opt.or(network_opt) {
+        Some(m) if !m.is_empty() => m,
+        _ => {
+            return Err(anyhow!(
+                "xhttp downloadSettings: network/method is required in Xray form and must be \"xhttp\" or \"splithttp\" (omitting it defaults to tcp in Xray, which is unsupported)"
+            ));
+        }
+    };
+    let method_lower = method.to_ascii_lowercase();
+    if method_lower != "xhttp" && method_lower != "splithttp" {
         return Err(anyhow!(
-            "xhttp downloadSettings.method: only xhttp download is supported, got {method:?}"
+            "xhttp downloadSettings: network/method must be \"xhttp\" or \"splithttp\", got {method:?}"
         ));
     }
     let security = s_strict(v, "security", "xhttp downloadSettings")?.unwrap_or("none");
-    if security == "tls" && obj.contains_key("realitySettings") {
+    let has_tls_settings = obj.get("tlsSettings").is_some_and(|x| !x.is_null());
+    let has_reality_settings = obj.get("realitySettings").is_some_and(|x| !x.is_null());
+    if security == "tls" && has_reality_settings {
         return Err(anyhow!(
             "xhttp downloadSettings: realitySettings present but security is tls"
         ));
     }
-    if security == "reality" && obj.contains_key("tlsSettings") {
+    if security == "reality" && has_tls_settings {
         return Err(anyhow!(
             "xhttp downloadSettings: tlsSettings present but security is reality"
         ));
     }
-    if matches!(security, "none" | "")
-        && (obj.contains_key("tlsSettings") || obj.contains_key("realitySettings"))
-    {
+    if matches!(security, "none" | "") && (has_tls_settings || has_reality_settings) {
         return Err(anyhow!(
             "xhttp downloadSettings: tlsSettings/realitySettings present but security is none"
         ));
@@ -1077,6 +1139,7 @@ fn parse_download_settings(v: &Value) -> Result<DownloadSettings> {
         "reality" => {
             let r = obj
                 .get("realitySettings")
+                .filter(|x| !x.is_null())
                 .ok_or_else(|| anyhow!("xhttp downloadSettings.realitySettings: missing"))?;
             xray_reality_to_singbox(r)?
         }
@@ -1086,7 +1149,10 @@ fn parse_download_settings(v: &Value) -> Result<DownloadSettings> {
             ))
         }
     };
-    if obj.contains_key("xhttpSettings") && obj.contains_key("splithttpSettings") {
+    let _ = decide_version(&tls)?;
+    let has_xhttp = obj.get("xhttpSettings").is_some_and(|x| !x.is_null());
+    let has_splithttp = obj.get("splithttpSettings").is_some_and(|x| !x.is_null());
+    if has_xhttp && has_splithttp {
         return Err(anyhow!(
             "xhttp downloadSettings: both xhttpSettings and splithttpSettings set; pick one"
         ));
@@ -1099,9 +1165,11 @@ fn parse_download_settings(v: &Value) -> Result<DownloadSettings> {
         .unwrap_or_else(|| serde_json::json!({}));
     let mut transport = xh;
     if let Some(o) = transport.as_object_mut() {
-        o.insert("type".into(), Value::String("xhttp".into()));
+        if !o.contains_key("type") {
+            o.insert("type".into(), Value::String("xhttp".into()));
+        }
     }
-    let _ = parse_config(&transport)?;
+    let _ = parse_config_inner(&transport, true)?;
     let server = match address.parse::<std::net::IpAddr>() {
         Ok(ip) => Addr::Socket(std::net::SocketAddr::new(ip, port)),
         Err(_) => Addr::Domain(address.to_string(), port),
@@ -1111,6 +1179,161 @@ fn parse_download_settings(v: &Value) -> Result<DownloadSettings> {
         tls,
         transport,
     })
+}
+
+fn map_xray_tls_certificates(v: &Value, out: &mut Value) -> Result<()> {
+    if v.is_null() {
+        return Ok(());
+    }
+    let arr = v
+        .as_array()
+        .ok_or_else(|| anyhow!("xhttp downloadSettings.tlsSettings.certificates: must be an array"))?;
+    if arr.is_empty() {
+        return Ok(());
+    }
+    let mut inline_pems: Vec<String> = Vec::new();
+    let mut cert_files: Vec<String> = Vec::new();
+    for (idx, item) in arr.iter().enumerate() {
+        let ctx = format!("xhttp downloadSettings.tlsSettings.certificates[{idx}]");
+        let obj = item
+            .as_object()
+            .ok_or_else(|| anyhow!("{ctx}: must be an object"))?;
+        let mut usage: Option<&str> = None;
+        let mut inline_pem: Option<String> = None;
+        let mut cert_file: Option<String> = None;
+        for (k, val) in obj {
+            match k.as_str() {
+                "usage" => match val {
+                    Value::Null => {}
+                    Value::String(s) => usage = Some(s.as_str()),
+                    other => return Err(anyhow!("{ctx}.usage: must be a string, got {other}")),
+                },
+                "certificate" => match val {
+                    Value::Null => {}
+                    Value::String(s) => {
+                        if !s.is_empty() {
+                            inline_pem = Some(s.clone());
+                        }
+                    }
+                    Value::Array(lines) => {
+                        let mut parts = Vec::with_capacity(lines.len());
+                        for line in lines {
+                            let s = line.as_str().ok_or_else(|| {
+                                anyhow!("{ctx}.certificate: entries must be strings, got {line}")
+                            })?;
+                            parts.push(s);
+                        }
+                        let joined = parts.join("\n");
+                        if !joined.is_empty() {
+                            inline_pem = Some(joined);
+                        }
+                    }
+                    other => {
+                        return Err(anyhow!(
+                            "{ctx}.certificate: must be a string or array of strings, got {other}"
+                        ));
+                    }
+                },
+                "certificateFile" => match val {
+                    Value::Null => {}
+                    Value::String(s) => {
+                        if !s.is_empty() {
+                            cert_file = Some(s.clone());
+                        }
+                    }
+                    other => {
+                        return Err(anyhow!(
+                            "{ctx}.certificateFile: must be a string, got {other}"
+                        ));
+                    }
+                },
+                "key" => match val {
+                    Value::Null => {}
+                    Value::String(s) if s.is_empty() => {}
+                    Value::Array(a) if a.is_empty() => {}
+                    Value::String(_) | Value::Array(_) => {
+                        return Err(anyhow!(
+                            "{ctx}.key: client certificates/keys are unsupported in this kernel (only usage \"verify\" CA certificates are supported)"
+                        ));
+                    }
+                    other => {
+                        return Err(anyhow!(
+                            "{ctx}.key: must be a string or array of strings, got {other}"
+                        ));
+                    }
+                },
+                "keyFile" => match val {
+                    Value::Null => {}
+                    Value::String(s) if s.is_empty() => {}
+                    Value::String(_) => {
+                        return Err(anyhow!(
+                            "{ctx}.keyFile: client certificates/keys are unsupported in this kernel (only usage \"verify\" CA certificates are supported)"
+                        ));
+                    }
+                    other => {
+                        return Err(anyhow!("{ctx}.keyFile: must be a string, got {other}"));
+                    }
+                },
+                "oneTimeLoading" | "buildChain" => match val {
+                    Value::Null | Value::Bool(false) => {}
+                    Value::Bool(true) => {
+                        return Err(anyhow!("{ctx}.{k}: unsupported in this kernel"));
+                    }
+                    other => {
+                        return Err(anyhow!("{ctx}.{k}: must be a boolean, got {other}"));
+                    }
+                },
+                "ocspStapling" => match val {
+                    Value::Null => {}
+                    Value::Number(n) if n.as_u64() == Some(0) => {}
+                    Value::Number(n) if n.as_u64().is_some() => {
+                        return Err(anyhow!("{ctx}.ocspStapling: unsupported in this kernel"));
+                    }
+                    other => {
+                        return Err(anyhow!(
+                            "{ctx}.ocspStapling: must be a non-negative integer, got {other}"
+                        ));
+                    }
+                },
+                other => {
+                    return Err(anyhow!("{ctx}: unsupported field {other:?}"));
+                }
+            }
+        }
+        // In Xray, omitted usage defaults to "encipherment" (server / mTLS
+        // client cert), not CA verification; require explicit "verify".
+        if !usage.is_some_and(|u| u.eq_ignore_ascii_case("verify")) {
+            return Err(anyhow!(
+                "{ctx}.usage: only \"verify\" (custom CA) is supported for client downloadSettings, got {:?}",
+                usage.unwrap_or("encipherment")
+            ));
+        }
+        match (inline_pem, cert_file) {
+            (Some(_), Some(_)) => {
+                return Err(anyhow!(
+                    "{ctx}: both certificate and certificateFile set; pick one"
+                ));
+            }
+            (Some(pem), None) => inline_pems.push(pem),
+            (None, Some(path)) => cert_files.push(path),
+            (None, None) => {
+                return Err(anyhow!(
+                    "{ctx}: missing certificate or certificateFile"
+                ));
+            }
+        }
+    }
+    if cert_files.len() > 1 || (!cert_files.is_empty() && !inline_pems.is_empty()) {
+        return Err(anyhow!(
+            "xhttp downloadSettings.tlsSettings.certificates: at most one certificateFile is supported and cannot be combined with inline certificate"
+        ));
+    }
+    if let Some(path) = cert_files.into_iter().next() {
+        out["certificate_path"] = Value::String(path);
+    } else if !inline_pems.is_empty() {
+        out["certificate"] = Value::String(inline_pems.join("\n"));
+    }
+    Ok(())
 }
 
 fn xray_tls_to_singbox(t: &Value) -> Result<Value> {
@@ -1135,6 +1358,83 @@ fn xray_tls_to_singbox(t: &Value) -> Result<Value> {
                 other => {
                     return Err(anyhow!(
                         "xhttp downloadSettings.tlsSettings.fingerprint: must be a string, got {other}"
+                    ));
+                }
+            },
+            "certificates" => map_xray_tls_certificates(v, &mut out)?,
+            // Known unwired Xray TLSConfig fields: typed zero values are
+            // accepted as no-ops; any non-zero or wrong-typed value fails loudly.
+            "rejectUnknownSni" | "disableSystemRoot" | "enableSessionResumption" => match v {
+                Value::Null | Value::Bool(false) => {}
+                Value::Bool(true) => {
+                    return Err(anyhow!(
+                        "xhttp downloadSettings.tlsSettings.{k}: unsupported in this kernel"
+                    ));
+                }
+                other => {
+                    return Err(anyhow!(
+                        "xhttp downloadSettings.tlsSettings.{k}: must be a boolean, got {other}"
+                    ));
+                }
+            },
+            "minVersion"
+            | "maxVersion"
+            | "cipherSuites"
+            | "pinnedPeerCertSha256"
+            | "pinnedPeerCertificateChainSha256"
+            | "pinnedPeerCertificatePublicKeySha256"
+            | "pinnedPeerCertChainSha256"
+            | "verifyPeerCertByName"
+            | "echConfigList"
+            | "echServerKeys"
+            | "echForceQuery"
+            | "masterKeyLog" => match v {
+                Value::Null => {}
+                Value::String(x) if x.is_empty() => {}
+                Value::String(_) => {
+                    return Err(anyhow!(
+                        "xhttp downloadSettings.tlsSettings.{k}: unsupported in this kernel"
+                    ));
+                }
+                other => {
+                    return Err(anyhow!(
+                        "xhttp downloadSettings.tlsSettings.{k}: must be a string, got {other}"
+                    ));
+                }
+            },
+            "verifyPeerCertInNames" | "curvePreferences" => match v {
+                Value::Null => {}
+                Value::Array(a) => {
+                    for item in a {
+                        if !item.is_string() {
+                            return Err(anyhow!(
+                                "xhttp downloadSettings.tlsSettings.{k}: entries must be strings, got {item}"
+                            ));
+                        }
+                    }
+                    if !a.is_empty() {
+                        return Err(anyhow!(
+                            "xhttp downloadSettings.tlsSettings.{k}: unsupported in this kernel"
+                        ));
+                    }
+                }
+                other => {
+                    return Err(anyhow!(
+                        "xhttp downloadSettings.tlsSettings.{k}: must be an array of strings, got {other}"
+                    ));
+                }
+            },
+            "echSockopt" => match v {
+                Value::Null => {}
+                Value::Object(m) if m.is_empty() => {}
+                Value::Object(_) => {
+                    return Err(anyhow!(
+                        "xhttp downloadSettings.tlsSettings.echSockopt: unsupported in this kernel"
+                    ));
+                }
+                other => {
+                    return Err(anyhow!(
+                        "xhttp downloadSettings.tlsSettings.echSockopt: must be an object, got {other}"
                     ));
                 }
             },
@@ -1186,12 +1486,30 @@ fn xray_reality_to_singbox(r: &Value) -> Result<Value> {
                     ));
                 }
             },
+            "show" => match v {
+                Value::Null | Value::Bool(false) => {}
+                Value::Bool(true) => {
+                    return Err(anyhow!(
+                        "xhttp downloadSettings.realitySettings.show: unsupported in this kernel"
+                    ));
+                }
+                other => {
+                    return Err(anyhow!(
+                        "xhttp downloadSettings.realitySettings.show: must be a boolean, got {other}"
+                    ));
+                }
+            },
             "spiderX" | "mldsa65Verify" => match v {
                 Value::Null => {}
                 Value::String(x) if x.is_empty() => {}
-                _ => {
+                Value::String(_) => {
                     return Err(anyhow!(
                         "xhttp downloadSettings.realitySettings.{k}: unsupported in this kernel"
+                    ));
+                }
+                other => {
+                    return Err(anyhow!(
+                        "xhttp downloadSettings.realitySettings.{k}: must be a string, got {other}"
                     ));
                 }
             },
@@ -1809,14 +2127,17 @@ pub fn is_xhttp_transport(cfg: &Value) -> bool {
 pub fn validate(transport_cfg: &Value, tls_cfg: &Value) -> Result<XhttpConfig> {
     let cfg = parse_config(transport_cfg)?;
     let _ = decide_version(tls_cfg)?;
-    if let Some(d) = &cfg.download_settings {
-        let dcfg = parse_config(&d.transport)?;
-        let _ = decide_version(&d.tls)?;
-        if dcfg.download_settings.is_some() {
-            return Err(anyhow!(
-                "xhttp downloadSettings: nested downloadSettings unsupported"
-            ));
-        }
+    Ok(cfg)
+}
+
+/// Validate an xhttp inbound transport + tls combination eagerly.
+/// Rejects client-only fields (`downloadSettings`).
+pub fn validate_inbound(transport_cfg: &Value, tls_cfg: &Value) -> Result<XhttpConfig> {
+    let cfg = validate(transport_cfg, tls_cfg)?;
+    if cfg.download_settings.is_some() {
+        return Err(anyhow!(
+            "xhttp inbound: downloadSettings is client-only and not supported on inbounds"
+        ));
     }
     Ok(cfg)
 }
@@ -3625,9 +3946,10 @@ pub async fn wrap_client(stream: BoxStream, cfg_value: &Value, server: &Addr) ->
         unreusable_at: None,
         not_used: std::sync::atomic::AtomicBool::new(false),
     });
-    client.add_running();
     match mode {
         Mode::StreamOne => {
+            client.add_running();
+            let guard = RunningGuard(client);
             let req = build_request(
                 &cfg,
                 &cfg.uplink_http_method,
@@ -3638,23 +3960,42 @@ pub async fn wrap_client(stream: BoxStream, cfg_value: &Value, server: &Addr) ->
                 true,
                 &[],
             );
-            let ex = client
+            let ex = guard
                 .request_counted(req, false, None)
                 .await?
                 .ok_or_else(|| anyhow!("xhttp: wrap_client request budget exhausted"))?;
-            Ok(bridge_exchange(
-                ex.send_body,
-                ex.response,
-                vec![RunningGuard(client)],
-            ))
+            Ok(bridge_exchange(ex.send_body, ex.response, vec![guard]))
         }
         Mode::StreamUp => {
-            let down_req =
-                build_request(&cfg, "GET", &authority, scheme, &session, None, false, &[]);
-            let down_ex = client
-                .request_counted(down_req, true, None)
-                .await?
-                .ok_or_else(|| anyhow!("xhttp: wrap_client request budget exhausted"))?;
+            client.add_running();
+            let up_guard = RunningGuard(client);
+            let (down_guard_opt, down_ex) = if let Some(d) = &cfg.download_settings {
+                let down_cfg = parse_config(&d.transport)?;
+                let down_manager = get_manager(&d.transport, &d.tls, &d.server)?;
+                let down_authority = authority_of(&down_cfg, &d.tls, &d.server)?;
+                let down_req = build_request(
+                    &down_cfg,
+                    "GET",
+                    &down_authority,
+                    scheme_of(&d.tls)?,
+                    &session,
+                    None,
+                    false,
+                    &[],
+                );
+                let (down_client, down_ex) = down_manager
+                    .request_with_fresh_client(down_req, true, None)
+                    .await?;
+                (Some(down_client), down_ex)
+            } else {
+                let down_req =
+                    build_request(&cfg, "GET", &authority, scheme, &session, None, false, &[]);
+                let down_ex = up_guard
+                    .request_counted(down_req, true, None)
+                    .await?
+                    .ok_or_else(|| anyhow!("xhttp: wrap_client request budget exhausted"))?;
+                (None, down_ex)
+            };
             drop(down_ex.send_body);
             let up_req = build_request(
                 &cfg,
@@ -3666,9 +4007,10 @@ pub async fn wrap_client(stream: BoxStream, cfg_value: &Value, server: &Addr) ->
                 true,
                 &[],
             );
-            // H1 stream-up upload needs a second connection: the
-            // H1Dialer dials fresh for stream exchanges.
-            let up_ex = client
+            // Upload stays on the caller-supplied stream (when
+            // downloadSettings is absent and H1 is used, H1Dialer
+            // dials fresh for the second stream exchange).
+            let up_ex = up_guard
                 .request_counted(up_req, false, None)
                 .await?
                 .ok_or_else(|| anyhow!("xhttp: wrap_client request budget exhausted"))?;
@@ -3685,19 +4027,42 @@ pub async fn wrap_client(stream: BoxStream, cfg_value: &Value, server: &Addr) ->
                     .await;
                 }
             });
-            Ok(bridge_exchange(
-                up_ex.send_body,
-                down_ex.response,
-                vec![RunningGuard(client)],
-            ))
+            let mut guards = Vec::with_capacity(2);
+            if let Some(down_guard) = down_guard_opt {
+                guards.push(down_guard);
+            }
+            guards.push(up_guard);
+            Ok(bridge_exchange(up_ex.send_body, down_ex.response, guards))
         }
         Mode::PacketUp => {
-            let down_req =
-                build_request(&cfg, "GET", &authority, scheme, &session, None, false, &[]);
-            let down_ex = client
-                .request_counted(down_req, true, None)
-                .await?
-                .ok_or_else(|| anyhow!("xhttp: wrap_client request budget exhausted"))?;
+            let (down_guard, down_ex) = if let Some(d) = &cfg.download_settings {
+                let down_cfg = parse_config(&d.transport)?;
+                let down_manager = get_manager(&d.transport, &d.tls, &d.server)?;
+                let down_authority = authority_of(&down_cfg, &d.tls, &d.server)?;
+                let down_req = build_request(
+                    &down_cfg,
+                    "GET",
+                    &down_authority,
+                    scheme_of(&d.tls)?,
+                    &session,
+                    None,
+                    false,
+                    &[],
+                );
+                down_manager
+                    .request_with_fresh_client(down_req, true, None)
+                    .await?
+            } else {
+                client.add_running();
+                let down_guard = RunningGuard(client.clone());
+                let down_req =
+                    build_request(&cfg, "GET", &authority, scheme, &session, None, false, &[]);
+                let down_ex = down_guard
+                    .request_counted(down_req, true, None)
+                    .await?
+                    .ok_or_else(|| anyhow!("xhttp: wrap_client request budget exhausted"))?;
+                (down_guard, down_ex)
+            };
             drop(down_ex.send_body);
             let (up_near, mut up_far) = chan_pair();
             let manager = Arc::new(XmuxManager {
@@ -3707,7 +4072,7 @@ pub async fn wrap_client(stream: BoxStream, cfg_value: &Value, server: &Addr) ->
                 version,
                 concurrency: 0,
                 connections: 0,
-                clients: Mutex::new((vec![client.clone()], 0)),
+                clients: Mutex::new((vec![client], 0)),
             });
             let packet_task = tokio::spawn(async move {
                 packet_up_loop(cfg, manager, authority, scheme, session, &mut up_far).await;
@@ -3717,11 +4082,7 @@ pub async fn wrap_client(stream: BoxStream, cfg_value: &Value, server: &Addr) ->
                 inner: Box::pin(up_near),
                 on_drop: Some(Box::new(move || packet_abort.abort())),
             });
-            Ok(bridge_exchange(
-                up_near,
-                down_ex.response,
-                vec![RunningGuard(client)],
-            ))
+            Ok(bridge_exchange(up_near, down_ex.response, vec![down_guard]))
         }
         Mode::Auto => unreachable!(),
     }
@@ -5111,7 +5472,13 @@ pub async fn first_session(
 
 /// Legacy wrap_server: serve one connection, return first session.
 pub async fn wrap_server(stream: BoxStream, cfg_value: &Value) -> Result<BoxStream> {
-    let cfg = Arc::new(parse_config(cfg_value)?);
+    let cfg = parse_config(cfg_value)?;
+    if cfg.download_settings.is_some() {
+        return Err(anyhow!(
+            "xhttp inbound: downloadSettings is client-only and not supported on inbounds"
+        ));
+    }
+    let cfg = Arc::new(cfg);
     let scope = format!("wrap:{}", cfg.normalized_path());
     first_session(stream, None, cfg, scope).await
 }
@@ -5128,7 +5495,7 @@ pub async fn serve_inbound(
     }
     let transport_cfg = inbound.get("transport").cloned().unwrap_or(Value::Null);
     let tls_cfg = inbound.get("tls").cloned().unwrap_or(Value::Null);
-    let cfg = Arc::new(validate(&transport_cfg, &tls_cfg)?);
+    let cfg = Arc::new(validate_inbound(&transport_cfg, &tls_cfg)?);
     let listen = parse_listen_ip(inbound, "xhttp inbound", "0.0.0.0")?;
     let port = u_strict_range(inbound, "listen_port", "xhttp inbound", 1, 65535)?
         .ok_or_else(|| anyhow!("xhttp inbound: missing listen_port"))? as u16;
@@ -5720,18 +6087,18 @@ mod tests {
             json!({"type": "xhttp", "downloadSettings": {"server": "1.2.3.4", "server_port": 443, "tls": true, "transport": {"type": "xhttp"}}}),
             json!({"type": "xhttp", "downloadSettings": {"server": "1.2.3.4", "server_port": 443, "tls": {"enabled": "true"}, "transport": {"type": "xhttp"}}}),
             // downloadSettings Xray form: wrong types, port wrap, tlsSettings/realitySettings wrong types
-            json!({"type": "xhttp", "downloadSettings": {"address": 123, "port": 443}}),
-            json!({"type": "xhttp", "downloadSettings": {"address": "1.2.3.4", "port": 65537}}),
-            json!({"type": "xhttp", "downloadSettings": {"address": "1.2.3.4", "port": 0}}),
-            json!({"type": "xhttp", "downloadSettings": {"address": "1.2.3.4", "port": "443"}}),
+            json!({"type": "xhttp", "downloadSettings": {"address": 123, "port": 443, "network": "xhttp"}}),
+            json!({"type": "xhttp", "downloadSettings": {"address": "1.2.3.4", "port": 65537, "network": "xhttp"}}),
+            json!({"type": "xhttp", "downloadSettings": {"address": "1.2.3.4", "port": 0, "network": "xhttp"}}),
+            json!({"type": "xhttp", "downloadSettings": {"address": "1.2.3.4", "port": "443", "network": "xhttp"}}),
             json!({"type": "xhttp", "downloadSettings": {"address": "1.2.3.4", "port": 443, "method": false}}),
             json!({"type": "xhttp", "downloadSettings": {"address": "1.2.3.4", "port": 443, "network": 123}}),
-            json!({"type": "xhttp", "downloadSettings": {"address": "1.2.3.4", "port": 443, "security": false}}),
-            json!({"type": "xhttp", "downloadSettings": {"address": "1.2.3.4", "port": 443, "security": "tls", "tlsSettings": {"fingerprint": 123}}}),
-            json!({"type": "xhttp", "downloadSettings": {"address": "1.2.3.4", "port": 443, "security": "tls", "tlsSettings": {"allowInsecure": "true"}}}),
-            json!({"type": "xhttp", "downloadSettings": {"address": "1.2.3.4", "port": 443, "security": "reality", "realitySettings": {"publicKey": 123}}}),
-            json!({"type": "xhttp", "downloadSettings": {"address": "1.2.3.4", "port": 443, "security": "reality", "realitySettings": {"spiderX": true}}}),
-            json!({"type": "xhttp", "downloadSettings": {"address": "1.2.3.4", "port": 443, "xhttpSettings": []}}),
+            json!({"type": "xhttp", "downloadSettings": {"address": "1.2.3.4", "port": 443, "network": "xhttp", "security": false}}),
+            json!({"type": "xhttp", "downloadSettings": {"address": "1.2.3.4", "port": 443, "network": "xhttp", "security": "tls", "tlsSettings": {"fingerprint": 123}}}),
+            json!({"type": "xhttp", "downloadSettings": {"address": "1.2.3.4", "port": 443, "network": "xhttp", "security": "tls", "tlsSettings": {"allowInsecure": "true"}}}),
+            json!({"type": "xhttp", "downloadSettings": {"address": "1.2.3.4", "port": 443, "network": "xhttp", "security": "reality", "realitySettings": {"publicKey": 123}}}),
+            json!({"type": "xhttp", "downloadSettings": {"address": "1.2.3.4", "port": 443, "network": "xhttp", "security": "reality", "realitySettings": {"spiderX": true}}}),
+            json!({"type": "xhttp", "downloadSettings": {"address": "1.2.3.4", "port": 443, "network": "xhttp", "xhttpSettings": []}}),
         ] {
             assert!(
                 parse_config(&bad).is_err(),
@@ -5794,5 +6161,675 @@ mod tests {
                 "serve_inbound expected '{expect}' for {bad_in}, got: {err}"
             );
         }
+    }
+
+    #[test]
+    fn download_settings_parse_xray_alignment_and_subfield_audit() {
+        let pub_key = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        // Gap 3: Xray form requires explicit network/method = xhttp/splithttp.
+        for (name, bad) in [
+            (
+                "omitted network+method",
+                json!({"type":"xhttp","downloadSettings":{"address":"1.2.3.4","port":443}}),
+            ),
+            (
+                "empty network",
+                json!({"type":"xhttp","downloadSettings":{"address":"1.2.3.4","port":443,"network":""}}),
+            ),
+            (
+                "null method",
+                json!({"type":"xhttp","downloadSettings":{"address":"1.2.3.4","port":443,"method":null}}),
+            ),
+            (
+                "tcp network",
+                json!({"type":"xhttp","downloadSettings":{"address":"1.2.3.4","port":443,"network":"tcp"}}),
+            ),
+            (
+                "ws method",
+                json!({"type":"xhttp","downloadSettings":{"address":"1.2.3.4","port":443,"method":"ws"}}),
+            ),
+            (
+                "both method and network",
+                json!({"type":"xhttp","downloadSettings":{"address":"1.2.3.4","port":443,"method":"xhttp","network":"xhttp"}}),
+            ),
+        ] {
+            let err = parse_config(&bad).unwrap_err();
+            assert!(
+                err.to_string().contains("network") || err.to_string().contains("method"),
+                "{name}: expected network/method error, got: {err}"
+            );
+        }
+        // Accepted Xray network/method values + sing-box form unchanged.
+        for ok in [
+            json!({"type":"xhttp","downloadSettings":{"address":"1.2.3.4","port":443,"network":"xhttp"}}),
+            json!({"type":"xhttp","downloadSettings":{"address":"1.2.3.4","port":443,"method":"xhttp"}}),
+            json!({"type":"xhttp","downloadSettings":{"address":"1.2.3.4","port":443,"network":"splithttp"}}),
+            json!({"type":"xhttp","downloadSettings":{"address":"1.2.3.4","port":443,"method":"SPLITHTTP"}}),
+            json!({"type":"xhttp","downloadSettings":{"server":"1.2.3.4","server_port":443,"transport":{"type":"xhttp","path":"/dl"}}}),
+        ] {
+            assert!(parse_config(&ok).is_ok(), "must accept {ok}");
+        }
+
+        // Gap 2: nested downloadSettings & invalid download TLS/ALPN rejected at parse_config time.
+        for (name, bad, expect) in [
+            (
+                "nested sing-box",
+                json!({"type":"xhttp","downloadSettings":{
+                    "server":"1.2.3.4","server_port":443,
+                    "transport":{"type":"xhttp","downloadSettings":{
+                        "server":"5.6.7.8","server_port":443,"transport":{"type":"xhttp"}
+                    }}
+                }}),
+                "nested downloadSettings",
+            ),
+            (
+                "nested sing-box in extra",
+                json!({"type":"xhttp","downloadSettings":{
+                    "server":"1.2.3.4","server_port":443,
+                    "transport":{"type":"xhttp","extra":{"downloadSettings":{
+                        "server":"5.6.7.8","server_port":443,"transport":{"type":"xhttp"}
+                    }}}
+                }}),
+                "nested downloadSettings",
+            ),
+            (
+                "nested xray",
+                json!({"type":"xhttp","downloadSettings":{
+                    "address":"1.2.3.4","port":443,"network":"xhttp",
+                    "xhttpSettings":{"downloadSettings":{
+                        "address":"5.6.7.8","port":443,"network":"xhttp"
+                    }}
+                }}),
+                "nested downloadSettings",
+            ),
+            (
+                "sing-box mixed h3+h2 alpn",
+                json!({"type":"xhttp","downloadSettings":{
+                    "server":"1.2.3.4","server_port":443,
+                    "tls":{"enabled":true,"alpn":["h3","h2"]},
+                    "transport":{"type":"xhttp"}
+                }}),
+                "h3",
+            ),
+            (
+                "sing-box alpn with tls disabled",
+                json!({"type":"xhttp","downloadSettings":{
+                    "server":"1.2.3.4","server_port":443,
+                    "tls":{"enabled":false,"alpn":["h2"]},
+                    "transport":{"type":"xhttp"}
+                }}),
+                "alpn",
+            ),
+            (
+                "sing-box reality with h3 alpn",
+                json!({"type":"xhttp","downloadSettings":{
+                    "server":"1.2.3.4","server_port":443,
+                    "tls":{"enabled":true,"alpn":["h3"],"reality":{"enabled":true,"public_key":pub_key}},
+                    "transport":{"type":"xhttp"}
+                }}),
+                "h3",
+            ),
+            (
+                "xray tls mixed h3+h2 alpn",
+                json!({"type":"xhttp","downloadSettings":{
+                    "address":"1.2.3.4","port":443,"network":"xhttp",
+                    "security":"tls","tlsSettings":{"alpn":["h3","h2"]}
+                }}),
+                "h3",
+            ),
+            (
+                "xray tls bogus alpn",
+                json!({"type":"xhttp","downloadSettings":{
+                    "address":"1.2.3.4","port":443,"network":"xhttp",
+                    "security":"tls","tlsSettings":{"alpn":["bogus"]}
+                }}),
+                "alpn",
+            ),
+            (
+                "xray internal _tls_cfg",
+                json!({"type":"xhttp","downloadSettings":{
+                    "address":"1.2.3.4","port":443,"network":"xhttp",
+                    "xhttpSettings":{"_tls_cfg":{}}
+                }}),
+                "_tls_cfg",
+            ),
+            (
+                "xray wrong type in xhttpSettings",
+                json!({"type":"xhttp","downloadSettings":{
+                    "address":"1.2.3.4","port":443,"network":"xhttp",
+                    "xhttpSettings":{"type":"ws"}
+                }}),
+                "unexpected type",
+            ),
+        ] {
+            let err = parse_config(&bad).unwrap_err();
+            assert!(
+                err.to_string().contains(expect),
+                "{name}: expected {expect:?} in {err}"
+            );
+        }
+
+        // Gap 5: download transport mode must be omitted/""/"auto".
+        for ok_mode in [json!(null), json!(""), json!("auto")] {
+            let cfg_sb = json!({"type":"xhttp","downloadSettings":{
+                "server":"1.2.3.4","server_port":443,
+                "transport":{"type":"xhttp","mode":ok_mode}
+            }});
+            assert!(parse_config(&cfg_sb).is_ok(), "sb mode {ok_mode} ok");
+            let cfg_xr = json!({"type":"xhttp","downloadSettings":{
+                "address":"1.2.3.4","port":443,"network":"xhttp",
+                "xhttpSettings":{"mode":ok_mode}
+            }});
+            assert!(parse_config(&cfg_xr).is_ok(), "xray mode {ok_mode} ok");
+        }
+        for bad_mode in ["stream-one", "packet-up", "stream-up"] {
+            let cfg_sb = json!({"type":"xhttp","downloadSettings":{
+                "server":"1.2.3.4","server_port":443,
+                "transport":{"type":"xhttp","mode":bad_mode}
+            }});
+            assert!(
+                parse_config(&cfg_sb).unwrap_err().to_string().contains("mode"),
+                "sb mode {bad_mode} must fail"
+            );
+            let cfg_xr = json!({"type":"xhttp","downloadSettings":{
+                "address":"1.2.3.4","port":443,"network":"xhttp",
+                "xhttpSettings":{"mode":bad_mode}
+            }});
+            assert!(
+                parse_config(&cfg_xr).unwrap_err().to_string().contains("mode"),
+                "xray mode {bad_mode} must fail"
+            );
+        }
+
+        // Gap 5: StreamConfig subfield audit (sockopt, finalmask, other transports, unknown).
+        // Zero/null no-ops:
+        assert!(parse_config(&json!({"type":"xhttp","downloadSettings":{
+            "address":"1.2.3.4","port":443,"network":"xhttp",
+            "sockopt":{},"finalmask":null,
+            "rawSettings":null,"tcpSettings":null,"kcpSettings":null,
+            "wsSettings":null,"httpupgradeSettings":null,"grpcSettings":null,
+            "hysteriaSettings":null,"httpSettings":null,"quicSettings":null,
+            "dsSettings":null,"xtlsSettings":null,
+            "tlsSettings":null,"realitySettings":null,"splithttpSettings":null
+        }}))
+        .is_ok());
+        // Non-empty sockopt/finalmask, wrong-typed sockopt/finalmask, non-null other transport settings, unknown:
+        for (field, val) in [
+            ("sockopt", json!({"mark": 255})),
+            ("sockopt", json!(false)),
+            ("finalmask", json!({"udp": []})),
+            ("finalmask", json!(123)),
+            ("rawSettings", json!({})),
+            ("tcpSettings", json!({})),
+            ("kcpSettings", json!({})),
+            ("wsSettings", json!({})),
+            ("httpupgradeSettings", json!({})),
+            ("grpcSettings", json!({})),
+            ("hysteriaSettings", json!({})),
+            ("httpSettings", json!({})),
+            ("quicSettings", json!({})),
+            ("dsSettings", json!({})),
+            ("xtlsSettings", json!({})),
+            ("unknownStreamField", json!(null)),
+        ] {
+            let mut ds = json!({"address":"1.2.3.4","port":443,"network":"xhttp"});
+            ds[field] = val;
+            let err = parse_config(&json!({"type":"xhttp","downloadSettings":ds})).unwrap_err();
+            assert!(
+                err.to_string().contains(field),
+                "expected {field} error, got: {err}"
+            );
+        }
+
+        // Gap 5: tlsSettings audit (wired + certificates + unwired zero vs non-zero).
+        let ok_tls = parse_config(&json!({"type":"xhttp","downloadSettings":{
+            "address":"1.2.3.4","port":443,"network":"xhttp","security":"tls",
+            "tlsSettings":{
+                "serverName":"dl.example",
+                "allowInsecure":false,
+                "alpn":["h2","http/1.1"],
+                "fingerprint":"chrome",
+                "certificates":[{"usage":"verify","certificate":["-----BEGIN CERTIFICATE-----","AAAA","-----END CERTIFICATE-----"]}],
+                "rejectUnknownSni":false,
+                "disableSystemRoot":false,
+                "enableSessionResumption":false,
+                "minVersion":"",
+                "maxVersion":"",
+                "cipherSuites":"",
+                "pinnedPeerCertSha256":"",
+                "pinnedPeerCertificateChainSha256":"",
+                "pinnedPeerCertificatePublicKeySha256":"",
+                "pinnedPeerCertChainSha256":"",
+                "verifyPeerCertByName":"",
+                "verifyPeerCertInNames":[],
+                "curvePreferences":[],
+                "echConfigList":"",
+                "echServerKeys":"",
+                "echForceQuery":"",
+                "echSockopt":{},
+                "masterKeyLog":""
+            }
+        }}))
+        .unwrap();
+        let ds = ok_tls.download_settings.unwrap();
+        assert_eq!(ds.tls["server_name"], "dl.example");
+        assert_eq!(ds.tls["utls"]["fingerprint"], "chrome");
+        assert!(ds.tls["certificate"]
+            .as_str()
+            .unwrap()
+            .contains("BEGIN CERTIFICATE"));
+
+        // certificateFile mapping
+        let ok_file = parse_config(&json!({"type":"xhttp","downloadSettings":{
+            "address":"1.2.3.4","port":443,"network":"xhttp","security":"tls",
+            "tlsSettings":{"certificates":[{"usage":"verify","certificateFile":"/tmp/ca.pem"}]}
+        }}))
+        .unwrap();
+        assert_eq!(
+            ok_file.download_settings.unwrap().tls["certificate_path"],
+            "/tmp/ca.pem"
+        );
+
+        // Unwired tlsSettings non-zero or wrong-type MUST loud-fail.
+        for (field, val) in [
+            ("rejectUnknownSni", json!(true)),
+            ("rejectUnknownSni", json!("false")),
+            ("disableSystemRoot", json!(true)),
+            ("enableSessionResumption", json!(true)),
+            ("minVersion", json!("1.3")),
+            ("minVersion", json!(13)),
+            ("maxVersion", json!("1.3")),
+            ("cipherSuites", json!("TLS_AES_128_GCM_SHA256")),
+            ("pinnedPeerCertSha256", json!("deadbeef")),
+            ("pinnedPeerCertificateChainSha256", json!("deadbeef")),
+            ("pinnedPeerCertificatePublicKeySha256", json!("deadbeef")),
+            ("pinnedPeerCertChainSha256", json!("deadbeef")),
+            ("verifyPeerCertByName", json!("example.com")),
+            ("verifyPeerCertInNames", json!(["example.com"])),
+            ("verifyPeerCertInNames", json!("example.com")),
+            ("curvePreferences", json!(["X25519"])),
+            ("echConfigList", json!("AAAA")),
+            ("echServerKeys", json!("AAAA")),
+            ("echForceQuery", json!("full")),
+            ("echSockopt", json!({"mark": 1})),
+            ("echSockopt", json!(false)),
+            ("masterKeyLog", json!("/tmp/keylog")),
+            ("bogusTlsField", json!(null)),
+            // certificates invalid usages / keys / combos:
+            ("certificates", json!("bad")),
+            ("certificates", json!([{"certificate": ["PEM"]}])),
+            ("certificates", json!([{"usage": "encipherment", "certificate": ["PEM"]}])),
+            ("certificates", json!([{"usage": "issue", "certificate": ["PEM"]}])),
+            ("certificates", json!([{"usage": "verify", "certificate": ["PEM"], "key": ["KEY"]}])),
+            ("certificates", json!([{"usage": "verify", "certificate": ["PEM"], "keyFile": "/tmp/k"}])),
+            ("certificates", json!([{"usage": "verify", "certificate": ["PEM"], "certificateFile": "/tmp/c"}])),
+            ("certificates", json!([{"usage": "verify"}])),
+            ("certificates", json!([{"usage": "verify", "certificateFile": "/a"}, {"usage": "verify", "certificateFile": "/b"}])),
+            ("certificates", json!([{"usage": "verify", "certificateFile": "/a"}, {"usage": "verify", "certificate": ["PEM"]}])),
+            ("certificates", json!([{"usage": "verify", "certificate": ["PEM"], "oneTimeLoading": true}])),
+            ("certificates", json!([{"usage": "verify", "certificate": ["PEM"], "ocspStapling": 3600}])),
+        ] {
+            let mut ts = json!({"serverName": "dl.example"});
+            ts[field] = val;
+            let cfg = json!({"type":"xhttp","downloadSettings":{
+                "address":"1.2.3.4","port":443,"network":"xhttp",
+                "security":"tls","tlsSettings":ts
+            }});
+            let err = parse_config(&cfg).unwrap_err();
+            assert!(
+                err.to_string().contains(field),
+                "tlsSettings.{field} must fail loudly, got: {err}"
+            );
+        }
+
+        // Gap 5: realitySettings audit.
+        assert!(parse_config(&json!({"type":"xhttp","downloadSettings":{
+            "address":"1.2.3.4","port":443,"network":"xhttp","security":"reality",
+            "realitySettings":{
+                "publicKey":pub_key,"shortId":"abcd","serverName":"example.com",
+                "fingerprint":"chrome","show":false,"spiderX":"","mldsa65Verify":""
+            }
+        }}))
+        .is_ok());
+        for (field, val) in [
+            ("show", json!(true)),
+            ("show", json!("false")),
+            ("spiderX", json!("/spider")),
+            ("spiderX", json!(123)),
+            ("mldsa65Verify", json!("AAAA")),
+            ("mldsa65Verify", json!(false)),
+            ("privateKey", json!("secret")),
+            ("dest", json!("example.com:443")),
+        ] {
+            let mut rs = json!({"publicKey": pub_key, "serverName": "example.com"});
+            rs[field] = val;
+            let cfg = json!({"type":"xhttp","downloadSettings":{
+                "address":"1.2.3.4","port":443,"network":"xhttp",
+                "security":"reality","realitySettings":rs
+            }});
+            let err = parse_config(&cfg).unwrap_err();
+            assert!(
+                err.to_string().contains(field),
+                "realitySettings.{field} must fail loudly, got: {err}"
+            );
+        }
+
+        // Gap 5: nested xmux and h2Params actually apply to the download manager independently.
+        let cfg = parse_config(&json!({
+            "type": "xhttp",
+            "path": "/up",
+            "mode": "stream-up",
+            "xmux": {"maxConcurrency": 2, "hMaxRequestTimes": 10},
+            "h2Params": {"MaxReadFrameSize": 16384},
+            "downloadSettings": {
+                "address": "127.0.0.1",
+                "port": 18999,
+                "network": "xhttp",
+                "xhttpSettings": {
+                    "path": "/dl",
+                    "xmux": {"maxConcurrency": 7, "hMaxRequestTimes": 42},
+                    "h2Params": {
+                        "MaxReadFrameSize": 32768,
+                        "SendPingTimeout": 5_000_000_000i64
+                    }
+                }
+            }
+        }))
+        .unwrap();
+        let d = cfg.download_settings.as_ref().unwrap();
+        let down_mgr = get_manager(&d.transport, &d.tls, &d.server).unwrap();
+        assert_eq!(down_mgr.concurrency, 7);
+        assert_eq!(down_mgr.cfg.xmux.h_max_request_times, Range::fixed(42));
+        assert_eq!(down_mgr.cfg.h2_conn_params().max_read_frame_size, Some(32768));
+        assert_eq!(
+            down_mgr.cfg.h2_params.as_ref().unwrap().send_ping_timeout_secs,
+            Some(5.0)
+        );
+    }
+
+    #[tokio::test]
+    async fn download_settings_inbound_rejected_and_outbound_accepted() {
+        let dl_sb = json!({
+            "server": "127.0.0.1",
+            "server_port": 18443,
+            "transport": {"type": "xhttp", "path": "/dl"}
+        });
+        let dl_xr = json!({
+            "address": "127.0.0.1",
+            "port": 18443,
+            "network": "xhttp",
+            "xhttpSettings": {"path": "/dl"}
+        });
+        for (name, dl) in [("sing-box", dl_sb), ("xray", dl_xr)] {
+            let tr = json!({"type": "xhttp", "path": "/up", "mode": "stream-up", "downloadSettings": dl});
+            // Outbound validate accepts:
+            assert!(validate(&tr, &Value::Null).is_ok(), "{name} outbound validate ok");
+            // Inbound validate rejects:
+            let err = validate_inbound(&tr, &Value::Null).unwrap_err();
+            assert!(
+                err.to_string().contains("downloadSettings"),
+                "{name} validate_inbound err: {err}"
+            );
+            // serve_inbound rejects:
+            let inbound = json!({
+                "type": "vless",
+                "tag": "in",
+                "listen": "127.0.0.1",
+                "listen_port": 18444,
+                "users": [{"uuid": "b831381d-6324-4d53-ad4f-8cda48b30811"}],
+                "transport": tr.clone()
+            });
+            let on_session: SessionCallback = Arc::new(|_| {});
+            let err = serve_inbound(&inbound, "test-dl-in".into(), on_session)
+                .await
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("downloadSettings"),
+                "{name} xhttp::serve_inbound err: {err}"
+            );
+            // wrap_server rejects:
+            let (a, _b) = tokio::io::duplex(64);
+            let err = wrap_server(Box::pin(a), &tr)
+                .await
+                .err()
+                .expect("wrap_server must reject downloadSettings");
+            assert!(
+                err.to_string().contains("downloadSettings"),
+                "{name} xhttp::wrap_server err: {err}"
+            );
+            // Protocol inbound builders (VLESS & VMess) reject:
+            let router = Arc::new(
+                crate::route::Router::new(
+                    &json!({"outbounds": [{"type": "direct", "tag": "direct"}]}),
+                    crate::core::Registry::default(),
+                )
+                .unwrap(),
+            );
+            let err = crate::proto_vless_trojan::serve_inbound(inbound.clone(), router.clone())
+                .await
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("downloadSettings"),
+                "{name} vless serve_inbound err: {err}"
+            );
+            let mut vmess_in = inbound;
+            vmess_in["type"] = json!("vmess");
+            let err = crate::proto_vmess::serve_inbound(vmess_in, router)
+                .await
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("downloadSettings"),
+                "{name} vmess serve_inbound err: {err}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn wrap_client_download_settings_stream_up_and_packet_up_loopback() {
+        // Two independent xhttp servers sharing one session scope:
+        // - upload server on up_port accepts ONLY /up with Host: up.local
+        // - download server on down_port accepts ONLY /down with Host: down.local (over TLS!)
+        // If wrap_client ignored downloadSettings and sent GET to up_port,
+        // the upload server would 404 or the download server would see 0 connections.
+        let (tc_down, ts_down) = test_tls();
+        let cert_pem = ts_down["certificate"].as_str().unwrap().to_string();
+        let scope = "test-wrap-client-split-dl";
+        let up_port = 18121u16;
+        let down_port = 18122u16;
+
+        let up_inbound = json!({
+            "type": "vless", "tag": "in-up",
+            "listen": "127.0.0.1", "listen_port": up_port,
+            "transport": {"type": "xhttp", "path": "/up", "host": "up.local"}
+        });
+        let down_inbound = json!({
+            "type": "vless", "tag": "in-down",
+            "listen": "127.0.0.1", "listen_port": down_port,
+            "transport": {"type": "xhttp", "path": "/down", "host": "down.local"},
+            "tls": ts_down
+        });
+        let on_session: SessionCallback = Arc::new(|mut stream: BoxStream| {
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 16384];
+                loop {
+                    match stream.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if stream.write_all(&buf[..n]).await.is_err() {
+                                break;
+                            }
+                            let _ = stream.flush().await;
+                        }
+                    }
+                }
+            });
+        });
+        let up_srv = tokio::spawn({
+            let on_session = on_session.clone();
+            async move {
+                let _ = serve_inbound(&up_inbound, scope.into(), on_session).await;
+            }
+        });
+        let down_srv = tokio::spawn(async move {
+            let _ = serve_inbound(&down_inbound, scope.into(), on_session).await;
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+
+        let up_addr = Addr::Domain("127.0.0.1".into(), up_port);
+
+        // 1) stream-up via wrap_client with sing-box form downloadSettings (H2 over TLS).
+        let stream_up_cfg = json!({
+            "type": "xhttp",
+            "path": "/up",
+            "host": "up.local",
+            "mode": "stream-up",
+            "downloadSettings": {
+                "server": "127.0.0.1",
+                "server_port": down_port,
+                "tls": tc_down,
+                "transport": {"type": "xhttp", "path": "/down", "host": "down.local"}
+            }
+        });
+        let tcp = crate::core::connect_tcp(up_addr.resolve().await.unwrap())
+            .await
+            .unwrap();
+        let mut wrapped = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            wrap_client(Box::pin(tcp), &stream_up_cfg, &up_addr),
+        )
+        .await
+        .expect("wrap_client stream-up timeout")
+        .expect("wrap_client stream-up failed");
+        let payload = vec![b'S'; 32_768];
+        wrapped.write_all(&payload).await.unwrap();
+        wrapped.flush().await.unwrap();
+        let mut got = vec![0u8; payload.len()];
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            wrapped.read_exact(&mut got),
+        )
+        .await
+        .expect("stream-up echo timeout")
+        .expect("stream-up echo read failed");
+        assert_eq!(got, payload);
+        drop(wrapped);
+
+        // Verify download manager was used and running count returned to 0 after drop.
+        let parsed_su = parse_config(&stream_up_cfg).unwrap();
+        let d_su = parsed_su.download_settings.unwrap();
+        let dm_su = get_manager(&d_su.transport, &d_su.tls, &d_su.server).unwrap();
+        {
+            let guard = dm_su.clients.lock().unwrap();
+            assert!(
+                !guard.0.is_empty(),
+                "download manager must have dialed download server"
+            );
+            for c in &guard.0 {
+                assert_eq!(
+                    c.running.load(std::sync::atomic::Ordering::SeqCst),
+                    0,
+                    "download client running count must balance to 0 after stream drop"
+                );
+            }
+        }
+
+        // 2) packet-up via wrap_client with Xray form downloadSettings + custom CA
+        //    (certificates usage:"verify", NO allowInsecure!).
+        let packet_up_cfg = json!({
+            "type": "xhttp",
+            "path": "/up",
+            "host": "up.local",
+            "mode": "packet-up",
+            "extra": {
+                "scMinPostsIntervalMs": 1,
+                "scMaxEachPostBytes": 8192,
+                "downloadSettings": {
+                    "address": "127.0.0.1",
+                    "port": down_port,
+                    "network": "xhttp",
+                    "security": "tls",
+                    "tlsSettings": {
+                        "serverName": "localhost",
+                        "certificates": [{
+                            "usage": "verify",
+                            "certificate": [cert_pem]
+                        }]
+                    },
+                    "xhttpSettings": {
+                        "path": "/down",
+                        "host": "down.local"
+                    }
+                }
+            }
+        });
+        let tcp2 = crate::core::connect_tcp(up_addr.resolve().await.unwrap())
+            .await
+            .unwrap();
+        let mut wrapped2 = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            wrap_client(Box::pin(tcp2), &packet_up_cfg, &up_addr),
+        )
+        .await
+        .expect("wrap_client packet-up timeout")
+        .expect("wrap_client packet-up failed");
+        let payload2 = vec![b'P'; 24_576];
+        wrapped2.write_all(&payload2).await.unwrap();
+        wrapped2.flush().await.unwrap();
+        let mut got2 = vec![0u8; payload2.len()];
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            wrapped2.read_exact(&mut got2),
+        )
+        .await
+        .expect("packet-up echo timeout")
+        .expect("packet-up echo read failed");
+        assert_eq!(got2, payload2);
+        drop(wrapped2);
+
+        let parsed_pu = parse_config(&packet_up_cfg).unwrap();
+        let d_pu = parsed_pu.download_settings.unwrap();
+        let dm_pu = get_manager(&d_pu.transport, &d_pu.tls, &d_pu.server).unwrap();
+        {
+            let guard = dm_pu.clients.lock().unwrap();
+            assert!(
+                !guard.0.is_empty(),
+                "packet-up download manager must have dialed download server"
+            );
+            for c in &guard.0 {
+                assert_eq!(
+                    c.running.load(std::sync::atomic::Ordering::SeqCst),
+                    0,
+                    "packet-up download client running count must balance to 0 after stream drop"
+                );
+            }
+        }
+
+        // Also verify wrap_client rejects nested downloadSettings & invalid download ALPN at parse time.
+        let (a, _b) = tokio::io::duplex(64);
+        let bad_nested = json!({
+            "type": "xhttp",
+            "mode": "stream-up",
+            "downloadSettings": {
+                "server": "127.0.0.1", "server_port": down_port,
+                "transport": {
+                    "type": "xhttp",
+                    "downloadSettings": {
+                        "server": "127.0.0.1", "server_port": down_port,
+                        "transport": {"type": "xhttp"}
+                    }
+                }
+            }
+        });
+        let err = wrap_client(Box::pin(a), &bad_nested, &up_addr)
+            .await
+            .err()
+            .expect("wrap_client must reject nested downloadSettings");
+        assert!(
+            err.to_string().contains("nested downloadSettings"),
+            "unexpected err: {err}"
+        );
+
+        up_srv.abort();
+        down_srv.abort();
     }
 }
