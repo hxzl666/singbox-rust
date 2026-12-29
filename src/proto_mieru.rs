@@ -457,7 +457,19 @@ pub(crate) fn outbound_binding_check_limit(v: &Value) -> Result<Option<usize>> {
     Ok(None)
 }
 
-fn parse_outbound_config(v: &Value, reg: &Registry) -> Result<OutboundConfig> {
+struct ParsedOutboundFields {
+    tag: String,
+    server: String,
+    ports: Vec<u16>,
+    transport: Transport,
+    user: UserCred,
+    max_sessions: usize,
+    handshake_mode: HandshakeMode,
+    network: NetworkFilter,
+    detour_tag: Option<String>,
+}
+
+fn parse_outbound_fields(v: &Value) -> Result<ParsedOutboundFields> {
     check_traffic_pattern(v)?;
     let tag = s_strict(v, "tag", "mieru outbound")?
         .unwrap_or("")
@@ -467,20 +479,18 @@ fn parse_outbound_config(v: &Value, reg: &Registry) -> Result<OutboundConfig> {
     let handshake_mode = parse_handshake_mode(v)?;
     let network = parse_network_filter(v)?;
 
-    let detour =
-        match s_strict(v, "detour", "mieru outbound")?.filter(|x| !x.is_empty()) {
-            Some(dtag) => {
-                if transport == Transport::Udp {
-                    return Err(anyhow!(
+    let detour_tag = match s_strict(v, "detour", "mieru outbound")?.filter(|x| !x.is_empty()) {
+        Some(dtag) => {
+            if transport == Transport::Udp {
+                return Err(anyhow!(
                     "mieru outbound {tag}: detour is only supported with TCP transport, not UDP"
                 ));
-                }
-                Some(reg.get(dtag).map_err(|_| {
-                    anyhow!("mieru outbound {tag}: detour outbound not found: {dtag}")
-                })?)
             }
-            None => None,
-        };
+            Some(dtag.to_string())
+        }
+        None => None,
+    };
+    let has_detour = detour_tag.is_some();
 
     let username = s_strict(v, "username", "mieru outbound")?
         .filter(|x| !x.is_empty())
@@ -497,7 +507,7 @@ fn parse_outbound_config(v: &Value, reg: &Registry) -> Result<OutboundConfig> {
             ));
         }
         Some(host) => host.to_string(),
-        None if detour.is_some() => "0.0.0.0".to_string(),
+        None if has_detour => "0.0.0.0".to_string(),
         None => return Err(anyhow!("mieru outbound: missing server")),
     };
 
@@ -516,7 +526,7 @@ fn parse_outbound_config(v: &Value, reg: &Registry) -> Result<OutboundConfig> {
     };
 
     if ports.is_empty() {
-        if detour.is_some() {
+        if has_detour {
             ports.push(0);
         } else {
             return Err(anyhow!(
@@ -525,7 +535,7 @@ fn parse_outbound_config(v: &Value, reg: &Registry) -> Result<OutboundConfig> {
         }
     }
 
-    Ok(OutboundConfig {
+    Ok(ParsedOutboundFields {
         tag,
         server,
         ports,
@@ -534,51 +544,44 @@ fn parse_outbound_config(v: &Value, reg: &Registry) -> Result<OutboundConfig> {
         max_sessions,
         handshake_mode,
         network,
+        detour_tag,
+    })
+}
+
+fn parse_outbound_config(v: &Value, reg: &Registry) -> Result<OutboundConfig> {
+    let parsed = parse_outbound_fields(v)?;
+    let detour = match parsed.detour_tag.as_deref() {
+        Some(dtag) => Some(reg.get(dtag).map_err(|_| {
+            anyhow!(
+                "mieru outbound {}: detour outbound not found: {dtag}",
+                parsed.tag
+            )
+        })?),
+        None => None,
+    };
+
+    Ok(OutboundConfig {
+        tag: parsed.tag,
+        server: parsed.server,
+        ports: parsed.ports,
+        transport: parsed.transport,
+        user: parsed.user,
+        max_sessions: parsed.max_sessions,
+        handshake_mode: parsed.handshake_mode,
+        network: parsed.network,
         detour,
     })
 }
 
-/// `validate_config` entry point: value semantics of the mieru
-/// port-list fields (range format, 1..=65535) and enum fields,
-/// reusing the runtime parsers so validate and build/check agree
-/// (VALIDATE-NAIVE-SEMANTICS-01 same-class). Completeness
-/// (required users/server) stays with the builder.
+/// `validate_config` entry point: shares `parse_inbound_config(v, false)`
+/// and `parse_outbound_fields(v)` directly with the runtime builders so
+/// required users/creds/server/ports, detour+UDP, port-list format/range,
+/// and enum checks cannot drift.
 pub(crate) fn validate_semantics(v: &Value, inbound: bool) -> Result<()> {
-    check_traffic_pattern(v)?;
-    let transport = parse_transport(v)?;
     if inbound {
-        if v.get("listen_port").is_some_and(|x| !x.is_null()) {
-            u_strict_range(v, "listen_port", "mieru inbound", 1, 65535)?;
-        }
-        if let Some(lps) = v.get("listen_ports").filter(|x| !x.is_null()) {
-            parse_ports_list(lps, "listen_ports")?;
-        }
+        let _ = parse_inbound_config(v, false)?;
     } else {
-        parse_multiplexing(v)?;
-        parse_handshake_mode(v)?;
-        parse_network_filter(v)?;
-        if v.get("server_port").is_some_and(|x| !x.is_null()) {
-            u_strict_range(v, "server_port", "mieru outbound", 1, 65535)?;
-        }
-        if let Some(sps) = v.get("server_ports").filter(|x| !x.is_null()) {
-            parse_ports_list(sps, "server_ports")?;
-        }
-    }
-    // Mirror the runtime exactly: inbound parses every binding,
-    // outbound stops at the first transport match, so bindings
-    // after it are inert and not checked.
-    parse_port_bindings(v, transport, !inbound)?;
-    // Bracketed/whitespace/control server host rejects like the
-    // builder (empty is completeness / detour-omitted, left to
-    // the builder).
-    if !inbound {
-        if let Some(host) = s_strict(v, "server", "mieru outbound")? {
-            if !host.is_empty() && !is_valid_bare_host(host) {
-                return Err(anyhow!(
-                    "mieru outbound: server '{host}' is not a valid host"
-                ));
-            }
-        }
+        let _ = parse_outbound_fields(v)?;
     }
     Ok(())
 }
@@ -2943,6 +2946,7 @@ pub fn build_outbound(v: &Value, reg: &Registry) -> Result<Option<OutboundRef>> 
         return Ok(None);
     }
     let cfg = parse_outbound_config(v, reg)?;
+    crate::validate::validate_outbound_schema_for_kind("mieru", v, "mieru outbound")?;
     Ok(Some(Arc::new(MieruOutbound {
         cfg,
         cache: KeyCache::default(),
@@ -2953,6 +2957,7 @@ pub fn build_outbound(v: &Value, reg: &Registry) -> Result<Option<OutboundRef>> 
 
 pub fn validate_inbound(v: &Value) -> Result<()> {
     let _ = parse_inbound_config(v, false)?;
+    crate::validate::validate_inbound_schema_for_kind("mieru", v, "mieru inbound")?;
     Ok(())
 }
 
@@ -2962,6 +2967,7 @@ pub async fn handle_stream(
     router: Arc<crate::route::Router>,
 ) -> Result<()> {
     let cfg = Arc::new(parse_inbound_config(v, false)?);
+    crate::validate::validate_inbound_schema_for_kind("mieru", v, "mieru inbound")?;
     if cfg.transport != Transport::Tcp {
         return Err(anyhow!(
             "mieru handle_stream requires TCP transport, got {}",
@@ -2973,6 +2979,7 @@ pub async fn handle_stream(
 
 pub async fn serve_inbound(v: Value, router: Arc<crate::route::Router>) -> Result<()> {
     let cfg = Arc::new(parse_inbound_config(&v, true)?);
+    crate::validate::validate_inbound_schema_for_kind("mieru", &v, "mieru inbound")?;
     let cache = KeyCache::default();
 
     match cfg.transport {

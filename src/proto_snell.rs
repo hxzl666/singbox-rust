@@ -186,16 +186,21 @@ fn reject_v6_fields(v: &Value) -> Result<()> {
     Ok(())
 }
 
-/// `validate_config` entry point: version/obfs/network value
-/// semantics via the same parsers the inbound/outbound builders
-/// use, so validate and build/check cannot drift
-/// (VALIDATE-SNELL-SEMANTICS-01). Completeness (psk/server) stays
-/// with the builders.
-pub(crate) fn validate_semantics(v: &Value) -> Result<()> {
-    reject_v6_fields(v)?;
-    let version = parse_version(v)?;
-    parse_obfs(v, version)?;
-    parse_network(v)?;
+/// `validate_config` entry point (outbound): shares `parse_outbound_cfg`
+/// with `build_outbound` so required `psk`/`server`/`server_port`,
+/// version/obfs/network, and v6 field checks cannot drift.
+pub(crate) fn validate_outbound_semantics(v: &Value) -> Result<()> {
+    let has_detour = s_strict(v, "detour", "snell outbound")?.is_some_and(|x| !x.is_empty());
+    let _ = parse_outbound_cfg(v, has_detour)?;
+    Ok(())
+}
+
+/// `validate_config` entry point (inbound): shares `parse_inbound_cfg`
+/// with `validate_inbound`, `serve_inbound`, and `handle_stream` so
+/// `listen_port` 1..=65535, required `psk`/`users`, version/obfs/network,
+/// and v6 field checks cannot drift.
+pub(crate) fn validate_inbound_semantics(v: &Value) -> Result<()> {
+    let _ = parse_inbound_cfg(v)?;
     Ok(())
 }
 
@@ -1386,6 +1391,7 @@ pub fn build_outbound(v: &Value, reg: &Registry) -> Result<Option<OutboundRef>> 
         None => None,
     };
     let cfg = parse_outbound_cfg(v, detour.is_some())?;
+    crate::validate::validate_outbound_schema_for_kind("snell", v, "snell outbound")?;
     Ok(Some(Arc::new(SnellOutbound { cfg, detour })))
 }
 
@@ -1395,11 +1401,13 @@ pub fn build_outbound(v: &Value, reg: &Registry) -> Result<Option<OutboundRef>> 
 
 pub fn validate_inbound(v: &Value) -> Result<()> {
     let _ = parse_inbound_cfg(v)?;
+    crate::validate::validate_inbound_schema_for_kind("snell", v, "snell inbound")?;
     Ok(())
 }
 
 pub async fn serve_inbound(v: Value, router: Arc<crate::route::Router>) -> Result<()> {
     let cfg = Arc::new(parse_inbound_cfg(&v)?);
+    crate::validate::validate_inbound_schema_for_kind("snell", &v, "snell inbound")?;
     let listen = parse_listen_ip(&v, "snell inbound", "0.0.0.0")?;
     let port = u_strict_range(&v, "listen_port", "snell inbound", 1, 65535)?
         .ok_or_else(|| anyhow!("snell inbound: missing required field 'listen_port'"))?
@@ -1429,6 +1437,7 @@ pub async fn handle_stream(
     router: Arc<crate::route::Router>,
 ) -> Result<()> {
     let cfg = Arc::new(parse_inbound_cfg(v)?);
+    crate::validate::validate_inbound_schema_for_kind("snell", v, "snell inbound")?;
     handle_conn(stream, cfg, router).await
 }
 

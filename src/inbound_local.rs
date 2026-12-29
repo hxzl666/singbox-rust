@@ -74,7 +74,7 @@ fn parse_config_inner(v: &Value, check_schema: bool) -> Result<LocalInboundConfi
         format!("{kind} inbound '{tag}'")
     };
     if check_schema {
-        crate::validate::validate_inbound_item_fields(v, &kind, &ctx)?;
+        crate::validate::validate_inbound_schema_for_kind(&kind, v, &ctx)?;
     }
     let listen = parse_listen_ip(v, &ctx, "127.0.0.1")?;
     // 0..=65535 allows ephemeral port 0 for listen_port while rejecting wraps (>65535).
@@ -107,12 +107,12 @@ fn parse_config(v: &Value) -> Result<LocalInboundConfig> {
     parse_config_inner(v, true)
 }
 
-pub fn validate_inbound(v: &Value) -> Result<()> {
-    parse_config_inner(v, true).map(|_| ())
+pub(crate) fn validate_inbound_semantics(v: &Value) -> Result<()> {
+    parse_config_inner(v, false).map(|_| ())
 }
 
-pub(crate) fn validate_inbound_parsed(v: &Value) -> Result<()> {
-    parse_config_inner(v, false).map(|_| ())
+pub fn validate_inbound(v: &Value) -> Result<()> {
+    parse_config_inner(v, true).map(|_| ())
 }
 
 pub async fn serve(v: Value, router: Arc<Router>) -> Result<()> {
