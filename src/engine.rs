@@ -81,10 +81,14 @@ impl Engine {
                 }
             }
         }
+        let mut inbound_tags = Vec::with_capacity(inbounds_arr.len());
         for v in &inbounds_arr {
             if !v.is_object() {
                 return Err(anyhow!("inbound must be an object, got {v}"));
             }
+            inbound_tags.push(s_strict(v, "tag", "inbound")?.unwrap_or("").to_string());
+        }
+        for v in &inbounds_arr {
             let kind = s_strict(v, "type", "inbound")?.unwrap_or("");
             let tag = s_strict(v, "tag", "inbound")?.unwrap_or("");
             let _detour = s_strict(v, "detour", "inbound")?;
@@ -115,14 +119,28 @@ impl Engine {
                     }
                 }
             }
-            if matches!(kind, "socks" | "http" | "mixed") {
-                crate::inbound_local::validate_inbound(v)?;
-            } else if kind == "tproxy" {
-                crate::tun_in::validate_transparent_inbound(v, true)?;
-            } else if kind == "redirect" {
-                crate::tun_in::validate_transparent_inbound(v, false)?;
-            } else if matches!(kind, "hysteria2" | "tuic") {
-                crate::quic_proto::validate_inbound(v)?;
+            match kind {
+                "socks" | "http" | "mixed" => crate::inbound_local::validate_inbound(v)?,
+                "tproxy" => crate::tun_in::validate_transparent_inbound(v, true)?,
+                "redirect" => crate::tun_in::validate_transparent_inbound(v, false)?,
+                "hysteria2" | "tuic" => crate::quic_proto::validate_inbound(v)?,
+                "shadowtls" => {
+                    crate::proto_shadowtls::validate_inbound(v)?;
+                    let detour = s_strict(v, "detour", "shadowtls inbound")?.unwrap_or("");
+                    if !inbound_tags.iter().any(|t| t == detour) {
+                        return Err(anyhow!(
+                            "shadowtls inbound {tag}: detour inbound not found: {detour}"
+                        ));
+                    }
+                }
+                "snell" => crate::proto_snell::validate_inbound(v)?,
+                "mieru" => crate::proto_mieru::validate_inbound(v)?,
+                "naive" => crate::proto_naive::validate_inbound(v)?,
+                "shadowsocks" => crate::proto_ss::validate_inbound(v)?,
+                "anytls" => crate::proto_vless_trojan::validate_anytls_inbound(v)?,
+                "tun" => crate::tun_in::validate_tun_inbound(v)?,
+                "vmess" | "vless" | "trojan" => {}
+                other => return Err(anyhow!("unsupported inbound type: {other}")),
             }
         }
         if all.is_empty() {
@@ -428,44 +446,9 @@ pub fn check(cfg: &Value) -> Result<Vec<String>> {
         let ob = eng.registry.get(tag)?;
         lines.push(format!("outbound {} ({})", ob.tag(), ob.kind()));
     }
-    for v in arr_strict(cfg, "outbounds", "config")?
-        .into_iter()
-        .chain(arr_strict(cfg, "endpoints", "config")?)
-    {
-        crate::reality::validate_outbound(v)?;
-    }
-    let inbounds = arr_strict(cfg, "inbounds", "config")?;
-    let mut inbound_tags = Vec::with_capacity(inbounds.len());
-    for v in &inbounds {
-        inbound_tags.push(s_strict(v, "tag", "inbound")?.unwrap_or("").to_string());
-    }
-    for v in inbounds {
-        crate::reality::validate_inbound(v)?;
+    for v in arr_strict(cfg, "inbounds", "config")? {
         let kind = s_strict(v, "type", "inbound")?.unwrap_or("");
         let tag = s_strict(v, "tag", "inbound")?.unwrap_or("");
-        match kind {
-            "shadowtls" => {
-                crate::proto_shadowtls::validate_inbound(v)?;
-                let detour = s_strict(v, "detour", "shadowtls inbound")?.unwrap_or("");
-                if !inbound_tags.iter().any(|t| t == detour) {
-                    return Err(anyhow!(
-                        "shadowtls inbound {tag}: detour inbound not found: {detour}"
-                    ));
-                }
-            }
-            "snell" => crate::proto_snell::validate_inbound(v)?,
-            "mieru" => crate::proto_mieru::validate_inbound(v)?,
-            "naive" => crate::proto_naive::validate_inbound(v)?,
-            "shadowsocks" => crate::proto_ss::validate_inbound(v)?,
-            "anytls" => crate::proto_vless_trojan::validate_anytls_inbound(v)?,
-            "tun" => crate::tun_in::validate_tun_inbound(v)?,
-            "socks" | "http" | "mixed" => crate::inbound_local::validate_inbound(v)?,
-            "tproxy" => crate::tun_in::validate_transparent_inbound(v, true)?,
-            "redirect" => crate::tun_in::validate_transparent_inbound(v, false)?,
-            "hysteria2" | "tuic" => crate::quic_proto::validate_inbound(v)?,
-            "vmess" | "vless" | "trojan" => {}
-            other => return Err(anyhow!("unsupported inbound type: {other}")),
-        }
         lines.push(format!("inbound {tag} ({kind})"));
     }
     if let Some(api) = crate::compat::parse_experimental(cfg)? {

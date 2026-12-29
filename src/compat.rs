@@ -142,24 +142,7 @@ const CACHE_FILE_FIELDS: &[&str] = &[
     "store_fakeip",
     "store_rdrc",
     "store_dns",
-];
-
-const CLASH_API_FIELDS: &[&str] = &[
-    "external_controller",
-    "external_ui",
-    "external_ui_download_url",
-    "external_ui_download_detour",
-    "external_ui_http_client",
-    "secret",
-    "access_control_allow_origin",
-    "access_control_allow_private_network",
-    "default_mode",
-    // Deprecated since 1.8, migrated to experimental.cache_file:
-    "store_mode",
-    "store_selected",
-    "store_fakeip",
-    "cache_file",
-    "cache_id",
+    "rdrc_timeout",
 ];
 
 /// Parse `experimental` into typed Clash API + cache config, applying the
@@ -178,37 +161,23 @@ pub fn parse_experimental(cfg: &Value) -> Result<Option<ClashApiConfig>> {
     if exp.is_null() {
         return Ok(None);
     }
+    parse_experimental_section(exp)
+}
+
+/// Shared validator + parser for the `experimental` JSON object.
+/// Called by both `validate::validate_experimental` and `parse_experimental`
+/// so validate, `Engine::new`, `check`, and `ClashApi::from_config` cannot drift.
+pub(crate) fn parse_experimental_section(exp: &Value) -> Result<Option<ClashApiConfig>> {
     reject_unknown(
         exp,
         &["cache_file", "clash_api", "v2ray_api", "debug"],
         "experimental",
     )?;
-    // v2ray_api/debug are unimplemented, but all-default values
-    // (empty listen, stats.enabled=false, empty object) are accepted
-    // like the strict validator does; any non-default leaf is loud.
-    fn has_non_default_leaf(v: &Value) -> bool {
-        match v {
-            Value::Null | Value::Bool(false) => false,
-            Value::Bool(true) => true,
-            Value::Number(n) => n.as_f64().map(|f| f != 0.0).unwrap_or(true),
-            Value::String(s) => !s.is_empty(),
-            Value::Array(a) => a.iter().any(has_non_default_leaf),
-            Value::Object(o) => o.values().any(has_non_default_leaf),
-        }
+    if let Some(v2) = exp.get("v2ray_api").filter(|v| !v.is_null()) {
+        crate::validate::validate_v2ray_api(v2)?;
     }
-    if let Some(v2) = exp.get("v2ray_api") {
-        if !v2.is_null() && has_non_default_leaf(v2) {
-            return Err(anyhow!(
-                "experimental.v2ray_api: unsupported feature (gRPC stats service not implemented in this kernel)"
-            ));
-        }
-    }
-    if let Some(dbg) = exp.get("debug") {
-        if !dbg.is_null() && has_non_default_leaf(dbg) {
-            return Err(anyhow!(
-                "experimental.debug: unsupported feature (debug options not implemented in this kernel)"
-            ));
-        }
+    if let Some(dbg) = exp.get("debug").filter(|v| !v.is_null()) {
+        crate::validate::validate_debug(dbg)?;
     }
     let clash = exp.get("clash_api").filter(|v| !v.is_null());
     let cache_sec = exp.get("cache_file").filter(|v| !v.is_null());
@@ -239,6 +208,13 @@ pub fn parse_experimental(cfg: &Value) -> Result<Option<ClashApiConfig>> {
                 ));
             }
         }
+        if let Some(t) = opt_string(sec, "rdrc_timeout", "experimental.cache_file")? {
+            if !t.is_empty() {
+                return Err(anyhow!(
+                    "experimental.cache_file.rdrc_timeout: unsupported feature (only used with store_rdrc, which is not implemented in this kernel)"
+                ));
+            }
+        }
     }
 
     // --- clash_api section + legacy migration ---
@@ -248,58 +224,14 @@ pub fn parse_experimental(cfg: &Value) -> Result<Option<ClashApiConfig>> {
     let mut legacy_store_mode: Option<bool> = None;
     let mut legacy_store_selected: Option<bool> = None;
     if let Some(c) = clash {
-        reject_unknown(c, CLASH_API_FIELDS, "experimental.clash_api")?;
-        out.external_controller =
-            opt_string(c, "external_controller", "experimental.clash_api")?.unwrap_or_default();
+        let parsed = crate::clash_api::parse_and_validate(c)?;
+        out.external_controller = parsed.external_controller.unwrap_or_default();
         out.external_ui =
             opt_string(c, "external_ui", "experimental.clash_api")?.unwrap_or_default();
-        out.secret = opt_string(c, "secret", "experimental.clash_api")?.unwrap_or_default();
-        if let Some(m) = opt_string(c, "default_mode", "experimental.clash_api")? {
-            if !m.is_empty() {
-                out.default_mode = m.to_ascii_lowercase();
-            }
-        }
-        out.access_control_allow_private_network = opt_bool(
-            c,
-            "access_control_allow_private_network",
-            "experimental.clash_api",
-        )?
-        .unwrap_or(false);
-        match c.get("access_control_allow_origin") {
-            None | Some(Value::Null) => {}
-            Some(Value::String(x)) => out.access_control_allow_origin.push(x.clone()),
-            Some(Value::Array(items)) => {
-                for it in items {
-                    let x = it.as_str().ok_or_else(|| {
-                        anyhow!("experimental.clash_api.access_control_allow_origin: must be string list")
-                    })?;
-                    out.access_control_allow_origin.push(x.to_string());
-                }
-            }
-            Some(other) => {
-                return Err(anyhow!(
-                    "experimental.clash_api.access_control_allow_origin: must be string or string list, got {other}"
-                ))
-            }
-        }
-        if let Some(url) = opt_string(c, "external_ui_download_url", "experimental.clash_api")? {
-            if !url.is_empty() {
-                return Err(anyhow!(
-                    "experimental.clash_api.external_ui_download_url: unsupported feature (UI auto-download not implemented; pre-populate external_ui directory)"
-                ));
-            }
-        }
-        for k in ["external_ui_download_detour", "external_ui_http_client"] {
-            match c.get(k) {
-                None | Some(Value::Null) => {}
-                Some(Value::String(x)) if x.is_empty() => {}
-                Some(_) => {
-                    return Err(anyhow!(
-                        "experimental.clash_api.{k}: unsupported feature (only used for external UI download, which is not implemented)"
-                    ))
-                }
-            }
-        }
+        out.secret = parsed.secret.unwrap_or_default();
+        out.default_mode = parsed.default_mode;
+        out.access_control_allow_origin = parsed.allow_origin;
+        out.access_control_allow_private_network = parsed.allow_private_network;
         legacy_path = opt_string(c, "cache_file", "experimental.clash_api")?;
         legacy_id = opt_string(c, "cache_id", "experimental.clash_api")?;
         legacy_fakeip = opt_bool(c, "store_fakeip", "experimental.clash_api")?;

@@ -58,17 +58,8 @@ const NTP_KEYS: &[&str] = &[
     "protect_path",
 ];
 
-const EXPERIMENTAL_KEYS: &[&str] = &["clash_api", "v2ray_api", "cache_file", "debug"];
 const V2RAY_API_KEYS: &[&str] = &["listen", "stats"];
 const V2RAY_API_STATS_KEYS: &[&str] = &["enabled", "inbounds", "outbounds", "users"];
-const CACHE_FILE_KEYS: &[&str] = &[
-    "enabled",
-    "path",
-    "cache_id",
-    "store_fakeip",
-    "store_rdrc",
-    "rdrc_timeout",
-];
 const DEBUG_KEYS: &[&str] = &[
     "listen",
     "gc_percent",
@@ -568,6 +559,7 @@ pub(crate) fn dial_field_type(k: &str) -> Option<FieldType> {
         | "network_strategy"
         | "protect_path" => Str,
         "routing_mark" => Uint,
+        "udp_timeout" => Duration,
         "reuse_addr"
         | "tcp_fast_open"
         | "tcp_multi_path"
@@ -593,6 +585,7 @@ fn listen_field_type(k: &str) -> Option<FieldType> {
         | "sniff_timeout"
         | "domain_strategy" => Str,
         "routing_mark" => Uint,
+        "udp_timeout" => Duration,
         "reuse_addr"
         | "tcp_fast_open"
         | "tcp_multi_path"
@@ -847,6 +840,7 @@ fn wired_field_type(kind: &str, k: &str) -> Option<FieldType> {
         | "reuse"
         | "quic"
         | "ignore_client_bandwidth"
+        | "disable_chrome_parrot"
         | "endpoint_independent_nat"
         | "system" => Bool,
         "listen_port"
@@ -922,8 +916,7 @@ fn wired_field_type(kind: &str, k: &str) -> Option<FieldType> {
         | "peer_public_key"
         | "public_key"
         | "connection_rotation_interval" => Str,
-        "outbounds"
-        | "address"
+        "address"
         | "inet4_address"
         | "inet6_address"
         | "local_address"
@@ -950,7 +943,7 @@ fn wired_field_type(kind: &str, k: &str) -> Option<FieldType> {
         "stream_receive_window" | "connection_receive_window" | "quic_session_receive_window" => {
             UintOrStr
         }
-        "padding_scheme" | "protocols" | "server_entries" => StrArray,
+        "outbounds" | "padding_scheme" | "protocols" | "server_entries" => StrArray,
         "users" | "peers" | "port_bindings" | "portBindings" | "destinations" => Array,
         "tls"
         | "transport"
@@ -1067,9 +1060,29 @@ pub fn validate_config(cfg: &Value) -> Result<()> {
         validate_outbounds(v, &mut outbound_tags)?;
     }
 
+    // 9b. Outbound/endpoint dependency graph (detour + selector/urltest
+    // members must exist and form a DAG, matching Engine::new).
+    validate_outbound_dependencies(cfg, &outbound_tags)?;
+
     // 10. route (note: Router::new also calls validate_route_section + checks route.final)
     if let Some(v) = obj.get("route").filter(|v| !v.is_null()) {
         validate_route_section(v)?;
+        if let Some(final_tag) = v
+            .get("final")
+            .and_then(|x| x.as_str())
+            .filter(|t| !t.is_empty())
+        {
+            let exists = if outbound_tags.is_empty() {
+                // Engine::new synthesizes a "direct" outbound when both
+                // outbounds and endpoints are absent/empty.
+                final_tag == "direct"
+            } else {
+                outbound_tags.contains(final_tag)
+            };
+            if !exists {
+                return Err(anyhow!("route.final: outbound not found: '{final_tag}'"));
+            }
+        }
     }
 
     // 11. dns section: builder-equivalent shared parse
@@ -1120,6 +1133,8 @@ fn check_tls_acme_and_provider(tls: &Value, ctx: &str) -> Result<()> {
                 check_field_type(&format!("{ctx}.acme"), k, val, ty)?;
             }
         }
+        crate::core::u16_strict(acme, "alternative_http_port", &format!("{ctx}.acme"))?;
+        crate::core::u16_strict(acme, "alternative_tls_port", &format!("{ctx}.acme"))?;
         if acme_obj.get("enabled") != Some(&Value::Bool(false)) {
             return Err(anyhow!(
                 "{ctx}: tls.acme not implemented (use certificate_path/key_path)"
@@ -1193,6 +1208,7 @@ fn validate_ntp(v: &Value) -> Result<()> {
             check_field_type("ntp", k, val, ty)?;
         }
     }
+    crate::core::u16_strict(v, "server_port", "ntp")?;
     if obj.get("enabled") != Some(&Value::Bool(false)) {
         return Err(anyhow!("ntp not implemented"));
     }
@@ -1219,124 +1235,83 @@ fn validate_certificate_providers(v: &Value) -> Result<()> {
     Ok(())
 }
 
-fn validate_experimental(v: &Value) -> Result<()> {
-    let obj = v
+pub(crate) fn validate_v2ray_api(val: &Value) -> Result<()> {
+    let va = val
         .as_object()
-        .ok_or_else(|| anyhow!("experimental must be a JSON object"))?;
-    for (k, val) in obj {
-        if !EXPERIMENTAL_KEYS.contains(&k.as_str()) {
-            return Err(anyhow!("experimental: unknown field '{k}'"));
+        .ok_or_else(|| anyhow!("experimental.v2ray_api must be a JSON object"))?;
+    for vk in va.keys() {
+        if !V2RAY_API_KEYS.contains(&vk.as_str()) {
+            return Err(anyhow!("experimental.v2ray_api: unknown field '{vk}'"));
         }
-        if val.is_null() {
-            continue;
+    }
+    if let Some(listen) = va.get("listen") {
+        if !listen.is_null() && !listen.is_string() {
+            return Err(anyhow!("experimental.v2ray_api.listen must be a string"));
         }
-        match k.as_str() {
-            "clash_api" => {
-                crate::clash_api::parse_and_validate(val)?;
+        if is_non_default(listen) {
+            return Err(anyhow!(
+                "experimental.v2ray_api not implemented (listen is unsupported)"
+            ));
+        }
+    }
+    if let Some(stats) = va.get("stats").filter(|s| !s.is_null()) {
+        let sobj = stats
+            .as_object()
+            .ok_or_else(|| anyhow!("experimental.v2ray_api.stats must be a JSON object"))?;
+        for (sk, sv) in sobj {
+            if !V2RAY_API_STATS_KEYS.contains(&sk.as_str()) {
+                return Err(anyhow!(
+                    "experimental.v2ray_api.stats: unknown field '{sk}'"
+                ));
             }
-            "v2ray_api" => {
-                let va = val
-                    .as_object()
-                    .ok_or_else(|| anyhow!("experimental.v2ray_api must be a JSON object"))?;
-                for vk in va.keys() {
-                    if !V2RAY_API_KEYS.contains(&vk.as_str()) {
-                        return Err(anyhow!("experimental.v2ray_api: unknown field '{vk}'"));
-                    }
-                }
-                if let Some(listen) = va.get("listen") {
-                    if !listen.is_null() && !listen.is_string() {
-                        return Err(anyhow!("experimental.v2ray_api.listen must be a string"));
-                    }
-                    if is_non_default(listen) {
+            if sv.is_null() {
+                continue;
+            }
+            match sk.as_str() {
+                "enabled" => {
+                    if !sv.is_boolean() {
                         return Err(anyhow!(
-                            "experimental.v2ray_api not implemented (listen is unsupported)"
+                            "experimental.v2ray_api.stats.enabled must be a boolean"
                         ));
                     }
                 }
-                if let Some(stats) = va.get("stats").filter(|s| !s.is_null()) {
-                    let sobj = stats.as_object().ok_or_else(|| {
-                        anyhow!("experimental.v2ray_api.stats must be a JSON object")
-                    })?;
-                    for (sk, sv) in sobj {
-                        if !V2RAY_API_STATS_KEYS.contains(&sk.as_str()) {
-                            return Err(anyhow!(
-                                "experimental.v2ray_api.stats: unknown field '{sk}'"
-                            ));
-                        }
-                        if sv.is_null() {
-                            continue;
-                        }
-                        match sk.as_str() {
-                            "enabled" => {
-                                if !sv.is_boolean() {
-                                    return Err(anyhow!(
-                                        "experimental.v2ray_api.stats.enabled must be a boolean"
-                                    ));
-                                }
-                            }
-                            "inbounds" | "outbounds" | "users" => {
-                                validate_str_or_str_array(
-                                    sv,
-                                    &format!("experimental.v2ray_api.stats.{sk}"),
-                                )?;
-                            }
-                            _ => {}
-                        }
-                    }
-                    if sobj.get("enabled") == Some(&Value::Bool(true))
-                        || sobj.values().any(is_non_default)
-                    {
-                        return Err(anyhow!("experimental.v2ray_api.stats is not implemented"));
-                    }
+                "inbounds" | "outbounds" | "users" => {
+                    validate_str_or_str_array(sv, &format!("experimental.v2ray_api.stats.{sk}"))?;
                 }
+                _ => {}
             }
-            "cache_file" => {
-                let cf = val
-                    .as_object()
-                    .ok_or_else(|| anyhow!("experimental.cache_file must be a JSON object"))?;
-                for (ck, cv) in cf {
-                    if !CACHE_FILE_KEYS.contains(&ck.as_str()) && ck != "store_dns" {
-                        return Err(anyhow!("experimental.cache_file: unknown field '{ck}'"));
-                    }
-                    let ty = match ck.as_str() {
-                        "enabled" | "store_fakeip" | "store_rdrc" | "store_dns" => FieldType::Bool,
-                        _ => FieldType::Str,
-                    };
-                    check_field_type("experimental.cache_file", ck, cv, ty)?;
-                }
-                // cache_file is implemented (clash_api::CacheStore);
-                // store_dns/store_rdrc remain loud errors via compat.
-                for k in ["store_dns", "store_rdrc"] {
-                    if cf.get(k) == Some(&Value::Bool(true)) {
-                        return Err(anyhow!(
-                            "experimental.cache_file.{k}: unsupported feature (no DNS response-cache layer to persist in this kernel)"
-                        ));
-                    }
-                }
-            }
-            "debug" => {
-                let dbg = val
-                    .as_object()
-                    .ok_or_else(|| anyhow!("experimental.debug must be a JSON object"))?;
-                for (dk, dv) in dbg {
-                    if !DEBUG_KEYS.contains(&dk.as_str()) {
-                        return Err(anyhow!("experimental.debug: unknown field '{dk}'"));
-                    }
-                    let ty = match dk.as_str() {
-                        "listen" | "trace_back" => Some(FieldType::Str),
-                        "panic_on_fault" | "oom_killer" => Some(FieldType::Bool),
-                        "gc_percent" => Some(FieldType::Int),
-                        _ => Some(FieldType::Uint),
-                    };
-                    if typed_is_non_default("experimental.debug", dk, dv, ty)? {
-                        return Err(anyhow!("experimental.debug.{dk} not implemented"));
-                    }
-                }
-            }
-            _ => {}
+        }
+        if sobj.get("enabled") == Some(&Value::Bool(true)) || sobj.values().any(is_non_default) {
+            return Err(anyhow!("experimental.v2ray_api.stats is not implemented"));
         }
     }
     Ok(())
+}
+
+pub(crate) fn validate_debug(val: &Value) -> Result<()> {
+    let dbg = val
+        .as_object()
+        .ok_or_else(|| anyhow!("experimental.debug must be a JSON object"))?;
+    for (dk, dv) in dbg {
+        if !DEBUG_KEYS.contains(&dk.as_str()) {
+            return Err(anyhow!("experimental.debug: unknown field '{dk}'"));
+        }
+        let ty = match dk.as_str() {
+            "listen" | "trace_back" => Some(FieldType::Str),
+            "panic_on_fault" | "oom_killer" => Some(FieldType::Bool),
+            "gc_percent" => Some(FieldType::Int),
+            "memory_limit" => Some(FieldType::UintOrStr),
+            _ => Some(FieldType::Uint),
+        };
+        if typed_is_non_default("experimental.debug", dk, dv, ty)? {
+            return Err(anyhow!("experimental.debug.{dk} not implemented"));
+        }
+    }
+    Ok(())
+}
+
+fn validate_experimental(v: &Value) -> Result<()> {
+    crate::compat::parse_experimental_section(v).map(|_| ())
 }
 
 fn validate_endpoints(v: &Value, seen_tags: &mut HashSet<String>) -> Result<()> {
@@ -1347,13 +1322,15 @@ fn validate_endpoints(v: &Value, seen_tags: &mut HashSet<String>) -> Result<()> 
         let obj = ep
             .as_object()
             .ok_or_else(|| anyhow!("endpoints[{idx}] must be a JSON object"))?;
-        if let Some(tag_val) = obj.get("tag").filter(|x| !x.is_null()) {
-            let tag = tag_val
-                .as_str()
-                .ok_or_else(|| anyhow!("endpoints[{idx}].tag must be a string"))?;
-            if !tag.is_empty() && !seen_tags.insert(tag.to_string()) {
-                return Err(anyhow!("duplicate outbound/endpoint tag '{tag}'"));
+        let tag = match obj.get("tag") {
+            Some(Value::String(s)) if !s.is_empty() => s.as_str(),
+            None | Some(Value::Null) | Some(Value::String(_)) => {
+                return Err(anyhow!("endpoints[{idx}]: endpoint missing tag"));
             }
+            Some(_) => return Err(anyhow!("endpoints[{idx}].tag must be a string")),
+        };
+        if !seen_tags.insert(tag.to_string()) {
+            return Err(anyhow!("duplicate outbound/endpoint tag '{tag}'"));
         }
         if let Some(tv) = obj.get("type").filter(|x| !x.is_null()) {
             check_field_type(&format!("endpoints[{idx}]"), "type", tv, FieldType::Str)?;
@@ -1619,11 +1596,11 @@ pub fn validate_route_section(v: &Value) -> Result<()> {
             return Err(anyhow!("route.final must be a string"));
         }
     }
+    let mut seen_rs = HashSet::new();
     if let Some(rs_val) = obj.get("rule_set").filter(|x| !x.is_null()) {
         let arr = rs_val
             .as_array()
             .ok_or_else(|| anyhow!("route.rule_set must be a JSON array"))?;
-        let mut seen_rs = HashSet::new();
         for (idx, rs) in arr.iter().enumerate() {
             validate_rule_set_entry(rs, idx, &mut seen_rs)?;
         }
@@ -1633,7 +1610,7 @@ pub fn validate_route_section(v: &Value) -> Result<()> {
             .as_array()
             .ok_or_else(|| anyhow!("route.rules must be a JSON array"))?;
         for (idx, r) in arr.iter().enumerate() {
-            validate_route_rule(r, true, &format!("route.rules[{idx}]"))?;
+            validate_route_rule_with_sets(r, true, &format!("route.rules[{idx}]"), Some(&seen_rs))?;
         }
     }
     Ok(())
@@ -1709,9 +1686,6 @@ fn validate_rule_set_entry(v: &Value, idx: usize, seen_tags: &mut HashSet<String
             }
         }
     }
-    if let Some(tls) = obj.get("tls").filter(|x| !x.is_null()) {
-        validate_tls(tls, &format!("route.rule_set[{idx}].tls"))?;
-    }
     if rs_type == "local" {
         if obj
             .get("path")
@@ -1743,6 +1717,7 @@ fn validate_rule_set_entry(v: &Value, idx: usize, seen_tags: &mut HashSet<String
             .ok_or_else(|| anyhow!("route.rule_set[{idx}]: remote rule_set missing url"))?;
         crate::route::validate_http_url(url)
             .map_err(|e| anyhow!("route.rule_set[{idx}].url: {e}"))?;
+        crate::route::parse_remote_rule_set_tls(v, url, &format!("route.rule_set[{idx}]"))?;
         if let Some(dur_s) = obj
             .get("update_interval")
             .and_then(|x| x.as_str())
@@ -1767,6 +1742,15 @@ fn validate_rule_set_entry(v: &Value, idx: usize, seen_tags: &mut HashSet<String
 
 /// Validate a route rule (top-level or nested logical sub-rule, or headless rule_set rule).
 pub fn validate_route_rule(v: &Value, allow_action: bool, ctx: &str) -> Result<()> {
+    validate_route_rule_with_sets(v, allow_action, ctx, None)
+}
+
+fn validate_route_rule_with_sets(
+    v: &Value,
+    allow_action: bool,
+    ctx: &str,
+    known_rule_sets: Option<&HashSet<String>>,
+) -> Result<()> {
     let obj = v
         .as_object()
         .ok_or_else(|| anyhow!("{ctx} must be a JSON object"))?;
@@ -1961,13 +1945,27 @@ pub fn validate_route_rule(v: &Value, allow_action: bool, ctx: &str) -> Result<(
             return Err(anyhow!("{ctx}: logical rule missing 'rules' array"));
         };
         for (si, sr) in sub_rules.iter().enumerate() {
-            validate_route_rule(sr, false, &format!("{ctx}.rules[{si}]"))?;
+            validate_route_rule_with_sets(
+                sr,
+                false,
+                &format!("{ctx}.rules[{si}]"),
+                known_rule_sets,
+            )?;
         }
     }
+    // Value semantics (regex, CIDR, port_range, query_type, action=route
+    // required outbound, resolve strategy, sniff sniffer, rule_set refs)
+    // via the router's shared parser.
+    crate::route::validate_route_rule_semantics(v, allow_action, known_rule_sets)
+        .map_err(|e| anyhow!("{ctx}: {e}"))?;
     Ok(())
 }
 
-fn validate_tls(v: &Value, ctx: &str) -> Result<()> {
+pub(crate) fn validate_tls(v: &Value, ctx: &str) -> Result<()> {
+    validate_tls_inner(v, ctx, false)
+}
+
+fn validate_tls_inner(v: &Value, ctx: &str, is_inbound: bool) -> Result<()> {
     let obj = v
         .as_object()
         .ok_or_else(|| anyhow!("{ctx} must be a JSON object"))?;
@@ -2039,9 +2037,13 @@ fn validate_tls(v: &Value, ctx: &str) -> Result<()> {
             }
             // uTLS shaping is implemented (best-effort rustls shaping,
             // labelled approximate in README); validate the fingerprint
-            // eagerly so unknown names fail at check time. Inbound-side
-            // rejection (client-only) lives in Engine::new.
+            // eagerly so unknown names fail at check time.
             crate::tls_util::validate_utls(v)?;
+            if is_inbound && crate::tls_util::utls_enabled(v) {
+                return Err(anyhow!(
+                    "{ctx}: tls.utls is client-only and not supported on inbounds"
+                ));
+            }
             continue;
         }
         if TLS_UNWIRED_KEYS.contains(&ks) {
@@ -2120,7 +2122,7 @@ fn validate_handshake_obj(v: &Value, ctx: &str) -> Result<()> {
     Ok(())
 }
 
-fn validate_transport_obj(v: &Value, ctx: &str) -> Result<()> {
+fn validate_transport_obj(v: &Value, ctx: &str, tls: &Value) -> Result<()> {
     let obj = v
         .as_object()
         .ok_or_else(|| anyhow!("{ctx} must be a JSON object"))?;
@@ -2132,6 +2134,13 @@ fn validate_transport_obj(v: &Value, ctx: &str) -> Result<()> {
         .and_then(|x| x.as_str())
         .unwrap_or("")
         .to_ascii_lowercase();
+    // xhttp / splithttp owns its full Xray SplitHTTP schema (extra,
+    // xPaddingBytes, xmux, downloadSettings, etc.) plus TLS ALPN
+    // version decision; delegate directly to xhttp::validate.
+    if matches!(ttype.as_str(), "xhttp" | "splithttp") {
+        crate::xhttp::validate(v, tls)?;
+        return Ok(());
+    }
     let (wired, unwired): (&[&str], &[&str]) = match ttype.as_str() {
         // Absent/empty type and tcp/raw are the raw transport the
         // runtime wraps as a no-op.
@@ -2153,7 +2162,6 @@ fn validate_transport_obj(v: &Value, ctx: &str) -> Result<()> {
             &[],
         ),
         "httpupgrade" => (&["type", "host", "path", "headers"], &[]),
-        "xhttp" | "splithttp" => (&["type", "host", "path", "headers", "mode"], &[]),
         "grpc" => (
             &["type", "service_name", "host", "headers"],
             &["idle_timeout", "ping_timeout", "permit_without_stream"],
@@ -2190,16 +2198,9 @@ fn validate_transport_obj(v: &Value, ctx: &str) -> Result<()> {
         }
         return Err(anyhow!("{ctx} ({ttype}): unknown field '{k}'"));
     }
-    // Value semantics (xhttp mode enum / headers, http transport
-    // durations) via the runtime parsers.
-    match ttype.as_str() {
-        "xhttp" | "splithttp" => {
-            crate::xhttp::parse_config(v)?;
-        }
-        "http" => {
-            crate::transport_http::parse_config(v)?;
-        }
-        _ => {}
+    // Value semantics (http transport durations) via the runtime parser.
+    if ttype == "http" {
+        crate::transport_http::parse_config(v)?;
     }
     Ok(())
 }
@@ -2507,6 +2508,7 @@ fn validate_inbounds(v: &Value) -> Result<()> {
         .as_array()
         .ok_or_else(|| anyhow!("inbounds must be a JSON array"))?;
     let mut seen_tags = HashSet::new();
+    let mut inbound_tags = Vec::with_capacity(arr.len());
     for (idx, item) in arr.iter().enumerate() {
         let obj = item
             .as_object()
@@ -2514,7 +2516,6 @@ fn validate_inbounds(v: &Value) -> Result<()> {
         if let Some(tv) = obj.get("type").filter(|x| !x.is_null()) {
             check_field_type(&format!("inbounds[{idx}]"), "type", tv, FieldType::Str)?;
         }
-        let kind = obj.get("type").and_then(|x| x.as_str()).unwrap_or("");
         if let Some(tag_val) = obj.get("tag").filter(|x| !x.is_null()) {
             let tag = tag_val
                 .as_str()
@@ -2522,13 +2523,60 @@ fn validate_inbounds(v: &Value) -> Result<()> {
             if !tag.is_empty() && !seen_tags.insert(tag.to_string()) {
                 return Err(anyhow!("duplicate inbound tag '{tag}'"));
             }
+            inbound_tags.push(tag.to_string());
+        } else {
+            inbound_tags.push(String::new());
         }
+    }
+    for (idx, item) in arr.iter().enumerate() {
+        let obj = item
+            .as_object()
+            .ok_or_else(|| anyhow!("inbounds[{idx}] must be a JSON object"))?;
+        let kind = obj.get("type").and_then(|x| x.as_str()).unwrap_or("");
         let tag = obj.get("tag").and_then(|x| x.as_str()).unwrap_or("");
         let ctx = if tag.is_empty() {
             format!("inbounds[{idx}] ({kind})")
         } else {
             format!("inbound '{tag}' ({kind})")
         };
+        validate_inbound_item_fields(item, kind, &ctx)?;
+        crate::reality::validate_inbound(item)?;
+        match kind {
+            "socks" | "http" | "mixed" => crate::inbound_local::validate_inbound_parsed(item)?,
+            "tproxy" => crate::tun_in::validate_transparent_inbound(item, true)?,
+            "redirect" => crate::tun_in::validate_transparent_inbound(item, false)?,
+            "hysteria2" | "tuic" => crate::quic_proto::validate_inbound(item)?,
+            "shadowtls" => {
+                crate::proto_shadowtls::validate_inbound(item)?;
+                let detour = obj.get("detour").and_then(|x| x.as_str()).unwrap_or("");
+                if !inbound_tags.iter().any(|t| t == detour) {
+                    return Err(anyhow!(
+                        "shadowtls inbound {tag}: detour inbound not found: {detour}"
+                    ));
+                }
+            }
+            "snell" => crate::proto_snell::validate_inbound(item)?,
+            "mieru" => crate::proto_mieru::validate_inbound(item)?,
+            "naive" => crate::proto_naive::validate_inbound(item)?,
+            "shadowsocks" => crate::proto_ss::validate_inbound(item)?,
+            "anytls" => crate::proto_vless_trojan::validate_anytls_inbound(item)?,
+            "tun" => crate::tun_in::validate_tun_inbound(item)?,
+            "vmess" | "vless" | "trojan" => {}
+            other => return Err(anyhow!("unsupported inbound type: {other}")),
+        }
+    }
+    Ok(())
+}
+
+/// Validate a single inbound object's schema, field types, unwired gates,
+/// nested sub-objects, and per-kind field semantics. Shared with
+/// `inbound_local::parse_config_inner` so direct inbound parsing cannot
+/// silently ignore unknown or unwired fields.
+pub(crate) fn validate_inbound_item_fields(item: &Value, kind: &str, ctx: &str) -> Result<()> {
+    let obj = item
+        .as_object()
+        .ok_or_else(|| anyhow!("{ctx} must be a JSON object"))?;
+    {
         if !SUPPORTED_INBOUND_TYPES.contains(&kind) {
             return Err(anyhow!("unsupported inbound type: {kind}"));
         }
@@ -2933,7 +2981,7 @@ fn validate_inbounds(v: &Value) -> Result<()> {
                     let tobj = val
                         .as_object()
                         .ok_or_else(|| anyhow!("{ctx}.tls must be a JSON object"))?;
-                    validate_tls(val, &format!("{ctx}.tls"))?;
+                    validate_tls_inner(val, &format!("{ctx}.tls"), true)?;
                     if tobj.get("enabled") == Some(&Value::Bool(true)) {
                         return Err(anyhow!("{ctx}: field 'tls' is not implemented"));
                     }
@@ -3016,12 +3064,16 @@ fn validate_inbounds(v: &Value) -> Result<()> {
 
         if has_tls {
             if let Some(tls) = obj.get("tls").filter(|x| !x.is_null()) {
-                validate_tls(tls, &format!("{ctx}.tls"))?;
+                validate_tls_inner(tls, &format!("{ctx}.tls"), true)?;
             }
         }
         if has_transport_obj {
             if let Some(tr) = obj.get("transport").filter(|x| !x.is_null()) {
-                validate_transport_obj(tr, &format!("{ctx}.transport"))?;
+                validate_transport_obj(
+                    tr,
+                    &format!("{ctx}.transport"),
+                    obj.get("tls").unwrap_or(&Value::Null),
+                )?;
             }
         }
         if has_multiplex {
@@ -3118,31 +3170,44 @@ fn validate_outbounds(v: &Value, seen_tags: &mut HashSet<String>) -> Result<()> 
         let obj = item
             .as_object()
             .ok_or_else(|| anyhow!("outbounds[{idx}] must be a JSON object"))?;
-        if let Some(tag_val) = obj.get("tag").filter(|x| !x.is_null()) {
-            let tag = tag_val
-                .as_str()
-                .ok_or_else(|| anyhow!("outbounds[{idx}].tag must be a string"))?;
-            if !tag.is_empty() && !seen_tags.insert(tag.to_string()) {
-                return Err(anyhow!("duplicate outbound tag '{tag}'"));
+        let tag = match obj.get("tag") {
+            Some(Value::String(s)) if !s.is_empty() => s.as_str(),
+            None | Some(Value::Null) | Some(Value::String(_)) => {
+                return Err(anyhow!("outbounds[{idx}]: outbound missing tag"));
             }
+            Some(_) => return Err(anyhow!("outbounds[{idx}].tag must be a string")),
+        };
+        if !seen_tags.insert(tag.to_string()) {
+            return Err(anyhow!("duplicate outbound tag '{tag}'"));
         }
         if let Some(tv) = obj.get("type").filter(|x| !x.is_null()) {
             check_field_type(&format!("outbounds[{idx}]"), "type", tv, FieldType::Str)?;
         }
         let kind = obj.get("type").and_then(|x| x.as_str()).unwrap_or("");
-        let tag = obj.get("tag").and_then(|x| x.as_str()).unwrap_or("");
-        let ctx = if tag.is_empty() {
-            format!("outbounds[{idx}] ({kind})")
-        } else {
-            format!("outbound '{tag}' ({kind})")
-        };
+        let ctx = format!("outbound '{tag}' ({kind})");
+        validate_outbound_item_fields(item, kind, &ctx)?;
+        if kind != "naive" {
+            crate::reality::validate_outbound(item)?;
+        }
+    }
+    Ok(())
+}
+
+/// Validate a single outbound object's schema, field types, unwired gates,
+/// nested sub-objects, and per-kind field semantics. Shared with
+/// `outbound_basic::build` so direct outbound construction cannot silently
+/// ignore unknown or unwired fields.
+pub(crate) fn validate_outbound_item_fields(item: &Value, kind: &str, ctx: &str) -> Result<()> {
+    let obj = item
+        .as_object()
+        .ok_or_else(|| anyhow!("{ctx} must be a JSON object"))?;
+    {
         if !SUPPORTED_OUTBOUND_TYPES.contains(&kind) {
             return Err(anyhow!("unsupported outbound type: {kind}"));
         }
 
         if kind == "wireguard" {
-            validate_wireguard_endpoint(item, &ctx)?;
-            continue;
+            return validate_wireguard_endpoint(item, ctx);
         }
 
         let (wired, unwired_specific, has_dial, has_tls, has_transport_obj, has_multiplex): (
@@ -3409,6 +3474,7 @@ fn validate_outbounds(v: &Value, seen_tags: &mut HashSet<String>) -> Result<()> 
                     "obfs",
                     "up_mbps",
                     "down_mbps",
+                    "disable_chrome_parrot",
                     "tls",
                 ],
                 &[
@@ -3664,7 +3730,11 @@ fn validate_outbounds(v: &Value, seen_tags: &mut HashSet<String>) -> Result<()> 
         }
         if has_transport_obj {
             if let Some(tr) = obj.get("transport").filter(|x| !x.is_null()) {
-                validate_transport_obj(tr, &format!("{ctx}.transport"))?;
+                validate_transport_obj(
+                    tr,
+                    &format!("{ctx}.transport"),
+                    obj.get("tls").unwrap_or(&Value::Null),
+                )?;
             }
         }
         if has_multiplex {
@@ -3673,9 +3743,35 @@ fn validate_outbounds(v: &Value, seen_tags: &mut HashSet<String>) -> Result<()> 
             }
         }
         if kind == "hysteria2" {
-            validate_hy2_bandwidth(obj, &ctx, false)?;
+            if obj.get("disable_chrome_parrot") == Some(&Value::Bool(false)) {
+                return Err(anyhow!(
+                    "{ctx}: Chrome QUIC parrot unsupported feature (disable_chrome_parrot=false requests Chrome handshake parroting; set disable_chrome_parrot=true)"
+                ));
+            }
+            validate_hy2_bandwidth(obj, ctx, false)?;
             if let Some(obfs) = obj.get("obfs").filter(|x| !x.is_null()) {
                 validate_obfs(obfs, &format!("{ctx}.obfs"))?;
+            }
+        }
+        if matches!(kind, "socks" | "http") {
+            let addr = crate::core::server_addr(item)?;
+            if addr.port() == 0 {
+                return Err(anyhow!("{ctx} server_port must be in 1..=65535, got 0"));
+            }
+        }
+        if matches!(kind, "selector" | "urltest") {
+            let members = crate::core::arr_strict(item, "outbounds", ctx)?;
+            if members.is_empty() {
+                return Err(anyhow!("{ctx}: missing outbounds"));
+            }
+            if kind == "selector" {
+                if let Some(def) =
+                    crate::core::s_strict(item, "default", ctx)?.filter(|d| !d.is_empty())
+                {
+                    if !members.iter().any(|m| m.as_str() == Some(def)) {
+                        return Err(anyhow!("{ctx}: default outbound '{def}' not in outbounds"));
+                    }
+                }
             }
         }
         if matches!(kind, "shadowsocks" | "socks" | "naive") {
@@ -3734,6 +3830,80 @@ fn validate_outbounds(v: &Value, seen_tags: &mut HashSet<String>) -> Result<()> 
             "psiphon" => crate::vpn::validate_psiphon_semantics(item)?,
             _ => {}
         }
+    }
+    Ok(())
+}
+
+/// Validate that every outbound `detour` target and every `selector`/`urltest`
+/// member exists in `known_tags` and that outbound dependencies form a DAG
+/// (no cycles), matching `Engine::new`'s dependency resolution.
+fn validate_outbound_dependencies(cfg: &Value, known_tags: &HashSet<String>) -> Result<()> {
+    let mut nodes: Vec<(String, Vec<String>)> = Vec::new();
+    for section in ["outbounds", "endpoints"] {
+        let Some(arr) = cfg.get(section).and_then(|x| x.as_array()) else {
+            continue;
+        };
+        for v in arr {
+            let tag = v
+                .get("tag")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string();
+            let kind = v.get("type").and_then(|x| x.as_str()).unwrap_or("");
+            let mut deps = Vec::new();
+            if let Some(d) = v
+                .get("detour")
+                .and_then(|x| x.as_str())
+                .filter(|x| !x.is_empty())
+            {
+                if !known_tags.contains(d) {
+                    return Err(anyhow!(
+                        "outbound '{tag}': detour outbound not found: '{d}'"
+                    ));
+                }
+                deps.push(d.to_string());
+            }
+            if matches!(kind, "selector" | "urltest") {
+                if let Some(members) = v.get("outbounds").and_then(|x| x.as_array()) {
+                    for m in members {
+                        if let Some(t) = m.as_str() {
+                            if !known_tags.contains(t) {
+                                return Err(anyhow!(
+                                    "outbound '{tag}': member outbound not found: '{t}'"
+                                ));
+                            }
+                            deps.push(t.to_string());
+                        }
+                    }
+                }
+            }
+            nodes.push((tag, deps));
+        }
+    }
+    let mut built: HashSet<String> = HashSet::new();
+    let mut pending = nodes;
+    loop {
+        let mut progressed = false;
+        let mut next = Vec::new();
+        for (tag, deps) in pending {
+            if deps.iter().all(|d| built.contains(d)) {
+                built.insert(tag);
+                progressed = true;
+            } else {
+                next.push((tag, deps));
+            }
+        }
+        if next.is_empty() {
+            break;
+        }
+        if !progressed {
+            let tags: Vec<String> = next.into_iter().map(|(t, _)| t).collect();
+            return Err(anyhow!(
+                "outbound dependency cycle or missing detour/group member: {}",
+                tags.join(", ")
+            ));
+        }
+        pending = next;
     }
     Ok(())
 }

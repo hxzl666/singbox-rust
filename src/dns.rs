@@ -2130,16 +2130,7 @@ fn is_non_default_val(v: &Value) -> bool {
         Value::Bool(b) => *b,
         Value::String(s) => !s.is_empty(),
         Value::Array(a) => !a.is_empty(),
-        Value::Object(m) => {
-            if m.is_empty() {
-                return false;
-            }
-            // Treat {"enabled": false} as default/disabled.
-            if m.len() == 1 && m.get("enabled") == Some(&Value::Bool(false)) {
-                return false;
-            }
-            true
-        }
+        Value::Object(m) => !m.is_empty(),
         Value::Number(n) => n.as_u64() != Some(0),
     }
 }

@@ -80,7 +80,19 @@ pub fn build(v: &Value, reg: &Registry) -> Result<Option<OutboundRef>> {
         return Err(anyhow!("outbound must be an object, got {v}"));
     }
     let kind = s_strict(v, "type", "outbound")?.unwrap_or("");
+    if !matches!(
+        kind,
+        "direct" | "block" | "dns" | "selector" | "urltest" | "socks" | "http"
+    ) {
+        return Ok(None);
+    }
     let tag = s_strict(v, "tag", "outbound")?.unwrap_or("").to_string();
+    let ctx = if tag.is_empty() {
+        format!("{kind} outbound")
+    } else {
+        format!("outbound '{tag}' ({kind})")
+    };
+    crate::validate::validate_outbound_item_fields(v, kind, &ctx)?;
     match kind {
         "direct" => Ok(Some(Arc::new(Direct { tag }))),
         "block" => Ok(Some(Arc::new(Block { tag }))),
@@ -93,7 +105,7 @@ pub fn build(v: &Value, reg: &Registry) -> Result<Option<OutboundRef>> {
         "urltest" => Ok(Some(Arc::new(UrlTest::from_config(v, reg)?))),
         "socks" => Ok(Some(Arc::new(SocksOutbound::from_config(v)?))),
         "http" => Ok(Some(Arc::new(HttpOutbound::from_config(v)?))),
-        _ => Ok(None),
+        _ => unreachable!(),
     }
 }
 
@@ -231,7 +243,8 @@ impl Selector {
         };
         let _ = b_strict(v, "interrupt_exist_connections", &ctx)?;
         let members = resolve_group_members(v, reg, &tag)?;
-        let default_idx = if let Some(def) = s_strict(v, "default", &ctx)? {
+        let default_idx = if let Some(def) = s_strict(v, "default", &ctx)?.filter(|d| !d.is_empty())
+        {
             members.iter().position(|(t, _)| t == def).ok_or_else(|| {
                 anyhow!("selector '{tag}': default outbound '{def}' not in outbounds")
             })?

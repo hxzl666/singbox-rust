@@ -55,7 +55,7 @@ struct LocalInboundConfig {
     users: Vec<(String, String)>,
 }
 
-fn parse_config(v: &Value) -> Result<LocalInboundConfig> {
+fn parse_config_inner(v: &Value, check_schema: bool) -> Result<LocalInboundConfig> {
     if !v.is_object() {
         return Err(anyhow!("local inbound must be an object, got {v}"));
     }
@@ -73,6 +73,9 @@ fn parse_config(v: &Value) -> Result<LocalInboundConfig> {
     } else {
         format!("{kind} inbound '{tag}'")
     };
+    if check_schema {
+        crate::validate::validate_inbound_item_fields(v, &kind, &ctx)?;
+    }
     let listen = parse_listen_ip(v, &ctx, "127.0.0.1")?;
     // 0..=65535 allows ephemeral port 0 for listen_port while rejecting wraps (>65535).
     let listen_port =
@@ -100,8 +103,16 @@ fn parse_config(v: &Value) -> Result<LocalInboundConfig> {
     })
 }
 
+fn parse_config(v: &Value) -> Result<LocalInboundConfig> {
+    parse_config_inner(v, true)
+}
+
 pub fn validate_inbound(v: &Value) -> Result<()> {
-    parse_config(v).map(|_| ())
+    parse_config_inner(v, true).map(|_| ())
+}
+
+pub(crate) fn validate_inbound_parsed(v: &Value) -> Result<()> {
+    parse_config_inner(v, false).map(|_| ())
 }
 
 pub async fn serve(v: Value, router: Arc<Router>) -> Result<()> {

@@ -319,8 +319,12 @@ impl HeadlessRule {
                     Some(other) => return Err(anyhow!("invalid logical rule mode '{other}'")),
                     None => return Err(anyhow!("logical rule missing mode")),
                 };
-                let mut rules = Vec::new();
-                for sub in arr_strict(v, "rules", "route rule")? {
+                let sub_arr = v
+                    .get("rules")
+                    .and_then(|x| x.as_array())
+                    .ok_or_else(|| anyhow!("logical rule missing 'rules' array"))?;
+                let mut rules = Vec::with_capacity(sub_arr.len());
+                for sub in sub_arr {
                     rules.push(HeadlessRule::from_value(sub)?);
                 }
                 let invert = b_strict(v, "invert", "route rule")?;
@@ -445,10 +449,10 @@ impl DefaultRuleMatcher {
             .collect();
 
         let query_type = parse_query_type_list(v, "query_type")?;
-        let clash_mode = str_list(v, "clash_mode")?
-            .into_iter()
-            .map(|m| m.to_ascii_lowercase())
-            .collect();
+        let clash_mode = match s_strict(v, "clash_mode", "route rule")? {
+            Some(m) if !m.is_empty() => vec![m.to_ascii_lowercase()],
+            _ => Vec::new(),
+        };
         let rule_set = str_list(v, "rule_set")?;
 
         for field in crate::validate::ROUTE_UNSUPPORTED_METADATA_MATCHERS {
@@ -770,10 +774,17 @@ impl Router {
             let tag = s_strict(rs, "tag", "route.rule_set")?
                 .filter(|t| !t.is_empty())
                 .ok_or_else(|| anyhow!("rule_set missing tag"))?;
-            let rs_type = match s_strict(rs, "type", "route.rule_set")?.filter(|t| !t.is_empty()) {
-                Some(t) => t,
-                None if rs.get("rules").and_then(|x| x.as_array()).is_some() => "inline",
-                None => return Err(anyhow!("rule_set '{tag}': missing type")),
+            let rs_type = match rs.get("type") {
+                Some(Value::String(t)) if !t.is_empty() => t.as_str(),
+                None | Some(Value::Null)
+                    if rs.get("rules").and_then(|x| x.as_array()).is_some() =>
+                {
+                    "inline"
+                }
+                Some(Value::String(_)) | None | Some(Value::Null) => {
+                    return Err(anyhow!("rule_set '{tag}': missing type"));
+                }
+                Some(_) => return Err(anyhow!("rule_set '{tag}': type must be a string")),
             };
             let (loaded, refresh) = load_rule_set(tag, rs_type, rs)?;
             initial_sets.insert(tag.to_string(), loaded);
@@ -794,68 +805,7 @@ impl Router {
                     ));
                 }
             }
-            let action_str = s_strict(r, "action", "route rule")?
-                .filter(|a| !a.is_empty())
-                .unwrap_or("route");
-            let action = match action_str {
-                "route" => {
-                    let ob_tag = s_strict(r, "outbound", "route rule")?
-                        .filter(|t| !t.is_empty())
-                        .ok_or_else(|| anyhow!("route rule with action=route missing outbound"))?;
-                    RuleAction::Route(ob_tag.to_string())
-                }
-                "reject" => RuleAction::Reject,
-                "hijack-dns" => RuleAction::HijackDns,
-                "sniff" => {
-                    let mut sniffers: Vec<String> = str_list(r, "sniffer")?
-                        .into_iter()
-                        .map(|x| x.to_ascii_lowercase())
-                        .collect();
-                    if sniffers.is_empty() {
-                        sniffers = vec!["tls".into(), "http".into(), "dns".into(), "quic".into()];
-                    }
-                    let override_destination = match r.get("override_destination") {
-                        None | Some(Value::Null) => true,
-                        Some(Value::Bool(x)) => *x,
-                        Some(other) => {
-                            return Err(anyhow!(
-                                "route rule override_destination must be a boolean, got {other}"
-                            ))
-                        }
-                    };
-                    RuleAction::Sniff {
-                        sniffers,
-                        override_destination,
-                    }
-                }
-                "resolve" => {
-                    let server = s_strict(r, "server", "route rule")?
-                        .filter(|x| !x.is_empty())
-                        .map(str::to_string);
-                    let strategy = s_strict(r, "strategy", "route rule")?
-                        .filter(|x| !x.is_empty())
-                        .map(|x| x.to_ascii_lowercase());
-                    if let Some(st) = &strategy {
-                        match st.as_str() {
-                            "prefer_ipv4" | "prefer_ipv6" | "ipv4_only" | "ipv6_only" => {}
-                            other => {
-                                return Err(anyhow!(
-                                    "route resolve rule unsupported strategy '{other}'"
-                                ));
-                            }
-                        }
-                    }
-                    let disable_cache = b_strict(r, "disable_cache", "route rule")?;
-                    RuleAction::Resolve {
-                        server,
-                        strategy,
-                        disable_cache,
-                    }
-                }
-                other => {
-                    return Err(anyhow!("route rule: unsupported action '{other}'"));
-                }
-            };
+            let action = parse_rule_action(r)?;
             rules.push(Rule { matcher, action });
         }
 
@@ -2139,10 +2089,7 @@ fn load_rule_set(
                 })?,
             };
             // Non-official extension: `tls.insecure: true` for self-signed HTTPS tests.
-            let tls_insecure = match v.get("tls").filter(|t| !t.is_null()) {
-                Some(t) => b_strict(t, "insecure", "rule_set tls")?,
-                None => false,
-            };
+            let tls_insecure = parse_remote_rule_set_tls(v, url, &format!("rule_set '{tag}'"))?;
 
             let body = fetch_url_blocking(url, tls_insecure)
                 .map_err(|e| anyhow!("rule_set '{tag}': failed to fetch '{url}': {e}"))?;
@@ -2320,6 +2267,156 @@ struct ParsedUrl {
     host: String,
     port: u16,
     path: String,
+}
+
+/// Shared route rule action parser used by both `Router::new` and
+/// `validate::validate_route_rule`.
+fn parse_rule_action(r: &Value) -> Result<RuleAction> {
+    let action_str = s_strict(r, "action", "route rule")?
+        .filter(|a| !a.is_empty())
+        .unwrap_or("route");
+    match action_str {
+        "route" => {
+            let ob_tag = s_strict(r, "outbound", "route rule")?
+                .filter(|t| !t.is_empty())
+                .ok_or_else(|| anyhow!("route rule with action=route missing outbound"))?;
+            Ok(RuleAction::Route(ob_tag.to_string()))
+        }
+        "reject" => Ok(RuleAction::Reject),
+        "hijack-dns" => Ok(RuleAction::HijackDns),
+        "sniff" => {
+            let mut sniffers: Vec<String> = str_list(r, "sniffer")?
+                .into_iter()
+                .map(|x| x.to_ascii_lowercase())
+                .collect();
+            for sn in &sniffers {
+                if !matches!(sn.as_str(), "tls" | "http" | "dns" | "quic") {
+                    return Err(anyhow!(
+                        "route sniff rule unsupported sniffer '{sn}' (supported: tls, http, dns, quic)"
+                    ));
+                }
+            }
+            if sniffers.is_empty() {
+                sniffers = vec!["tls".into(), "http".into(), "dns".into(), "quic".into()];
+            }
+            let override_destination = match r.get("override_destination") {
+                None | Some(Value::Null) => true,
+                Some(Value::Bool(x)) => *x,
+                Some(other) => {
+                    return Err(anyhow!(
+                        "route rule override_destination must be a boolean, got {other}"
+                    ))
+                }
+            };
+            Ok(RuleAction::Sniff {
+                sniffers,
+                override_destination,
+            })
+        }
+        "resolve" => {
+            let server = s_strict(r, "server", "route rule")?
+                .filter(|x| !x.is_empty())
+                .map(str::to_string);
+            let strategy = s_strict(r, "strategy", "route rule")?
+                .filter(|x| !x.is_empty())
+                .map(|x| x.to_ascii_lowercase());
+            if let Some(st) = &strategy {
+                match st.as_str() {
+                    "prefer_ipv4" | "prefer_ipv6" | "ipv4_only" | "ipv6_only" => {}
+                    other => {
+                        return Err(anyhow!("route resolve rule unsupported strategy '{other}'"));
+                    }
+                }
+            }
+            let disable_cache = b_strict(r, "disable_cache", "route rule")?;
+            Ok(RuleAction::Resolve {
+                server,
+                strategy,
+                disable_cache,
+            })
+        }
+        other => Err(anyhow!("route rule: unsupported action '{other}'")),
+    }
+}
+
+/// Shared value-semantics check for `validate::validate_route_rule` and
+/// `validate::validate_route_section`: runs the builder's own matcher and
+/// action parsers so regex, CIDR, port_range, query_type, sniffer,
+/// resolve strategy, required `outbound`, and `rule_set` references cannot
+/// drift between validate and build.
+pub(crate) fn validate_route_rule_semantics(
+    r: &Value,
+    allow_action: bool,
+    known_rule_sets: Option<&std::collections::HashSet<String>>,
+) -> Result<()> {
+    let matcher = HeadlessRule::from_value(r)?;
+    if let Some(known) = known_rule_sets {
+        let mut refs = Vec::new();
+        matcher.collect_rule_sets(&mut refs);
+        for rs_tag in refs {
+            if !known.contains(rs_tag) {
+                return Err(anyhow!(
+                    "route rule references undefined rule_set '{rs_tag}'"
+                ));
+            }
+        }
+    }
+    if allow_action {
+        parse_rule_action(r)?;
+    }
+    Ok(())
+}
+
+/// Shared TLS parser/validator for `remote` rule_set entries.
+/// Only `tls.insecure` (plus `tls.enabled` consistent with URL scheme) is
+/// wired in `fetch_url_blocking`; other TLS fields are rejected explicitly
+/// instead of being silently ignored.
+pub(crate) fn parse_remote_rule_set_tls(v: &Value, url: &str, ctx: &str) -> Result<bool> {
+    let Some(tls) = v.get("tls").filter(|t| !t.is_null()) else {
+        return Ok(false);
+    };
+    let tls_ctx = format!("{ctx}.tls");
+    crate::validate::validate_tls(tls, &tls_ctx)?;
+    let obj = tls
+        .as_object()
+        .ok_or_else(|| anyhow!("{tls_ctx} must be a JSON object"))?;
+    let is_https = url.starts_with("https://");
+    if let Some(en) = obj.get("enabled").filter(|x| !x.is_null()) {
+        let enabled = en
+            .as_bool()
+            .ok_or_else(|| anyhow!("{tls_ctx}.enabled must be a boolean"))?;
+        if is_https && !enabled {
+            return Err(anyhow!(
+                "{tls_ctx}.enabled=false is invalid for https:// remote rule_set"
+            ));
+        }
+        if !is_https && enabled {
+            return Err(anyhow!(
+                "{tls_ctx}.enabled=true is not supported for http:// remote rule_set"
+            ));
+        }
+    }
+    for (k, val) in obj {
+        if matches!(k.as_str(), "enabled" | "insecure") || val.is_null() {
+            continue;
+        }
+        let non_default = match val {
+            Value::Bool(b) => *b,
+            Value::String(s) => !s.is_empty(),
+            Value::Array(a) => !a.is_empty(),
+            Value::Object(m) => {
+                !m.is_empty() && !(m.len() == 1 && m.get("enabled") == Some(&Value::Bool(false)))
+            }
+            Value::Number(n) => n.as_u64() != Some(0),
+            Value::Null => false,
+        };
+        if non_default {
+            return Err(anyhow!(
+                "{tls_ctx}.{k} is not implemented for remote rule_set (only tls.insecure is supported)"
+            ));
+        }
+    }
+    b_strict(tls, "insecure", &tls_ctx)
 }
 
 /// `validate_config` entry point: remote rule_set `url` syntax
