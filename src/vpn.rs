@@ -1608,17 +1608,33 @@ fn parse_wireguard(v: &Value) -> Result<OutboundRef> {
 // ================= OpenVPN client =================
 //
 // 控制通道包（UDP）：
-//   [opcode<<3|key_id][session_id 8B][ack 数组: count u8 + packet_id u32BE* + remote_session_id 8B(有ack时)]
-//   [packet_id u32BE][payload]
-// tls-auth 在 opcode 后插入：[HMAC-SHA1 20B][packet_id u32BE][timestamp u32BE]，HMAC 覆盖其后全部。
-// 数据通道 P_DATA_V2：[opcode 9<<3|key_id][peer_id 3B][packet_id u32BE][AES-256-GCM 密文+tag]
-//   nonce = packet_id BE || implicit_iv(8B)，AAD = 头部字节 || packet_id BE。
+//   plain = [opcode<<3|key_id (1B)][session_id (8B)]
+//           [ack_count (1B)][ack_pids (4B BE * N)][remote_session_id (8B, if N>0)]
+//           [message_packet_id (4B BE, omitted for P_ACK_V1)][payload...]
+//
+// tls-auth (OpenVPN swap_hmac wire layout):
+//   wire = [opcode<<3|key_id (1B)][session_id (8B)][HMAC (H B)][replay_pid (4B BE)][ts (4B BE)][plain[9..]]
+//   HMAC = HMAC_<auth>(key[group*128+64 .. +H], replay_pid || ts || plain[0..])
+//   key_direction=1 (client): send group=1, recv group=0; key_direction=0 (server): send group=0, recv group=1.
+//
+// tls-crypt (OpenVPN tls_crypt_wrap wire layout, always AES-256-CTR + HMAC-SHA256):
+//   header = [opcode<<3|key_id (1B)][session_id (8B)][replay_pid (4B BE)][ts (4B BE)] (17B plaintext)
+//   tag    = HMAC-SHA256(hmac_key[..32], header || plain[9..]) (32B)
+//   ct     = AES-256-CTR(cipher_key[..32], iv=tag[..16], plain[9..])
+//   wire   = header || tag || ct
+//   client uses KEY_DIRECTION_INVERSE (send group=1, recv group=0).
+//
+// 数据通道 P_DATA_V2 (AES-256-GCM):
+//   wire  = [opcode 9<<3|key_id (1B)][peer_id (3B BE)][packet_id (4B BE)][GCM tag (16B)][ciphertext]
+//   nonce = packet_id BE (4B) || implicit_iv (8B), AAD = [opcode(1)][peer_id(3)][packet_id(4)] (8B).
 
 const OVPN_P_CONTROL_HARD_RESET_CLIENT_V2: u8 = 7;
 const OVPN_P_CONTROL_HARD_RESET_SERVER_V2: u8 = 8;
 const OVPN_P_CONTROL_V1: u8 = 4;
 const OVPN_P_ACK_V1: u8 = 5;
 const OVPN_P_DATA_V2: u8 = 9;
+/// Max TLS payload chunk per P_CONTROL_V1 packet (stays comfortably inside OpenVPN tls-mtu 1250).
+const OVPN_CTRL_CHUNK_SIZE: usize = 1000;
 
 fn parse_static_key(text: &str) -> Result<[u8; 256]> {
     let mut hex_str = String::new();
@@ -1632,7 +1648,7 @@ fn parse_static_key(text: &str) -> Result<[u8; 256]> {
         if line.contains("END OpenVPN Static key") {
             break;
         }
-        if inside {
+        if inside && !line.is_empty() && !line.starts_with('#') {
             hex_str.push_str(line);
         }
     }
@@ -1646,69 +1662,231 @@ fn parse_static_key(text: &str) -> Result<[u8; 256]> {
         .map_err(|_| anyhow!("static key must be 256 bytes"))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OvpnAuthDigest {
+    Md5,
+    Sha1,
+    Sha256,
+    Sha384,
+    Sha512,
+}
+impl OvpnAuthDigest {
+    fn parse(s: &str) -> Result<Self> {
+        let norm: String = s
+            .trim()
+            .chars()
+            .filter(|c| *c != '-' && *c != '_')
+            .map(|c| c.to_ascii_uppercase())
+            .collect();
+        match norm.as_str() {
+            "MD5" => Ok(Self::Md5),
+            "SHA1" => Ok(Self::Sha1),
+            "SHA256" => Ok(Self::Sha256),
+            "SHA384" => Ok(Self::Sha384),
+            "SHA512" => Ok(Self::Sha512),
+            _ => bail!("openvpn auth digest unsupported: {s}"),
+        }
+    }
+    fn digest_len(self) -> usize {
+        match self {
+            Self::Md5 => 16,
+            Self::Sha1 => 20,
+            Self::Sha256 => 32,
+            Self::Sha384 => 48,
+            Self::Sha512 => 64,
+        }
+    }
+    fn hmac(self, key: &[u8], parts: &[&[u8]]) -> Vec<u8> {
+        use hmac::{Hmac, Mac};
+        // OpenVPN `init_key_ctx` uses `md_kt_size(digest)` bytes of `key->hmac`.
+        let k = &key[..key.len().min(self.digest_len())];
+        match self {
+            Self::Md5 => {
+                let mut data = Vec::new();
+                for p in parts {
+                    data.extend_from_slice(p);
+                }
+                hmac_md5(k, &data).to_vec()
+            }
+            Self::Sha1 => {
+                let mut mac = <Hmac<sha1::Sha1> as Mac>::new_from_slice(k).unwrap();
+                for p in parts {
+                    mac.update(p);
+                }
+                mac.finalize().into_bytes().to_vec()
+            }
+            Self::Sha256 => {
+                let mut mac = <Hmac<sha2::Sha256> as Mac>::new_from_slice(k).unwrap();
+                for p in parts {
+                    mac.update(p);
+                }
+                mac.finalize().into_bytes().to_vec()
+            }
+            Self::Sha384 => {
+                let mut mac = <Hmac<sha2::Sha384> as Mac>::new_from_slice(k).unwrap();
+                for p in parts {
+                    mac.update(p);
+                }
+                mac.finalize().into_bytes().to_vec()
+            }
+            Self::Sha512 => {
+                let mut mac = <Hmac<sha2::Sha512> as Mac>::new_from_slice(k).unwrap();
+                for p in parts {
+                    mac.update(p);
+                }
+                mac.finalize().into_bytes().to_vec()
+            }
+        }
+    }
+    fn verify(self, key: &[u8], parts: &[&[u8]], tag: &[u8]) -> Result<()> {
+        use hmac::{Hmac, Mac};
+        let k = &key[..key.len().min(self.digest_len())];
+        match self {
+            Self::Md5 => {
+                let mut data = Vec::new();
+                for p in parts {
+                    data.extend_from_slice(p);
+                }
+                let expected = hmac_md5(k, &data);
+                if tag.len() != expected.len() {
+                    bail!("tls-auth HMAC mismatch");
+                }
+                let diff = expected
+                    .iter()
+                    .zip(tag.iter())
+                    .fold(0u8, |acc, (a, b)| acc | (a ^ b));
+                if diff != 0 {
+                    bail!("tls-auth HMAC mismatch");
+                }
+                Ok(())
+            }
+            Self::Sha1 => {
+                let mut mac = <Hmac<sha1::Sha1> as Mac>::new_from_slice(k).unwrap();
+                for p in parts {
+                    mac.update(p);
+                }
+                mac.verify_slice(tag)
+                    .map_err(|_| anyhow!("tls-auth HMAC mismatch"))
+            }
+            Self::Sha256 => {
+                let mut mac = <Hmac<sha2::Sha256> as Mac>::new_from_slice(k).unwrap();
+                for p in parts {
+                    mac.update(p);
+                }
+                mac.verify_slice(tag)
+                    .map_err(|_| anyhow!("tls-auth HMAC mismatch"))
+            }
+            Self::Sha384 => {
+                let mut mac = <Hmac<sha2::Sha384> as Mac>::new_from_slice(k).unwrap();
+                for p in parts {
+                    mac.update(p);
+                }
+                mac.verify_slice(tag)
+                    .map_err(|_| anyhow!("tls-auth HMAC mismatch"))
+            }
+            Self::Sha512 => {
+                let mut mac = <Hmac<sha2::Sha512> as Mac>::new_from_slice(k).unwrap();
+                for p in parts {
+                    mac.update(p);
+                }
+                mac.verify_slice(tag)
+                    .map_err(|_| anyhow!("tls-auth HMAC mismatch"))
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 enum OvpnTlsWrap {
     None,
-    Auth { key: [u8; 256], direction: u8 },
-    Crypt { key: [u8; 256] },
+    Auth {
+        key: [u8; 256],
+        direction: u8,
+        digest: OvpnAuthDigest,
+    },
+    Crypt {
+        key: [u8; 256],
+        /// Client = 1 (`KEY_DIRECTION_INVERSE`), server = 0 (`KEY_DIRECTION_NORMAL`).
+        direction: u8,
+    },
 }
 impl OvpnTlsWrap {
-    fn hmac_key(&self, sending: bool) -> Option<&[u8]> {
+    fn auth_hmac_key(&self, sending: bool) -> Option<(&[u8], OvpnAuthDigest)> {
         match self {
-            OvpnTlsWrap::Auth { key, direction } => {
-                // 静态密钥 4x64 分块：[cipher0, hmac0, cipher1, hmac1]
-                // key_direction=1 的客户端发送用块组 1、接收用块组 0（尽力，未互通验证）
-                let group = if sending { *direction } else { 1 - *direction };
-                let start = group as usize * 128 + 64;
-                Some(&key[start..start + 64])
+            OvpnTlsWrap::Auth {
+                key,
+                direction,
+                digest,
+            } => {
+                // Static key layout: 2 x (64B cipher + 64B hmac).
+                // OpenVPN `key_direction_state_init`:
+                //   direction=0 (server): send=keys[0], recv=keys[1]
+                //   direction=1 (client): send=keys[1], recv=keys[0]
+                // OpenVPN `init_key_ctx` passes `md_kt_size(digest)` bytes of `key->hmac`.
+                let group = if sending { *direction } else { 1 - *direction } as usize;
+                let start = group * 128 + 64;
+                Some((&key[start..start + digest.digest_len()], *digest))
             }
             _ => None,
         }
     }
-    /// 给控制包加 tls-auth/tls-crypt 包装。packet_id/timestamp 仅 tls-auth 用。
-    fn wrap(&self, packet_id: u32, plain: &[u8]) -> Vec<u8> {
+    fn crypt_keys(&self, sending: bool) -> Option<(&[u8], &[u8])> {
+        match self {
+            OvpnTlsWrap::Crypt { key, direction } => {
+                // OpenVPN `tls_crypt_kt()`: AES-256-CTR (32B) + HMAC-SHA256 (32B).
+                // Client uses KEY_DIRECTION_INVERSE (direction=1): send=keys[1], recv=keys[0].
+                let group = if sending { *direction } else { 1 - *direction } as usize;
+                let cipher_start = group * 128;
+                let hmac_start = cipher_start + 64;
+                Some((
+                    &key[cipher_start..cipher_start + 32],
+                    &key[hmac_start..hmac_start + 32],
+                ))
+            }
+            _ => None,
+        }
+    }
+    /// 给控制包加 tls-auth/tls-crypt 包装。`replay_pid` 必须从 1 起单调递增。
+    fn wrap(&self, replay_pid: u32, ts: u32, plain: &[u8]) -> Vec<u8> {
         use hmac::{Hmac, Mac};
         match self {
             OvpnTlsWrap::None => plain.to_vec(),
             OvpnTlsWrap::Auth { .. } => {
-                let ts = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_secs() as u32)
-                    .unwrap_or(0);
-                let mut body = Vec::new();
-                body.extend_from_slice(&packet_id.to_be_bytes());
-                body.extend_from_slice(&ts.to_be_bytes());
-                body.extend_from_slice(&plain[1..]); // session_id 起
-                let mut mac =
-                    Hmac::<sha1::Sha1>::new_from_slice(self.hmac_key(true).unwrap()).unwrap();
-                mac.update(&body);
-                let tag = mac.finalize().into_bytes();
-                let mut out = vec![plain[0]];
+                assert!(plain.len() >= 9, "control packet must include opcode + sid");
+                let (hmac_key, digest) = self.auth_hmac_key(true).unwrap();
+                let pid_bytes = replay_pid.to_be_bytes();
+                let ts_bytes = ts.to_be_bytes();
+                // Pre-swap HMAC input: [replay_pid(4)][ts(4)][opcode(1)][session_id(8)][rest...]
+                let tag = digest.hmac(hmac_key, &[&pid_bytes, &ts_bytes, plain]);
+                // Post-swap wire layout: [opcode(1)][session_id(8)][HMAC(H)][replay_pid(4)][ts(4)][rest...]
+                let mut out = Vec::with_capacity(plain.len() + tag.len() + 8);
+                out.extend_from_slice(&plain[..9]);
                 out.extend_from_slice(&tag);
-                out.extend_from_slice(&body);
+                out.extend_from_slice(&pid_bytes);
+                out.extend_from_slice(&ts_bytes);
+                out.extend_from_slice(&plain[9..]);
                 out
             }
-            OvpnTlsWrap::Crypt { key } => {
-                // 尽力实现：[opcode][session_id][HMAC-SHA256 32B][CTR 加密(packet_id|ts|其余)]
-                // 密钥取静态密钥前/后半（发送用后半），IV = HMAC 前 16B。未互通验证。
-                let ts = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_secs() as u32)
-                    .unwrap_or(0);
-                let mut inner = Vec::new();
-                inner.extend_from_slice(&packet_id.to_be_bytes());
-                inner.extend_from_slice(&ts.to_be_bytes());
-                inner.extend_from_slice(&plain[9..]); // ack 数组起
-                let hmac_key = &key[128 + 64..128 + 128];
-                let cipher_key = &key[128..128 + 32];
-                let mut mac = Hmac::<sha2::Sha256>::new_from_slice(hmac_key).unwrap();
-                mac.update(&plain[..9]); // opcode+session_id
-                mac.update(&inner);
+            OvpnTlsWrap::Crypt { .. } => {
+                assert!(plain.len() >= 9, "control packet must include opcode + sid");
+                let (cipher_key, hmac_key) = self.crypt_keys(true).unwrap();
+                // OpenVPN `tls_crypt_wrap`:
+                //   AD header (17B plaintext) = [opcode(1)][session_id(8)][replay_pid(4)][ts(4)]
+                //   tag = HMAC-SHA256(hmac_key[..32], header || plain[9..])
+                //   ct  = AES-256-CTR(cipher_key[..32], iv=tag[..16], plain[9..])
+                //   wire = header || tag || ct
+                let mut header = [0u8; 17];
+                header[..9].copy_from_slice(&plain[..9]);
+                header[9..13].copy_from_slice(&replay_pid.to_be_bytes());
+                header[13..17].copy_from_slice(&ts.to_be_bytes());
+                let mut mac = <Hmac<sha2::Sha256> as Mac>::new_from_slice(hmac_key).unwrap();
+                mac.update(&header);
+                mac.update(&plain[9..]);
                 let tag = mac.finalize().into_bytes();
-                let mut enc = inner.clone();
+                let mut enc = plain[9..].to_vec();
                 ovpn_ctr_xform(cipher_key, &tag[..16], &mut enc);
-                let mut out = Vec::new();
-                out.extend_from_slice(&plain[..9]);
+                let mut out = Vec::with_capacity(17 + 32 + enc.len());
+                out.extend_from_slice(&header);
                 out.extend_from_slice(&tag);
                 out.extend_from_slice(&enc);
                 out
@@ -1720,37 +1898,39 @@ impl OvpnTlsWrap {
         match self {
             OvpnTlsWrap::None => Ok(packet.to_vec()),
             OvpnTlsWrap::Auth { .. } => {
-                if packet.len() < 1 + 20 + 8 {
+                let (hmac_key, digest) = self.auth_hmac_key(false).unwrap();
+                let hlen = digest.digest_len();
+                if packet.len() < 9 + hlen + 8 {
                     bail!("tls-auth packet too short");
                 }
-                let tag = &packet[1..21];
-                let body = &packet[21..];
-                let mut mac =
-                    Hmac::<sha1::Sha1>::new_from_slice(self.hmac_key(false).unwrap()).unwrap();
-                mac.update(body);
-                mac.verify_slice(tag)
-                    .map_err(|_| anyhow!("tls-auth HMAC mismatch"))?;
-                let mut out = vec![packet[0]];
-                out.extend_from_slice(&body[8..]); // 去 packet_id+timestamp
+                let hdr = &packet[..9];
+                let tag = &packet[9..9 + hlen];
+                let pid_ts = &packet[9 + hlen..9 + hlen + 8];
+                let rest = &packet[9 + hlen + 8..];
+                // Pre-swap HMAC input: [replay_pid(4)][ts(4)][opcode(1)][session_id(8)][rest...]
+                digest.verify(hmac_key, &[pid_ts, hdr, rest], tag)?;
+                let mut out = Vec::with_capacity(9 + rest.len());
+                out.extend_from_slice(hdr);
+                out.extend_from_slice(rest);
                 Ok(out)
             }
-            OvpnTlsWrap::Crypt { key } => {
-                if packet.len() < 9 + 32 + 8 {
+            OvpnTlsWrap::Crypt { .. } => {
+                let (cipher_key, hmac_key) = self.crypt_keys(false).unwrap();
+                if packet.len() < 17 + 32 {
                     bail!("tls-crypt packet too short");
                 }
-                let tag = &packet[9..41];
-                let mut inner = packet[41..].to_vec();
-                let cipher_key = &key[..32];
-                ovpn_ctr_xform(cipher_key, &tag[..16], &mut inner);
-                let hmac_key = &key[64..128];
-                let mut mac = Hmac::<sha2::Sha256>::new_from_slice(hmac_key).unwrap();
-                mac.update(&packet[..9]);
-                mac.update(&inner);
+                let header = &packet[..17];
+                let tag = &packet[17..49];
+                let mut pt = packet[49..].to_vec();
+                ovpn_ctr_xform(cipher_key, &tag[..16], &mut pt);
+                let mut mac = <Hmac<sha2::Sha256> as Mac>::new_from_slice(hmac_key).unwrap();
+                mac.update(header);
+                mac.update(&pt);
                 mac.verify_slice(tag)
                     .map_err(|_| anyhow!("tls-crypt HMAC mismatch"))?;
-                let mut out = Vec::new();
+                let mut out = Vec::with_capacity(9 + pt.len());
                 out.extend_from_slice(&packet[..9]);
-                out.extend_from_slice(&inner[8..]);
+                out.extend_from_slice(&pt);
                 Ok(out)
             }
         }
@@ -1918,27 +2098,24 @@ fn ovpn_data_encrypt(keys: &OvpnDataKeys, packet_id: u32, ip_pkt: &[u8]) -> Vec<
         out.extend_from_slice(&body);
         return out;
     }
-    use aes_gcm::aead::{Aead, Payload};
+    use aes_gcm::aead::AeadInPlace;
     use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
-    let mut header = vec![OVPN_P_DATA_V2 << 3];
-    header.extend_from_slice(&keys.peer_id.to_be_bytes()[1..]); // peer_id 3B
+    // OpenVPN P_DATA_V2 AEAD wire layout:
+    //   [opcode 9<<3|key_id (1B)][peer_id (3B BE)][packet_id (4B BE)][GCM tag (16B)][ciphertext]
+    //   nonce = packet_id (4B BE) || implicit_iv (8B), AAD = packet[..8]
+    let mut out = Vec::with_capacity(8 + 16 + ip_pkt.len());
+    out.push(OVPN_P_DATA_V2 << 3);
+    out.extend_from_slice(&keys.peer_id.to_be_bytes()[1..]); // peer_id 3B
+    out.extend_from_slice(&packet_id.to_be_bytes());
     let mut nonce = [0u8; 12];
     nonce[..4].copy_from_slice(&packet_id.to_be_bytes());
     nonce[4..].copy_from_slice(&keys.send_iv);
-    let mut aad = header.clone();
-    aad.extend_from_slice(&packet_id.to_be_bytes());
     let cipher = Aes256Gcm::new_from_slice(&keys.send_key).unwrap();
-    let ct = cipher
-        .encrypt(
-            Nonce::from_slice(&nonce),
-            Payload {
-                msg: ip_pkt,
-                aad: &aad,
-            },
-        )
-        .unwrap_or_default();
-    let mut out = header;
-    out.extend_from_slice(&packet_id.to_be_bytes());
+    let mut ct = ip_pkt.to_vec();
+    let tag = cipher
+        .encrypt_in_place_detached(Nonce::from_slice(&nonce), &out, &mut ct)
+        .expect("aes-256-gcm encrypt");
+    out.extend_from_slice(&tag);
     out.extend_from_slice(&ct);
     out
 }
@@ -1971,32 +2148,27 @@ fn ovpn_data_decrypt(keys: &OvpnDataKeys, packet: &[u8]) -> Result<Vec<u8>> {
         }
         return Ok(plain[4..].to_vec());
     }
-    use aes_gcm::aead::{Aead, Payload};
+    use aes_gcm::aead::AeadInPlace;
     use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
-    // P_DATA_V2: [opcode][peer_id 3B][packet_id 4B][ct]; P_DATA_V1: [opcode][packet_id 4B][ct]
-    let hdr_len = if packet.first().map(|b| b >> 3) == Some(6) {
-        5
-    } else {
-        8
-    };
-    if packet.len() < hdr_len {
+    // P_DATA_V2: [opcode(1)][peer_id(3)][packet_id(4)][tag(16)][ct], AAD = packet[..8]
+    // P_DATA_V1: [opcode(1)][packet_id(4)][tag(16)][ct],             AAD = packet[1..5]
+    let is_v1 = packet.first().map(|b| b >> 3) == Some(6);
+    let hdr_len = if is_v1 { 5 } else { 8 };
+    if packet.len() < hdr_len + 16 {
         bail!("data packet too short");
     }
     let packet_id = u32::from_be_bytes(packet[hdr_len - 4..hdr_len].try_into().unwrap());
     let mut nonce = [0u8; 12];
     nonce[..4].copy_from_slice(&packet_id.to_be_bytes());
     nonce[4..].copy_from_slice(&keys.recv_iv);
-    let aad = &packet[..hdr_len];
+    let aad = if is_v1 { &packet[1..5] } else { &packet[..8] };
+    let tag = aes_gcm::Tag::from_slice(&packet[hdr_len..hdr_len + 16]);
+    let mut pt = packet[hdr_len + 16..].to_vec();
     let cipher = Aes256Gcm::new_from_slice(&keys.recv_key).unwrap();
     cipher
-        .decrypt(
-            Nonce::from_slice(&nonce),
-            Payload {
-                msg: &packet[hdr_len..],
-                aad,
-            },
-        )
-        .map_err(|_| anyhow!("openvpn data decrypt failed"))
+        .decrypt_in_place_detached(Nonce::from_slice(&nonce), aad, &mut pt, tag)
+        .map_err(|_| anyhow!("openvpn data decrypt failed"))?;
+    Ok(pt)
 }
 
 struct OvpnOutbound {
@@ -2142,12 +2314,18 @@ struct OvpnCtrlState {
     next_expected: u32,
     buffer: std::collections::BTreeMap<u32, Vec<u8>>,
 }
-type OvpnAckCtx = (
-    mpsc::Sender<Vec<u8>>,
-    [u8; 8],
-    OvpnTlsWrap,
-    Arc<std::sync::atomic::AtomicU32>,
-);
+#[derive(Clone)]
+struct OvpnAckCtx {
+    pkt_tx: mpsc::Sender<Vec<u8>>,
+    client_session: [u8; 8],
+    wrap: OvpnTlsWrap,
+    /// Shared strictly-monotonic replay-protection packet ID for ALL outgoing
+    /// control-channel packets (starts at 1; OpenVPN rejects packet_id == 0).
+    next_wrap_pid: Arc<AtomicU32>,
+    wrap_ts: u32,
+    send_immediate_ack: bool,
+    hard_reset_ready: Arc<tokio::sync::Notify>,
+}
 
 #[allow(clippy::too_many_arguments)]
 async fn handle_ovpn_packet(
@@ -2169,8 +2347,13 @@ async fn handle_ovpn_packet(
     if opcode == OVPN_P_DATA_V2 || opcode == 6 {
         // P_DATA_V2 (9) / P_DATA_V1 (6)
         if let Some(keys) = data_keys.lock().await.clone() {
-            if let Ok(ip_pkt) = ovpn_data_decrypt(&keys, packet) {
-                let _ = data_in_tx.send(ip_pkt).await;
+            match ovpn_data_decrypt(&keys, packet) {
+                Ok(ip_pkt) => {
+                    let _ = data_in_tx.send(ip_pkt).await;
+                }
+                Err(e) => {
+                    tracing::warn!("{e}");
+                }
             }
         }
         return;
@@ -2211,16 +2394,15 @@ async fn handle_ovpn_packet(
     pos += 4;
     pending_acks.lock().await.push(pid);
     // 立即纯 ACK（仅 UDP；TCP 可靠且 SoftEther 对纯 ACK 敏感）
-    if ack_ctx.3.load(Ordering::Relaxed) != u32::MAX {
-        let (pkt_tx, client_session, wrap, next_pid) = ack_ctx;
-        let ack_pid = next_pid.fetch_add(1, Ordering::Relaxed);
+    if ack_ctx.send_immediate_ack {
+        let wrap_pid = ack_ctx.next_wrap_pid.fetch_add(1, Ordering::Relaxed);
         let mut ack_pkt = vec![OVPN_P_ACK_V1 << 3];
-        ack_pkt.extend_from_slice(client_session);
+        ack_pkt.extend_from_slice(&ack_ctx.client_session);
         ack_pkt.push(1);
         ack_pkt.extend_from_slice(&pid.to_be_bytes());
         ack_pkt.extend_from_slice(&remote_session);
-        let wrapped = wrap.wrap(ack_pid, &ack_pkt);
-        let _ = pkt_tx.send(wrapped).await;
+        let wrapped = ack_ctx.wrap.wrap(wrap_pid, ack_ctx.wrap_ts, &ack_pkt);
+        let _ = ack_ctx.pkt_tx.send(wrapped).await;
     }
     if opcode == OVPN_P_CONTROL_V1 && pos < plain.len() {
         // 去重 + 按 pid 重排后才喂 TLS
@@ -2247,11 +2429,14 @@ async fn handle_ovpn_packet(
             let _ = ctrl_in_tx.send(payload).await;
         }
     } else if opcode == OVPN_P_CONTROL_HARD_RESET_SERVER_V2 {
-        // hard reset 占 pid 0，推进期望序号
-        let mut st = ctrl_state.lock().await;
-        if st.next_expected == 0 {
-            st.next_expected = 1;
+        // hard reset 占 pid 0，推进期望序号并通知主握手协程
+        {
+            let mut st = ctrl_state.lock().await;
+            if st.next_expected == 0 {
+                st.next_expected = 1;
+            }
         }
+        ack_ctx.hard_reset_ready.notify_one();
     }
 }
 
@@ -2268,19 +2453,25 @@ impl OvpnOutbound {
         let pending_acks = Arc::new(Mutex::new(Vec::<u32>::new()));
         let unacked = Arc::new(Mutex::new(HashMap::<u32, Vec<u8>>::new()));
         let client_session: [u8; 8] = rand::random();
-        let next_pid = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let next_msg_pid = Arc::new(AtomicU32::new(0));
+        // Control-channel replay-protection packet_id starts at 1 (OpenVPN rejects 0)
+        // and is shared across HARD_RESET, P_CONTROL_V1, P_ACK_V1, and retransmits.
+        let next_wrap_pid = Arc::new(AtomicU32::new(1));
+        let wrap_ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as u32)
+            .unwrap_or(1);
+        let hard_reset_ready = Arc::new(tokio::sync::Notify::new());
         let ctrl_state = Arc::new(Mutex::new(OvpnCtrlState::default()));
-        // ACK 的 tls-auth replay pid 独立计数，不能占用控制消息 pid 序号
-        let ack_ctx: OvpnAckCtx = (
-            pkt_tx.clone(),
+        let ack_ctx = OvpnAckCtx {
+            pkt_tx: pkt_tx.clone(),
             client_session,
-            self.wrap.clone(),
-            Arc::new(std::sync::atomic::AtomicU32::new(if self.tcp {
-                u32::MAX
-            } else {
-                1_000_000
-            })),
-        );
+            wrap: self.wrap.clone(),
+            next_wrap_pid: next_wrap_pid.clone(),
+            wrap_ts,
+            send_immediate_ack: !self.tcp,
+            hard_reset_ready: hard_reset_ready.clone(),
+        };
         if self.tcp {
             let stream = tokio::time::timeout(
                 Duration::from_secs(15),
@@ -2386,18 +2577,20 @@ impl OvpnOutbound {
             let pkt_tx = pkt_tx.clone();
             let wrap = self.wrap.clone();
             let server_session = server_session.clone();
-            let next_pid = next_pid.clone();
+            let next_msg_pid = next_msg_pid.clone();
+            let next_wrap_pid = next_wrap_pid.clone();
             let pending_acks = pending_acks.clone();
             let unacked = unacked.clone();
             move |opcode: u8, payload: Vec<u8>| {
                 let pkt_tx = pkt_tx.clone();
                 let wrap = wrap.clone();
                 let server_session = server_session.clone();
-                let next_pid = next_pid.clone();
+                let next_msg_pid = next_msg_pid.clone();
+                let next_wrap_pid = next_wrap_pid.clone();
                 let pending_acks = pending_acks.clone();
                 let unacked = unacked.clone();
                 async move {
-                    let pid = next_pid.fetch_add(1, Ordering::Relaxed);
+                    let msg_pid = next_msg_pid.fetch_add(1, Ordering::Relaxed);
                     let mut acks: Vec<u32> = {
                         let mut g = pending_acks.lock().await;
                         std::mem::take(&mut *g)
@@ -2416,12 +2609,14 @@ impl OvpnOutbound {
                     if !acks.is_empty() {
                         pkt.extend_from_slice(&*server_session.lock().await);
                     }
-                    pkt.extend_from_slice(&pid.to_be_bytes());
+                    pkt.extend_from_slice(&msg_pid.to_be_bytes());
                     pkt.extend_from_slice(&payload);
-                    let wrapped = wrap.wrap(pid, &pkt);
-                    unacked.lock().await.insert(pid, wrapped.clone());
+                    // Store plain control packet so UDP retransmits allocate a fresh replay pid.
+                    unacked.lock().await.insert(msg_pid, pkt.clone());
+                    let wrap_pid = next_wrap_pid.fetch_add(1, Ordering::Relaxed);
+                    let wrapped = wrap.wrap(wrap_pid, wrap_ts, &pkt);
                     let _ = pkt_tx.send(wrapped).await;
-                    pid
+                    msg_pid
                 }
             }
         };
@@ -2433,12 +2628,21 @@ impl OvpnOutbound {
         if !self.tcp {
             let pkt_tx = pkt_tx.clone();
             let unacked = unacked.clone();
+            let wrap = self.wrap.clone();
+            let next_wrap_pid = next_wrap_pid.clone();
             tokio::spawn(async move {
                 loop {
                     tokio::time::sleep(Duration::from_secs(1)).await;
+                    if pkt_tx.is_closed() {
+                        break;
+                    }
                     let pkts: Vec<Vec<u8>> = unacked.lock().await.values().cloned().collect();
                     for p in pkts {
-                        let _ = pkt_tx.send(p).await;
+                        let wrap_pid = next_wrap_pid.fetch_add(1, Ordering::Relaxed);
+                        let wrapped = wrap.wrap(wrap_pid, wrap_ts, &p);
+                        if pkt_tx.send(wrapped).await.is_err() {
+                            return;
+                        }
                     }
                 }
             });
@@ -2455,7 +2659,7 @@ impl OvpnOutbound {
                         }
                     }
                 });
-                let mut buf = vec![0u8; 8192];
+                let mut buf = vec![0u8; OVPN_CTRL_CHUNK_SIZE];
                 loop {
                     match br.read(&mut buf).await {
                         Ok(0) | Err(_) => break,
@@ -2467,9 +2671,9 @@ impl OvpnOutbound {
                 t.abort();
             });
         }
-        // Hard reset
+        // Hard reset: send HARD_RESET_CLIENT_V2 and wait briefly for HARD_RESET_SERVER_V2
         send_control(OVPN_P_CONTROL_HARD_RESET_CLIENT_V2, Vec::new()).await;
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        let _ = tokio::time::timeout(Duration::from_secs(3), hard_reset_ready.notified()).await;
 
         // TLS client（CA 给了则验，否则 insecure 兜底并在注释标明）
         let provider = Arc::new(crate::tls_util::ring_provider());
@@ -2510,13 +2714,18 @@ impl OvpnOutbound {
             _ => tls_builder.with_no_client_auth(),
         };
         let connector = tokio_rustls::TlsConnector::from(Arc::new(tls_cfg));
-        let sni = rustls::pki_types::ServerName::try_from(self.server.host())
+        let sni_host = self
+            .server_name
+            .clone()
+            .unwrap_or_else(|| self.server.host());
+        let sni = rustls::pki_types::ServerName::try_from(sni_host)
             .unwrap_or_else(|_| rustls::pki_types::ServerName::try_from("localhost").unwrap());
         let mut tls =
             tokio::time::timeout(Duration::from_secs(15), connector.connect(sni, tls_side))
                 .await
                 .map_err(|_| anyhow!("openvpn TLS timeout"))?
                 .map_err(|e| anyhow!("openvpn TLS: {e}"))?;
+        tracing::info!("openvpn TLS handshake completed");
 
         // key-method-2
         let mut pre_master = [0u8; 48];
@@ -2532,7 +2741,7 @@ impl OvpnOutbound {
         } else {
             256
         };
-        let options = format!("V4,dev-type tap,link-mtu 1550,tun-mtu 1500,proto {proto_name},cipher {},auth {},keysize {keysize},key-method 2,tls-client", self.cipher, self.auth);
+        let options = format!("V4,dev-type tun,link-mtu 1550,tun-mtu 1500,proto {proto_name},cipher {},auth {},keysize {keysize},key-method 2,tls-client", self.cipher, self.auth);
         let mut key_msg = Vec::new();
         key_msg.extend_from_slice(&0u32.to_be_bytes());
         key_msg.push(2); // key method
@@ -2542,14 +2751,19 @@ impl OvpnOutbound {
         key_msg.extend_from_slice(&(options.len() as u16 + 1).to_be_bytes());
         key_msg.extend_from_slice(options.as_bytes());
         key_msg.push(0);
-        key_msg.extend_from_slice(&(self.username.len() as u16 + 1).to_be_bytes());
-        key_msg.extend_from_slice(self.username.as_bytes());
-        key_msg.push(0);
-        key_msg.extend_from_slice(&(self.password.len() as u16 + 1).to_be_bytes());
-        key_msg.extend_from_slice(self.password.as_bytes());
-        key_msg.push(0);
+        if self.username.is_empty() && self.password.is_empty() {
+            key_msg.extend_from_slice(&0u16.to_be_bytes());
+            key_msg.extend_from_slice(&0u16.to_be_bytes());
+        } else {
+            key_msg.extend_from_slice(&(self.username.len() as u16 + 1).to_be_bytes());
+            key_msg.extend_from_slice(self.username.as_bytes());
+            key_msg.push(0);
+            key_msg.extend_from_slice(&(self.password.len() as u16 + 1).to_be_bytes());
+            key_msg.extend_from_slice(self.password.as_bytes());
+            key_msg.push(0);
+        }
         let peer_info = format!(
-            "IV_VER=2.5.11\nIV_PLAT=linux\nIV_PROTO={}\nIV_CIPHERS={}\nIV_TCPNL=1\n",
+            "IV_VER=2.5.11\nIV_PLAT=linux\nIV_NCP=2\nIV_PROTO={}\nIV_CIPHERS={}\nIV_TCPNL=1\n",
             (1 << 1) | (1 << 2) | (1 << 4),
             self.cipher
         );
@@ -2557,6 +2771,7 @@ impl OvpnOutbound {
         key_msg.extend_from_slice(peer_info.as_bytes());
         key_msg.push(0);
         tls.write_all(&key_msg).await?;
+        tls.flush().await?;
 
         // 读 server key + PUSH_REPLY（流式累积解析）
         let mut buf = Vec::new();
@@ -2585,6 +2800,7 @@ impl OvpnOutbound {
                     if buf.len() >= 71 + olen {
                         push_requested = true;
                         tls.write_all(b"PUSH_REQUEST\0").await?;
+                        tls.flush().await?;
                     }
                 }
                 if buf.windows(11).any(|w| w == b"AUTH_FAILED") {
@@ -2911,20 +3127,13 @@ fn parse_server_key_push(buf: &[u8]) -> Option<([u8; 32], [u8; 32], String)> {
     if buf.len() <= push_start {
         return None;
     }
-    // options 后可能有 username/password/peer-info 三个字符串，再跟 PUSH_REPLY
+    // options 后可能有 username/password/peer-info 三个字符串，再跟 NUL 结尾的 PUSH_REPLY
     let rest = &buf[push_start..];
-    let idx = rest
-        .windows(10)
-        .position(|w| w == b"PUSH_REPLY")
-        .unwrap_or(0);
-    let push = String::from_utf8_lossy(&rest[idx..])
-        .trim_matches('\0')
-        .to_string();
-    if push.contains("PUSH_REPLY") {
-        Some((r1, r2, push))
-    } else {
-        None
-    }
+    let idx = rest.windows(10).position(|w| w == b"PUSH_REPLY")?;
+    let after = &rest[idx..];
+    let nul_pos = after.iter().position(|&b| b == 0)?;
+    let push = String::from_utf8_lossy(&after[..nul_pos]).to_string();
+    Some((r1, r2, push))
 }
 fn parse_push_peer_id(push: &str) -> Option<u32> {
     let idx = push.find("peer-id ")?;
@@ -3040,6 +3249,7 @@ fn parse_openvpn_tls_wrap(v: &Value) -> Result<OvpnTlsWrap> {
     // OvpnTlsWrap::Auth computes `1 - *direction`, so only 0 and 1 are valid (matching upstream).
     let key_direction =
         core::u_strict_range(v, "key_direction", "openvpn", 0, 1)?.unwrap_or(1) as u8;
+    let auth_name = core::s_strict(v, "auth", "openvpn")?.unwrap_or("SHA256");
     let tls_crypt_inline = ovpn_str_or_list(v, "tls_crypt")?;
     let tls_crypt_path = core::s_strict(v, "tls_crypt_path", "openvpn")?.filter(|s| !s.is_empty());
     let tls_auth_inline = ovpn_str_or_list(v, "tls_auth")?;
@@ -3063,11 +3273,14 @@ fn parse_openvpn_tls_wrap(v: &Value) -> Result<OvpnTlsWrap> {
     let crypt_key = load_key(tls_crypt_inline, tls_crypt_path, "tls_crypt_path")?;
     let auth_key = load_key(tls_auth_inline, tls_auth_path, "tls_auth_path")?;
     if let Some(key) = crypt_key {
-        Ok(OvpnTlsWrap::Crypt { key })
+        // tls-crypt always uses KEY_DIRECTION_INVERSE (1) on client.
+        Ok(OvpnTlsWrap::Crypt { key, direction: 1 })
     } else if let Some(key) = auth_key {
+        let digest = OvpnAuthDigest::parse(auth_name)?;
         Ok(OvpnTlsWrap::Auth {
             key,
             direction: key_direction,
+            digest,
         })
     } else {
         Ok(OvpnTlsWrap::None)
@@ -3640,33 +3853,197 @@ mod tests {
 
     #[test]
     fn openvpn_static_key_and_tls_auth_roundtrip() {
-        let mut text = String::from("-----BEGIN OpenVPN Static key V1-----\n");
-        for i in 0..16 {
-            text.push_str(&hex::encode([i as u8; 16]));
+        use hmac::{Hmac, Mac};
+
+        let mut text =
+            String::from("# 2048 bit OpenVPN static key\n-----BEGIN OpenVPN Static key V1-----\n");
+        for i in 0..16u8 {
+            let mut row = [0u8; 16];
+            for (j, b) in row.iter_mut().enumerate() {
+                *b = i.wrapping_mul(16).wrapping_add(j as u8);
+            }
+            text.push_str(&hex::encode(row));
             text.push('\n');
         }
         text.push_str("-----END OpenVPN Static key V1-----\n");
         let key = parse_static_key(&text).unwrap();
-        let sender = OvpnTlsWrap::Auth { key, direction: 1 };
-        let receiver = OvpnTlsWrap::Auth { key, direction: 0 };
+        assert_eq!(key[0], 0x00);
+        assert_eq!(key[255], 0xff);
+
+        // HARD_RESET_CLIENT_V2 plain packet (14B): opcode(1) + sid(8) + ack_count(1) + msg_pid(4)
+        let hard_reset = {
+            let mut p = vec![OVPN_P_CONTROL_HARD_RESET_CLIENT_V2 << 3];
+            p.extend_from_slice(&[0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88]);
+            p.push(0);
+            p.extend_from_slice(&0u32.to_be_bytes());
+            p
+        };
+        let replay_pid: u32 = 1;
+        let ts: u32 = 0x6700_1234;
+
+        // 1) SHA256 tls-auth (OV1 config: client dir=1, server dir=0)
+        let client = OvpnTlsWrap::Auth {
+            key,
+            direction: 1,
+            digest: OvpnAuthDigest::Sha256,
+        };
+        let server = OvpnTlsWrap::Auth {
+            key,
+            direction: 0,
+            digest: OvpnAuthDigest::Sha256,
+        };
+        let wrapped = client.wrap(replay_pid, ts, &hard_reset);
+        // Wire layout: [opcode(1)][sid(8)][HMAC-SHA256(32)][replay_pid(4)][ts(4)][rest(5)] = 54B
+        assert_eq!(wrapped.len(), 1 + 8 + 32 + 4 + 4 + 5);
+        assert_eq!(&wrapped[0..9], &hard_reset[0..9]);
+        assert_eq!(&wrapped[41..45], &replay_pid.to_be_bytes());
+        assert_eq!(&wrapped[45..49], &ts.to_be_bytes());
+        assert_eq!(&wrapped[49..], &hard_reset[9..]);
+
+        // Independent OpenVPN swap_hmac verification:
+        //   client send uses keys[1].hmac[0..32] = key[192..224]
+        //   HMAC input = replay_pid(4) || ts(4) || opcode(1) || sid(8) || rest(5)
+        let mut mac = <Hmac<sha2::Sha256> as Mac>::new_from_slice(&key[192..224]).unwrap();
+        mac.update(&replay_pid.to_be_bytes());
+        mac.update(&ts.to_be_bytes());
+        mac.update(&hard_reset);
+        assert_eq!(&wrapped[9..41], mac.finalize().into_bytes().as_slice());
+
+        // Bytes [224..256] (beyond md_kt_size(SHA256)=32) must NOT affect HMAC
+        let mut key_tail_mut = key;
+        key_tail_mut[224] ^= 0xff;
+        let client_tail_mut = OvpnTlsWrap::Auth {
+            key: key_tail_mut,
+            direction: 1,
+            digest: OvpnAuthDigest::Sha256,
+        };
+        assert_eq!(client_tail_mut.wrap(replay_pid, ts, &hard_reset), wrapped);
+
+        // Server unwraps client packet, and client unwraps server packet (uses keys[0].hmac[0..32] = key[64..96])
+        assert_eq!(server.unwrap(&wrapped).unwrap(), hard_reset);
+        let srv_wrapped = server.wrap(1, ts, &hard_reset);
+        assert_eq!(client.unwrap(&srv_wrapped).unwrap(), hard_reset);
+
+        // Tampering opcode, session_id, tag, replay_pid, ts, or payload must all fail
+        for idx in [0, 4, 10, 42, 46, wrapped.len() - 1] {
+            let mut bad = wrapped.clone();
+            bad[idx] ^= 1;
+            assert!(
+                server.unwrap(&bad).is_err(),
+                "tampering byte {idx} must fail"
+            );
+        }
+
+        // 2) SHA1 tls-auth (20B HMAC, key[192..212])
+        let c_sha1 = OvpnTlsWrap::Auth {
+            key,
+            direction: 1,
+            digest: OvpnAuthDigest::Sha1,
+        };
+        let s_sha1 = OvpnTlsWrap::Auth {
+            key,
+            direction: 0,
+            digest: OvpnAuthDigest::Sha1,
+        };
         let plain = {
             let mut p = vec![OVPN_P_CONTROL_V1 << 3];
-            p.extend_from_slice(&[1u8; 8]); // session id
-            p.push(0); // ack count
-            p.extend_from_slice(&7u32.to_be_bytes()); // packet id
+            p.extend_from_slice(&[1u8; 8]);
+            p.push(0);
+            p.extend_from_slice(&7u32.to_be_bytes());
             p.extend_from_slice(b"tls-bytes");
             p
         };
-        let wrapped = sender.wrap(7, &plain);
-        assert_eq!(receiver.unwrap(&wrapped).unwrap(), plain);
-        // 篡改应失败
-        let mut bad = wrapped.clone();
-        *bad.last_mut().unwrap() ^= 1;
-        assert!(receiver.unwrap(&bad).is_err());
+        let w_sha1 = c_sha1.wrap(7, ts, &plain);
+        assert_eq!(w_sha1.len(), 9 + 20 + 8 + (plain.len() - 9));
+        let mut mac1 = <Hmac<sha1::Sha1> as Mac>::new_from_slice(&key[192..212]).unwrap();
+        mac1.update(&7u32.to_be_bytes());
+        mac1.update(&ts.to_be_bytes());
+        mac1.update(&plain);
+        assert_eq!(&w_sha1[9..29], mac1.finalize().into_bytes().as_slice());
+        assert_eq!(s_sha1.unwrap(&w_sha1).unwrap(), plain);
+    }
+
+    #[test]
+    fn openvpn_tls_crypt_wire_layout_and_vectors() {
+        use hmac::{Hmac, Mac};
+
+        let mut key = [0u8; 256];
+        for (i, b) in key.iter_mut().enumerate() {
+            *b = (i as u8).wrapping_mul(37).wrapping_add(11);
+        }
+        let client = OvpnTlsWrap::Crypt { key, direction: 1 };
+        let server = OvpnTlsWrap::Crypt { key, direction: 0 };
+
+        let plain = {
+            let mut p = vec![OVPN_P_CONTROL_HARD_RESET_CLIENT_V2 << 3];
+            p.extend_from_slice(&[0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x01, 0x02]);
+            p.push(0); // ack_count
+            p.extend_from_slice(&0u32.to_be_bytes()); // msg_pid
+            p
+        };
+        let replay_pid: u32 = 1;
+        let ts: u32 = 0x6700_5678;
+
+        let wrapped = client.wrap(replay_pid, ts, &plain);
+        // OpenVPN tls_crypt_wrap layout:
+        //   [opcode(1)][sid(8)][replay_pid(4)][ts(4)][HMAC-SHA256(32)][AES-256-CTR(plain[9..])]
+        assert_eq!(wrapped.len(), 17 + 32 + (plain.len() - 9));
+        assert_eq!(&wrapped[0..9], &plain[0..9]);
+        assert_eq!(&wrapped[9..13], &replay_pid.to_be_bytes());
+        assert_eq!(&wrapped[13..17], &ts.to_be_bytes());
+
+        // Independently compute expected tag and ciphertext with OpenVPN key slices:
+        //   client send = keys[1]: cipher = key[128..160], hmac = key[192..224] (32B!)
+        let mut mac = <Hmac<sha2::Sha256> as Mac>::new_from_slice(&key[192..224]).unwrap();
+        mac.update(&wrapped[0..17]);
+        mac.update(&plain[9..]);
+        let expected_tag = mac.finalize().into_bytes();
+        assert_eq!(&wrapped[17..49], expected_tag.as_slice());
+
+        let mut expected_ct = plain[9..].to_vec();
+        ovpn_ctr_xform(&key[128..160], &expected_tag[..16], &mut expected_ct);
+        assert_eq!(&wrapped[49..], expected_ct.as_slice());
+
+        // Bytes [224..256] (beyond 32B SHA256 hmac key) must NOT affect tls-crypt output
+        let mut key_tail_mut = key;
+        key_tail_mut[224] ^= 0xff;
+        let client_tail_mut = OvpnTlsWrap::Crypt {
+            key: key_tail_mut,
+            direction: 1,
+        };
+        assert_eq!(client_tail_mut.wrap(replay_pid, ts, &plain), wrapped);
+
+        // Bidirectional client <-> server roundtrip
+        assert_eq!(server.unwrap(&wrapped).unwrap(), plain);
+        let srv_msg = {
+            let mut p = vec![OVPN_P_CONTROL_V1 << 3];
+            p.extend_from_slice(&[0x10; 8]);
+            p.push(1);
+            p.extend_from_slice(&0u32.to_be_bytes());
+            p.extend_from_slice(&plain[1..9]);
+            p.extend_from_slice(&1u32.to_be_bytes());
+            p.extend_from_slice(b"server-tls-handshake-record");
+            p
+        };
+        let srv_wrapped = server.wrap(1, ts, &srv_msg);
+        assert_eq!(client.unwrap(&srv_wrapped).unwrap(), srv_msg);
+
+        // Tampering opcode, sid, pid, ts, tag, or ciphertext must fail
+        for idx in [0, 5, 10, 14, 20, wrapped.len() - 1] {
+            let mut bad = wrapped.clone();
+            bad[idx] ^= 1;
+            assert!(
+                server.unwrap(&bad).is_err(),
+                "tls-crypt tamper at byte {idx} must fail"
+            );
+        }
     }
 
     #[test]
     fn openvpn_data_channel_roundtrip_and_prf() {
+        use aes_gcm::aead::AeadInPlace;
+        use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
+
         let keys = OvpnDataKeys {
             send_key: [3u8; 32],
             send_hmac: [0u8; 64],
@@ -3674,20 +4051,69 @@ mod tests {
             recv_key: [3u8; 32],
             recv_hmac: [0u8; 64],
             recv_iv: [4u8; 8],
-            peer_id: 5,
+            peer_id: 0x010203,
             cbc: false,
         };
         let ip_pkt = [0x45u8; 40];
         let enc = ovpn_data_encrypt(&keys, 42, &ip_pkt);
+        // OpenVPN P_DATA_V2 AEAD wire layout:
+        //   [opcode(1)][peer_id(3)][packet_id(4)][GCM tag(16)][ciphertext(40)] = 64B
+        assert_eq!(enc.len(), 8 + 16 + ip_pkt.len());
+        assert_eq!(enc[0], OVPN_P_DATA_V2 << 3);
+        assert_eq!(&enc[1..4], &[0x01, 0x02, 0x03]);
+        assert_eq!(&enc[4..8], &42u32.to_be_bytes());
+        // Verify tag is at [8..24] BEFORE ciphertext [24..], matching OpenVPN crypto.c & DCO
+        let mut nonce = [0u8; 12];
+        nonce[..4].copy_from_slice(&42u32.to_be_bytes());
+        nonce[4..].copy_from_slice(&keys.send_iv);
+        let mut expected_ct = ip_pkt.to_vec();
+        let expected_tag = Aes256Gcm::new_from_slice(&keys.send_key)
+            .unwrap()
+            .encrypt_in_place_detached(Nonce::from_slice(&nonce), &enc[..8], &mut expected_ct)
+            .unwrap();
+        assert_eq!(&enc[8..24], expected_tag.as_slice());
+        assert_eq!(&enc[24..], expected_ct.as_slice());
         assert_eq!(ovpn_data_decrypt(&keys, &enc).unwrap(), ip_pkt);
+
+        // Tampering header (AAD), tag, or ciphertext must fail
+        for idx in [0, 3, 7, 12, 30] {
+            let mut bad = enc.clone();
+            bad[idx] ^= 1;
+            assert!(ovpn_data_decrypt(&keys, &bad).is_err());
+        }
+
+        // RFC 2202 test case 2 for HMAC-MD5: key = "Jefe", data = "what do ya want for nothing?"
+        assert_eq!(
+            hex::encode(hmac_md5(b"Jefe", b"what do ya want for nothing?")),
+            "750c783e6ab0b503eaa86e310a5db738"
+        );
+
         let a = ovpn_prf(&[1u8; 48], "OpenVPN master secret", &[2u8; 64], 48);
         let b = ovpn_prf(&[1u8; 48], "OpenVPN master secret", &[2u8; 64], 48);
         assert_eq!(a, b);
         assert_eq!(a.len(), 48);
+
         assert_eq!(
             parse_push_ifconfig("PUSH_REPLY,route 10.8.0.1,ifconfig 10.8.0.2 255.255.255.0"),
             Some("10.8.0.2".parse().unwrap())
         );
+
+        // parse_server_key_push must wait for NUL-terminated PUSH_REPLY (not truncate mid-stream)
+        let mut srv_buf = Vec::new();
+        srv_buf.extend_from_slice(&0u32.to_be_bytes());
+        srv_buf.push(2);
+        srv_buf.extend_from_slice(&[0xaa; 32]);
+        srv_buf.extend_from_slice(&[0xbb; 32]);
+        let opts = b"V4,dev-type tun\0";
+        srv_buf.extend_from_slice(&(opts.len() as u16).to_be_bytes());
+        srv_buf.extend_from_slice(opts);
+        srv_buf.extend_from_slice(b"PUSH_REPLY,ifconfig 10.8.0.2 255.255.255.0,peer-id 0");
+        assert!(parse_server_key_push(&srv_buf).is_none());
+        srv_buf.push(0);
+        let (r1, r2, push) = parse_server_key_push(&srv_buf).unwrap();
+        assert_eq!(r1, [0xaa; 32]);
+        assert_eq!(r2, [0xbb; 32]);
+        assert_eq!(push, "PUSH_REPLY,ifconfig 10.8.0.2 255.255.255.0,peer-id 0");
     }
 
     #[test]
