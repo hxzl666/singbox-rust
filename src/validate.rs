@@ -762,6 +762,7 @@ fn specific_unwired_field_type(k: &str) -> Option<FieldType> {
         | "managed"
         | "wildcard_sni"
         | "brutal_debug"
+        | "disable_chrome_parrot"
         | "zero_rtt_handshake"
         | "udp_over_stream"
         | "interrupt_exist_connections"
@@ -1368,7 +1369,7 @@ fn validate_endpoints(v: &Value, seen_tags: &mut HashSet<String>) -> Result<()> 
     Ok(())
 }
 
-fn validate_wireguard_endpoint(v: &Value, ctx: &str) -> Result<()> {
+pub(crate) fn validate_wireguard_schema(v: &Value, ctx: &str) -> Result<()> {
     let obj = v
         .as_object()
         .ok_or_else(|| anyhow!("{ctx} must be a JSON object"))?;
@@ -1465,6 +1466,7 @@ fn validate_wireguard_endpoint(v: &Value, ctx: &str) -> Result<()> {
     crate::core::u16_strict(v, "listen_port", ctx)?;
     if !peers_nonempty {
         crate::core::u16_strict(v, "server_port", ctx)?;
+        crate::core::u16_strict(v, "persistent_keepalive_interval", ctx)?;
     }
     validate_numeric_ranges("wireguard", v, ctx)?;
     // udp_timeout duration format/range, mirroring vpn's parser.
@@ -1519,11 +1521,21 @@ fn validate_wireguard_endpoint(v: &Value, ctx: &str) -> Result<()> {
                 }
             }
             crate::core::u16_strict(peer, "port", &format!("{ctx}.peers[{pi}]"))?;
+            crate::core::u16_strict(
+                peer,
+                "persistent_keepalive_interval",
+                &format!("{ctx}.peers[{pi}]"),
+            )?;
         }
     }
+    Ok(())
+}
+
+fn validate_wireguard_endpoint(v: &Value, ctx: &str) -> Result<()> {
+    validate_wireguard_schema(v, ctx)?;
     // Endpoint host:port format, address/port pairing, legacy
-    // server_port range, reserved/allowed_ips/address formats:
-    // the builder's parsers (VALIDATE-WIREGUARD-ENDPOINT-SEMANTICS-01).
+    // server_port range, reserved/allowed_ips/address/key formats,
+    // and endpoint-form required fields via the builder's parser.
     crate::vpn::validate_wireguard_semantics(v)?;
     Ok(())
 }
@@ -1710,7 +1722,7 @@ fn validate_rule_set_entry(v: &Value, idx: usize, seen_tags: &mut HashSet<String
         }
     }
     if let Some(tls) = obj.get("tls").filter(|x| !x.is_null()) {
-        validate_tls(tls, &format!("route.rule_set[{idx}].tls"))?;
+        validate_tls(tls, &format!("route.rule_set[{idx}].tls"), false)?;
     }
     if rs_type == "local" {
         if obj
@@ -1967,7 +1979,7 @@ pub fn validate_route_rule(v: &Value, allow_action: bool, ctx: &str) -> Result<(
     Ok(())
 }
 
-fn validate_tls(v: &Value, ctx: &str) -> Result<()> {
+pub(crate) fn validate_tls(v: &Value, ctx: &str, is_inbound: bool) -> Result<()> {
     let obj = v
         .as_object()
         .ok_or_else(|| anyhow!("{ctx} must be a JSON object"))?;
@@ -2039,9 +2051,14 @@ fn validate_tls(v: &Value, ctx: &str) -> Result<()> {
             }
             // uTLS shaping is implemented (best-effort rustls shaping,
             // labelled approximate in README); validate the fingerprint
-            // eagerly so unknown names fail at check time. Inbound-side
-            // rejection (client-only) lives in Engine::new.
+            // eagerly and reject client-only uTLS on inbounds so
+            // validate_config, Engine::new, check and tls_acceptor agree.
             crate::tls_util::validate_utls(v)?;
+            if is_inbound && crate::tls_util::utls_enabled(v) {
+                return Err(anyhow!(
+                    "{ctx}: tls.utls is client-only and not supported on inbounds"
+                ));
+            }
             continue;
         }
         if TLS_UNWIRED_KEYS.contains(&ks) {
@@ -2084,7 +2101,7 @@ fn validate_tls(v: &Value, ctx: &str) -> Result<()> {
     Ok(())
 }
 
-fn validate_handshake_obj(v: &Value, ctx: &str) -> Result<()> {
+pub(crate) fn validate_handshake_obj(v: &Value, ctx: &str) -> Result<()> {
     let obj = v
         .as_object()
         .ok_or_else(|| anyhow!("{ctx} must be a JSON object"))?;
@@ -2120,7 +2137,15 @@ fn validate_handshake_obj(v: &Value, ctx: &str) -> Result<()> {
     Ok(())
 }
 
-fn validate_transport_obj(v: &Value, ctx: &str) -> Result<()> {
+pub(crate) fn validate_transport_obj(v: &Value, ctx: &str) -> Result<()> {
+    validate_transport_obj_inner(v, ctx, false)
+}
+
+pub(crate) fn validate_transport_obj_inner(
+    v: &Value,
+    ctx: &str,
+    allow_internal: bool,
+) -> Result<()> {
     let obj = v
         .as_object()
         .ok_or_else(|| anyhow!("{ctx} must be a JSON object"))?;
@@ -2132,6 +2157,23 @@ fn validate_transport_obj(v: &Value, ctx: &str) -> Result<()> {
         .and_then(|x| x.as_str())
         .unwrap_or("")
         .to_ascii_lowercase();
+    // xhttp / splithttp has its own comprehensive schema + semantics
+    // parser (`xhttp::parse_config`: camelCase/snake_case, `extra`,
+    // `xmux`, `downloadSettings`, `h2Params`, padding/session/uplink
+    // fields). Reject internal-only keys on user configs, then
+    // delegate directly so validate never rejects implemented fields
+    // or drifts from the runtime parser.
+    if matches!(ttype.as_str(), "xhttp" | "splithttp") {
+        if !allow_internal {
+            for k in ["_tls_cfg", "_sni"] {
+                if obj.contains_key(k) {
+                    return Err(anyhow!("{ctx} ({ttype}): unknown field '{k}'"));
+                }
+            }
+        }
+        crate::xhttp::parse_config(v)?;
+        return Ok(());
+    }
     let (wired, unwired): (&[&str], &[&str]) = match ttype.as_str() {
         // Absent/empty type and tcp/raw are the raw transport the
         // runtime wraps as a no-op.
@@ -2153,7 +2195,6 @@ fn validate_transport_obj(v: &Value, ctx: &str) -> Result<()> {
             &[],
         ),
         "httpupgrade" => (&["type", "host", "path", "headers"], &[]),
-        "xhttp" | "splithttp" => (&["type", "host", "path", "headers", "mode"], &[]),
         "grpc" => (
             &["type", "service_name", "host", "headers"],
             &["idle_timeout", "ping_timeout", "permit_without_stream"],
@@ -2162,11 +2203,16 @@ fn validate_transport_obj(v: &Value, ctx: &str) -> Result<()> {
     };
     for (k, val) in obj {
         let ks = k.as_str();
+        if allow_internal && matches!(ks, "_tls_cfg" | "_sni") {
+            continue;
+        }
         if wired.contains(&ks) {
             let ty = match ks {
                 "max_early_data" => FieldType::Uint,
                 "headers" => FieldType::Object,
-                "host" => FieldType::StrOrList,
+                // Only `http` transport accepts `host` as a list;
+                // ws/httpupgrade/grpc parse `host` as a single string.
+                "host" if ttype == "http" => FieldType::StrOrList,
                 _ => FieldType::Str,
             };
             check_field_type(ctx, ks, val, ty)?;
@@ -2176,6 +2222,11 @@ fn validate_transport_obj(v: &Value, ctx: &str) -> Result<()> {
             if ks == "headers" {
                 if let Some(hobj) = val.as_object() {
                     for (hk, hv) in hobj {
+                        if hv.is_null() {
+                            return Err(anyhow!(
+                                "{ctx}.headers {hk} has wrong type: expected a string or array of strings, got null"
+                            ));
+                        }
                         check_field_type(&format!("{ctx}.headers"), hk, hv, FieldType::StrOrList)?;
                     }
                 }
@@ -2190,16 +2241,9 @@ fn validate_transport_obj(v: &Value, ctx: &str) -> Result<()> {
         }
         return Err(anyhow!("{ctx} ({ttype}): unknown field '{k}'"));
     }
-    // Value semantics (xhttp mode enum / headers, http transport
-    // durations) via the runtime parsers.
-    match ttype.as_str() {
-        "xhttp" | "splithttp" => {
-            crate::xhttp::parse_config(v)?;
-        }
-        "http" => {
-            crate::transport_http::parse_config(v)?;
-        }
-        _ => {}
+    // Value semantics (http transport durations) via the runtime parser.
+    if ttype == "http" {
+        crate::transport_http::parse_config(v)?;
     }
     Ok(())
 }
@@ -2933,7 +2977,7 @@ fn validate_inbounds(v: &Value) -> Result<()> {
                     let tobj = val
                         .as_object()
                         .ok_or_else(|| anyhow!("{ctx}.tls must be a JSON object"))?;
-                    validate_tls(val, &format!("{ctx}.tls"))?;
+                    validate_tls(val, &format!("{ctx}.tls"), true)?;
                     if tobj.get("enabled") == Some(&Value::Bool(true)) {
                         return Err(anyhow!("{ctx}: field 'tls' is not implemented"));
                     }
@@ -3006,22 +3050,25 @@ fn validate_inbounds(v: &Value) -> Result<()> {
         }
         validate_numeric_ranges(kind, item, &ctx)?;
         if kind == "tun" {
-            // Reuse the runtime parser for value semantics
-            // (dns_mode/address CIDRs/dns_address IPs/udp_timeout
-            // format/interface_name/route-requires-auto_route and
-            // unimplemented-field defaults) so validate and
-            // check/serve cannot drift.
-            crate::tun_in::validate_tun_config_fields(item)?;
+            // Reuse the runtime parser (including address-required)
+            // so validate_config, Engine::new, check, and serve_tun
+            // agree identically on all TUN field values and required
+            // fields.
+            crate::tun_in::validate_tun_inbound(item)?;
         }
 
         if has_tls {
             if let Some(tls) = obj.get("tls").filter(|x| !x.is_null()) {
-                validate_tls(tls, &format!("{ctx}.tls"))?;
+                validate_tls(tls, &format!("{ctx}.tls"), true)?;
             }
         }
+        crate::reality::validate_inbound(item)?;
         if has_transport_obj {
             if let Some(tr) = obj.get("transport").filter(|x| !x.is_null()) {
                 validate_transport_obj(tr, &format!("{ctx}.transport"))?;
+                if crate::xhttp::is_xhttp_transport(tr) {
+                    crate::xhttp::validate(tr, &obj.get("tls").cloned().unwrap_or(Value::Null))?;
+                }
             }
         }
         if has_multiplex {
@@ -3039,6 +3086,12 @@ fn validate_inbounds(v: &Value) -> Result<()> {
             if let Some(obfs) = obj.get("obfs").filter(|x| !x.is_null()) {
                 validate_obfs(obfs, &format!("{ctx}.obfs"))?;
             }
+        }
+        if matches!(kind, "hysteria2" | "tuic") {
+            crate::quic_proto::validate_inbound_semantics(kind, item)?;
+        }
+        if matches!(kind, "tproxy" | "redirect") {
+            crate::tun_in::parse_transparent_config(item, kind == "tproxy")?;
         }
         if kind == "shadowsocks" {
             // Inbound udp_over_tcp is not a sing-box inbound field
@@ -3417,6 +3470,7 @@ fn validate_outbounds(v: &Value, seen_tags: &mut HashSet<String>) -> Result<()> 
                     "network",
                     "brutal_debug",
                     "bbr_profile",
+                    "disable_chrome_parrot",
                 ],
                 true,
                 true,
@@ -3555,9 +3609,22 @@ fn validate_outbounds(v: &Value, seen_tags: &mut HashSet<String>) -> Result<()> 
                     let tobj = val
                         .as_object()
                         .ok_or_else(|| anyhow!("{ctx}.tls must be a JSON object"))?;
-                    validate_tls(val, &format!("{ctx}.tls"))?;
+                    validate_tls(val, &format!("{ctx}.tls"), false)?;
                     if tobj.get("enabled") == Some(&Value::Bool(true)) {
                         return Err(anyhow!("{ctx}: field 'tls' is not implemented"));
+                    }
+                    continue;
+                }
+                // hysteria2 disable_chrome_parrot: Chrome QUIC parrot is not
+                // implemented; `true`/absent/`null` is accepted, `false`
+                // loud-fails (matching compat::validate_unsupported and
+                // quic_proto::validate_hy2_fields).
+                if kind == "hysteria2" && ks == "disable_chrome_parrot" {
+                    check_field_type(&ctx, ks, val, FieldType::Bool)?;
+                    if val == &Value::Bool(false) {
+                        return Err(anyhow!(
+                            "{ctx}: Chrome QUIC parrot unsupported (disable_chrome_parrot=false; set disable_chrome_parrot=true)"
+                        ));
                     }
                     continue;
                 }
@@ -3659,12 +3726,18 @@ fn validate_outbounds(v: &Value, seen_tags: &mut HashSet<String>) -> Result<()> 
 
         if has_tls {
             if let Some(tls) = obj.get("tls").filter(|x| !x.is_null()) {
-                validate_tls(tls, &format!("{ctx}.tls"))?;
+                validate_tls(tls, &format!("{ctx}.tls"), false)?;
             }
+        }
+        if kind != "naive" {
+            crate::reality::validate_outbound(item)?;
         }
         if has_transport_obj {
             if let Some(tr) = obj.get("transport").filter(|x| !x.is_null()) {
                 validate_transport_obj(tr, &format!("{ctx}.transport"))?;
+                if crate::xhttp::is_xhttp_transport(tr) {
+                    crate::xhttp::validate(tr, &obj.get("tls").cloned().unwrap_or(Value::Null))?;
+                }
             }
         }
         if has_multiplex {
@@ -3733,6 +3806,242 @@ fn validate_outbounds(v: &Value, seen_tags: &mut HashSet<String>) -> Result<()> 
             "openvpn" => crate::vpn::validate_openvpn_semantics(item)?,
             "psiphon" => crate::vpn::validate_psiphon_semantics(item)?,
             _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Shared schema check (unknown keys, wired/unwired field types &
+/// defaults, dial/listen fields) for direct builder/validator calls
+/// in `quic_proto`, `vpn` (openvpn), and `tun_in` (tproxy/redirect)
+/// so direct calls never silently ignore unknown or unwired fields.
+pub(crate) fn validate_outbound_schema_for(kind: &str, item: &Value, ctx: &str) -> Result<()> {
+    let obj = item
+        .as_object()
+        .ok_or_else(|| anyhow!("{ctx} must be a JSON object"))?;
+    let (wired, unwired_specific): (&[&str], &[&str]) = match kind {
+        "hysteria2" => (
+            &[
+                "type",
+                "tag",
+                "server",
+                "server_port",
+                "password",
+                "obfs",
+                "up_mbps",
+                "down_mbps",
+                "tls",
+            ],
+            &[
+                "server_ports",
+                "hop_interval",
+                "network",
+                "brutal_debug",
+                "bbr_profile",
+                "disable_chrome_parrot",
+            ],
+        ),
+        "tuic" => (
+            &[
+                "type",
+                "tag",
+                "server",
+                "server_port",
+                "uuid",
+                "password",
+                "udp_relay_mode",
+                "tls",
+            ],
+            &[
+                "congestion_control",
+                "udp_over_stream",
+                "zero_rtt_handshake",
+                "heartbeat",
+                "network",
+            ],
+        ),
+        "masque" => (
+            &[
+                "type",
+                "tag",
+                "server",
+                "server_port",
+                "protocol",
+                "path",
+                "ip",
+                "ipv6",
+                "mtu",
+                "tls",
+            ],
+            &["network"],
+        ),
+        "openvpn" => (
+            &[
+                "type",
+                "tag",
+                "server",
+                "server_port",
+                "username",
+                "password",
+                "tls_crypt",
+                "tls_crypt_path",
+                "tls_auth",
+                "tls_auth_path",
+                "key_direction",
+                "ca",
+                "ca_path",
+                "cert",
+                "certificate",
+                "client_cert",
+                "cert_path",
+                "certificate_path",
+                "client_cert_path",
+                "key",
+                "private_key",
+                "client_key",
+                "key_path",
+                "private_key_path",
+                "client_key_path",
+                "protocol",
+                "proto",
+                "network",
+                "transport",
+                "cipher",
+                "auth",
+                "server_name",
+                "tls_server_name",
+                "verify_x509_name",
+                "mtu",
+            ],
+            &[],
+        ),
+        _ => return Ok(()),
+    };
+    for (k, val) in obj {
+        let ks = k.as_str();
+        if wired.contains(&ks) {
+            if let Some(ty) = wired_field_type(kind, ks) {
+                check_field_type(ctx, ks, val, ty)?;
+            }
+            continue;
+        }
+        if unwired_specific.contains(&ks) {
+            if kind == "hysteria2" && ks == "disable_chrome_parrot" {
+                check_field_type(ctx, ks, val, FieldType::Bool)?;
+                if val == &Value::Bool(false) {
+                    return Err(anyhow!(
+                        "{ctx}: Chrome QUIC parrot unsupported (disable_chrome_parrot=false; set disable_chrome_parrot=true)"
+                    ));
+                }
+                continue;
+            }
+            if typed_is_non_default(ctx, ks, val, specific_unwired_field_type(ks))? {
+                return Err(anyhow!("{ctx}: field '{k}' is not implemented"));
+            }
+            continue;
+        }
+        if ks == "detour" {
+            check_field_type(ctx, ks, val, FieldType::Str)?;
+            if is_non_default(val) {
+                return Err(anyhow!(
+                    "{ctx}: dial field 'detour' is not implemented for outbound type {kind}"
+                ));
+            }
+            continue;
+        }
+        if UNWIRED_DIAL_FIELDS.contains(&ks) {
+            if typed_is_non_default(ctx, ks, val, dial_field_type(ks))? {
+                return Err(anyhow!("{ctx}: dial field '{k}' is not implemented"));
+            }
+            continue;
+        }
+        return Err(anyhow!("{ctx}: unknown field '{k}'"));
+    }
+    Ok(())
+}
+
+/// Shared inbound schema check for direct `quic_proto` and `tun_in`
+/// (`tproxy`/`redirect`) validator/serve calls.
+pub(crate) fn validate_inbound_schema_for(kind: &str, item: &Value, ctx: &str) -> Result<()> {
+    let obj = item
+        .as_object()
+        .ok_or_else(|| anyhow!("{ctx} must be a JSON object"))?;
+    let (wired, unwired_specific, users_keys): (&[&str], &[&str], Option<&[&str]>) = match kind {
+        "hysteria2" => (
+            &[
+                "type",
+                "tag",
+                "listen",
+                "listen_port",
+                "users",
+                "password",
+                "obfs",
+                "up_mbps",
+                "down_mbps",
+                "ignore_client_bandwidth",
+                "tls",
+            ],
+            &[
+                "masquerade",
+                "server_ports",
+                "hop_interval",
+                "brutal_debug",
+                "bbr_profile",
+            ],
+            Some(&["name", "password"]),
+        ),
+        "tuic" => (
+            &[
+                "type",
+                "tag",
+                "listen",
+                "listen_port",
+                "users",
+                "uuid",
+                "password",
+                "tls",
+            ],
+            &[
+                "congestion_control",
+                "auth_timeout",
+                "zero_rtt_handshake",
+                "heartbeat",
+            ],
+            Some(&["name", "uuid", "password"]),
+        ),
+        "tproxy" => (
+            &["type", "tag", "listen", "listen_port"],
+            &["network"],
+            None,
+        ),
+        "redirect" => (&["type", "tag", "listen", "listen_port"], &[], None),
+        _ => return Ok(()),
+    };
+    for (k, val) in obj {
+        let ks = k.as_str();
+        if wired.contains(&ks) {
+            if let Some(ty) = wired_field_type(kind, ks) {
+                check_field_type(ctx, ks, val, ty)?;
+            }
+            continue;
+        }
+        if unwired_specific.contains(&ks) {
+            if typed_is_non_default(ctx, ks, val, specific_unwired_field_type(ks))? {
+                return Err(anyhow!("{ctx}: field '{k}' is not implemented"));
+            }
+            continue;
+        }
+        if ks == "detour" || UNWIRED_LISTEN_FIELDS.contains(&ks) {
+            if typed_is_non_default(ctx, ks, val, listen_field_type(ks))? {
+                return Err(anyhow!("{ctx}: listen field '{k}' is not implemented"));
+            }
+            continue;
+        }
+        return Err(anyhow!("{ctx}: unknown field '{k}'"));
+    }
+    if let Some(ukeys) = users_keys {
+        if let Some(users) = obj.get("users").filter(|x| !x.is_null()) {
+            validate_users(users, ukeys, &format!("{ctx}.users"))?;
         }
     }
     Ok(())

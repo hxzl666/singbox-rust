@@ -128,6 +128,11 @@ pub fn validate_utls(tls_cfg: &Value) -> Result<()> {
     let Some(obj) = utls.as_object() else {
         return Err(anyhow!("tls.utls must be an object"));
     };
+    for k in obj.keys() {
+        if !matches!(k.as_str(), "enabled" | "fingerprint") {
+            return Err(anyhow!("tls.utls: unknown field '{k}'"));
+        }
+    }
     let enabled = match obj.get("enabled") {
         None => false,
         Some(Value::Bool(v)) => *v,
@@ -546,7 +551,7 @@ pub fn warn_utls_if_enabled(tls_cfg: &Value) {
     }
 }
 
-fn validate_server_utls(tls_cfg: &Value) -> Result<()> {
+pub(crate) fn validate_server_utls(tls_cfg: &Value) -> Result<()> {
     validate_utls(tls_cfg)?;
     if utls_enabled(tls_cfg) {
         return Err(anyhow!(
@@ -1116,10 +1121,10 @@ pub(crate) fn pem_from_cfg(
     inline_key: &str,
     path_key: &str,
 ) -> Result<Option<String>> {
-    let path = s_strict(cfg, path_key, "tls")?;
+    let path = s_strict(cfg, path_key, "tls")?.filter(|x| !x.is_empty());
     let inline = match cfg.get(inline_key) {
         None | Some(Value::Null) => None,
-        Some(Value::String(x)) => Some(x.clone()),
+        Some(Value::String(x)) => (!x.is_empty()).then(|| x.clone()),
         Some(Value::Array(a)) => {
             let mut parts = Vec::with_capacity(a.len());
             for item in a {
@@ -1128,8 +1133,9 @@ pub(crate) fn pem_from_cfg(
                 })?;
                 parts.push(part);
             }
-            if !parts.is_empty() {
-                Some(parts.join("\n"))
+            let joined = parts.join("\n");
+            if !joined.is_empty() {
+                Some(joined)
             } else {
                 None
             }
@@ -1205,8 +1211,10 @@ pub(crate) fn check_unsupported(cfg: &Value) -> Result<()> {
     Ok(())
 }
 
-/// Type-check all implemented fields on a `tls` config object regardless of
-/// whether `enabled` or `insecure` is true.
+/// Type-check and schema-validate a `tls` config object regardless of
+/// whether `enabled` or `insecure` is true, reusing `validate::validate_tls`
+/// so direct TLS callers and `validate_config` never drift on unknown or
+/// unwired TLS fields.
 pub(crate) fn validate_tls_fields(cfg: &Value) -> Result<()> {
     if cfg.is_null() {
         return Ok(());
@@ -1214,34 +1222,7 @@ pub(crate) fn validate_tls_fields(cfg: &Value) -> Result<()> {
     if !cfg.is_object() {
         return Err(anyhow!("tls must be an object, got {cfg}"));
     }
-    let _ = b_strict(cfg, "enabled", "tls")?;
-    let _ = b_strict(cfg, "insecure", "tls")?;
-    check_tls_server_name(cfg, "tls")?;
-    let _ = alpn_list_strict(cfg)?;
-    let _ = s_strict(cfg, "certificate_path", "tls")?;
-    let _ = s_strict(cfg, "key_path", "tls")?;
-    for inline_key in ["certificate", "key"] {
-        match cfg.get(inline_key) {
-            None | Some(Value::Null) | Some(Value::String(_)) => {}
-            Some(Value::Array(a)) => {
-                for item in a {
-                    if !item.is_string() {
-                        return Err(anyhow!(
-                            "tls {inline_key} entries must be strings, got {item}"
-                        ));
-                    }
-                }
-            }
-            Some(other) => {
-                return Err(anyhow!(
-                    "tls {inline_key} must be a string or array of strings, got {other}"
-                ));
-            }
-        }
-    }
-    validate_utls(cfg)?;
-    check_unsupported(cfg)?;
-    let _ = crate::reality::reality_enabled_strict(cfg)?;
+    crate::validate::validate_tls(cfg, "tls", false)?;
     Ok(())
 }
 

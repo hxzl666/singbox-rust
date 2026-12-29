@@ -1457,17 +1457,6 @@ pub(crate) fn parse_tun_config(v: &Value) -> Result<TunConfig> {
     parse_tun_config_inner(v, true)
 }
 
-/// Field-semantics validation for `validate::validate_config`:
-/// identical to `parse_tun_config` except `address` is not required
-/// (validate_config checks field values, not completeness; the
-/// serve/check path still requires an address). Sharing one parser
-/// keeps validate and build from drifting apart
-/// (VALIDATE-TUN-DEFAULT-PARITY-01).
-pub(crate) fn validate_tun_config_fields(v: &Value) -> Result<()> {
-    parse_tun_config_inner(v, false)?;
-    Ok(())
-}
-
 fn parse_tun_config_inner(v: &Value, require_address: bool) -> Result<TunConfig> {
     let Some(obj) = v.as_object() else {
         return Err(anyhow!("tun inbound must be an object, got {v}"));
@@ -2122,7 +2111,9 @@ pub(crate) fn parse_transparent_config(v: &Value, tproxy: bool) -> Result<(Strin
         format!("{kind} inbound '{tag}'")
     };
     if tproxy {
-        let _ = core::s_strict(v, "network", &ctx)?;
+        if core::s_strict(v, "network", &ctx)?.is_some_and(|s| !s.is_empty()) {
+            return Err(anyhow!("{ctx}: field 'network' is not implemented"));
+        }
     }
     let ip = core::parse_listen_ip(v, &ctx, "0.0.0.0")?;
     // 0..=65535 allows ephemeral listen while preventing narrowing wraps (e.g. 65537 -> 1).
@@ -2132,6 +2123,8 @@ pub(crate) fn parse_transparent_config(v: &Value, tproxy: bool) -> Result<(Strin
 }
 
 pub fn validate_transparent_inbound(v: &Value, tproxy: bool) -> Result<()> {
+    let kind = if tproxy { "tproxy" } else { "redirect" };
+    crate::validate::validate_inbound_schema_for(kind, v, &format!("{kind} inbound"))?;
     parse_transparent_config(v, tproxy).map(|_| ())
 }
 
@@ -2142,6 +2135,8 @@ async fn serve_transparent(
     tproxy: bool,
 ) -> Result<()> {
     use std::os::unix::io::AsRawFd;
+    let kind = if tproxy { "tproxy" } else { "redirect" };
+    crate::validate::validate_inbound_schema_for(kind, &v, &format!("{kind} inbound"))?;
     let (tag, ip, port) = parse_transparent_config(&v, tproxy)?;
     let listen = SocketAddr::new(ip, port);
     // TCP listener（tproxy 需 IP_TRANSPARENT）

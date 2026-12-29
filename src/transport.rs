@@ -810,6 +810,9 @@ pub(crate) fn client_tls_for_transport(tls_cfg: &Value, tr_cfg: &Value) -> Value
 }
 
 pub async fn wrap_client(stream: BoxStream, cfg: &Value, server: &Addr) -> Result<BoxStream> {
+    if !cfg.is_null() {
+        crate::validate::validate_transport_obj_inner(cfg, "transport", true)?;
+    }
     match transport_type_strict(cfg)?.as_deref() {
         None | Some("tcp") | Some("raw") => Ok(stream),
         Some("ws") | Some("websocket") => ws_client(stream, cfg, server).await,
@@ -829,6 +832,9 @@ pub async fn wrap_client(stream: BoxStream, cfg: &Value, server: &Addr) -> Resul
 }
 
 pub async fn wrap_server(stream: BoxStream, cfg: &Value) -> Result<BoxStream> {
+    if !cfg.is_null() {
+        crate::validate::validate_transport_obj_inner(cfg, "transport", true)?;
+    }
     match transport_type_strict(cfg)?.as_deref() {
         None | Some("tcp") | Some("raw") => Ok(stream),
         Some("ws") | Some("websocket") => ws_server(stream, cfg).await,

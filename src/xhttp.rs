@@ -539,7 +539,12 @@ pub fn parse_config(cfg: &Value) -> Result<XhttpConfig> {
         .as_object()
         .ok_or_else(|| anyhow!("xhttp transport: must be an object"))?;
     check_unknown(outer, "transport")?;
-    let _ = opt_string(outer, "type")?;
+    if let Some(ty) = opt_string(outer, "type")? {
+        let lower = ty.to_ascii_lowercase();
+        if !lower.is_empty() && lower != "xhttp" && lower != "splithttp" {
+            return Err(anyhow!("xhttp transport: unexpected type {ty:?}"));
+        }
+    }
     let _ = opt_string(outer, "_sni")?;
     if let Some(t) = outer.get("_tls_cfg").filter(|x| !x.is_null()) {
         crate::tls_util::validate_tls_fields(t)?;
@@ -553,7 +558,10 @@ pub fn parse_config(cfg: &Value) -> Result<XhttpConfig> {
                 .ok_or_else(|| anyhow!("xhttp extra: must be an object"))?;
             check_unknown(extra_obj, "extra")?;
             for k in extra_obj.keys() {
-                if matches!(k.as_str(), "host" | "path" | "mode") {
+                if matches!(
+                    k.as_str(),
+                    "type" | "host" | "path" | "mode" | "extra" | "_tls_cfg" | "_sni"
+                ) {
                     return Err(anyhow!(
                         "xhttp extra: {k} belongs in the outer object, not extra"
                     ));
@@ -563,7 +571,10 @@ pub fn parse_config(cfg: &Value) -> Result<XhttpConfig> {
             // when extra is present; we reject them explicitly so
             // parameters are never silently swallowed.
             for k in outer.keys() {
-                if !matches!(k.as_str(), "type" | "host" | "path" | "mode" | "extra") {
+                if !matches!(
+                    k.as_str(),
+                    "type" | "host" | "path" | "mode" | "extra" | "_tls_cfg" | "_sni"
+                ) {
                     return Err(anyhow!(
                         "xhttp: outer field {k:?} would be ignored because extra is present; move it into extra"
                     ));
@@ -963,6 +974,9 @@ fn parse_download_settings(v: &Value) -> Result<DownloadSettings> {
         }
         if let Some(t) = obj.get("tls").filter(|x| !x.is_null()) {
             crate::tls_util::validate_tls_fields(t)?;
+            if crate::reality::reality_enabled_strict(t)? {
+                crate::reality::parse_client_cfg(t)?;
+            }
         }
         let _ = u_strict_range(v, "server_port", "xhttp downloadSettings", 1, 65535)?;
         let server = crate::core::server_addr(v)?;
@@ -976,6 +990,15 @@ fn parse_download_settings(v: &Value) -> Result<DownloadSettings> {
             .get("transport")
             .cloned()
             .ok_or_else(|| anyhow!("xhttp downloadSettings.transport: missing"))?;
+        if let Some(tobj) = transport.as_object() {
+            for k in ["_tls_cfg", "_sni"] {
+                if tobj.contains_key(k) {
+                    return Err(anyhow!(
+                        "xhttp downloadSettings.transport: unknown field {k:?}"
+                    ));
+                }
+            }
+        }
         // Validate nested transport now, not at dial time.
         let _ = parse_config(&transport)?;
         return Ok(DownloadSettings {
@@ -1007,6 +1030,11 @@ fn parse_download_settings(v: &Value) -> Result<DownloadSettings> {
     let address = s_strict(v, "address", "xhttp downloadSettings")?
         .filter(|x| !x.is_empty())
         .ok_or_else(|| anyhow!("xhttp downloadSettings.address: missing"))?;
+    if !crate::core::is_valid_bare_host(address) {
+        return Err(anyhow!(
+            "xhttp downloadSettings.address '{address}' is not a valid host"
+        ));
+    }
     let port = u_strict_range(v, "port", "xhttp downloadSettings", 1, 65535)?
         .ok_or_else(|| anyhow!("xhttp downloadSettings.port: missing"))? as u16;
     let method_opt = s_strict(v, "method", "xhttp downloadSettings")?;
@@ -1176,6 +1204,7 @@ fn xray_reality_to_singbox(r: &Value) -> Result<Value> {
     }
     out["reality"] = reality;
     crate::tls_util::validate_tls_fields(&out)?;
+    crate::reality::parse_client_cfg(&out)?;
     Ok(out)
 }
 

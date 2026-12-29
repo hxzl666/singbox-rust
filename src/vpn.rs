@@ -1414,66 +1414,18 @@ fn parse_wg_peer_address(host: &str, port: u16, ctx: &str) -> Result<Addr> {
     })
 }
 
-/// `validate_config` entry point (wireguard endpoint/outbound):
-/// peer endpoint format, peer address/port pairing, legacy
-/// `server_port` range, `reserved` shape, `allowed_ips` and
-/// `address`/`local_address` CIDR formats -- all via the
-/// builder's parsers. Mirrors builder aliasing exactly: with a
-/// non-empty `peers` list the legacy top-level fields (`server`,
-/// `server_port`, `allowed_ips`, `peer_public_key`,
-/// `pre_shared_key`, `persistent_keepalive_interval`) are not
-/// read, so they are not checked here either; a peer `endpoint`
-/// makes `address`/`port` inert (port 0 accepted); `address`
-/// without `endpoint` requires a non-zero `port` and a valid
-/// host. Key material / completeness stays with the builder.
-pub(crate) fn validate_wireguard_semantics(v: &Value) -> Result<()> {
-    for key in ["local_address", "address"] {
-        for s in wg_str_list(v, key, "wireguard")? {
-            parse_cidr(s).ok_or_else(|| anyhow!("wireguard {key} '{s}' invalid"))?;
-        }
-    }
-    parse_reserved(v, "reserved")?;
-    let peers_arr = core::arr_strict(v, "peers", "wireguard")?;
-    if peers_arr.is_empty() {
-        // Legacy outbound form only: top-level allowed_ips is the
-        // single peer's list there; with peers it is inert.
-        parse_allowed_ips(v, "wireguard")?;
-        // Explicit server_port must be a real port and an explicit
-        // server a real host (absent is completeness, left to the
-        // builder; `core::server_addr` rejects empty/bracketed).
-        if v.get("server_port").is_some_and(|x| !x.is_null()) {
-            core::u_strict_range(v, "server_port", "wireguard", 1, u16::MAX as u64)?;
-        }
-        if let Some(server) = core::s_strict(v, "server", "wireguard")? {
-            if !core::is_valid_bare_host(server) {
-                return Err(anyhow!("wireguard server '{server}' is not a valid host"));
-            }
-        }
-    }
-    for (idx, p) in peers_arr.into_iter().enumerate() {
-        let pctx = format!("wireguard peers[{idx}]");
-        if !p.is_object() {
-            return Err(anyhow!("{pctx} must be an object, got {p}"));
-        }
-        let p_endpoint = core::s_strict(p, "endpoint", &pctx)?;
-        let p_address = core::s_strict(p, "address", &pctx)?;
-        let p_port = core::u16_strict(p, "port", &pctx)?;
-        if let Some(ep) = p_endpoint {
-            parse_wg_endpoint(ep)?;
-        } else if let Some(host) = p_address {
-            let port = p_port.ok_or_else(|| anyhow!("{pctx} address set but port missing"))?;
-            if port == 0 {
-                return Err(anyhow!("{pctx} port must be in 1..=65535, got 0"));
-            }
-            parse_wg_peer_address(host, port, &pctx)?;
-        }
-        parse_allowed_ips(p, &pctx)?;
-        parse_reserved(p, "reserved")?;
-    }
-    Ok(())
+struct ParsedWgCfg {
+    tag: String,
+    private_key: [u8; 32],
+    peers: Vec<WgPeer>,
+    local_addrs: Vec<IpAddr>,
+    mtu: usize,
+    listen_port: u16,
+    udp_timeout: Duration,
+    endpoint_form: bool,
 }
 
-fn parse_wireguard(v: &Value) -> Result<OutboundRef> {
+fn parse_wireguard_cfg(v: &Value) -> Result<ParsedWgCfg> {
     if !v.is_object() {
         return Err(anyhow!("wireguard must be an object, got {v}"));
     }
@@ -1611,7 +1563,7 @@ fn parse_wireguard(v: &Value) -> Result<OutboundRef> {
         1280
     }) as usize;
     let udp_timeout = parse_wg_duration(v, "udp_timeout")?.unwrap_or(Duration::from_secs(300));
-    let ob = Arc::new(WgOutbound {
+    Ok(ParsedWgCfg {
         tag,
         private_key,
         peers,
@@ -1620,6 +1572,31 @@ fn parse_wireguard(v: &Value) -> Result<OutboundRef> {
         listen_port,
         udp_timeout,
         endpoint_form,
+    })
+}
+
+/// `validate_config` entry point (wireguard endpoint/outbound):
+/// shares the exact builder parser `parse_wireguard_cfg` (keys,
+/// endpoints, address/port pairing, legacy aliasing, keepalive
+/// u16 range, server-peer listen_port, required fields) so
+/// validate, Engine::new, check, and direct build_outbound cannot
+/// drift.
+pub(crate) fn validate_wireguard_semantics(v: &Value) -> Result<()> {
+    parse_wireguard_cfg(v).map(|_| ())
+}
+
+fn parse_wireguard(v: &Value) -> Result<OutboundRef> {
+    crate::validate::validate_wireguard_schema(v, "wireguard")?;
+    let cfg = parse_wireguard_cfg(v)?;
+    let ob = Arc::new(WgOutbound {
+        tag: cfg.tag,
+        private_key: cfg.private_key,
+        peers: cfg.peers,
+        local_addrs: cfg.local_addrs,
+        mtu: cfg.mtu,
+        listen_port: cfg.listen_port,
+        udp_timeout: cfg.udp_timeout,
+        endpoint_form: cfg.endpoint_form,
         stack: Mutex::new(None),
         router: std::sync::Mutex::new(None),
         self_weak: std::sync::Mutex::new(None),
@@ -3035,13 +3012,74 @@ fn parse_openvpn_server_name(v: &Value) -> Result<Option<String>> {
     Ok(server_name)
 }
 
-/// `validate_config` entry point (openvpn): protocol alias enum
-/// via the builder's parser. `cipher`/`auth` are negotiated
-/// strings the builder stores verbatim, so they stay type-only
-/// here exactly like the builder.
+/// Read an OpenVPN inline PEM/key field as string or array of strings
+/// (matching sing-box `Listable[string]` / `validate.rs` `StrOrList`).
+/// Empty string or empty array is treated as unset (Go zero value).
+fn ovpn_str_or_list(v: &Value, key: &str) -> Result<Option<String>> {
+    match v.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok((!s.is_empty()).then(|| s.clone())),
+        Some(Value::Array(a)) => {
+            let mut parts = Vec::with_capacity(a.len());
+            for (idx, item) in a.iter().enumerate() {
+                let s = item
+                    .as_str()
+                    .ok_or_else(|| anyhow!("openvpn {key}[{idx}] must be a string, got {item}"))?;
+                parts.push(s);
+            }
+            let joined = parts.join("\n");
+            Ok((!joined.is_empty()).then_some(joined))
+        }
+        Some(other) => Err(anyhow!(
+            "openvpn {key} must be a string or array of strings, got {other}"
+        )),
+    }
+}
+
+fn parse_openvpn_tls_wrap(v: &Value) -> Result<OvpnTlsWrap> {
+    // OvpnTlsWrap::Auth computes `1 - *direction`, so only 0 and 1 are valid (matching upstream).
+    let key_direction =
+        core::u_strict_range(v, "key_direction", "openvpn", 0, 1)?.unwrap_or(1) as u8;
+    let tls_crypt_inline = ovpn_str_or_list(v, "tls_crypt")?;
+    let tls_crypt_path = core::s_strict(v, "tls_crypt_path", "openvpn")?.filter(|s| !s.is_empty());
+    let tls_auth_inline = ovpn_str_or_list(v, "tls_auth")?;
+    let tls_auth_path = core::s_strict(v, "tls_auth_path", "openvpn")?.filter(|s| !s.is_empty());
+    let load_key =
+        |inline: Option<String>, path: Option<&str>, path_key: &str| -> Result<Option<[u8; 256]>> {
+            if let Some(s) = inline {
+                return Ok(Some(parse_static_key(&s)?));
+            }
+            if let Some(p) = path {
+                let text =
+                    std::fs::read_to_string(p).map_err(|e| anyhow!("read {path_key} {p}: {e}"))?;
+                return Ok(Some(parse_static_key(&text)?));
+            }
+            Ok(None)
+        };
+    if let Some(key) = load_key(tls_crypt_inline, tls_crypt_path, "tls_crypt_path")? {
+        Ok(OvpnTlsWrap::Crypt { key })
+    } else if let Some(key) = load_key(tls_auth_inline, tls_auth_path, "tls_auth_path")? {
+        Ok(OvpnTlsWrap::Auth {
+            key,
+            direction: key_direction,
+        })
+    } else {
+        Ok(OvpnTlsWrap::None)
+    }
+}
+
+/// `validate_config` entry point (openvpn): required server/port,
+/// protocol alias enum, verify name, and tls_crypt/tls_auth static
+/// key format/file via the builder's parsers.
 pub(crate) fn validate_openvpn_semantics(v: &Value) -> Result<()> {
+    let server = core::server_addr(v)?;
+    if server.port() == 0 {
+        return Err(anyhow!("openvpn server_port must be in 1..=65535, got 0"));
+    }
     parse_openvpn_proto(v)?;
-    parse_openvpn_server_name(v).map(|_| ())
+    parse_openvpn_server_name(v)?;
+    parse_openvpn_tls_wrap(v)?;
+    Ok(())
 }
 
 /// `validate_config` entry point (psiphon): protocols enum and
@@ -3055,47 +3093,22 @@ fn parse_openvpn(v: &Value) -> Result<OutboundRef> {
     if !v.is_object() {
         return Err(anyhow!("openvpn must be an object, got {v}"));
     }
-    // OvpnTlsWrap::Auth computes `1 - *direction`, so only 0 and 1 are valid (matching upstream).
-    let key_direction =
-        core::u_strict_range(v, "key_direction", "openvpn", 0, 1)?.unwrap_or(1) as u8;
-    let tls_crypt_inline = core::s_strict(v, "tls_crypt", "openvpn")?;
-    let tls_crypt_path = core::s_strict(v, "tls_crypt_path", "openvpn")?;
-    let tls_auth_inline = core::s_strict(v, "tls_auth", "openvpn")?;
-    let tls_auth_path = core::s_strict(v, "tls_auth_path", "openvpn")?;
-    let load_key =
-        |inline: Option<&str>, path: Option<&str>, path_key: &str| -> Result<Option<[u8; 256]>> {
-            if let Some(s) = inline {
-                return Ok(Some(parse_static_key(s)?));
-            }
-            if let Some(p) = path {
-                let text =
-                    std::fs::read_to_string(p).map_err(|e| anyhow!("read {path_key} {p}: {e}"))?;
-                return Ok(Some(parse_static_key(&text)?));
-            }
-            Ok(None)
-        };
-    let wrap = if let Some(key) = load_key(tls_crypt_inline, tls_crypt_path, "tls_crypt_path")? {
-        OvpnTlsWrap::Crypt { key }
-    } else if let Some(key) = load_key(tls_auth_inline, tls_auth_path, "tls_auth_path")? {
-        OvpnTlsWrap::Auth {
-            key,
-            direction: key_direction,
-        }
-    } else {
-        OvpnTlsWrap::None
-    };
+    crate::validate::validate_outbound_schema_for("openvpn", v, "openvpn")?;
+    let wrap = parse_openvpn_tls_wrap(v)?;
     let read_pem = |keys: &[&str]| -> Result<Option<String>> {
         let mut chosen: Option<String> = None;
         for k in keys {
-            if let Some(val) = core::s_strict(v, k, "openvpn")? {
-                if chosen.is_none() {
-                    if k.ends_with("_path") {
+            if k.ends_with("_path") {
+                if let Some(val) = core::s_strict(v, k, "openvpn")?.filter(|s| !s.is_empty()) {
+                    if chosen.is_none() {
                         if let Ok(text) = std::fs::read_to_string(val) {
                             chosen = Some(text);
                         }
-                    } else {
-                        chosen = Some(val.to_string());
                     }
+                }
+            } else if let Some(val) = ovpn_str_or_list(v, k)? {
+                if chosen.is_none() {
+                    chosen = Some(val);
                 }
             }
         }

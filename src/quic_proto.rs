@@ -822,10 +822,10 @@ fn client_config(
     let tls = tls_obj(v, ctx)?;
     let insecure = if let Some(t) = tls {
         let tctx = format!("{ctx} tls");
-        let _ = core::b_strict(t, "enabled", &tctx)?;
-        let _ = core::b_strict(t, "disable_sni", &tctx)?;
-        core::check_tls_server_name(t, &tctx)?;
-        crate::tls_util::validate_utls(t)?;
+        crate::validate::validate_tls(t, &tctx, false)?;
+        if crate::reality::reality_enabled_strict(t)? {
+            bail!("{ctx}: tls.reality is not supported on QUIC outbounds");
+        }
         crate::tls_util::warn_utls_quic_if_enabled(t);
         core::b_strict(t, "insecure", &tctx)?
     } else {
@@ -1545,12 +1545,10 @@ fn parse_pem_key(pem: &str) -> Result<rustls::pki_types::PrivateKeyDer<'static>>
 fn validate_server_tls_fields(v: &Value, default_alpn: &str, ctx: &str) -> Result<()> {
     if let Some(t) = tls_obj(v, ctx)? {
         let tctx = format!("{ctx} tls");
-        let _ = core::b_strict(t, "enabled", &tctx)?;
-        let _ = core::s_strict(t, "certificate", &tctx)?;
-        let _ = core::s_strict(t, "certificate_path", &tctx)?;
-        let _ = core::s_strict(t, "key", &tctx)?;
-        let _ = core::s_strict(t, "key_path", &tctx)?;
-        core::check_tls_server_name(t, &tctx)?;
+        crate::validate::validate_tls(t, &tctx, true)?;
+        if crate::reality::reality_enabled_strict(t)? {
+            bail!("{ctx}: tls.reality is not supported on QUIC inbounds");
+        }
     }
     let _ = alpn_list(v, default_alpn, ctx)?;
     Ok(())
@@ -1558,17 +1556,15 @@ fn validate_server_tls_fields(v: &Value, default_alpn: &str, ctx: &str) -> Resul
 
 fn server_config(v: &Value, default_alpn: &str, ctx: &str) -> Result<quinn::ServerConfig> {
     validate_server_tls_fields(v, default_alpn, ctx)?;
-    let cert_inline = tls_str(v, "certificate", ctx)?;
-    let cert_path = tls_str(v, "certificate_path", ctx)?;
-    let key_inline = tls_str(v, "key", ctx)?;
-    let key_path = tls_str(v, "key_path", ctx)?;
-    let sni_opt = tls_str(v, "server_name", ctx)?;
-    let cert_pem = cert_inline
-        .map(|s| s.to_string())
-        .or_else(|| cert_path.and_then(|p| std::fs::read_to_string(p).ok()));
-    let key_pem = key_inline
-        .map(|s| s.to_string())
-        .or_else(|| key_path.and_then(|p| std::fs::read_to_string(p).ok()));
+    let (cert_pem, key_pem) = if let Some(t) = tls_obj(v, ctx)? {
+        (
+            crate::tls_util::pem_from_cfg(t, "certificate", "certificate_path")?,
+            crate::tls_util::pem_from_cfg(t, "key", "key_path")?,
+        )
+    } else {
+        (None, None)
+    };
+    let sni_opt = tls_str(v, "server_name", ctx)?.filter(|s| !s.is_empty());
     let (certs, key) = match (cert_pem, key_pem) {
         (Some(c), Some(k)) => (parse_pem_certs(&c)?, parse_pem_key(&k)?),
         _ => {
@@ -4807,6 +4803,22 @@ fn validate_hy2_fields(v: &Value, inbound: bool) -> Result<()> {
     if core::s_strict(v, "bbr_profile", "hysteria2")?.is_some_and(|s| !s.is_empty()) {
         bail!("hysteria2 bbr_profile unsupported in this kernel");
     }
+    if inbound && v.get("disable_chrome_parrot").is_some_and(|x| !x.is_null()) {
+        bail!("hysteria2 disable_chrome_parrot is not a hysteria2 inbound field");
+    }
+    if !inbound {
+        match v.get("disable_chrome_parrot") {
+            None | Some(Value::Null) | Some(Value::Bool(true)) => {}
+            Some(Value::Bool(false)) => {
+                bail!(
+                    "hysteria2 Chrome QUIC parrot unsupported (disable_chrome_parrot=false; set disable_chrome_parrot=true)"
+                );
+            }
+            Some(other) => {
+                bail!("hysteria2 disable_chrome_parrot must be a boolean, got {other}");
+            }
+        }
+    }
     Ok(())
 }
 
@@ -4840,19 +4852,39 @@ fn parse_masque_static_addrs(v: &Value) -> Result<Vec<(std::net::IpAddr, u8)>> {
     Ok(static_addrs)
 }
 
-/// `validate_config` entry point (outbound): enum/format value
-/// semantics via the builders' parsers (tuic `udp_relay_mode`,
-/// masque `protocol` + `ip`/`ipv6` CIDRs, hysteria2 `obfs`).
-/// Completeness stays with the builders.
+/// `validate_config` entry point (outbound): required fields and
+/// enum/format value semantics via the builders' parsers
+/// (server/server_port, tuic uuid + udp_relay_mode, masque protocol +
+/// ip/ipv6 CIDRs, hysteria2 fields + obfs).
 pub(crate) fn validate_outbound_semantics(kind: &str, v: &Value) -> Result<()> {
     match kind {
-        "tuic" => parse_tuic_udp_relay_mode(v).map(|_| ()),
+        "hysteria2" => {
+            validate_hy2_fields(v, false)?;
+            let server = core::server_addr(v)?;
+            if server.port() == 0 {
+                bail!("hysteria2 server_port must be in 1..=65535, got 0");
+            }
+            obfs_password(v, "hysteria2").map(|_| ())
+        }
+        "tuic" => {
+            let server = core::server_addr(v)?;
+            if server.port() == 0 {
+                bail!("tuic server_port must be in 1..=65535, got 0");
+            }
+            let uuid_str =
+                core::s_strict(v, "uuid", "tuic")?.ok_or_else(|| anyhow!("tuic missing uuid"))?;
+            uuid::Uuid::parse_str(uuid_str).map_err(|e| anyhow!("tuic bad uuid: {e}"))?;
+            parse_tuic_udp_relay_mode(v).map(|_| ())
+        }
         "masque" => {
+            let server = core::server_addr(v)?;
+            if server.port() == 0 {
+                bail!("masque server_port must be in 1..=65535, got 0");
+            }
             parse_masque_protocol(v)?;
             parse_masque_static_addrs(v)?;
             Ok(())
         }
-        "hysteria2" => obfs_password(v, "hysteria2").map(|_| ()),
         _ => Ok(()),
     }
 }
@@ -4867,6 +4899,7 @@ pub fn build_outbound(v: &Value) -> Result<Option<OutboundRef>> {
         .to_string();
     match kind {
         "hysteria2" => {
+            crate::validate::validate_outbound_schema_for("hysteria2", v, "hysteria2")?;
             validate_hy2_fields(v, false)?;
             let server = core::server_addr(v)?;
             if server.port() == 0 {
@@ -4902,6 +4935,7 @@ pub fn build_outbound(v: &Value) -> Result<Option<OutboundRef>> {
             })))
         }
         "tuic" => {
+            crate::validate::validate_outbound_schema_for("tuic", v, "tuic")?;
             let server = core::server_addr(v)?;
             if server.port() == 0 {
                 bail!("tuic server_port must be in 1..=65535, got 0");
@@ -4918,11 +4952,6 @@ pub fn build_outbound(v: &Value) -> Result<Option<OutboundRef>> {
                 .unwrap_or("")
                 .to_string();
             let udp_native = parse_tuic_udp_relay_mode(v)?;
-            let _ = core::s_strict(v, "congestion_control", "tuic")?;
-            let _ = core::s_strict(v, "heartbeat", "tuic")?;
-            let _ = core::s_strict(v, "network", "tuic")?;
-            let _ = core::b_strict(v, "udp_over_stream", "tuic")?;
-            let _ = core::b_strict(v, "zero_rtt_handshake", "tuic")?;
             Ok(Some(Arc::new(TuicOutbound {
                 tag,
                 server,
@@ -4937,6 +4966,7 @@ pub fn build_outbound(v: &Value) -> Result<Option<OutboundRef>> {
             })))
         }
         "masque" => {
+            crate::validate::validate_outbound_schema_for("masque", v, "masque")?;
             let server = core::server_addr(v)?;
             if server.port() == 0 {
                 bail!("masque server_port must be in 1..=65535, got 0");
@@ -4949,7 +4979,6 @@ pub fn build_outbound(v: &Value) -> Result<Option<OutboundRef>> {
             let static_addrs = parse_masque_static_addrs(v)?;
             let mtu = core::u_strict_range(v, "mtu", "masque", 68, 65535)?.unwrap_or(1280) as usize;
             let path_template = core::s_strict(v, "path", "masque")?.map(|s| s.to_string());
-            let _ = core::s_strict(v, "network", "masque")?;
             Ok(Some(Arc::new(MasqueOutbound {
                 tag,
                 server,
@@ -5047,13 +5076,32 @@ fn parse_tuic_inbound_cfg(v: &Value) -> Result<TuicInboundCfg> {
             uuid::Uuid::parse_str(uuid_str).map_err(|e| anyhow!("tuic inbound bad uuid: {e}"))?;
         users.push((*uuid.as_bytes(), top_pass.unwrap_or("").to_string()));
     }
-    let _ = core::s_strict(v, "congestion_control", "tuic inbound")?;
-    let _ = core::s_strict(v, "auth_timeout", "tuic inbound")?;
-    let _ = core::s_strict(v, "heartbeat", "tuic inbound")?;
-    let _ = core::b_strict(v, "zero_rtt_handshake", "tuic inbound")?;
+    if core::s_strict(v, "congestion_control", "tuic inbound")?.is_some_and(|s| !s.is_empty()) {
+        bail!("tuic inbound congestion_control unsupported in this kernel");
+    }
+    if core::s_strict(v, "auth_timeout", "tuic inbound")?.is_some_and(|s| !s.is_empty()) {
+        bail!("tuic inbound auth_timeout unsupported in this kernel");
+    }
+    if core::s_strict(v, "heartbeat", "tuic inbound")?.is_some_and(|s| !s.is_empty()) {
+        bail!("tuic inbound heartbeat unsupported in this kernel");
+    }
+    if core::b_strict(v, "zero_rtt_handshake", "tuic inbound")? {
+        bail!("tuic inbound zero_rtt_handshake unsupported in this kernel");
+    }
     let listen = listen_addr(v, "tuic inbound")?;
     validate_server_tls_fields(v, "h3", "tuic inbound")?;
     Ok(TuicInboundCfg { listen, users })
+}
+
+/// `validate_config` entry point (inbound): required fields and value
+/// semantics (listen_port, tuic UUIDs, hy2 fields, server TLS) after
+/// validate_inbounds has already checked unknown/unwired fields.
+pub(crate) fn validate_inbound_semantics(kind: &str, v: &Value) -> Result<()> {
+    match kind {
+        "hysteria2" => parse_hy2_inbound_cfg(v).map(|_| ()),
+        "tuic" => parse_tuic_inbound_cfg(v).map(|_| ()),
+        other => Err(anyhow!("quic_proto: unsupported inbound type '{other}'")),
+    }
 }
 
 pub fn validate_inbound(v: &Value) -> Result<()> {
@@ -5063,13 +5111,9 @@ pub fn validate_inbound(v: &Value) -> Result<()> {
     let kind = core::s_strict(v, "type", "inbound")?.unwrap_or("");
     let _ = core::s_strict(v, "tag", "inbound")?;
     match kind {
-        "hysteria2" => {
-            parse_hy2_inbound_cfg(v)?;
-            Ok(())
-        }
-        "tuic" => {
-            parse_tuic_inbound_cfg(v)?;
-            Ok(())
+        "hysteria2" | "tuic" => {
+            crate::validate::validate_inbound_schema_for(kind, v, &format!("{kind} inbound"))?;
+            validate_inbound_semantics(kind, v)
         }
         other => Err(anyhow!("quic_proto: unsupported inbound type '{other}'")),
     }
@@ -5087,6 +5131,7 @@ pub async fn serve_inbound(v: Value, router: Arc<crate::route::Router>) -> Resul
         .to_string();
     match kind.as_str() {
         "hysteria2" => {
+            crate::validate::validate_inbound_schema_for("hysteria2", &v, "hysteria2 inbound")?;
             let cfg = parse_hy2_inbound_cfg(&v)?;
             let base_server_cfg = server_config(&v, "h3", "hysteria2 inbound")?;
             let endpoint = make_endpoint(cfg.listen, Some(base_server_cfg.clone()), cfg.obfs)?;
@@ -5149,6 +5194,7 @@ pub async fn serve_inbound(v: Value, router: Arc<crate::route::Router>) -> Resul
             Ok(Some(()))
         }
         "tuic" => {
+            crate::validate::validate_inbound_schema_for("tuic", &v, "tuic inbound")?;
             let cfg = parse_tuic_inbound_cfg(&v)?;
             let endpoint = make_endpoint(
                 cfg.listen,
