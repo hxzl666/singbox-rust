@@ -93,7 +93,12 @@ forever.
   coupling above), byte- vs packet-counted estimator, no
   `brutal_debug` (configuring it is a loud error), BBR fallback is
   quinn's experimental BBR, not upstream BBR.
-- `masquerade` and port hopping remain unimplemented loud errors.
+- Port hopping (`server_ports` / `hop_interval`) remains an unimplemented
+  loud error. Inbound `masquerade` (`file`, `proxy`, `string`, and string URL
+  shorthands) is implemented for HTTP/3 responses on unauthenticated/failed-auth
+  requests (approximations: `file` mode does not generate directory listings and
+  buffers files up to 64 MiB; `proxy` mode uses HTTP/1.1 upstream with a 64 MiB
+  buffered response cap and 16 MiB request body cap).
 - Impairment results (see `scripts/hy2-impairment-matrix.py`) are
   loopback with userspace simulated UDP loss/delay injection, not
   netem and not a real WAN path, unless a result row says otherwise.
