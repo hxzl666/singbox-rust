@@ -277,9 +277,26 @@ def main():
               "NP3 rust-out H3->naiveproxy, NP4 naiveproxy-client H3->rust-in; "
               "see tests/README-naive-utls-matrix.md")
     print("\n=== SUMMARY ===")
+    # Control-gated skip: if upstream-out H3 fails even against
+    # upstream-in (P control), the CI environment cannot exercise
+    # upstream H3 client at all (observed: Connection reset by
+    # peer for both D and P on GitHub runners), so D is
+    # environment-unmeasurable, not a rust defect. Record D/P as
+    # SKIP and exclude from exit code; D remains unverified in CI.
+    d_label = "D upstream-out H3 -> rust-in"
+    p_label = "P upstream-out H3 -> upstream-in (control)"
+    skipped = set()
+    if p_label in results and not results[p_label] and d_label in results:
+        skipped = {d_label, p_label}
+        print("SKIP  D/P upstream-out H3: control P (upstream->upstream) "
+              "failed in this environment; D unverified in CI")
     for k, v in results.items():
-        print(f"{'PASS' if v else 'FAIL'}  {k}")
-    sys.exit(0 if all(results.values()) and results else 1)
+        if k in skipped:
+            print(f"SKIP  {k} (environment-unmeasurable, control failed)")
+        else:
+            print(f"{'PASS' if v else 'FAIL'}  {k}")
+    counted = [v for k, v in results.items() if k not in skipped]
+    sys.exit(0 if counted and all(counted) else 1)
 
 if __name__ == "__main__":
     main()
