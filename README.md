@@ -70,7 +70,7 @@ direct, block, dns, selector, urltest, socks, http, shadowsocks (AEAD + 2022 TCP
 
 ### Transports & TLS
 
-- Transports: ws, httpupgrade, xhttp/splithttp, grpc (gun). xhttp uses the Xray wire format (stream-one / stream-up / packet-up), **HTTP/1.1 only, no H2/H3**.
+- Transports: ws, httpupgrade, xhttp/splithttp, grpc (gun). xhttp uses the Xray wire format (stream-one / stream-up / packet-up / auto) over HTTP/1.1, HTTP/2 and HTTP/3 (QUIC): TLS defaults to ALPN `[h2, http/1.1]`, `alpn: ["h3"]` selects QUIC, `alpn: ["http/1.1"]` pins HTTP/1.1, and REALITY forces HTTP/2. Xray `extra` parameters (xPadding*, sc*, xmux, placements, downloadSettings, h2Params) are parsed and wired; unknown or illegal fields are rejected with an explicit error instead of being ignored.
 - TLS: rustls, ALPN, insecure, custom CA; REALITY client + server (vless/trojan/vmess/anytls, raw TCP; X25519MLKEM768+X25519 key share; failed authentication splices to dest).
 - REALITY interoperability was tested on 2026-12-24 on a Sydney host against official sing-box 1.14.11 and Xray 26.12.22: vless+REALITY inbound/outbound, with and without xtls-rprx-vision (inner HTTPS), passed in all directions; invalid short_id is rejected, and unauthenticated probes splice to dest (certificate verified).
 

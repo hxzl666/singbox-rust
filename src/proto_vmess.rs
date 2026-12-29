@@ -477,6 +477,17 @@ struct VmessOutbound {
 
 impl VmessOutbound {
     async fn dial_wire(&self, _dest: &Addr) -> Result<BoxStream> {
+        // xhttp owns dialing (H2/H3 ALPN + session legs); pre-dialing
+        // TCP+TLS here would negotiate the wrong protocol.
+        let transport = self.cfg.get("transport").cloned().unwrap_or(Value::Null);
+        if crate::xhttp::is_xhttp_transport(&transport) {
+            return crate::xhttp::dial(
+                &transport,
+                &self.cfg.get("tls").cloned().unwrap_or(Value::Null),
+                &self.server,
+            )
+            .await;
+        }
         let addr = self.server.resolve().await?;
         let mut wire = Box::pin(connect_tcp(addr).await?) as BoxStream;
         let mut tr = self.cfg.get("transport").cloned().unwrap_or(Value::Null);
@@ -1068,6 +1079,36 @@ pub async fn serve_inbound(v: Value, router: Arc<crate::route::Router>) -> Resul
     if uuids.is_empty() {
         return Err(anyhow!("vmess inbound: no users"));
     }
+    if crate::xhttp::is_xhttp_transport(&v.get("transport").cloned().unwrap_or(Value::Null)) {
+        crate::xhttp::validate(
+            &v.get("transport").cloned().unwrap_or(Value::Null),
+            &v.get("tls").cloned().unwrap_or(Value::Null),
+        )?;
+        let inbound_tag = tag_of(&v);
+        let scope = format!("inbound:{inbound_tag}");
+        let on_session: crate::xhttp::SessionCallback = {
+            let router = router.clone();
+            let legacy_users = legacy_users.clone();
+            std::sync::Arc::new(move |stream: BoxStream| {
+                let Some(pending) = crate::relay::try_acquire_pending() else {
+                    return;
+                };
+                let router = router.clone();
+                let uuids = uuids.clone();
+                let legacy_users = legacy_users.clone();
+                let inbound_tag = inbound_tag.clone();
+                tokio::spawn(crate::relay::with_pending(pending, async move {
+                    if let Err(e) =
+                        handle_vmess(stream, &inbound_tag, uuids, legacy_users, router).await
+                    {
+                        tracing::debug!("vmess xhttp session ended: {e}");
+                    }
+                }));
+            })
+        };
+        crate::xhttp::serve_inbound(&v, scope, on_session).await?;
+        return Ok(Some(()));
+    }
     let listen = s(&v, "listen").unwrap_or("0.0.0.0");
     let port =
         u(&v, "listen_port").ok_or_else(|| anyhow!("vmess inbound: missing listen_port"))? as u16;
@@ -1144,11 +1185,17 @@ pub async fn handle_stream(
         return Err(anyhow!("vmess inbound: no users"));
     }
     crate::reality::validate_inbound(v)?;
-    let mut stream = match tls_accept(stream, &v.get("tls").cloned().unwrap_or(Value::Null)).await? {
+    let transport = v.get("transport").cloned().unwrap_or(Value::Null);
+    let tls = if crate::xhttp::is_xhttp_transport(&transport) {
+        crate::xhttp::server_tls_for_xhttp(&v.get("tls").cloned().unwrap_or(Value::Null))
+    } else {
+        v.get("tls").cloned().unwrap_or(Value::Null)
+    };
+    let mut stream = match tls_accept(stream, &tls).await? {
         TlsAccept::Stream(s) => s,
         TlsAccept::Proxied => return Ok(()),
     };
-    stream = wrap_server(stream, &v.get("transport").cloned().unwrap_or(Value::Null)).await?;
+    stream = wrap_server(stream, &transport).await?;
     handle_vmess(stream, &tag_of(v), uuids, legacy_users, router).await
 }
 

@@ -336,11 +336,12 @@ pub fn parse_server_cfg(tls_cfg: &Value) -> Result<ServerCfg> {
 }
 
 fn validate_no_transport(v: &Value) -> Result<()> {
+    // Xray: REALITY only supports RAW, XHTTP and gRPC.
     if let Some(tr) = v.get("transport") {
         let t = s(tr, "type").unwrap_or("").trim().to_lowercase();
-        if !t.is_empty() && t != "tcp" {
+        if !t.is_empty() && !matches!(t.as_str(), "tcp" | "raw" | "xhttp" | "splithttp" | "grpc") {
             return Err(anyhow!(
-                "tls.reality with transport '{t}' is unsupported (REALITY requires raw TCP; ws/grpc/xhttp/httpupgrade are rejected)"
+                "tls.reality with transport '{t}' is unsupported (REALITY only supports raw TCP, xhttp and grpc)"
             ));
         }
     }
@@ -1855,9 +1856,17 @@ mod tests {
         assert!(validate_outbound(&v).is_ok());
         let v = json!({"type":"shadowsocks","tag":"out","tls":client_tls(pub_key,"")});
         assert!(validate_outbound(&v).is_err());
-        let v = json!({"type":"vless","tag":"in","tls":server_tls(priv_key,vec![""],443),
-                       "transport":{"type":"grpc"}});
-        assert!(validate_inbound(&v).is_err());
+        // Xray: REALITY supports raw/xhttp/grpc transports only.
+        for tr in ["grpc", "xhttp", "splithttp", "tcp"] {
+            let v = json!({"type":"vless","tag":"in","tls":server_tls(priv_key,vec![""],443),
+                           "transport":{"type":tr}});
+            assert!(validate_inbound(&v).is_ok(), "transport {tr}");
+        }
+        for tr in ["ws", "httpupgrade"] {
+            let v = json!({"type":"vless","tag":"in","tls":server_tls(priv_key,vec![""],443),
+                           "transport":{"type":tr}});
+            assert!(validate_inbound(&v).is_err(), "transport {tr}");
+        }
         let v = json!({"type":"socks","tag":"in","tls":server_tls(priv_key,vec![""],443)});
         assert!(validate_inbound(&v).is_err());
     }
