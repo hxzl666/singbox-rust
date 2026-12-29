@@ -64,10 +64,27 @@
 //!   `close_notify` into a raw reader). Boxed wires (VLESS encryption
 //!   record layer / non-TCP transport / no TLS) stay `0x01` and a peer
 //!   direct over them errors explicitly in the bridge.
-//! - VLESS UDP (`cmd = 2`, outbound `dial_udp` + inbound Router forwarding):
-//!   fixed destination per stream (mismatched destination rejected), `u16` BE
-//!   length-prefixed datagrams, >65535-byte packets rejected; works over VLESS
-//!   encryption; rejected when `flow = xtls-rprx-vision` (requires XUDP).
+//! - VLESS UDP (`cmd = 2`, outbound `packet_encoding: ""` + inbound Router
+//!   forwarding): fixed destination per stream (mismatched destination
+//!   rejected), `u16` BE length-prefixed datagrams, >65535-byte packets
+//!   rejected; works over VLESS encryption; rejected when
+//!   `flow = xtls-rprx-vision` (requires XUDP).
+//! - VLESS XUDP (`cmd = 3` Mux.Cool UDP subset, outbound default when
+//!   `packet_encoding` is absent/null or `"xudp"`, plus inbound `cmd = 3`
+//!   multi-destination Router forwarding):
+//!   - Multi-destination UDP over one VLESS stream (`New` + 8-byte GlobalID on
+//!     first frame, `Keep` with per-packet destination thereafter, `KeepAlive`
+//!     skipped, `End` closes cleanly, `opt Error` errors); works with plain TLS,
+//!     VLESS encryption, and `flow = xtls-rprx-vision` (XUDP frames over Vision
+//!     padding).
+//!   - GlobalID approximation (labelled): Xray derives GlobalID via keyed
+//!     BLAKE3 of the local UDP source tuple for cone-NAT persistence across
+//!     reconnects; our `UdpSession` API has no source tuple, so outbound
+//!     generates a fresh random 8-byte GlobalID per session (cross-reconnect
+//!     persistence not guaranteed), and inbound parses/echoes it on the first
+//!     `New` reply without cross-connection GlobalID session reuse.
+//!   - Interop vs Xray-core / official sing-box is NOT yet verified
+//!     (loopback/in-memory tested only).
 //! - Trojan TCP (`cmd = 1`) and Trojan UDP (`cmd = 3`, outbound `dial_udp` +
 //!   inbound multi-destination Router forwarding): SHA-224 hex auth, strict
 //!   CRLF framing, per-packet `SOCKS5 addr + u16 BE len + CRLF + payload`,
@@ -86,10 +103,12 @@
 //! - Vision `CommandPaddingDirect = 0x02` over VLESS encryption / non-TCP
 //!   transports (plain TLS + REALITY emit + unwrap is implemented; see
 //!   above).
-//! - VLESS XUDP (`cmd = 3` / `packet_encoding: "xudp"` / `"packetaddr"`),
-//!   `multiplex`, Trojan flows, VLESS flows other than `xtls-rprx-vision`,
-//!   AnyTLS multi-stream session reuse (idle_session_*/min_idle_session
-//!   non-default values are explicit errors, never swallowed).
+//! - VLESS `packet_encoding: "packetaddr"`, VMess XUDP/PacketAddr, general
+//!   Mux (`cmd = 3` non-zero `session_id` or TCP `network = 1` frames —
+//!   explicit `"general mux not implemented"` error), `multiplex`, Trojan
+//!   flows, VLESS flows other than `xtls-rprx-vision`, AnyTLS multi-stream
+//!   session reuse (idle_session_*/min_idle_session non-default values are
+//!   explicit errors, never swallowed).
 //! - Interop verified 2026-12-23 against Xray 26.12.22 (VLESS encryption
 //!   native/xorpub/random x X25519/ML-KEM-768 keys x 1rtt/0rtt, both
 //!   directions, 24/24) and sing-box 1.14.11 (Vision over TLS both
@@ -3166,6 +3185,333 @@ fn with_port(addr: Addr, port: u16) -> Addr {
     }
 }
 
+// ---------------- VLESS XUDP (Mux.Cool UDP subset) ----------------
+
+const VLESS_CMD_TCP: u8 = 1;
+const VLESS_CMD_UDP: u8 = 2;
+const VLESS_CMD_MUX: u8 = 3;
+
+const XUDP_STATUS_NEW: u8 = 1;
+const XUDP_STATUS_KEEP: u8 = 2;
+const XUDP_STATUS_END: u8 = 3;
+const XUDP_STATUS_KEEPALIVE: u8 = 4;
+
+const XUDP_OPT_DATA: u8 = 0x01;
+const XUDP_OPT_ERROR: u8 = 0x02;
+
+const XUDP_NET_UDP: u8 = 2;
+const XUDP_MAX_META_LEN: usize = 512;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VlessPacketEncoding {
+    /// Explicit `packet_encoding: ""` -> legacy fixed-destination `cmd = 2`.
+    None,
+    /// Absent/null or `"xudp"` -> multi-destination XUDP (`cmd = 3`).
+    Xudp,
+}
+
+fn parse_vless_packet_encoding(v: &Value, flow: &str) -> Result<VlessPacketEncoding> {
+    let enc = match v.get("packet_encoding") {
+        None | Some(Value::Null) => VlessPacketEncoding::Xudp,
+        Some(Value::String(raw)) => match raw.as_str() {
+            "" => VlessPacketEncoding::None,
+            "xudp" => VlessPacketEncoding::Xudp,
+            "packetaddr" => {
+                return Err(anyhow!(
+                    "vless packet_encoding 'packetaddr' is not implemented in this kernel (use 'xudp' or '')"
+                ));
+            }
+            other => {
+                return Err(anyhow!(
+                    "vless packet_encoding '{other}' unknown (expected 'xudp', '', or 'packetaddr')"
+                ));
+            }
+        },
+        Some(other) => {
+            return Err(anyhow!(
+                "vless packet_encoding must be a string, got {other}"
+            ));
+        }
+    };
+    if flow == FLOW_VISION && enc == VlessPacketEncoding::None {
+        return Err(anyhow!(
+            "vless flow '{FLOW_VISION}' requires XUDP (cannot disable packet_encoding with '')"
+        ));
+    }
+    Ok(enc)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct XudpFrame {
+    session_id: u16,
+    status: u8,
+    opt: u8,
+    addr: Option<Addr>,
+    global_id: Option<[u8; 8]>,
+    payload: Option<Vec<u8>>,
+}
+
+fn parse_addr_vless_slice(buf: &[u8], port: u16) -> Result<(Addr, usize)> {
+    let Some(&atyp) = buf.first() else {
+        return Err(anyhow!("vless xudp: truncated address atyp"));
+    };
+    match atyp {
+        1 => {
+            if buf.len() < 5 {
+                return Err(anyhow!("vless xudp: truncated IPv4 address"));
+            }
+            let ip: [u8; 4] = buf[1..5].try_into().unwrap();
+            Ok((Addr::Socket(SocketAddr::from((ip, port))), 5))
+        }
+        2 => {
+            if buf.len() < 2 {
+                return Err(anyhow!("vless xudp: truncated domain length"));
+            }
+            let len = buf[1] as usize;
+            if buf.len() < 2 + len {
+                return Err(anyhow!("vless xudp: truncated domain address"));
+            }
+            let host = String::from_utf8(buf[2..2 + len].to_vec())
+                .map_err(|_| anyhow!("vless xudp: invalid utf-8 domain"))?;
+            Ok((Addr::Domain(host, port), 2 + len))
+        }
+        3 => {
+            if buf.len() < 17 {
+                return Err(anyhow!("vless xudp: truncated IPv6 address"));
+            }
+            let ip: [u8; 16] = buf[1..17].try_into().unwrap();
+            Ok((Addr::Socket(SocketAddr::from((ip, port))), 17))
+        }
+        other => Err(anyhow!("vless xudp: bad atyp {other}")),
+    }
+}
+
+fn encode_xudp_frame(
+    status: u8,
+    opt: u8,
+    dest: Option<&Addr>,
+    global_id: Option<[u8; 8]>,
+    payload: Option<&[u8]>,
+) -> Result<Vec<u8>> {
+    if let Some(data) = payload {
+        if data.len() > u16::MAX as usize {
+            return Err(anyhow!(
+                "vless xudp packet too large: {} > {}",
+                data.len(),
+                u16::MAX
+            ));
+        }
+    }
+    let mut meta = Vec::with_capacity(32);
+    meta.extend_from_slice(&0u16.to_be_bytes()); // session_id = 0
+    meta.push(status);
+    meta.push(opt);
+    match status {
+        XUDP_STATUS_NEW | XUDP_STATUS_KEEP => {
+            if let Some(addr) = dest {
+                let addr_enc = encode_addr_vless(addr)?;
+                meta.push(XUDP_NET_UDP);
+                meta.extend_from_slice(&addr.port().to_be_bytes());
+                meta.extend_from_slice(&addr_enc);
+                if status == XUDP_STATUS_NEW {
+                    if let Some(gid) = global_id {
+                        meta.extend_from_slice(&gid);
+                    }
+                }
+            }
+        }
+        XUDP_STATUS_END | XUDP_STATUS_KEEPALIVE => {}
+        other => return Err(anyhow!("vless xudp: unknown frame status {other}")),
+    }
+    if meta.len() > XUDP_MAX_META_LEN {
+        return Err(anyhow!(
+            "vless xudp: encoded metadata {} exceeds limit {XUDP_MAX_META_LEN}",
+            meta.len()
+        ));
+    }
+    let data_cap = payload.map_or(0, |d| 2 + d.len());
+    let mut out = Vec::with_capacity(2 + meta.len() + data_cap);
+    out.extend_from_slice(&(meta.len() as u16).to_be_bytes());
+    out.extend_from_slice(&meta);
+    if let Some(data) = payload {
+        out.extend_from_slice(&(data.len() as u16).to_be_bytes());
+        if !data.is_empty() {
+            out.extend_from_slice(data);
+        }
+    }
+    Ok(out)
+}
+
+fn decode_xudp_meta(meta: &[u8]) -> Result<XudpFrame> {
+    if meta.len() < 4 {
+        return Err(anyhow!(
+            "vless xudp: truncated metadata ({} < 4)",
+            meta.len()
+        ));
+    }
+    let session_id = u16::from_be_bytes([meta[0], meta[1]]);
+    let status = meta[2];
+    let opt = meta[3];
+    let rest = &meta[4..];
+    match status {
+        XUDP_STATUS_NEW => {
+            if session_id != 0 {
+                return Err(anyhow!(
+                    "vless xudp: general mux not implemented (session_id={session_id})"
+                ));
+            }
+            if rest.len() < 4 {
+                return Err(anyhow!("vless xudp: truncated metadata in New frame"));
+            }
+            let network = rest[0];
+            if network != XUDP_NET_UDP {
+                return Err(anyhow!(
+                    "vless xudp: general mux not implemented (network={network}, expected UDP=2)"
+                ));
+            }
+            let port = u16::from_be_bytes([rest[1], rest[2]]);
+            let (addr, consumed) = parse_addr_vless_slice(&rest[3..], port)?;
+            let tail = &rest[3 + consumed..];
+            let global_id = match tail.len() {
+                8 => Some(tail.try_into().unwrap()),
+                0 => None,
+                n => {
+                    return Err(anyhow!(
+                        "vless xudp: truncated or invalid global_id metadata length {n}"
+                    ));
+                }
+            };
+            Ok(XudpFrame {
+                session_id,
+                status,
+                opt,
+                addr: Some(addr),
+                global_id,
+                payload: None,
+            })
+        }
+        XUDP_STATUS_KEEP => {
+            if session_id != 0 {
+                return Err(anyhow!(
+                    "vless xudp: general mux not implemented (session_id={session_id})"
+                ));
+            }
+            if rest.is_empty() {
+                return Ok(XudpFrame {
+                    session_id,
+                    status,
+                    opt,
+                    addr: None,
+                    global_id: None,
+                    payload: None,
+                });
+            }
+            if rest.len() < 4 {
+                return Err(anyhow!("vless xudp: truncated metadata in Keep frame"));
+            }
+            let network = rest[0];
+            if network != XUDP_NET_UDP {
+                return Err(anyhow!(
+                    "vless xudp: general mux not implemented (network={network}, expected UDP=2)"
+                ));
+            }
+            let port = u16::from_be_bytes([rest[1], rest[2]]);
+            let (addr, consumed) = parse_addr_vless_slice(&rest[3..], port)?;
+            if 3 + consumed != rest.len() {
+                return Err(anyhow!("vless xudp: trailing metadata bytes in Keep frame"));
+            }
+            Ok(XudpFrame {
+                session_id,
+                status,
+                opt,
+                addr: Some(addr),
+                global_id: None,
+                payload: None,
+            })
+        }
+        XUDP_STATUS_END => {
+            if session_id != 0 {
+                return Err(anyhow!(
+                    "vless xudp: general mux not implemented (session_id={session_id})"
+                ));
+            }
+            if !rest.is_empty() {
+                return Err(anyhow!("vless xudp: unexpected metadata in End frame"));
+            }
+            Ok(XudpFrame {
+                session_id,
+                status,
+                opt,
+                addr: None,
+                global_id: None,
+                payload: None,
+            })
+        }
+        XUDP_STATUS_KEEPALIVE => {
+            if !rest.is_empty() {
+                return Err(anyhow!(
+                    "vless xudp: unexpected metadata in KeepAlive frame"
+                ));
+            }
+            Ok(XudpFrame {
+                session_id,
+                status,
+                opt,
+                addr: None,
+                global_id: None,
+                payload: None,
+            })
+        }
+        other => Err(anyhow!("vless xudp: unknown frame status {other}")),
+    }
+}
+
+async fn read_xudp_frame<R: AsyncRead + Unpin>(r: &mut R) -> Result<Option<XudpFrame>> {
+    let mut first = [0u8; 1];
+    if r.read(&mut first).await? == 0 {
+        return Ok(None);
+    }
+    let second = r
+        .read_u8()
+        .await
+        .map_err(|e| anyhow!("vless xudp: truncated meta_len: {e}"))?;
+    let meta_len = u16::from_be_bytes([first[0], second]) as usize;
+    if meta_len < 4 {
+        return Err(anyhow!("vless xudp: meta_len too small ({meta_len} < 4)"));
+    }
+    if meta_len > XUDP_MAX_META_LEN {
+        return Err(anyhow!(
+            "vless xudp: meta_len {meta_len} exceeds limit {XUDP_MAX_META_LEN}"
+        ));
+    }
+    let mut meta = vec![0u8; meta_len];
+    r.read_exact(&mut meta)
+        .await
+        .map_err(|e| anyhow!("vless xudp: truncated metadata: {e}"))?;
+    let mut frame = decode_xudp_meta(&meta)?;
+    if frame.opt & XUDP_OPT_DATA != 0 {
+        let data_len = r
+            .read_u16()
+            .await
+            .map_err(|e| anyhow!("vless xudp: truncated data length: {e}"))?
+            as usize;
+        let mut payload = vec![0u8; data_len];
+        if data_len > 0 {
+            r.read_exact(&mut payload)
+                .await
+                .map_err(|e| anyhow!("vless xudp: truncated payload: {e}"))?;
+        }
+        frame.payload = Some(payload);
+    }
+    if frame.opt & XUDP_OPT_ERROR != 0 {
+        return Err(anyhow!(
+            "vless xudp: peer error flag set (opt=0x{:02x})",
+            frame.opt
+        ));
+    }
+    Ok(Some(frame))
+}
+
 // ---------------- VLESS ----------------
 
 struct VlessOutbound {
@@ -3174,6 +3520,7 @@ struct VlessOutbound {
     server: Addr,
     uuid: [u8; 16],
     flow: String,
+    packet_encoding: VlessPacketEncoding,
     encryption: Option<Arc<VlessEncClient>>,
 }
 
@@ -3212,7 +3559,7 @@ impl UdpSession for VlessUdpSession {
     async fn send(&self, dest: &Addr, data: &[u8]) -> Result<()> {
         if dest != &self.dest {
             return Err(anyhow!(
-                "vless udp (cmd=2) session is bound to fixed dest {}, cannot send to {dest} (XUDP not implemented)",
+                "vless udp (cmd=2) session is bound to fixed dest {}, cannot send to {dest} (use packet_encoding 'xudp' for multi-destination UDP)",
                 self.dest
             ));
         }
@@ -3254,6 +3601,79 @@ impl UdpSession for VlessUdpSession {
             r.read_exact(&mut buf).await?;
         }
         Ok((self.dest.clone(), buf))
+    }
+}
+
+/// Multi-destination VLESS XUDP (`cmd = 3`) outbound session.
+///
+/// GlobalID approximation: Xray derives GlobalID as keyed BLAKE3 of the local
+/// UDP source tuple for cone-NAT persistence across reconnects; our
+/// `UdpSession` API has no source tuple, so each outbound session generates a
+/// fresh random 8-byte GlobalID (cross-reconnect NAT persistence is not
+/// guaranteed).
+struct VlessXudpSession {
+    global_id: [u8; 8],
+    reader: tokio::sync::Mutex<(tokio::io::ReadHalf<BoxStream>, bool, Option<Addr>)>,
+    writer: tokio::sync::Mutex<(tokio::io::WriteHalf<BoxStream>, bool)>,
+}
+
+#[async_trait]
+impl UdpSession for VlessXudpSession {
+    async fn send(&self, dest: &Addr, data: &[u8]) -> Result<()> {
+        let mut g = self.writer.lock().await;
+        let (w, sent_first) = &mut *g;
+        let (status, gid) = if !*sent_first {
+            (XUDP_STATUS_NEW, Some(self.global_id))
+        } else {
+            (XUDP_STATUS_KEEP, None)
+        };
+        let frame = encode_xudp_frame(status, XUDP_OPT_DATA, Some(dest), gid, Some(data))?;
+        w.write_all(&frame).await?;
+        w.flush().await?;
+        *sent_first = true;
+        Ok(())
+    }
+
+    async fn recv(&self) -> Result<(Addr, Vec<u8>)> {
+        let mut g = self.reader.lock().await;
+        let (r, resp_stripped, last_addr) = &mut *g;
+        if !*resp_stripped {
+            let mut resp = [0u8; 2];
+            r.read_exact(&mut resp).await?;
+            if resp[0] != 0 {
+                return Err(anyhow!("vless xudp: bad response version {}", resp[0]));
+            }
+            let addon_len = resp[1] as usize;
+            if addon_len > 0 {
+                let mut addons = vec![0u8; addon_len];
+                r.read_exact(&mut addons).await?;
+            }
+            *resp_stripped = true;
+        }
+        loop {
+            let Some(frame) = read_xudp_frame(r).await? else {
+                return Err(anyhow!("vless xudp: stream closed (EOF)"));
+            };
+            match frame.status {
+                XUDP_STATUS_KEEPALIVE => continue,
+                XUDP_STATUS_END => return Err(anyhow!("vless xudp: session ended by peer")),
+                XUDP_STATUS_NEW | XUDP_STATUS_KEEP => {
+                    let from = match frame.addr {
+                        Some(a) => {
+                            *last_addr = Some(a.clone());
+                            a
+                        }
+                        None => last_addr.clone().ok_or_else(|| {
+                            anyhow!("vless xudp: Keep reply received without source address")
+                        })?,
+                    };
+                    if let Some(payload) = frame.payload {
+                        return Ok((from, payload));
+                    }
+                }
+                other => return Err(anyhow!("vless xudp: unexpected reply status {other}")),
+            }
+        }
     }
 }
 
@@ -3313,27 +3733,60 @@ impl Outbound for VlessOutbound {
     }
 
     async fn dial_udp(&self, dest: &Addr) -> Result<Box<dyn UdpSession>> {
-        if self.flow == FLOW_VISION {
-            return Err(anyhow!(
-                "vless udp with flow='{FLOW_VISION}' requires XUDP (cmd=3), which is not implemented"
-            ));
+        match self.packet_encoding {
+            VlessPacketEncoding::None => {
+                if self.flow == FLOW_VISION {
+                    return Err(anyhow!(
+                        "vless udp with flow='{FLOW_VISION}' requires XUDP (cannot use cmd=2)"
+                    ));
+                }
+                let addr_enc = encode_addr_vless(dest)?;
+                let mut wire = self.dial_vless_stream().await?;
+                let mut header = vec![0u8]; // version
+                header.extend_from_slice(&self.uuid);
+                header.push(0); // no addons
+                header.push(VLESS_CMD_UDP); // cmd UDP
+                header.extend_from_slice(&dest.port().to_be_bytes());
+                header.extend_from_slice(&addr_enc);
+                wire.write_all(&header).await?;
+                wire.flush().await?;
+                let (r, w) = tokio::io::split(wire);
+                Ok(Box::new(VlessUdpSession {
+                    dest: dest.clone(),
+                    reader: tokio::sync::Mutex::new((r, false)),
+                    writer: tokio::sync::Mutex::new(w),
+                }))
+            }
+            VlessPacketEncoding::Xudp => {
+                let addons = encode_vless_addons(&self.flow);
+                let mut header = vec![0u8]; // version
+                header.extend_from_slice(&self.uuid);
+                header.push(addons.len() as u8);
+                header.extend_from_slice(&addons);
+                header.push(VLESS_CMD_MUX); // cmd Mux (XUDP); port/addr omitted per Xray spec
+
+                let (stream, resp_stripped) = if self.flow == FLOW_VISION {
+                    let mut wire = self.dial_vless_stream_vision().await?;
+                    wire.write_all(&header).await?;
+                    wire.flush().await?;
+                    // vision_bridge strips the 2-byte VLESS response header on downlink.
+                    (vision_bridge(wire, self.uuid, true, false), true)
+                } else {
+                    let mut wire = self.dial_vless_stream().await?;
+                    wire.write_all(&header).await?;
+                    wire.flush().await?;
+                    (wire, false)
+                };
+                let mut global_id = [0u8; 8];
+                rand::thread_rng().fill_bytes(&mut global_id);
+                let (r, w) = tokio::io::split(stream);
+                Ok(Box::new(VlessXudpSession {
+                    global_id,
+                    reader: tokio::sync::Mutex::new((r, resp_stripped, None)),
+                    writer: tokio::sync::Mutex::new((w, false)),
+                }))
+            }
         }
-        let addr_enc = encode_addr_vless(dest)?;
-        let mut wire = self.dial_vless_stream().await?;
-        let mut header = vec![0u8]; // version
-        header.extend_from_slice(&self.uuid);
-        header.push(0); // no addons
-        header.push(2); // cmd UDP
-        header.extend_from_slice(&dest.port().to_be_bytes());
-        header.extend_from_slice(&addr_enc);
-        wire.write_all(&header).await?;
-        wire.flush().await?;
-        let (r, w) = tokio::io::split(wire);
-        Ok(Box::new(VlessUdpSession {
-            dest: dest.clone(),
-            reader: tokio::sync::Mutex::new((r, false)),
-            writer: tokio::sync::Mutex::new(w),
-        }))
     }
 }
 
@@ -3801,13 +4254,7 @@ pub fn build_outbound(v: &Value) -> Result<Option<OutboundRef>> {
                     ));
                 }
             }
-            if let Some(pe) = s_strict(v, "packet_encoding", "vless outbound")? {
-                if !pe.trim().is_empty() {
-                    return Err(anyhow!(
-                        "vless packet_encoding '{pe}' unsupported (XUDP/PacketAddr not implemented; omit packet_encoding for cmd=2 UDP)"
-                    ));
-                }
-            }
+            let packet_encoding = parse_vless_packet_encoding(v, &flow)?;
             let uuid = parse_uuid(
                 s_strict(v, "uuid", "vless outbound")?
                     .ok_or_else(|| anyhow!("vless outbound: missing uuid"))?,
@@ -3825,6 +4272,7 @@ pub fn build_outbound(v: &Value) -> Result<Option<OutboundRef>> {
                 server,
                 uuid,
                 flow,
+                packet_encoding,
                 encryption,
             })))
         }
@@ -3966,46 +4414,341 @@ async fn handle_vless(
         String::new()
     };
     let cmd = stream.read_u8().await?;
-    if cmd != 1 && cmd != 2 {
-        return Err(anyhow!("vless cmd {cmd} unsupported (TCP=1 / UDP=2 only)"));
-    }
-    let port = stream.read_u16().await?;
-    let dest = with_port(read_addr_vless(&mut stream).await?, port);
-
-    if cmd == 1 {
-        let use_vision = if matched_user.flow == FLOW_VISION {
-            if client_flow != FLOW_VISION {
+    match cmd {
+        VLESS_CMD_TCP => {
+            let port = stream.read_u16().await?;
+            let dest = with_port(read_addr_vless(&mut stream).await?, port);
+            let use_vision = check_vless_inbound_vision(&matched_user.flow, &client_flow)?;
+            let app_stream = if use_vision {
+                // Coalesce 2-byte VLESS response header [0, 0] with first Vision padded write
+                vision_bridge(stream, uuid, false, true)
+            } else {
+                stream.write_all(&[0u8, 0u8]).await?;
+                stream.flush().await?;
+                Box::pin(stream) as BoxStream
+            };
+            crate::proto_ss::route_and_copy(&router, inbound_tag, &dest, app_stream).await
+        }
+        VLESS_CMD_UDP => {
+            let port = stream.read_u16().await?;
+            let dest = with_port(read_addr_vless(&mut stream).await?, port);
+            // UDP (cmd = 2): Vision requires XUDP (cmd = 3), reject rather than faking
+            if matched_user.flow == FLOW_VISION || client_flow == FLOW_VISION {
                 return Err(anyhow!(
-                    "vless inbound: user requires flow '{FLOW_VISION}', client sent '{client_flow}'"
+                    "vless inbound: cmd=2 UDP with flow '{FLOW_VISION}' is unsupported (Vision UDP requires XUDP cmd=3)"
                 ));
             }
-            true
-        } else if !client_flow.is_empty() {
-            return Err(anyhow!(
-                "vless inbound: client requested flow '{client_flow}' but user flow is empty"
-            ));
-        } else {
-            false
-        };
-        let app_stream = if use_vision {
-            // Coalesce 2-byte VLESS response header [0, 0] with first Vision padded write
-            vision_bridge(stream, uuid, false, true)
-        } else {
             stream.write_all(&[0u8, 0u8]).await?;
             stream.flush().await?;
-            Box::pin(stream) as BoxStream
-        };
-        crate::proto_ss::route_and_copy(&router, inbound_tag, &dest, app_stream).await
-    } else {
-        // UDP (cmd = 2): Vision requires XUDP (cmd = 3), reject rather than faking
-        if matched_user.flow == FLOW_VISION || client_flow == FLOW_VISION {
+            handle_vless_udp(Box::pin(stream), inbound_tag, &dest, router).await
+        }
+        VLESS_CMD_MUX => {
+            // cmd = 3 (XUDP / Mux): port and address are omitted from the VLESS header.
+            let use_vision = check_vless_inbound_vision(&matched_user.flow, &client_flow)?;
+            let app_stream = if use_vision {
+                // Coalesce 2-byte VLESS response header [0, 0] with first Vision padded write
+                vision_bridge(stream, uuid, false, true)
+            } else {
+                stream.write_all(&[0u8, 0u8]).await?;
+                stream.flush().await?;
+                Box::pin(stream) as BoxStream
+            };
+            handle_vless_xudp(app_stream, inbound_tag, router).await
+        }
+        other => Err(anyhow!(
+            "vless cmd {other} unsupported (TCP=1 / UDP=2 / XUDP=3 only)"
+        )),
+    }
+}
+
+fn check_vless_inbound_vision(user_flow: &str, client_flow: &str) -> Result<bool> {
+    if user_flow == FLOW_VISION {
+        if client_flow != FLOW_VISION {
             return Err(anyhow!(
-                "vless inbound: UDP with flow '{FLOW_VISION}' requires XUDP (cmd=3), which is not implemented"
+                "vless inbound: user requires flow '{FLOW_VISION}', client sent '{client_flow}'"
             ));
         }
-        stream.write_all(&[0u8, 0u8]).await?;
-        stream.flush().await?;
-        handle_vless_udp(Box::pin(stream), inbound_tag, &dest, router).await
+        Ok(true)
+    } else if !client_flow.is_empty() {
+        Err(anyhow!(
+            "vless inbound: client requested flow '{client_flow}' but user flow is empty"
+        ))
+    } else {
+        Ok(false)
+    }
+}
+
+/// Handle VLESS `cmd = 3` XUDP (Mux.Cool UDP subset) inbound association.
+///
+/// Cross-connection GlobalID session reuse is NOT implemented: each XUDP
+/// stream owns its own per-destination session table and echoes the client's
+/// GlobalID on its first `New` reply.
+async fn handle_vless_xudp(
+    mut stream: BoxStream,
+    inbound_tag: &str,
+    router: Arc<crate::route::Router>,
+) -> Result<()> {
+    // Parse initial frame(s) under the pending handshake permit/deadline.
+    // KeepAlive frames before New are skipped; first non-KeepAlive frame must
+    // be New (session_id=0, network=UDP) or End.
+    let mut first_pkt: Option<(Addr, Vec<u8>)> = None;
+    let mut last_addr: Option<Addr>;
+    let client_global_id: Option<[u8; 8]>;
+    loop {
+        match read_xudp_frame(&mut stream).await? {
+            None => return Ok(()),
+            Some(frame) => match frame.status {
+                XUDP_STATUS_KEEPALIVE => continue,
+                XUDP_STATUS_END => return Ok(()),
+                XUDP_STATUS_NEW => {
+                    let dest = frame
+                        .addr
+                        .ok_or_else(|| anyhow!("vless xudp: New frame missing target address"))?;
+                    client_global_id = frame.global_id;
+                    last_addr = Some(dest.clone());
+                    if let Some(payload) = frame.payload {
+                        first_pkt = Some((dest, payload));
+                    }
+                    break;
+                }
+                XUDP_STATUS_KEEP => {
+                    return Err(anyhow!("vless xudp: Keep frame received before New"));
+                }
+                other => {
+                    return Err(anyhow!("vless xudp: unexpected frame status {other}"));
+                }
+            },
+        }
+    }
+
+    let _established =
+        crate::relay::try_acquire_established().ok_or_else(crate::relay::quota_error)?;
+    crate::relay::release_pending();
+    let (mut r, w) = tokio::io::split(stream);
+
+    // Shared framed writer; `writer = None` means poisoned (possible
+    // half-frame after a write timeout): other dest pumps stop and the
+    // association closes.
+    struct XudpSharedWriter {
+        writer: Option<tokio::io::WriteHalf<BoxStream>>,
+        sent_first_reply: bool,
+    }
+    let writer = Arc::new(tokio::sync::Mutex::new(XudpSharedWriter {
+        writer: Some(w),
+        sent_first_reply: false,
+    }));
+    let poisoned = Arc::new(tokio::sync::Notify::new());
+    let poison_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let assoc_activity = crate::relay::UdpActivity::new();
+
+    type XudpSessionEntry = (
+        Arc<dyn UdpSession>,
+        crate::relay::UdpActivity,
+        tokio::task::JoinHandle<()>,
+        tokio::sync::OwnedSemaphorePermit,
+    );
+    let mut sessions: HashMap<Addr, XudpSessionEntry> = HashMap::new();
+    let (pkt_tx, mut pkt_rx) = tokio::sync::mpsc::channel::<Result<(Addr, Vec<u8>)>>(64);
+    if let Some(pkt) = first_pkt {
+        let _ = pkt_tx.try_send(Ok(pkt));
+    }
+
+    let reader = tokio::spawn(async move {
+        loop {
+            match read_xudp_frame(&mut r).await {
+                Ok(None) => break,
+                Ok(Some(frame)) => match frame.status {
+                    XUDP_STATUS_KEEPALIVE => continue,
+                    XUDP_STATUS_END => break,
+                    XUDP_STATUS_NEW | XUDP_STATUS_KEEP => {
+                        let pkt_dest = match frame.addr {
+                            Some(a) => {
+                                last_addr = Some(a.clone());
+                                a
+                            }
+                            None => match last_addr.clone() {
+                                Some(a) => a,
+                                None => {
+                                    let _ = pkt_tx
+                                        .send(Err(anyhow!(
+                                            "vless xudp: Keep frame missing target address"
+                                        )))
+                                        .await;
+                                    break;
+                                }
+                            },
+                        };
+                        if let Some(payload) = frame.payload {
+                            if pkt_tx.send(Ok((pkt_dest, payload))).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    other => {
+                        let _ = pkt_tx
+                            .send(Err(anyhow!("vless xudp: unexpected frame status {other}")))
+                            .await;
+                        break;
+                    }
+                },
+                Err(e) => {
+                    let _ = pkt_tx.send(Err(e)).await;
+                    break;
+                }
+            }
+        }
+    });
+
+    let mut reap = tokio::time::interval(std::time::Duration::from_secs(30));
+    reap.tick().await;
+    let mut exit_err: Option<anyhow::Error> = None;
+    loop {
+        let (pkt_dest, payload) = tokio::select! {
+            _ = poisoned.notified() => break,
+            _ = reap.tick() => {
+                if poison_flag.load(std::sync::atomic::Ordering::Acquire)
+                    || assoc_activity.expired()
+                {
+                    break;
+                }
+                sessions.retain(|_, (_, last, task, _permit)| {
+                    if last.expired() {
+                        task.abort();
+                        false
+                    } else {
+                        true
+                    }
+                });
+                continue;
+            }
+            pkt = pkt_rx.recv() => match pkt {
+                Some(Ok(x)) => x,
+                Some(Err(e)) => {
+                    exit_err = Some(e);
+                    break;
+                }
+                None => break,
+            },
+        };
+        assoc_activity.touch();
+        sessions.retain(|_, (_, last, task, _permit)| {
+            if last.expired() {
+                task.abort();
+                false
+            } else {
+                true
+            }
+        });
+        let sess = if let Some((existing, last, _, _)) = sessions.get_mut(&pkt_dest) {
+            last.touch();
+            existing.clone()
+        } else if sessions.len() >= crate::relay::UDP_MAX_SESSIONS {
+            continue; // refuse new destination past cap
+        } else {
+            let Some(udp_permit) = crate::relay::try_acquire_udp_session() else {
+                continue;
+            };
+            let ob = match router.route(inbound_tag, &pkt_dest).await {
+                Ok(o) => o,
+                Err(e) => {
+                    tracing::warn!(dest = %pkt_dest, error = %e, "vless xudp inbound: route failed");
+                    continue;
+                }
+            };
+            let sess_box = match ob.dial_udp(&pkt_dest).await {
+                Ok(s) => s,
+                Err(e) => {
+                    tracing::warn!(
+                        outbound = %ob.tag(),
+                        dest = %pkt_dest,
+                        error = %e,
+                        "vless xudp inbound: outbound does not support UDP or dial failed"
+                    );
+                    continue;
+                }
+            };
+            let sess: Arc<dyn UdpSession> = Arc::from(sess_box);
+            let activity = crate::relay::UdpActivity::new();
+            let act_r = activity.clone();
+            let assoc_act_r = assoc_activity.clone();
+            let sess_r = sess.clone();
+            let writer_c = writer.clone();
+            let poison_c = poisoned.clone();
+            let poison_flag_c = poison_flag.clone();
+            let handle = tokio::spawn(async move {
+                while let Ok((from_addr, data)) = sess_r.recv().await {
+                    act_r.touch();
+                    assoc_act_r.touch();
+                    if data.len() > u16::MAX as usize {
+                        tracing::warn!(
+                            "vless xudp inbound: dropping oversized reply {}B",
+                            data.len()
+                        );
+                        continue;
+                    }
+                    let mut w = writer_c.lock().await;
+                    let is_first = !w.sent_first_reply;
+                    let (status, gid) = if is_first {
+                        (XUDP_STATUS_NEW, client_global_id)
+                    } else {
+                        (XUDP_STATUS_KEEP, None)
+                    };
+                    let frame = match encode_xudp_frame(
+                        status,
+                        XUDP_OPT_DATA,
+                        Some(&from_addr),
+                        gid,
+                        Some(&data),
+                    ) {
+                        Ok(f) => f,
+                        Err(e) => {
+                            tracing::warn!(
+                                from = %from_addr,
+                                error = %e,
+                                "vless xudp inbound: dropping unencodable reply"
+                            );
+                            continue;
+                        }
+                    };
+                    let Some(writer) = w.writer.as_mut() else {
+                        break; // poisoned by another pump
+                    };
+                    let written = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+                        writer.write_all(&frame).await?;
+                        writer.flush().await
+                    })
+                    .await;
+                    if matches!(written, Ok(Ok(()))) {
+                        w.sent_first_reply = true;
+                    } else {
+                        w.writer = None;
+                        poison_flag_c.store(true, std::sync::atomic::Ordering::Release);
+                        poison_c.notify_waiters();
+                        break;
+                    }
+                }
+            });
+            sessions.insert(
+                pkt_dest.clone(),
+                (sess.clone(), activity, handle, udp_permit),
+            );
+            sess
+        };
+
+        if let Err(e) = sess.send(&pkt_dest, &payload).await {
+            tracing::debug!(dest = %pkt_dest, error = %e, "vless xudp inbound send failed");
+            if let Some((_, _, task, _permit)) = sessions.remove(&pkt_dest) {
+                task.abort();
+            }
+        }
+    }
+    reader.abort();
+    for (_, (_, _, t, _permit)) in sessions {
+        t.abort();
+    }
+    match exit_err {
+        Some(e) => Err(e),
+        None => Ok(()),
     }
 }
 
@@ -5355,7 +6098,7 @@ mod tests {
         .await
         .is_err());
 
-        // 4) Unknown flow, packet_encoding, multiplex, encryption_cipher, Trojan flow rejected
+        // 4) Unknown flow, packet_encoding, multiplex, encryption_cipher, Trojan flow validation
         assert!(validate_flow("xtls-rprx-direct").is_err());
         assert!(build_outbound(&json!({
             "type": "vless",
@@ -5366,6 +6109,7 @@ mod tests {
             "encryption_cipher": "aes-256-gcm"
         }))
         .is_err());
+        // packet_encoding: absent/null/"xudp"/"" accepted; "packetaddr"/unknown/non-string/vision+"" rejected
         assert!(build_outbound(&json!({
             "type": "vless",
             "tag": "v-xudp",
@@ -5374,7 +6118,79 @@ mod tests {
             "uuid": uuid,
             "packet_encoding": "xudp"
         }))
+        .is_ok());
+        assert!(build_outbound(&json!({
+            "type": "vless",
+            "tag": "v-cmd2",
+            "server": "127.0.0.1",
+            "server_port": 443,
+            "uuid": uuid,
+            "packet_encoding": ""
+        }))
+        .is_ok());
+        let pa_err = build_outbound(&json!({
+            "type": "vless",
+            "tag": "v-packetaddr",
+            "server": "127.0.0.1",
+            "server_port": 443,
+            "uuid": uuid,
+            "packet_encoding": "packetaddr"
+        }))
+        .err()
+        .expect("packetaddr must error");
+        assert!(
+            pa_err.to_string().contains("packetaddr"),
+            "unexpected error: {pa_err}"
+        );
+        assert!(build_outbound(&json!({
+            "type": "vless",
+            "tag": "v-pe-unknown",
+            "server": "127.0.0.1",
+            "server_port": 443,
+            "uuid": uuid,
+            "packet_encoding": "bogus"
+        }))
         .is_err());
+        assert!(build_outbound(&json!({
+            "type": "vless",
+            "tag": "v-pe-nonstring-num",
+            "server": "127.0.0.1",
+            "server_port": 443,
+            "uuid": uuid,
+            "packet_encoding": 123
+        }))
+        .is_err());
+        assert!(build_outbound(&json!({
+            "type": "vless",
+            "tag": "v-pe-nonstring-bool",
+            "server": "127.0.0.1",
+            "server_port": 443,
+            "uuid": uuid,
+            "packet_encoding": true
+        }))
+        .is_err());
+        assert!(build_outbound(&json!({
+            "type": "vless",
+            "tag": "v-vision-no-xudp",
+            "server": "127.0.0.1",
+            "server_port": 443,
+            "uuid": uuid,
+            "flow": "xtls-rprx-vision",
+            "packet_encoding": "",
+            "tls": {"enabled": true, "server_name": "localhost"}
+        }))
+        .is_err());
+        assert!(build_outbound(&json!({
+            "type": "vless",
+            "tag": "v-vision-xudp-ok",
+            "server": "127.0.0.1",
+            "server_port": 443,
+            "uuid": uuid,
+            "flow": "xtls-rprx-vision",
+            "packet_encoding": "xudp",
+            "tls": {"enabled": true, "server_name": "localhost"}
+        }))
+        .is_ok());
         assert!(build_outbound(&json!({
             "type": "vless",
             "tag": "v-mux",
@@ -5713,7 +6529,7 @@ mod tests {
         let port = reserve_port().await;
         let uuid = "77777777-8888-9999-aaaa-bbbbbbbbbbbb";
         let (dec, enc) = gen_mlkem_enc_pair("random", "600s", "1rtt", "100-40-60");
-        let router = direct_router();
+        let router = udp_test_router();
 
         // NO outer TLS — VLESS encryption replaces TLS for Vision!
         let in_cfg = json!({
@@ -5741,11 +6557,25 @@ mod tests {
         .unwrap()
         .unwrap();
 
-        // Vision UDP still rejected (XUDP not implemented)
-        assert!(ob
-            .dial_udp(&Addr::Socket("127.0.0.1:53".parse().unwrap()))
+        // Vision UDP over VLESS encryption uses XUDP (cmd=3) over Vision padding
+        let u1 = Addr::Socket("127.0.0.1:5301".parse().unwrap());
+        let u2 = Addr::Domain("enc-vision.example.test".into(), 5302);
+        let udp_sess = ob.dial_udp(&u1).await.unwrap();
+        udp_sess.send(&u1, b"enc-vision-xudp-1").await.unwrap();
+        let (f1, g1) = tokio::time::timeout(Duration::from_secs(3), udp_sess.recv())
             .await
-            .is_err());
+            .unwrap()
+            .unwrap();
+        assert_eq!(f1, u1);
+        assert_eq!(g1, b"enc-vision-xudp-1");
+        udp_sess.send(&u2, b"enc-vision-xudp-2").await.unwrap();
+        let (f2, g2) = tokio::time::timeout(Duration::from_secs(3), udp_sess.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(f2, u2);
+        assert_eq!(g2, b"enc-vision-xudp-2");
+        drop(udp_sess);
 
         let mut stream = ob.dial_tcp(&Addr::Socket(echo)).await.unwrap();
 
@@ -5798,6 +6628,7 @@ mod tests {
             "server": "127.0.0.1",
             "server_port": port,
             "uuid": uuid,
+            "packet_encoding": "",
             "encryption": enc
         }))
         .unwrap()
@@ -6772,11 +7603,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_vless_vision_loopback_tls_and_udp_rejected() {
+    async fn test_vless_vision_loopback_tls_and_xudp() {
         let echo = spawn_tcp_echo().await;
         let port = reserve_port().await;
         let uuid = "a1b2c3d4-e5f6-4789-abcd-0123456789ef";
-        let router = direct_router();
+        let router = udp_test_router();
 
         let in_cfg = json!({
             "type": "vless",
@@ -6803,16 +7634,42 @@ mod tests {
         .unwrap()
         .unwrap();
 
-        // 0) Vision outbound dial_udp MUST explicitly error (XUDP not implemented)
-        let udp_err = ob
-            .dial_udp(&Addr::Socket("127.0.0.1:53".parse().unwrap()))
-            .await
-            .err()
-            .expect("vision dial_udp must error");
-        assert!(
-            udp_err.to_string().contains("XUDP"),
-            "unexpected error: {udp_err}"
-        );
+        // 0) Vision outbound dial_udp uses XUDP (cmd=3) over Vision padding,
+        //    supporting multiple destinations and >8 packets (past Vision padding end).
+        let d1 = Addr::Socket("127.0.0.1:5301".parse().unwrap());
+        let d2 = Addr::Domain("vision-xudp.example.test".into(), 5302);
+        let d3 = Addr::Socket("[::1]:5303".parse().unwrap());
+        let udp_sess = ob.dial_udp(&d1).await.unwrap();
+        for (idx, (dest, payload)) in [
+            (&d1, b"vision-xudp-1".as_slice()),
+            (&d2, b"vision-xudp-domain".as_slice()),
+            (&d3, b"vision-xudp-v6".as_slice()),
+            (&d1, b"".as_slice()), // empty datagram (data_len=0)
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            udp_sess.send(dest, payload).await.unwrap();
+            let (from, got) = tokio::time::timeout(Duration::from_secs(3), udp_sess.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(from, *dest, "vision xudp reply {idx} addr mismatch");
+            assert_eq!(got, payload, "vision xudp reply {idx} payload mismatch");
+        }
+        // Send 10 more packets to verify Vision transitions cleanly past 8-packet padding filter
+        for i in 0..10u8 {
+            let msg = vec![i; 64];
+            let target = if i % 2 == 0 { &d1 } else { &d2 };
+            udp_sess.send(target, &msg).await.unwrap();
+            let (from, got) = tokio::time::timeout(Duration::from_secs(3), udp_sess.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(from, *target);
+            assert_eq!(got, msg);
+        }
+        drop(udp_sess);
 
         let mut stream = ob.dial_tcp(&Addr::Socket(echo)).await.unwrap();
 
@@ -6874,6 +7731,7 @@ mod tests {
             "server": "127.0.0.1",
             "server_port": port,
             "uuid": uuid,
+            "packet_encoding": "",
             "tls": {"enabled": true, "insecure": true, "server_name": "localhost"}
         }))
         .unwrap()
@@ -6914,6 +7772,557 @@ mod tests {
         assert!(matches!(res, Ok(Err(_))));
 
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn test_vless_xudp_multi_dest_default_and_encryption_loopback() {
+        let port = reserve_port().await;
+        let uuid = "34343434-4545-5656-6767-787878787878";
+        let router = udp_test_router();
+
+        let in_cfg = json!({
+            "type": "vless",
+            "tag": "vless-xudp-in",
+            "listen": "127.0.0.1",
+            "listen_port": port,
+            "tls": {"enabled": true, "server_name": "localhost"},
+            "users": [{"uuid": uuid}]
+        });
+        let srv = tokio::spawn(async move {
+            let _ = serve_inbound(in_cfg, router).await;
+        });
+        tokio::time::sleep(Duration::from_millis(60)).await;
+
+        // 1) Absent packet_encoding defaults to XUDP (multi-destination cmd=3)
+        // 2) Explicit packet_encoding: "xudp" behaves identically
+        for explicit_pe in [None, Some("xudp")] {
+            let mut cfg = json!({
+                "type": "vless",
+                "tag": "vless-xudp-out",
+                "server": "127.0.0.1",
+                "server_port": port,
+                "uuid": uuid,
+                "tls": {"enabled": true, "insecure": true, "server_name": "localhost"}
+            });
+            if let Some(pe) = explicit_pe {
+                cfg["packet_encoding"] = json!(pe);
+            }
+            let ob = build_outbound(&cfg).unwrap().unwrap();
+
+            let d1 = Addr::Socket("127.0.0.1:5301".parse().unwrap());
+            let d2 = Addr::Domain("xudp.example.test".into(), 5302);
+            let d3 = Addr::Socket("[::1]:5303".parse().unwrap());
+            let d_unsupported = Addr::Socket("127.0.0.1:9999".parse().unwrap());
+            let sess = ob.dial_udp(&d1).await.unwrap();
+
+            let p1 = b"xudp-ipv4-first".to_vec();
+            let p2 = b"xudp-domain-second".to_vec();
+            let p3 = b"xudp-ipv6-third".to_vec();
+            let p_empty: Vec<u8> = Vec::new();
+            let p_big: Vec<u8> = (0..24000u32).map(|i| ((i * 19 + 3) % 256) as u8).collect();
+
+            sess.send(&d1, &p1).await.unwrap();
+            let (f1, g1) = tokio::time::timeout(Duration::from_secs(3), sess.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(f1, d1);
+            assert_eq!(g1, p1);
+
+            // Unsupported UDP outbound dropped silently; session stays alive for other targets
+            sess.send(&d_unsupported, b"drop-me").await.unwrap();
+
+            sess.send(&d2, &p2).await.unwrap();
+            let (f2, g2) = tokio::time::timeout(Duration::from_secs(3), sess.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(f2, d2);
+            assert_eq!(g2, p2);
+
+            sess.send(&d3, &p3).await.unwrap();
+            let (f3, g3) = tokio::time::timeout(Duration::from_secs(3), sess.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(f3, d3);
+            assert_eq!(g3, p3);
+
+            // Empty payload datagram (data_len = 0) allowed
+            sess.send(&d1, &p_empty).await.unwrap();
+            let (fe, ge) = tokio::time::timeout(Duration::from_secs(3), sess.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(fe, d1);
+            assert!(ge.is_empty());
+
+            // Large packet
+            sess.send(&d2, &p_big).await.unwrap();
+            let (fb, gb) = tokio::time::timeout(Duration::from_secs(3), sess.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(fb, d2);
+            assert_eq!(gb, p_big);
+
+            // Oversized payload > 65535 must error on send
+            assert!(sess.send(&d1, &vec![0u8; 65536]).await.is_err());
+            // Domain > 255 bytes must error on send
+            let long_dom = Addr::Domain("a".repeat(256), 53);
+            assert!(sess.send(&long_dom, b"x").await.is_err());
+        }
+        srv.abort();
+
+        // 3) VLESS encryption + default XUDP (1-RTT and 0-RTT)
+        let enc_port = reserve_port().await;
+        let (dec, enc) = gen_x25519_enc_pair("random", "600s", "0rtt", "100-40-50");
+        let enc_router = udp_test_router();
+        let enc_in = json!({
+            "type": "vless",
+            "tag": "vless-enc-xudp-in",
+            "listen": "127.0.0.1",
+            "listen_port": enc_port,
+            "decryption": dec,
+            "users": [{"uuid": uuid}]
+        });
+        let enc_srv = tokio::spawn(async move {
+            let _ = serve_inbound(enc_in, enc_router).await;
+        });
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let enc_ob = build_outbound(&json!({
+            "type": "vless",
+            "tag": "vless-enc-xudp-out",
+            "server": "127.0.0.1",
+            "server_port": enc_port,
+            "uuid": uuid,
+            "encryption": enc
+        }))
+        .unwrap()
+        .unwrap();
+        let d1 = Addr::Socket("127.0.0.1:5310".parse().unwrap());
+        let d2 = Addr::Domain("enc-xudp.example.test".into(), 5311);
+        for _ in 0..2 {
+            let sess = enc_ob.dial_udp(&d1).await.unwrap();
+            sess.send(&d1, b"enc-xudp-1").await.unwrap();
+            let (f1, g1) = tokio::time::timeout(Duration::from_secs(3), sess.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!((f1, g1), (d1.clone(), b"enc-xudp-1".to_vec()));
+            sess.send(&d2, b"enc-xudp-2").await.unwrap();
+            let (f2, g2) = tokio::time::timeout(Duration::from_secs(3), sess.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!((f2, g2), (d2.clone(), b"enc-xudp-2".to_vec()));
+        }
+        enc_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn test_vless_xudp_frame_codec_and_inbound_protocol_rules() {
+        // 1) Exact wire bytes for New + GlobalID (IPv4)
+        let gid = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+        let v4 = Addr::Socket("1.2.3.4:5353".parse().unwrap());
+        let new_bytes = encode_xudp_frame(
+            XUDP_STATUS_NEW,
+            XUDP_OPT_DATA,
+            Some(&v4),
+            Some(gid),
+            Some(b"hi"),
+        )
+        .unwrap();
+        let expected_new: Vec<u8> = vec![
+            0x00, 0x14, // meta_len = 20 (2+1+1+1+2+1+4+8)
+            0x00, 0x00, // session_id = 0
+            0x01, // status = New
+            0x01, // opt = Data
+            0x02, // network = UDP
+            0x14, 0xE9, // port = 5353 BE
+            0x01, // atyp = IPv4
+            1, 2, 3, 4, // IPv4 addr
+            0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, // global_id
+            0x00, 0x02, // data_len = 2
+            b'h', b'i',
+        ];
+        assert_eq!(new_bytes, expected_new);
+        let mut cur = std::io::Cursor::new(new_bytes);
+        let decoded = read_xudp_frame(&mut cur).await.unwrap().unwrap();
+        assert_eq!(decoded.session_id, 0);
+        assert_eq!(decoded.status, XUDP_STATUS_NEW);
+        assert_eq!(decoded.opt, XUDP_OPT_DATA);
+        assert_eq!(decoded.addr, Some(v4.clone()));
+        assert_eq!(decoded.global_id, Some(gid));
+        assert_eq!(decoded.payload, Some(b"hi".to_vec()));
+        assert!(read_xudp_frame(&mut cur).await.unwrap().is_none());
+
+        // 2) Keep with domain, IPv6, empty payload (data_len=0), and Keep without addr
+        let dom = Addr::Domain("example.com".into(), 53);
+        let keep_dom =
+            encode_xudp_frame(XUDP_STATUS_KEEP, XUDP_OPT_DATA, Some(&dom), None, Some(b""))
+                .unwrap();
+        let dec_dom = read_xudp_frame(&mut std::io::Cursor::new(keep_dom))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(dec_dom.status, XUDP_STATUS_KEEP);
+        assert_eq!(dec_dom.addr, Some(dom.clone()));
+        assert_eq!(dec_dom.global_id, None);
+        assert_eq!(dec_dom.payload, Some(Vec::new()));
+
+        let v6 = Addr::Socket("[2001:db8::1]:443".parse().unwrap());
+        let keep_v6 = encode_xudp_frame(
+            XUDP_STATUS_KEEP,
+            XUDP_OPT_DATA,
+            Some(&v6),
+            None,
+            Some(b"v6"),
+        )
+        .unwrap();
+        let dec_v6 = read_xudp_frame(&mut std::io::Cursor::new(keep_v6))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(dec_v6.addr, Some(v6));
+        assert_eq!(dec_v6.payload, Some(b"v6".to_vec()));
+
+        // Keep with meta_len=4 (no address; reuses last address)
+        let keep_noaddr: Vec<u8> = vec![
+            0x00,
+            0x04, // meta_len = 4
+            0x00,
+            0x00, // sid = 0
+            XUDP_STATUS_KEEP,
+            XUDP_OPT_DATA,
+            0x00,
+            0x03, // data_len = 3
+            b'a',
+            b'b',
+            b'c',
+        ];
+        let dec_noaddr = read_xudp_frame(&mut std::io::Cursor::new(keep_noaddr))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(dec_noaddr.addr, None);
+        assert_eq!(dec_noaddr.payload, Some(b"abc".to_vec()));
+
+        // 3) Codec error cases: meta_len > 512, meta_len < 4, bad atyp, truncated meta,
+        //    general mux (sid != 0 or network = TCP), opt Error, oversized/long domain encode
+        let mut over_meta = vec![0x02, 0x01]; // meta_len = 513 > 512
+        over_meta.extend_from_slice(&vec![0u8; 513]);
+        assert!(read_xudp_frame(&mut std::io::Cursor::new(over_meta))
+            .await
+            .is_err());
+
+        assert!(
+            read_xudp_frame(&mut std::io::Cursor::new(vec![0x00, 0x03, 0, 0, 1]))
+                .await
+                .is_err()
+        );
+        // Truncated IPv4 (atyp=1 with only 2 IP bytes)
+        assert!(read_xudp_frame(&mut std::io::Cursor::new(vec![
+            0x00,
+            0x0A,
+            0,
+            0,
+            XUDP_STATUS_NEW,
+            0,
+            XUDP_NET_UDP,
+            0,
+            53,
+            1,
+            127,
+            0
+        ]))
+        .await
+        .is_err());
+        // Bad atyp = 9
+        assert!(read_xudp_frame(&mut std::io::Cursor::new(vec![
+            0x00,
+            0x08,
+            0,
+            0,
+            XUDP_STATUS_NEW,
+            0,
+            XUDP_NET_UDP,
+            0,
+            53,
+            9
+        ]))
+        .await
+        .is_err());
+        // General mux: session_id = 1
+        let gm_sid = read_xudp_frame(&mut std::io::Cursor::new(vec![
+            0x00,
+            0x0C,
+            0x00,
+            0x01,
+            XUDP_STATUS_NEW,
+            0,
+            XUDP_NET_UDP,
+            0,
+            53,
+            1,
+            127,
+            0,
+            0,
+            1,
+        ]))
+        .await
+        .err()
+        .expect("non-zero session_id must error");
+        assert!(
+            gm_sid.to_string().contains("general mux not implemented"),
+            "unexpected err: {gm_sid}"
+        );
+        // General mux: network = 1 (TCP)
+        let gm_tcp = read_xudp_frame(&mut std::io::Cursor::new(vec![
+            0x00,
+            0x0C,
+            0x00,
+            0x00,
+            XUDP_STATUS_NEW,
+            0,
+            1,
+            0,
+            80,
+            1,
+            127,
+            0,
+            0,
+            1,
+        ]))
+        .await
+        .err()
+        .expect("TCP network must error");
+        assert!(
+            gm_tcp.to_string().contains("general mux not implemented"),
+            "unexpected err: {gm_tcp}"
+        );
+        // opt Error
+        assert!(read_xudp_frame(&mut std::io::Cursor::new(vec![
+            0x00,
+            0x04,
+            0,
+            0,
+            XUDP_STATUS_END,
+            XUDP_OPT_ERROR,
+        ]))
+        .await
+        .is_err());
+        // Encode caps
+        assert!(encode_xudp_frame(
+            XUDP_STATUS_KEEP,
+            XUDP_OPT_DATA,
+            Some(&v4),
+            None,
+            Some(&vec![0u8; 65536])
+        )
+        .is_err());
+        assert!(encode_xudp_frame(
+            XUDP_STATUS_KEEP,
+            XUDP_OPT_DATA,
+            Some(&Addr::Domain("x".repeat(256), 53)),
+            None,
+            Some(b"ok"),
+        )
+        .is_err());
+
+        // 4) Direct inbound handle_vless cmd=3 checks:
+        //    - KeepAlive (with opt Data padding) skipped before & between packets
+        //    - Server echoes client's GlobalID on first New reply, then Keep without GlobalID
+        //    - End closes cleanly with Ok(())
+        let uuid = parse_uuid("12121212-3434-5656-7878-9a9a9a9a9a9a").unwrap();
+        let users = vec![VlessUser {
+            uuid,
+            flow: String::new(),
+        }];
+        {
+            let (mut client, server) = tokio::io::duplex(65536);
+            let h = tokio::spawn(handle_vless(
+                VisionWire::boxed(Box::pin(server)),
+                "xudp-unit",
+                users.clone(),
+                udp_test_router(),
+            ));
+            // VLESS cmd=3 header (no port/addr!)
+            let mut hdr = vec![0u8];
+            hdr.extend_from_slice(&uuid);
+            hdr.push(0); // addon_len = 0
+            hdr.push(VLESS_CMD_MUX);
+            client.write_all(&hdr).await.unwrap();
+            // KeepAlive with opt=Data padding BEFORE New
+            let ka_pad = encode_xudp_frame(
+                XUDP_STATUS_KEEPALIVE,
+                XUDP_OPT_DATA,
+                None,
+                None,
+                Some(b"pad-before-new"),
+            )
+            .unwrap();
+            client.write_all(&ka_pad).await.unwrap();
+            // First data frame: New + GlobalID
+            let f_new = encode_xudp_frame(
+                XUDP_STATUS_NEW,
+                XUDP_OPT_DATA,
+                Some(&v4),
+                Some(gid),
+                Some(b"one"),
+            )
+            .unwrap();
+            client.write_all(&f_new).await.unwrap();
+            client.flush().await.unwrap();
+
+            // Read VLESS [0, 0] response header
+            let mut resp = [0u8; 2];
+            client.read_exact(&mut resp).await.unwrap();
+            assert_eq!(resp, [0u8, 0u8]);
+
+            // First reply must be New echoing client's GlobalID
+            let r1 = tokio::time::timeout(Duration::from_secs(2), read_xudp_frame(&mut client))
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert_eq!(r1.status, XUDP_STATUS_NEW);
+            assert_eq!(r1.global_id, Some(gid));
+            assert_eq!(r1.addr, Some(v4.clone()));
+            assert_eq!(r1.payload, Some(b"one".to_vec()));
+
+            // KeepAlive without data, then Keep frame to domain
+            let ka_plain = encode_xudp_frame(XUDP_STATUS_KEEPALIVE, 0, None, None, None).unwrap();
+            let f_keep = encode_xudp_frame(
+                XUDP_STATUS_KEEP,
+                XUDP_OPT_DATA,
+                Some(&dom),
+                None,
+                Some(b"two"),
+            )
+            .unwrap();
+            client.write_all(&ka_plain).await.unwrap();
+            client.write_all(&f_keep).await.unwrap();
+            client.flush().await.unwrap();
+
+            // Second reply must be Keep with no GlobalID
+            let r2 = tokio::time::timeout(Duration::from_secs(2), read_xudp_frame(&mut client))
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert_eq!(r2.status, XUDP_STATUS_KEEP);
+            assert_eq!(r2.global_id, None);
+            assert_eq!(r2.addr, Some(dom.clone()));
+            assert_eq!(r2.payload, Some(b"two".to_vec()));
+
+            // Send End -> server closes cleanly with Ok(())
+            let f_end = encode_xudp_frame(XUDP_STATUS_END, 0, None, None, None).unwrap();
+            client.write_all(&f_end).await.unwrap();
+            client.flush().await.unwrap();
+            let srv_res = tokio::time::timeout(Duration::from_secs(2), h)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(srv_res.is_ok(), "End must close cleanly, got {srv_res:?}");
+        }
+
+        // 5) Keep before New must return explicit error
+        {
+            let (mut client, server) = tokio::io::duplex(4096);
+            let h = tokio::spawn(handle_vless(
+                VisionWire::boxed(Box::pin(server)),
+                "xudp-unit",
+                users.clone(),
+                udp_test_router(),
+            ));
+            let mut hdr = vec![0u8];
+            hdr.extend_from_slice(&uuid);
+            hdr.push(0);
+            hdr.push(VLESS_CMD_MUX);
+            client.write_all(&hdr).await.unwrap();
+            let f_keep = encode_xudp_frame(
+                XUDP_STATUS_KEEP,
+                XUDP_OPT_DATA,
+                Some(&v4),
+                None,
+                Some(b"bad"),
+            )
+            .unwrap();
+            client.write_all(&f_keep).await.unwrap();
+            client.flush().await.unwrap();
+            let err = tokio::time::timeout(Duration::from_secs(2), h)
+                .await
+                .unwrap()
+                .unwrap()
+                .err()
+                .expect("Keep before New must error");
+            assert!(
+                err.to_string().contains("Keep"),
+                "unexpected Keep-before-New error: {err}"
+            );
+        }
+
+        // 6) Inbound cmd=2 + Vision stays rejected; cmd=4 stays rejected; cmd=3 flow mismatch rejected
+        {
+            let vision_users = vec![VlessUser {
+                uuid,
+                flow: FLOW_VISION.to_string(),
+            }];
+            let (mut client, server) = tokio::io::duplex(4096);
+            let h = tokio::spawn(handle_vless(
+                VisionWire::boxed(Box::pin(server)),
+                "xudp-unit",
+                vision_users.clone(),
+                udp_test_router(),
+            ));
+            let addons = encode_vless_addons(FLOW_VISION);
+            let mut hdr = vec![0u8];
+            hdr.extend_from_slice(&uuid);
+            hdr.push(addons.len() as u8);
+            hdr.extend_from_slice(&addons);
+            hdr.push(VLESS_CMD_UDP);
+            hdr.extend_from_slice(&53u16.to_be_bytes());
+            hdr.extend_from_slice(&encode_addr_vless(&v4).unwrap());
+            client.write_all(&hdr).await.unwrap();
+            client.flush().await.unwrap();
+            assert!(h.await.unwrap().is_err(), "cmd=2 + Vision must be rejected");
+
+            // cmd=3 with Vision user but empty client flow must be rejected
+            let (mut client, server) = tokio::io::duplex(4096);
+            let h = tokio::spawn(handle_vless(
+                VisionWire::boxed(Box::pin(server)),
+                "xudp-unit",
+                vision_users,
+                udp_test_router(),
+            ));
+            let mut hdr = vec![0u8];
+            hdr.extend_from_slice(&uuid);
+            hdr.push(0);
+            hdr.push(VLESS_CMD_MUX);
+            client.write_all(&hdr).await.unwrap();
+            client.flush().await.unwrap();
+            assert!(
+                h.await.unwrap().is_err(),
+                "cmd=3 Vision user with empty client flow must error"
+            );
+
+            // cmd=4 must be rejected
+            let (mut client, server) = tokio::io::duplex(4096);
+            let h = tokio::spawn(handle_vless(
+                VisionWire::boxed(Box::pin(server)),
+                "xudp-unit",
+                users,
+                udp_test_router(),
+            ));
+            let mut hdr = vec![0u8];
+            hdr.extend_from_slice(&uuid);
+            hdr.push(0);
+            hdr.push(4);
+            client.write_all(&hdr).await.unwrap();
+            client.flush().await.unwrap();
+            assert!(h.await.unwrap().is_err(), "cmd=4 must be rejected");
+        }
     }
 
     #[tokio::test]

@@ -84,7 +84,7 @@ direct, block, dns, selector, urltest, socks, http, shadowsocks (AEAD + 2022 TCP
 Principle: unsupported features return explicit errors rather than being silently ignored or producing faked results.
 
 - **Not interoperability-tested against upstream**: shadowtls / snell / mieru against official binaries, masque against real servers, `.srs` against officially generated files, `generate ech-keypair` serialization, psiphon udpgw against official servers, and openvpn against standard OpenVPN servers (including tls-crypt).
-- **Protocol gaps**: snell v6, mieru traffic_pattern, vless XUDP / multiplex, v2ray-plugin mux/quic, anytls multi-stream per session, wireguard multiple peers in parallel.
+- **Protocol gaps**: snell v6, mieru traffic_pattern, vless multiplex, v2ray-plugin mux/quic, anytls multi-stream per session, wireguard multiple peers in parallel.
 - **Vision 0x02 direct**: implemented bidirectionally for plain TLS and REALITY over raw TCP; stays at 0x01 when using vless encryption or non-TCP transports, and explicitly errors if 0x02 is received.
 - **ECH is not supported**.
 - **uTLS is best-effort rustls shaping, not a browser fingerprint.** `tls.utls.fingerprint` (including `chrome`) does **not** produce a Chrome-identical ClientHello and does **not** claim JA3/JA4 equivalence with any browser:
