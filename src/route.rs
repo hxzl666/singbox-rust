@@ -2376,7 +2376,7 @@ pub(crate) fn parse_remote_rule_set_tls(v: &Value, url: &str, ctx: &str) -> Resu
         return Ok(false);
     };
     let tls_ctx = format!("{ctx}.tls");
-    crate::validate::validate_tls(tls, &tls_ctx)?;
+    crate::validate::validate_tls(tls, &tls_ctx, false)?;
     let obj = tls
         .as_object()
         .ok_or_else(|| anyhow!("{tls_ctx} must be a JSON object"))?;

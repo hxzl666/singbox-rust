@@ -290,6 +290,7 @@ pub struct ServerCfg {
 
 pub fn parse_server_cfg(tls_cfg: &Value) -> Result<ServerCfg> {
     crate::tls_util::validate_tls_fields(tls_cfg)?;
+    crate::tls_util::validate_server_utls(tls_cfg)?;
     let r = reality_cfg(tls_cfg)?;
     for k in ["certificate_path", "key_path"] {
         if s_strict(tls_cfg, k, "tls")?
@@ -427,11 +428,15 @@ fn validate_no_transport(v: &Value) -> Result<()> {
 /// Validate an outbound value if it carries REALITY; reject REALITY on
 /// outbound kinds that would otherwise silently ignore it.
 pub fn validate_outbound(v: &Value) -> Result<()> {
+    if !v.is_object() {
+        return Err(anyhow!("outbound must be an object, got {v}"));
+    }
     let tls = v.get("tls").cloned().unwrap_or(Value::Null);
     if !reality_enabled_strict(&tls)? {
         return Ok(());
     }
-    match kind_of(v).as_str() {
+    let kind = s_strict(v, "type", "outbound")?.unwrap_or("");
+    match kind {
         "vless" | "trojan" | "vmess" | "anytls" => {}
         other => {
             return Err(anyhow!(
@@ -448,11 +453,15 @@ pub fn validate_outbound(v: &Value) -> Result<()> {
 /// Validate an inbound value if it carries REALITY; reject REALITY on
 /// inbound kinds that would otherwise silently ignore it.
 pub fn validate_inbound(v: &Value) -> Result<()> {
+    if !v.is_object() {
+        return Err(anyhow!("inbound must be an object, got {v}"));
+    }
     let tls = v.get("tls").cloned().unwrap_or(Value::Null);
     if !reality_enabled_strict(&tls)? {
         return Ok(());
     }
-    match kind_of(v).as_str() {
+    let kind = s_strict(v, "type", "inbound")?.unwrap_or("");
+    match kind {
         "vless" | "trojan" | "vmess" | "anytls" => {}
         other => {
             return Err(anyhow!(
