@@ -172,7 +172,12 @@ fn validate_tls_and_transport_objects(v: &Value, ctx: &str, inbound: bool) -> Re
         }
         let _ = s_strict(tr, "type", &format!("{ctx} transport"))?;
         if crate::xhttp::is_xhttp_transport(tr) {
-            crate::xhttp::validate(tr, &v.get("tls").cloned().unwrap_or(Value::Null))?;
+            let tls = v.get("tls").cloned().unwrap_or(Value::Null);
+            if inbound {
+                crate::xhttp::validate_inbound(tr, &tls)?;
+            } else {
+                crate::xhttp::validate(tr, &tls)?;
+            }
         }
     }
     Ok(())
@@ -211,7 +216,10 @@ async fn accept_wire(stream: BoxStream, v: &Value) -> Result<Option<BoxStream>> 
         return match stream {
             None => Ok(None),
             Some(stream) => {
-                let cfg = std::sync::Arc::new(crate::xhttp::parse_config(&transport_cfg(v))?);
+                let cfg = std::sync::Arc::new(crate::xhttp::validate_inbound(
+                    &transport_cfg(v),
+                    &tls_cfg(v),
+                )?);
                 let scope = format!("accept:{}", tag_of(v));
                 let near = crate::xhttp::first_session(stream, alpn, cfg, scope).await?;
                 Ok(Some(near))
@@ -4506,7 +4514,7 @@ pub async fn serve_inbound(v: Value, router: Arc<crate::route::Router>) -> Resul
     if crate::xhttp::is_xhttp_transport(&transport_cfg(&v)) {
         // xhttp listener: TCP H1/H2 or UDP H3, one callback per
         // logical session (XMUX multiplexing on the server side).
-        crate::xhttp::validate(&transport_cfg(&v), &tls_cfg(&v))?;
+        crate::xhttp::validate_inbound(&transport_cfg(&v), &tls_cfg(&v))?;
         let inbound_tag = tag_of(&v);
         let scope = format!("inbound:{inbound_tag}");
         let on_session: crate::xhttp::SessionCallback = {

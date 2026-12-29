@@ -503,7 +503,12 @@ fn validate_vmess_common_cfg(v: &Value, inbound: bool) -> Result<()> {
     if let Some(tr) = obj_strict(v, "transport", "vmess")? {
         let _ = s_strict(tr, "type", "vmess transport")?;
         if crate::xhttp::is_xhttp_transport(tr) {
-            crate::xhttp::validate(tr, &v.get("tls").cloned().unwrap_or(Value::Null))?;
+            let tls = v.get("tls").cloned().unwrap_or(Value::Null);
+            if inbound {
+                crate::xhttp::validate_inbound(tr, &tls)?;
+            } else {
+                crate::xhttp::validate(tr, &tls)?;
+            }
         }
     }
     if let Some(m) = obj_strict(v, "multiplex", "vmess")? {
@@ -1184,7 +1189,7 @@ pub async fn serve_inbound(v: Value, router: Arc<crate::route::Router>) -> Resul
     let transport = v.get("transport").cloned().unwrap_or(Value::Null);
     let tls = v.get("tls").cloned().unwrap_or(Value::Null);
     if crate::xhttp::is_xhttp_transport(&transport) {
-        crate::xhttp::validate(&transport, &tls)?;
+        crate::xhttp::validate_inbound(&transport, &tls)?;
         let inbound_tag = tag_of(&v);
         let scope = format!("inbound:{inbound_tag}");
         let on_session: crate::xhttp::SessionCallback = {
