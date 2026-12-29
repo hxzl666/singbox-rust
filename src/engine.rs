@@ -9,6 +9,7 @@ pub struct Engine {
     pub router: Arc<Router>,
     pub registry: Registry,
     inbounds: Vec<Value>,
+    clash_api: Option<Arc<crate::clash_api::ClashApi>>,
 }
 
 const GROUP_KINDS: &[&str] = &["selector", "urltest"];
@@ -40,6 +41,7 @@ const KNOWN_INBOUND_KINDS: &[&str] = &[
 
 impl Engine {
     pub fn new(cfg: &Value) -> Result<Self> {
+        crate::validate::validate_config(cfg)?;
         let mut reg = Registry::default();
         let outbounds = arr(cfg, "outbounds");
         let endpoints = arr(cfg, "endpoints");
@@ -77,6 +79,19 @@ impl Engine {
             reg.order.push("direct".into());
             reg.outbounds.insert("direct".into(), ob);
         }
+        // Reject duplicate outbound/endpoint tags before dependency ordering.
+        {
+            let mut seen = std::collections::HashSet::new();
+            for v in &all {
+                let tag = tag_of(v);
+                if tag.is_empty() {
+                    return Err(anyhow!("outbound missing tag: {v}"));
+                }
+                if !seen.insert(tag.clone()) {
+                    return Err(anyhow!("duplicate outbound/endpoint tag '{tag}'"));
+                }
+            }
+        }
         // Build in dependency order: a detour target (or group member)
         // must exist before the outbound that references it. sing-box
         // configs commonly list the inner outbound before its shadowtls
@@ -87,13 +102,6 @@ impl Engine {
             let mut next: Vec<&Value> = Vec::new();
             for v in pending {
                 let tag = tag_of(v);
-                if tag.is_empty() {
-                    return Err(anyhow!("outbound missing tag: {v}"));
-                }
-                if reg.outbounds.contains_key(&tag) {
-                    progressed = true;
-                    continue;
-                }
                 let deps_ready = outbound_deps(v)
                     .iter()
                     .all(|d| reg.outbounds.contains_key(d));
@@ -143,7 +151,16 @@ impl Engine {
             }
         }
         let inbounds = arr(cfg, "inbounds").into_iter().cloned().collect();
-        Ok(Self { router, registry: reg, inbounds })
+        let clash_api = crate::clash_api::ClashApi::from_config_with_mode(
+            cfg,
+            reg.clone(),
+            router.clash_mode(),
+        )?;
+        Ok(Self { router, registry: reg, inbounds, clash_api })
+    }
+
+    pub fn clash_api(&self) -> Option<Arc<crate::clash_api::ClashApi>> {
+        self.clash_api.clone()
     }
 
     pub async fn run(self) -> Result<()> {
@@ -158,7 +175,12 @@ impl Engine {
                 }
             }
         }
-        if self.inbounds.is_empty() {
+        let has_clash = self
+            .clash_api
+            .as_ref()
+            .and_then(|a| a.listen_addr())
+            .is_some();
+        if self.inbounds.is_empty() && !has_clash {
             if started_endpoint {
                 std::future::pending::<()>().await;
                 return Ok(());
@@ -181,6 +203,11 @@ impl Engine {
                 .collect(),
         );
         let mut handles = tokio::task::JoinSet::new();
+        if let Some(api) = self.clash_api {
+            if api.listen_addr().is_some() {
+                handles.spawn(async move { api.serve().await });
+            }
+        }
         for v in self.inbounds.clone() {
             if detour_targets.contains(&tag_of(&v)) && u(&v, "listen_port").is_none() {
                 continue;
@@ -352,6 +379,11 @@ pub fn check(cfg: &Value) -> Result<Vec<String>> {
             other => return Err(anyhow!("unsupported inbound type: {other}")),
         }
         lines.push(format!("inbound {} ({})", tag_of(v), kind_of(v)));
+    }
+    if let Some(api) = &eng.clash_api {
+        if let Some(addr) = api.listen_addr() {
+            lines.push(format!("clash_api ({addr})"));
+        }
     }
     Ok(lines)
 }

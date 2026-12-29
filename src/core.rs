@@ -129,6 +129,19 @@ pub trait Outbound: Send + Sync {
     fn is_endpoint_server(&self) -> bool {
         false
     }
+    /// Member tags for group outbounds (`selector`, `urltest`).
+    fn group_all(&self) -> Option<Vec<String>> {
+        None
+    }
+    /// Currently active member tag for group outbounds, if accessible.
+    fn group_now(&self) -> Option<String> {
+        None
+    }
+    /// Switch active member tag for mutable group outbounds (`selector`).
+    /// Returns `None` when the outbound does not support manual selection.
+    fn group_select(&self, _tag: &str) -> Option<Result<()>> {
+        None
+    }
 }
 
 #[async_trait]
@@ -297,6 +310,15 @@ impl Outbound for TimedOutbound {
     }
     fn is_endpoint_server(&self) -> bool {
         self.0.is_endpoint_server()
+    }
+    fn group_all(&self) -> Option<Vec<String>> {
+        self.0.group_all()
+    }
+    fn group_now(&self) -> Option<String> {
+        self.0.group_now()
+    }
+    fn group_select(&self, tag: &str) -> Option<Result<()>> {
+        self.0.group_select(tag)
     }
 }
 

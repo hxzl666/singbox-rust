@@ -1,3 +1,5 @@
+pub mod clash_api;
+pub mod config_util;
 pub mod core;
 pub mod dns;
 pub mod engine;
@@ -19,4 +21,5 @@ pub mod tls_util;
 pub mod transport;
 pub mod tun_in;
 pub mod uot;
+pub mod validate;
 pub mod vpn;

@@ -8,7 +8,7 @@
 //!   `Router::dns_client()`, and backward-compatible `Router::route()` (returns explicit
 //!   error on `HijackDns` rather than faking).
 //! - Actions: `route` (default), `reject`, `sniff` (`sniffer`, `override_destination`),
-//!   `resolve` (`server`, `strategy`, `disable_cache`), `hijack-dns`, unknown -> warn+skip.
+//!   `resolve` (`server`, `strategy`, `disable_cache`), `hijack-dns`, unknown -> explicit error.
 //! - Protocol sniffers: TLS ClientHello SNI, HTTP request Host header, DNS query
 //!   qname + qtype, QUIC Initial long-header recognition (`protocol="quic"` only).
 //! - Matchers: `inbound`, `protocol`, `domain`, `domain_suffix`, `domain_keyword`,
@@ -36,7 +36,8 @@
 //!   on-disk cache file is not implemented.
 //! - OS/device metadata matchers (`process_name`, `process_path`, `process_path_regex`,
 //!   `package_name`, `wifi_ssid`, `wifi_bssid`, `network_type`, `network_is_expensive`,
-//!   `network_is_constrained`, `default_interface_address`, etc.) never match.
+//!   `network_is_constrained`, `default_interface_address`, `clash_mode`, `auth_user`,
+//!   `source_mac_address`, `source_hostname`, `preferred_by`, etc.) return explicit errors.
 
 use crate::core::*;
 use crate::dns::DnsClient;
@@ -112,6 +113,7 @@ pub struct Router {
     final_tag: Option<String>,
     rules: Vec<Rule>,
     rule_sets: Arc<RwLock<HashMap<String, Vec<HeadlessRule>>>>,
+    clash_mode: Arc<RwLock<String>>,
     bg_stop: Arc<(Mutex<bool>, Condvar)>,
 }
 
@@ -144,8 +146,6 @@ enum RuleAction {
         #[allow(dead_code)]
         disable_cache: bool,
     },
-    /// Unknown actions are skipped with a warning at evaluation time.
-    SkipWarn(String),
 }
 
 // ============================================================================
@@ -266,6 +266,7 @@ struct DefaultRuleMatcher {
     network: Vec<String>,
     query_type: Vec<u16>,
     rule_set: Vec<String>,
+    clash_mode: Option<String>,
     /// True when any unsupported OS/device metadata filter is specified
     /// (`process_name`, `process_path`, `package_name`, `wifi_ssid`, `wifi_bssid`,
     /// `network_type`, `network_is_expensive`, `network_is_constrained`, etc.).
@@ -283,6 +284,7 @@ struct EvalState<'a> {
     domain_hint: Option<String>,
     protocol: Option<String>,
     dns_query_type: Option<u16>,
+    clash_mode: &'a str,
 }
 
 impl EvalState<'_> {
@@ -344,6 +346,13 @@ impl HeadlessRule {
                     r.collect_rule_sets(out);
                 }
             }
+        }
+    }
+
+    fn uses_clash_mode(&self) -> bool {
+        match self {
+            HeadlessRule::Default(m) => m.clash_mode.is_some(),
+            HeadlessRule::Logical { rules, .. } => rules.iter().any(|r| r.uses_clash_mode()),
         }
     }
 
@@ -434,23 +443,18 @@ impl DefaultRuleMatcher {
 
         let query_type = parse_query_type_list(v, "query_type")?;
         let rule_set = str_list(v, "rule_set");
+        let clash_mode = s(v, "clash_mode")
+            .map(|m| m.trim().to_ascii_lowercase())
+            .filter(|m| !m.is_empty());
 
-        let has_unmatchable_filter = has_nonempty_field(v, "process_name")
-            || has_nonempty_field(v, "process_path")
-            || has_nonempty_field(v, "process_path_regex")
-            || has_nonempty_field(v, "package_name")
-            || has_nonempty_field(v, "wifi_ssid")
-            || has_nonempty_field(v, "wifi_bssid")
-            || has_nonempty_field(v, "network_type")
-            || b(v, "network_is_expensive")
-            || b(v, "network_is_constrained")
-            || has_nonempty_field(v, "default_interface_address")
-            || has_nonempty_field(v, "network_interface_address")
-            || has_nonempty_field(v, "user")
-            || has_nonempty_field(v, "user_id")
-            || has_nonempty_field(v, "clash_mode")
-            || has_nonempty_field(v, "client")
-            || has_nonempty_field(v, "auth_user");
+        for field in crate::validate::ROUTE_UNSUPPORTED_METADATA_MATCHERS {
+            if has_nonempty_field(v, field) {
+                return Err(anyhow!(
+                    "route rule: unsupported metadata matcher '{field}' is not implemented"
+                ));
+            }
+        }
+        let has_unmatchable_filter = false;
 
         let invert = b(v, "invert");
 
@@ -473,6 +477,7 @@ impl DefaultRuleMatcher {
             network,
             query_type,
             rule_set,
+            clash_mode,
             has_unmatchable_filter,
             invert,
         })
@@ -492,6 +497,14 @@ impl DefaultRuleMatcher {
 
         if !self.inbound.is_empty() && !self.inbound.iter().any(|x| x == eval.inbound) {
             matched = false;
+        }
+
+        if matched {
+            if let Some(ref want_mode) = self.clash_mode {
+                if eval.clash_mode != want_mode.as_str() {
+                    matched = false;
+                }
+            }
         }
 
         if matched && !self.network.is_empty() && !self.network.iter().any(|n| n == &eval.network) {
@@ -678,21 +691,38 @@ impl Router {
     pub fn new(cfg: &Value, reg: Registry) -> Result<Self> {
         let dns = Arc::new(DnsClient::new(cfg)?);
         let bg_stop = Arc::new((Mutex::new(false), Condvar::new()));
+        let initial_mode = cfg
+            .get("experimental")
+            .and_then(|e| e.get("clash_api"))
+            .and_then(|c| c.get("default_mode"))
+            .and_then(|v| v.as_str())
+            .map(|m| m.trim().to_ascii_lowercase())
+            .filter(|m| matches!(m.as_str(), "rule" | "global" | "direct"))
+            .unwrap_or_else(|| "rule".to_string());
+        let clash_mode = Arc::new(RwLock::new(initial_mode));
 
-        let Some(route_cfg) = cfg.get("route") else {
+        let Some(route_cfg) = cfg.get("route").filter(|v| !v.is_null()) else {
             return Ok(Self {
                 reg,
                 dns,
                 final_tag: None,
                 rules: Vec::new(),
                 rule_sets: Arc::new(RwLock::new(HashMap::new())),
+                clash_mode,
                 bg_stop,
             });
         };
 
+        crate::validate::validate_route_section(route_cfg)?;
+
         let final_tag = s(route_cfg, "final")
             .filter(|t| !t.is_empty())
             .map(str::to_string);
+        if let Some(ref ft) = final_tag {
+            if !reg.outbounds.contains_key(ft) {
+                return Err(anyhow!("route.final: outbound not found: '{ft}'"));
+            }
+        }
 
         // Load rule_sets first so rules can validate references.
         let mut initial_sets: HashMap<String, Vec<HeadlessRule>> = HashMap::new();
@@ -774,7 +804,9 @@ impl Router {
                         disable_cache,
                     }
                 }
-                other => RuleAction::SkipWarn(other.to_string()),
+                other => {
+                    return Err(anyhow!("route rule: unsupported action '{other}'"));
+                }
             };
             rules.push(Rule { matcher, action });
         }
@@ -792,8 +824,13 @@ impl Router {
             final_tag,
             rules,
             rule_sets,
+            clash_mode,
             bg_stop,
         })
+    }
+
+    pub fn clash_mode(&self) -> Arc<RwLock<String>> {
+        self.clash_mode.clone()
     }
 
     pub fn needs_sniff(&self) -> bool {
@@ -806,12 +843,37 @@ impl Router {
         self.dns.clone()
     }
 
+    fn find_direct_outbound(&self) -> Result<OutboundRef> {
+        if self.reg.outbounds.contains_key("direct") {
+            return self.reg.get("direct");
+        }
+        for tag in &self.reg.order {
+            if let Some(ob) = self.reg.outbounds.get(tag) {
+                if ob.kind() == "direct" {
+                    return self.reg.get(tag);
+                }
+            }
+        }
+        Err(anyhow!("clash_mode 'direct' requires a direct outbound"))
+    }
+
+    fn find_global_outbound(&self) -> Result<OutboundRef> {
+        if self.reg.outbounds.contains_key("GLOBAL") {
+            return self.reg.get("GLOBAL");
+        }
+        if let Some(tag) = &self.final_tag {
+            return self.reg.get(tag);
+        }
+        self.reg.first()
+    }
+
     pub async fn route_decision(
         &self,
         inbound: &str,
         dest: &Addr,
         ctx: &RouteContext,
     ) -> Result<RouteDecision> {
+        let current_mode = self.clash_mode.read().unwrap().clone();
         let mut eval = EvalState {
             inbound,
             network: if ctx.network.is_empty() {
@@ -827,9 +889,24 @@ impl Router {
             },
             protocol: None,
             dns_query_type: ctx.dns_query_type,
+            clash_mode: current_mode.as_str(),
         };
 
+        let mode_override = matches!(current_mode.as_str(), "direct" | "global");
+
         for rule in &self.rules {
+            // In `direct` or `global` mode, still honour explicit `clash_mode` rules
+            // (and non-terminal sniff/resolve rules when clash_mode rules exist),
+            // while bypassing normal terminal rules so global/direct mode takes effect.
+            if mode_override
+                && !rule.matcher.uses_clash_mode()
+                && !matches!(
+                    rule.action,
+                    RuleAction::Sniff { .. } | RuleAction::Resolve { .. }
+                )
+            {
+                continue;
+            }
             let hit = {
                 let rs_guard = self.rule_sets.read().unwrap();
                 rule.matcher.matches(&eval, &rs_guard)
@@ -885,13 +962,21 @@ impl Router {
                 RuleAction::Resolve {
                     server,
                     strategy,
-                    disable_cache: _,
+                    disable_cache,
                 } => {
                     if let Addr::Domain(host, port) = eval.dest.clone() {
-                        let strat = strategy
-                            .as_deref()
-                            .unwrap_or_else(|| self.dns.default_strategy());
-                        match self.dns.lookup_with(&host, server.as_deref(), strat).await {
+                        let strat = strategy.as_deref().unwrap_or("");
+                        match self
+                            .dns
+                            .lookup_ctx_opts(
+                                &host,
+                                server.as_deref(),
+                                strat,
+                                Some(eval.inbound),
+                                *disable_cache,
+                            )
+                            .await
+                        {
                             Ok(ips) if !ips.is_empty() => {
                                 eval.dest = Addr::Socket(SocketAddr::new(ips[0], port));
                             }
@@ -914,17 +999,19 @@ impl Router {
                     }
                     continue;
                 }
-                RuleAction::SkipWarn(act) => {
-                    tracing::warn!(action = %act, "unsupported route rule action, skipping");
-                    continue;
-                }
             }
         }
 
-        let outbound = if let Some(tag) = &self.final_tag {
-            self.reg.get(tag)?
-        } else {
-            self.reg.first()?
+        let outbound = match current_mode.as_str() {
+            "direct" => self.find_direct_outbound()?,
+            "global" => self.find_global_outbound()?,
+            _ => {
+                if let Some(tag) = &self.final_tag {
+                    self.reg.get(tag)?
+                } else {
+                    self.reg.first()?
+                }
+            }
         };
         Ok(RouteDecision::Outbound {
             outbound,
@@ -2012,8 +2099,38 @@ fn parse_rule_set_bytes(tag: &str, fmt: &str, bytes: &[u8]) -> Result<Vec<Headle
 fn parse_source_rule_set(tag: &str, text: &str) -> Result<Vec<HeadlessRule>> {
     let val: Value =
         serde_json::from_str(text).map_err(|e| anyhow!("rule_set '{tag}': invalid JSON: {e}"))?;
+    let obj = val
+        .as_object()
+        .ok_or_else(|| anyhow!("rule_set '{tag}': source JSON must be an object"))?;
+    for (k, v) in obj {
+        match k.as_str() {
+            "version" => {
+                if !v.is_null() {
+                    let ver = v.as_u64().ok_or_else(|| {
+                        anyhow!("rule_set '{tag}': version must be an integer (1..=4)")
+                    })?;
+                    if ver == 0 || ver > 4 {
+                        return Err(anyhow!(
+                            "rule_set '{tag}': unsupported source version {ver} (supported 1..=4)"
+                        ));
+                    }
+                }
+            }
+            "rules" => {
+                if !v.is_null() && !v.is_array() {
+                    return Err(anyhow!("rule_set '{tag}': 'rules' must be a JSON array"));
+                }
+            }
+            other => {
+                return Err(anyhow!(
+                    "rule_set '{tag}': unknown top-level field '{other}' in source rule_set"
+                ));
+            }
+        }
+    }
     let mut rules = Vec::new();
-    for r in arr(&val, "rules") {
+    for (ri, r) in arr(&val, "rules").into_iter().enumerate() {
+        crate::validate::validate_route_rule(r, false, &format!("rule_set '{tag}'.rules[{ri}]"))?;
         rules.push(HeadlessRule::from_value(r)?);
     }
     Ok(rules)
@@ -2766,7 +2883,6 @@ mod tests {
                     { "inbound": "special-in", "port": 443, "outbound": "block" },
                     { "ip_cidr": ["10.0.0.0/8", "fc00::/7"], "outbound": "block" },
                     { "port_range": "8000:8100", "outbound": "block" },
-                    { "process_name": "curl", "outbound": "block" },
                     { "action": "sniff" }
                 ]
             }
@@ -3564,5 +3680,39 @@ mod tests {
                 .tag(),
             "direct"
         );
+    }
+
+    #[test]
+    fn source_rule_set_strict_validation_rejects_unknown_and_action_fields() {
+        // Unknown rule field inside source rule_set JSON -> error
+        let err = parse_source_rule_set(
+            "bad-rs",
+            r#"{"version": 1, "rules": [{"domain": ["a.com"], "bogus_key": 1}]}"#,
+        )
+        .expect_err("unknown field in source rule_set must fail");
+        assert!(err.to_string().contains("bogus_key"), "{err}");
+
+        // Action field inside headless source rule_set -> error
+        let err2 = parse_source_rule_set(
+            "bad-rs2",
+            r#"{"version": 1, "rules": [{"domain": ["a.com"], "outbound": "direct"}]}"#,
+        )
+        .expect_err("action field in source rule_set must fail");
+        assert!(err2.to_string().contains("outbound"), "{err2}");
+
+        // Unknown top-level key in source rule_set JSON -> error
+        let err3 = parse_source_rule_set(
+            "bad-rs3",
+            r#"{"version": 1, "extra_top": true, "rules": []}"#,
+        )
+        .expect_err("unknown top-level key in source rule_set must fail");
+        assert!(err3.to_string().contains("extra_top"), "{err3}");
+
+        // Valid source rule_set passes
+        let ok = parse_source_rule_set(
+            "ok-rs",
+            r#"{"version": 2, "rules": [{"domain_suffix": ["example.com"]}]}"#,
+        );
+        assert!(ok.is_ok());
     }
 }

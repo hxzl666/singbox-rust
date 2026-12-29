@@ -737,7 +737,7 @@ pub(crate) async fn tun_packet_loop_opts(
                             match router.route_decision(&tag, &dest, &rctx).await {
                                 Ok(crate::route::RouteDecision::HijackDns { .. }) => {
                                     let dns = router.dns_client();
-                                    if let Ok(resp) = dns.exchange(&data).await {
+                                    if let Ok(resp) = dns.exchange_ctx(&data, Some(&tag)).await {
                                         let _ = ev_tx
                                             .send(TunEvent::UdpReply {
                                                 key: None,
@@ -756,7 +756,7 @@ pub(crate) async fn tun_packet_loop_opts(
                                 }) => {
                                     if ob.kind() == "dns" {
                                         let dns = router.dns_client();
-                                        if let Ok(resp) = dns.exchange(&data).await {
+                                        if let Ok(resp) = dns.exchange_ctx(&data, Some(&tag)).await {
                                             let _ = ev_tx
                                                 .send(TunEvent::UdpReply {
                                                     key: None,
