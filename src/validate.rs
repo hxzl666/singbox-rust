@@ -2290,16 +2290,19 @@ fn validate_obfs(v: &Value, ctx: &str) -> Result<()> {
         }
         check_field_type(ctx, k, val, FieldType::Str)?;
     }
-    if let Some(t) = obj
+    let ty = obj
         .get("type")
         .and_then(|x| x.as_str())
-        .filter(|s| !s.is_empty())
-    {
-        if t != "salamander" {
-            return Err(anyhow!("{ctx}: unsupported obfs type '{t}'"));
-        }
+        .filter(|s| !s.is_empty());
+    let has_password = obj.get("password").is_some_and(|x| !x.is_null());
+    match ty {
+        Some("salamander") => Ok(()),
+        Some(t) => Err(anyhow!("{ctx}: unsupported obfs type '{t}'")),
+        None if has_password => Err(anyhow!(
+            "{ctx}: obfs.type is required when obfs.password is set (supported: 'salamander')"
+        )),
+        None => Ok(()),
     }
-    Ok(())
 }
 
 fn validate_users(v: &Value, allowed: &[&str], ctx: &str) -> Result<()> {
@@ -5924,5 +5927,106 @@ mod tests {
             true,
             "dns section ok",
         );
+    }
+
+    #[test]
+    fn hy2_obfs_requires_type_when_password_set() {
+        // Direct validate_obfs checks: password set with missing/null/empty type must loud-fail.
+        for bad in [
+            json!({"password": "secret"}),
+            json!({"type": null, "password": "secret"}),
+            json!({"type": "", "password": "secret"}),
+            json!({"password": ""}),
+            json!({"type": "", "password": ""}),
+        ] {
+            let err = validate_obfs(&bad, "outbounds[0](hysteria2).obfs")
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("outbounds[0](hysteria2).obfs")
+                    && err.contains("obfs.type")
+                    && err.contains("salamander"),
+                "unexpected error for {bad}: {err}"
+            );
+        }
+
+        // Empty / null-only / explicit empty type without password, and valid salamander remain ok.
+        for ok in [
+            json!({}),
+            json!({"type": null}),
+            json!({"password": null}),
+            json!({"type": null, "password": null}),
+            json!({"type": ""}),
+            json!({"type": "salamander", "password": "secret"}),
+            json!({"type": "salamander"}),
+        ] {
+            assert!(
+                validate_obfs(&ok, "outbounds[0](hysteria2).obfs").is_ok(),
+                "expected ok for {ok}"
+            );
+        }
+
+        // Unsupported type errors.
+        for bad in [
+            json!({"type": "unknown"}),
+            json!({"type": "unknown", "password": "secret"}),
+        ] {
+            let err = validate_obfs(&bad, "outbounds[0](hysteria2).obfs")
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("unsupported obfs type"), "got: {err}");
+        }
+
+        // Full config parity across validate_config / Engine::new / check for outbound & inbound.
+        let hy2_out = json!({"outbounds": [{"type": "hysteria2", "tag": "hy2-out",
+            "server": "127.0.0.1", "server_port": 443, "password": "pw",
+            "tls": {"enabled": true, "server_name": "example.com", "insecure": true}}]});
+        let hy2_in = json!({"inbounds": [{"type": "hysteria2", "tag": "hy2-in",
+                "listen": "127.0.0.1", "listen_port": 8443,
+                "users": [{"password": "pw"}],
+                "tls": {"enabled": true, "server_name": "example.com"}}],
+            "outbounds": [{"type": "direct", "tag": "d"}]});
+
+        for (obfs, expect_ok, label) in [
+            (
+                json!({"password": "secret"}),
+                false,
+                "password without type",
+            ),
+            (
+                json!({"type": null, "password": "secret"}),
+                false,
+                "password with null type",
+            ),
+            (
+                json!({"type": "", "password": "secret"}),
+                false,
+                "password with empty type",
+            ),
+            (
+                json!({"password": ""}),
+                false,
+                "empty password without type",
+            ),
+            (json!({}), true, "empty obfs object"),
+            (
+                json!({"type": "salamander", "password": "secret"}),
+                true,
+                "salamander with password",
+            ),
+            (
+                json!({"type": "unknown", "password": "secret"}),
+                false,
+                "unsupported obfs type",
+            ),
+        ] {
+            let mut cfg = hy2_out.clone();
+            cfg["outbounds"][0]["obfs"] = obfs.clone();
+            assert_all_paths_agree(&cfg, expect_ok, &format!("hy2 outbound obfs: {label}"));
+
+            let mut cfg = hy2_in.clone();
+            cfg["inbounds"][0]["obfs"] = obfs;
+            assert_all_paths_agree(&cfg, expect_ok, &format!("hy2 inbound obfs: {label}"));
+        }
     }
 }

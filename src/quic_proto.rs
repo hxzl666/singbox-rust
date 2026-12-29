@@ -2040,7 +2040,14 @@ fn obfs_password(v: &Value, ctx: &str) -> Result<Option<Vec<u8>>> {
     let ty = core::s_strict(obfs, "type", &octx)?;
     let pw = core::s_strict(obfs, "password", &octx)?;
     match ty {
-        None | Some("") => Ok(None),
+        None | Some("") => {
+            if pw.is_some() {
+                return Err(anyhow!(
+                    "{octx}: obfs.type is required when obfs.password is set (supported: 'salamander')"
+                ));
+            }
+            Ok(None)
+        }
         Some("salamander") => Ok(pw.map(|p| p.as_bytes().to_vec())),
         Some(other) => Err(anyhow!("{octx} unsupported type '{other}'")),
     }
@@ -6854,6 +6861,101 @@ mod tests {
                 .unwrap_or_else(|| panic!("masque {field} must fail"))
                 .to_string();
             assert!(err.contains(field), "masque {field}: {err}");
+        }
+    }
+
+    #[test]
+    fn hy2_obfs_password_requires_type() {
+        // Password present (non-null) with missing/null/empty type must error.
+        for bad_obfs in [
+            serde_json::json!({"password": "secret"}),
+            serde_json::json!({"type": null, "password": "secret"}),
+            serde_json::json!({"type": "", "password": "secret"}),
+            serde_json::json!({"password": ""}),
+            serde_json::json!({"type": "", "password": ""}),
+        ] {
+            let err = obfs_password(&serde_json::json!({"obfs": bad_obfs}), "hysteria2")
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("hysteria2 obfs")
+                    && err.contains("obfs.type")
+                    && err.contains("salamander"),
+                "unexpected error for {bad_obfs}: {err}"
+            );
+        }
+
+        // Empty / null-only obfs returns Ok(None).
+        for empty_obfs in [
+            serde_json::json!({}),
+            serde_json::json!({"type": null}),
+            serde_json::json!({"password": null}),
+            serde_json::json!({"type": null, "password": null}),
+            serde_json::json!({"type": ""}),
+        ] {
+            assert_eq!(
+                obfs_password(&serde_json::json!({"obfs": empty_obfs}), "hysteria2").unwrap(),
+                None,
+                "expected None for {empty_obfs}"
+            );
+        }
+
+        // Salamander + password returns Ok(Some(bytes)).
+        assert_eq!(
+            obfs_password(
+                &serde_json::json!({"obfs": {"type": "salamander", "password": "secret"}}),
+                "hysteria2"
+            )
+            .unwrap(),
+            Some(b"secret".to_vec())
+        );
+
+        // Unsupported type errors.
+        let err = obfs_password(
+            &serde_json::json!({"obfs": {"type": "unknown", "password": "secret"}}),
+            "hysteria2",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("unsupported type"), "got: {err}");
+
+        // Direct build paths (build_outbound & parse_hy2_inbound_cfg) match validate.
+        let hy2_out = serde_json::json!({
+            "type": "hysteria2", "tag": "h",
+            "server": "127.0.0.1", "server_port": 443,
+            "password": "pw", "tls": {"enabled": true}
+        });
+        let hy2_in = serde_json::json!({
+            "type": "hysteria2", "tag": "hi",
+            "listen": "127.0.0.1", "listen_port": 443,
+            "users": [{"password": "pw"}]
+        });
+
+        for (obfs, expect_ok) in [
+            (serde_json::json!({"password": "secret"}), false),
+            (serde_json::json!({"type": "", "password": "secret"}), false),
+            (serde_json::json!({}), true),
+            (
+                serde_json::json!({"type": "salamander", "password": "secret"}),
+                true,
+            ),
+            (serde_json::json!({"type": "unknown"}), false),
+        ] {
+            let mut out_v = hy2_out.clone();
+            out_v["obfs"] = obfs.clone();
+            assert_eq!(
+                build_outbound(&out_v).is_ok(),
+                expect_ok,
+                "build_outbound obfs={obfs}"
+            );
+
+            let mut in_v = hy2_in.clone();
+            in_v["obfs"] = obfs.clone();
+            assert_eq!(
+                parse_hy2_inbound_cfg(&in_v).is_ok(),
+                expect_ok,
+                "parse_hy2_inbound_cfg obfs={obfs}"
+            );
         }
     }
 }
