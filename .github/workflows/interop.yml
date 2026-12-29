@@ -1,8 +1,11 @@
-name: naive-interop
+name: interop
 on:
   workflow_dispatch:
   push:
-    branches: [merge/naive-utls-20261228, fix/naive-utls-20261229]
+    branches:
+      - merge/naive-utls-20261228
+      - fix/naive-utls-20261229
+      - feat/interop-ss2022-openvpn-20261229
 jobs:
   interop:
     runs-on: ubuntu-latest
@@ -24,6 +27,11 @@ jobs:
         env:
           UPSTREAM_BIN: /tmp/sing-box-1.14.11-linux-amd64/sing-box
         run: set -o pipefail; python3 tests/interop/harness.py 2>&1 | tee /tmp/interop.log
+      - name: SS2022 UDP multi-user interop vs upstream
+        if: always()
+        env:
+          UPSTREAM_BIN: /tmp/sing-box-1.14.11-linux-amd64/sing-box
+        run: set -o pipefail; python3 tests/interop/ss2022_udp_multiuser.py 2>&1 | tee /tmp/ss2022-udp-interop.log
       - name: Check matrix vs upstream
         if: always()
         env:
@@ -36,6 +44,34 @@ jobs:
           path: |
             /tmp/cargo-test.log
             /tmp/interop.log
+            /tmp/ss2022-udp-interop.log
             /tmp/check-matrix.log
             /tmp/singbox-interop-test/*.log
+            /tmp/singbox-ss2022-udp-interop/*.log
+          if-no-files-found: ignore
+
+  openvpn-interop:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install OpenVPN
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y openvpn
+          openvpn --version | head -n 3
+      - name: Build
+        run: cargo build -j2
+      - name: OpenVPN real-server interop
+        env:
+          OPENVPN_USE_SUDO: "1"
+        run: set -o pipefail; python3 tests/interop/openvpn_interop.py 2>&1 | tee /tmp/openvpn-interop.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: openvpn-interop-logs
+          path: |
+            /tmp/openvpn-interop.log
+            /tmp/singbox-openvpn-interop/*.log
           if-no-files-found: ignore
