@@ -592,12 +592,16 @@ struct ShadowTlsOutbound {
     detour: Option<OutboundRef>,
 }
 
-/// Build a ShadowTLS outbound (`type == "shadowtls"`). Returns `Ok(None)` for
-/// other outbound types.
-pub fn build_outbound(v: &Value, reg: &Registry) -> Result<Option<OutboundRef>> {
-    if kind_of(v) != "shadowtls" {
-        return Ok(None);
-    }
+struct ParsedOutboundCfg {
+    tag: String,
+    server: Addr,
+    version: u8,
+    password: String,
+    tls: ClientTlsCfg,
+    detour_tag: Option<String>,
+}
+
+fn parse_outbound_cfg(v: &Value) -> Result<ParsedOutboundCfg> {
     let tag = s_strict(v, "tag", "shadowtls outbound")?
         .unwrap_or("")
         .to_string();
@@ -617,16 +621,45 @@ pub fn build_outbound(v: &Value, reg: &Registry) -> Result<Option<OutboundRef>> 
         ));
     }
     let tls = parse_client_tls(v, &server.host())?;
-    let detour = match s_strict(v, "detour", "shadowtls outbound")?.filter(|x| !x.is_empty()) {
-        Some(d) => Some(reg.get(d)?),
-        None => None,
-    };
-    Ok(Some(Arc::new(ShadowTlsOutbound {
+    let detour_tag = s_strict(v, "detour", "shadowtls outbound")?
+        .filter(|x| !x.is_empty())
+        .map(str::to_string);
+    Ok(ParsedOutboundCfg {
         tag,
         server,
         version: version as u8,
         password,
         tls,
+        detour_tag,
+    })
+}
+
+/// `validate_config` entry point (outbound): shares `parse_outbound_cfg`
+/// with `build_outbound` so required `server`/`server_port`/`password`,
+/// `tls.enabled=false` rejection, `tls.reality` rejection, and
+/// `tls.certificate`/`certificate_path` PEM checks cannot drift.
+pub(crate) fn validate_outbound_semantics(v: &Value) -> Result<()> {
+    parse_outbound_cfg(v).map(|_| ())
+}
+
+/// Build a ShadowTLS outbound (`type == "shadowtls"`). Returns `Ok(None)` for
+/// other outbound types.
+pub fn build_outbound(v: &Value, reg: &Registry) -> Result<Option<OutboundRef>> {
+    if kind_of(v) != "shadowtls" {
+        return Ok(None);
+    }
+    let parsed = parse_outbound_cfg(v)?;
+    crate::validate::validate_outbound_schema_for_kind("shadowtls", v, "shadowtls outbound")?;
+    let detour = match parsed.detour_tag.as_deref() {
+        Some(d) => Some(reg.get(d)?),
+        None => None,
+    };
+    Ok(Some(Arc::new(ShadowTlsOutbound {
+        tag: parsed.tag,
+        server: parsed.server,
+        version: parsed.version,
+        password: parsed.password,
+        tls: parsed.tls,
         detour,
     })))
 }
@@ -814,9 +847,17 @@ fn parse_inbound_cfg(v: &Value) -> Result<ShadowTlsInboundCfg> {
     })
 }
 
+/// `validate_config` entry point (inbound): shares `parse_inbound_cfg`
+/// with `validate_inbound` and `serve_inbound`.
+pub(crate) fn validate_inbound_semantics(v: &Value) -> Result<()> {
+    let _ = parse_inbound_cfg(v)?;
+    Ok(())
+}
+
 /// Validate a ShadowTLS inbound configuration.
 pub fn validate_inbound(v: &Value) -> Result<()> {
     let _ = parse_inbound_cfg(v)?;
+    crate::validate::validate_inbound_schema_for_kind("shadowtls", v, "shadowtls inbound")?;
     Ok(())
 }
 
@@ -839,6 +880,7 @@ async fn serve_inbound_with_deadline(
     pending_deadline: Option<Duration>,
 ) -> Result<()> {
     let cfg = Arc::new(parse_inbound_cfg(&v)?);
+    crate::validate::validate_inbound_schema_for_kind("shadowtls", &v, "shadowtls inbound")?;
     let inner_cfg = inbounds_by_tag.get(&cfg.detour).cloned().ok_or_else(|| {
         anyhow!(
             "shadowtls inbound '{}': detour inbound '{}' not found",

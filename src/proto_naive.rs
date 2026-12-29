@@ -2882,9 +2882,7 @@ fn parse_inbound_config(v: &Value) -> Result<NaiveInboundConfig> {
                 Value::Object(eobj) => match eobj.get("enabled") {
                     None | Some(Value::Null) | Some(Value::Bool(false)) => {}
                     Some(Value::Bool(true)) => {
-                        if is_tls_enabled {
-                            bail!("ECH unsupported in this kernel build");
-                        }
+                        bail!("ECH unsupported in this kernel build");
                     }
                     Some(other) => {
                         bail!("naive inbound: tls.ech.enabled must be a boolean, got {other}")
@@ -2893,6 +2891,11 @@ fn parse_inbound_config(v: &Value) -> Result<NaiveInboundConfig> {
                 other => bail!("naive inbound: tls.ech must be an object, got {other}"),
             }
         }
+        crate::tls_util::validate_utls(&tls_raw)?;
+        if crate::tls_util::utls_enabled(&tls_raw) {
+            bail!("naive inbound: tls.utls is client-only and not supported on inbounds");
+        }
+        crate::reality::validate_inbound(v)?;
         if let Some(sn) = tls_raw.get("server_name") {
             if !sn.is_null() && !sn.is_string() {
                 bail!("naive inbound: tls.server_name must be a string, got {sn}");
@@ -2937,6 +2940,7 @@ fn parse_inbound_config(v: &Value) -> Result<NaiveInboundConfig> {
 
 pub fn validate_inbound(v: &Value) -> Result<()> {
     let _ = parse_inbound_config(v)?;
+    crate::validate::validate_inbound_schema_for_kind("naive", v, "naive inbound")?;
     Ok(())
 }
 
@@ -3030,6 +3034,7 @@ fn build_h3_server_config(
 
 pub async fn serve_inbound(v: Value, router: Arc<Router>) -> Result<()> {
     let cfg = Arc::new(parse_inbound_config(&v)?);
+    crate::validate::validate_inbound_schema_for_kind("naive", &v, "naive inbound")?;
     let (tcp_tls_cfg, h3_server_cfg) = if cfg.tls_enabled {
         let (cert_pem, key_pem) = resolve_inbound_tls_pems(&cfg.tls_raw)?;
         let tcp_tls = Arc::new(build_tcp_tls_cfg(&cfg.tls_raw, &cert_pem, &key_pem)?);
@@ -3839,6 +3844,11 @@ fn parse_uot_config(v: &Value) -> Result<UotConfig> {
             version: 2,
         }),
         Value::Object(obj) => {
+            for k in obj.keys() {
+                if k != "enabled" && k != "version" {
+                    bail!("naive outbound udp_over_tcp: unknown field '{k}'");
+                }
+            }
             let enabled = match obj.get("enabled") {
                 None | Some(Value::Null) => false,
                 Some(Value::Bool(b)) => *b,
@@ -3984,37 +3994,20 @@ fn parse_outbound_semantics(v: &Value) -> Result<NaiveOutboundSemantics> {
     })
 }
 
-/// `validate_config` entry point: same value checks as the builder
-/// for the fields above, plus extra_headers format and an explicit
-/// server_port range (absence is a completeness error left to the
-/// builder, not validate).
-pub(crate) fn validate_outbound_semantics(v: &Value) -> Result<()> {
-    parse_outbound_semantics(v)?;
-    parse_extra_headers(v)?;
-    if let Some(sp) = v.get("server_port").filter(|x| !x.is_null()) {
-        let n = sp
-            .as_u64()
-            .ok_or_else(|| anyhow!("naive outbound: invalid server_port: {sp}"))?;
-        if n == 0 || n > u16::MAX as u64 {
-            bail!("naive outbound: server_port must be in 1..=65535, got {n}");
-        }
-    }
-    Ok(())
+struct ParsedNaiveOutbound {
+    tag: String,
+    server: Addr,
+    sni: String,
+    trusted_ca_pem: Option<String>,
+    username: String,
+    password: String,
+    extra_headers: Vec<(String, String)>,
+    semantics: NaiveOutboundSemantics,
+    uot: UotConfig,
+    detour_tag: Option<String>,
 }
 
-/// `validate_config` entry point for the naive inbound enum fields
-/// (network list values, quic_congestion_control), reusing the
-/// runtime parsers.
-pub(crate) fn validate_inbound_semantics(v: &Value) -> Result<()> {
-    parse_inbound_network(v)?;
-    parse_quic_cc(v, CongestionControl::Bbr)?;
-    Ok(())
-}
-
-pub fn build_outbound(v: &Value, reg: &Registry) -> Result<Option<OutboundRef>> {
-    if kind_of(v) != "naive" {
-        return Ok(None);
-    }
+fn parse_outbound_cfg(v: &Value) -> Result<ParsedNaiveOutbound> {
     let tag = s_strict(v, "tag", "naive outbound")?
         .unwrap_or("")
         .to_string();
@@ -4053,16 +4046,7 @@ pub fn build_outbound(v: &Value, reg: &Registry) -> Result<Option<OutboundRef>> 
     };
 
     let extra_headers = parse_extra_headers(v)?;
-
-    let NaiveOutboundSemantics {
-        pool_size,
-        quic,
-        quic_cc,
-        stream_receive_window,
-        connection_receive_window,
-        rotation_interval,
-    } = parse_outbound_semantics(v)?;
-
+    let semantics = parse_outbound_semantics(v)?;
     let uot = parse_uot_config(v)?;
 
     if let Some(mux) = v.get("multiplex") {
@@ -4081,18 +4065,79 @@ pub fn build_outbound(v: &Value, reg: &Registry) -> Result<Option<OutboundRef>> 
         }
     }
 
-    let detour = match v.get("detour") {
+    let detour_tag = match v.get("detour") {
         None | Some(Value::Null) => None,
         Some(Value::String(d_tag)) if d_tag.is_empty() => None,
         Some(Value::String(d_tag)) => {
-            if quic {
+            if semantics.quic {
                 bail!(
                     "naive outbound with quic=true does not support detour (QUIC over detour UDP is not implemented)"
                 );
             }
-            Some(reg.get(d_tag)?)
+            Some(d_tag.clone())
         }
         Some(other) => bail!("naive outbound: detour must be a string, got {other}"),
+    };
+
+    Ok(ParsedNaiveOutbound {
+        tag,
+        server,
+        sni,
+        trusted_ca_pem,
+        username,
+        password,
+        extra_headers,
+        semantics,
+        uot,
+        detour_tag,
+    })
+}
+
+/// `validate_config` entry point (outbound): shares `parse_outbound_cfg`
+/// directly with `build_outbound` so required `server`/`server_port`,
+/// `tls` rules, `quic+detour`, receive windows, `extra_headers`,
+/// `udp_over_tcp`, and `multiplex` cannot drift.
+pub(crate) fn validate_outbound_semantics(v: &Value) -> Result<()> {
+    parse_outbound_cfg(v).map(|_| ())
+}
+
+/// `validate_config` entry point (inbound): shares `parse_inbound_config`
+/// directly with `validate_inbound` and `serve_inbound` so required
+/// `listen_port`/`users`, QUIC-requires-TLS, TLS cert/key PEM pair,
+/// `network`, and `quic_congestion_control` cannot drift.
+pub(crate) fn validate_inbound_semantics(v: &Value) -> Result<()> {
+    parse_inbound_config(v).map(|_| ())
+}
+
+pub fn build_outbound(v: &Value, reg: &Registry) -> Result<Option<OutboundRef>> {
+    if kind_of(v) != "naive" {
+        return Ok(None);
+    }
+    let ParsedNaiveOutbound {
+        tag,
+        server,
+        sni,
+        trusted_ca_pem,
+        username,
+        password,
+        extra_headers,
+        semantics:
+            NaiveOutboundSemantics {
+                pool_size,
+                quic,
+                quic_cc,
+                stream_receive_window,
+                connection_receive_window,
+                rotation_interval,
+            },
+        uot,
+        detour_tag,
+    } = parse_outbound_cfg(v)?;
+    crate::validate::validate_outbound_schema_for_kind("naive", v, "naive outbound")?;
+
+    let detour = match detour_tag.as_deref() {
+        Some(d_tag) => Some(reg.get(d_tag)?),
+        None => None,
     };
 
     // Build H2 TLS config JSON for `tls_util::tls_client` (forces ALPN `h2`).

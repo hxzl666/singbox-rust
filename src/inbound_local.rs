@@ -100,12 +100,29 @@ fn parse_config(v: &Value) -> Result<LocalInboundConfig> {
     })
 }
 
-pub fn validate_inbound(v: &Value) -> Result<()> {
+pub(crate) fn validate_inbound_semantics(v: &Value) -> Result<()> {
     parse_config(v).map(|_| ())
+}
+
+pub fn validate_inbound(v: &Value) -> Result<()> {
+    let cfg = parse_config(v)?;
+    let ctx = if cfg.tag.is_empty() {
+        format!("{} inbound", cfg.kind)
+    } else {
+        format!("{} inbound '{}'", cfg.kind, cfg.tag)
+    };
+    crate::validate::validate_inbound_schema_for_kind(&cfg.kind, v, &ctx)?;
+    Ok(())
 }
 
 pub async fn serve(v: Value, router: Arc<Router>) -> Result<()> {
     let cfg = parse_config(&v)?;
+    let ctx = if cfg.tag.is_empty() {
+        format!("{} inbound", cfg.kind)
+    } else {
+        format!("{} inbound '{}'", cfg.kind, cfg.tag)
+    };
+    crate::validate::validate_inbound_schema_for_kind(&cfg.kind, &v, &ctx)?;
     let listener = TcpListener::bind((cfg.listen, cfg.listen_port)).await?;
     let listen_ip = listener.local_addr()?.ip();
     tracing::info!(

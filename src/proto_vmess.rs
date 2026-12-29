@@ -472,41 +472,40 @@ fn check_security(sec: Option<&str>, alter_id: u64) -> Result<()> {
     }
 }
 
-/// `validate_config` entry point (outbound): security enum via
-/// the builder's parsers, incl. the alter_id > 0 legacy branch
-/// (VALIDATE-VMESS-SECURITY-01).
+/// `validate_config` entry point (outbound): shares the exact
+/// required-field, UUID, alter_id, security, common cfg, REALITY, and
+/// xhttp checks with `build_outbound`.
 pub(crate) fn validate_outbound_semantics(v: &Value) -> Result<()> {
-    let alter_id = u_strict_range(v, "alter_id", "vmess outbound", 0, 1024)?.unwrap_or(0);
-    check_security(s_strict(v, "security", "vmess outbound")?, alter_id)
+    parse_vmess_outbound_cfg(v).map(|_| ())
 }
 
-/// `validate_config` entry point (inbound): root and per-user
-/// `security` enums, each against its own alter_id branch. The
-/// serve parser (`parse_vmess_inbound_cfg`) enforces the same.
+/// `validate_config` entry point (inbound): shares `parse_vmess_inbound_cfg`
+/// so `validate_config`, `Engine::new`, `check`, `serve_inbound`, and
+/// `handle_stream` enforce identical users/UUID/alter_id/security/TLS checks.
 pub(crate) fn validate_inbound_semantics(v: &Value) -> Result<()> {
-    let root_alter = u_strict_range(v, "alter_id", "vmess inbound", 0, 1024)?
-        .or(u_strict_range(v, "alterId", "vmess inbound", 0, 1024)?)
-        .unwrap_or(0);
-    check_security(s_strict(v, "security", "vmess inbound")?, root_alter)?;
-    for (idx, user) in arr_strict(v, "users", "vmess inbound")?
-        .into_iter()
-        .enumerate()
-    {
-        let user_ctx = format!("vmess inbound users[{idx}]");
-        let alter = u_strict_range(user, "alter_id", &user_ctx, 0, 1024)?
-            .or(u_strict_range(user, "alterId", &user_ctx, 0, 1024)?)
-            .unwrap_or(0);
-        check_security(s_strict(user, "security", &user_ctx)?, alter)?;
-    }
-    Ok(())
+    parse_vmess_inbound_cfg(v).map(|_| ())
 }
 
-fn validate_vmess_common_cfg(v: &Value) -> Result<()> {
+fn validate_vmess_common_cfg(v: &Value, inbound: bool) -> Result<()> {
     if !v.is_object() {
         return Err(anyhow!("vmess config must be an object, got {v}"));
     }
-    let _ = obj_strict(v, "tls", "vmess")?;
-    let _ = obj_strict(v, "transport", "vmess")?;
+    if let Some(tls) = obj_strict(v, "tls", "vmess")? {
+        crate::tls_util::validate_tls_fields(tls)?;
+        crate::tls_util::check_unsupported(tls)?;
+        crate::tls_util::validate_utls(tls)?;
+        if inbound && crate::tls_util::utls_enabled(tls) {
+            return Err(anyhow!(
+                "vmess inbound: tls.utls is client-only and not supported on inbounds"
+            ));
+        }
+    }
+    if let Some(tr) = obj_strict(v, "transport", "vmess")? {
+        let _ = s_strict(tr, "type", "vmess transport")?;
+        if crate::xhttp::is_xhttp_transport(tr) {
+            crate::xhttp::validate(tr, &v.get("tls").cloned().unwrap_or(Value::Null))?;
+        }
+    }
     if let Some(m) = obj_strict(v, "multiplex", "vmess")? {
         if b_strict(m, "enabled", "vmess multiplex")? {
             return Err(anyhow!("vmess multiplex is unsupported in this kernel"));
@@ -801,11 +800,8 @@ impl Outbound for VmessOutbound {
     }
 }
 
-pub fn build_outbound(v: &Value) -> Result<Option<OutboundRef>> {
-    if kind_of(v) != "vmess" {
-        return Ok(None);
-    }
-    validate_vmess_common_cfg(v)?;
+fn parse_vmess_outbound_cfg(v: &Value) -> Result<VmessOutbound> {
+    validate_vmess_common_cfg(v, false)?;
     let _ = s_strict(v, "tag", "vmess outbound")?;
     crate::reality::validate_outbound(v)?;
     let alter_id = u_strict_range(v, "alter_id", "vmess outbound", 0, 1024)?.unwrap_or(0);
@@ -824,14 +820,23 @@ pub fn build_outbound(v: &Value) -> Result<Option<OutboundRef>> {
     }
     let uuid_str = s_strict(v, "uuid", "vmess outbound")?
         .ok_or_else(|| anyhow!("vmess outbound: missing uuid"))?;
-    Ok(Some(Arc::new(VmessOutbound {
+    Ok(VmessOutbound {
         tag: tag_of(v),
         cfg: v.clone(),
         server,
         uuid: parse_uuid(uuid_str)?,
         security,
         alter_id: alter_id as u32,
-    })))
+    })
+}
+
+pub fn build_outbound(v: &Value) -> Result<Option<OutboundRef>> {
+    if kind_of(v) != "vmess" {
+        return Ok(None);
+    }
+    let ob = parse_vmess_outbound_cfg(v)?;
+    crate::validate::validate_outbound_schema_for_kind("vmess", v, "vmess outbound")?;
+    Ok(Some(Arc::new(ob)))
 }
 
 struct ParsedVmessHeader {
@@ -1120,8 +1125,10 @@ async fn handle_vmess_udp(
 type VmessInboundCfg = (Vec<[u8; 16]>, Vec<([u8; 16], u32)>);
 
 fn parse_vmess_inbound_cfg(v: &Value) -> Result<VmessInboundCfg> {
-    validate_vmess_common_cfg(v)?;
+    validate_vmess_common_cfg(v, true)?;
     let _ = s_strict(v, "tag", "vmess inbound")?;
+    parse_listen_ip(v, "vmess inbound", "0.0.0.0")?;
+    let _ = u16_strict(v, "listen_port", "vmess inbound")?;
     crate::reality::validate_inbound(v)?;
     let mut uuids = Vec::new();
     let mut legacy_users: Vec<([u8; 16], u32)> = Vec::new();
@@ -1170,6 +1177,7 @@ pub async fn serve_inbound(v: Value, router: Arc<crate::route::Router>) -> Resul
         return Ok(None);
     }
     let (uuids, legacy_users) = parse_vmess_inbound_cfg(&v)?;
+    crate::validate::validate_inbound_schema_for_kind("vmess", &v, "vmess inbound")?;
     let listen = parse_listen_ip(&v, "vmess inbound", "0.0.0.0")?;
     let port = u16_strict(&v, "listen_port", "vmess inbound")?
         .ok_or_else(|| anyhow!("vmess inbound: missing listen_port"))?;
@@ -1245,6 +1253,7 @@ pub async fn handle_stream(
     router: Arc<crate::route::Router>,
 ) -> Result<()> {
     let (uuids, legacy_users) = parse_vmess_inbound_cfg(v)?;
+    crate::validate::validate_inbound_schema_for_kind("vmess", v, "vmess inbound")?;
     parse_listen_ip(v, "vmess inbound", "0.0.0.0")?;
     let _ = u16_strict(v, "listen_port", "vmess inbound")?;
     let transport = v.get("transport").cloned().unwrap_or(Value::Null);

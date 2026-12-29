@@ -2114,96 +2114,12 @@ fn config_from_value_inner(
             ))
         }
     };
-    // Loud-fail unimplemented listen/dial fields (never swallow).
-    // udp_timeout is wired below; detour is wired for outbound only.
-    let loud_fields: &[&str] = if need_server {
-        &[
-            "bind_interface",
-            "inet4_bind_address",
-            "inet6_bind_address",
-            "bind_address_no_port",
-            "routing_mark",
-            "reuse_addr",
-            "connect_timeout",
-            "tcp_fast_open",
-            "tcp_multi_path",
-            "udp_fragment",
-            "domain_resolver",
-            "network_strategy",
-            "network_type",
-            "fallback_network_type",
-            "fallback_delay",
-        ]
+    // Loud-fail unimplemented listen/dial fields via validate.rs's shared
+    // tables so direct builders and validate_config cannot drift.
+    if need_server {
+        crate::validate::check_unwired_dial_fields(v, "shadowsocks")?;
     } else {
-        &[
-            "bind_interface",
-            "routing_mark",
-            "reuse_addr",
-            "netns",
-            "tcp_fast_open",
-            "tcp_multi_path",
-            "udp_fragment",
-            "udp_gso",
-            "detour",
-            "disable_tcp_keep_alive",
-            "tcp_keep_alive",
-            "tcp_keep_alive_interval",
-            "tcp_keep_alive_count",
-        ]
-    };
-    for key in loud_fields {
-        // Validate the JSON type first: a wrong-typed value (e.g.
-        // "reuse_addr": "true", "routing_mark": "") must loud-fail,
-        // not read as the field's default and slip through.
-        let set = match v.get(key) {
-            None | Some(Value::Null) => false,
-            Some(val) => match *key {
-                "bind_address_no_port"
-                | "reuse_addr"
-                | "tcp_fast_open"
-                | "tcp_multi_path"
-                | "udp_fragment"
-                | "udp_gso"
-                | "disable_tcp_keep_alive" => b_strict(v, key, "shadowsocks")?,
-                "routing_mark" | "tcp_keep_alive_count" => {
-                    u_strict(v, key, "shadowsocks")?.unwrap_or(0) != 0
-                }
-                "connect_timeout"
-                | "fallback_delay"
-                | "tcp_keep_alive"
-                | "tcp_keep_alive_interval" => match val {
-                    Value::String(s) => !s.is_empty(),
-                    Value::Number(n) => n.as_f64().is_some_and(|f| f != 0.0),
-                    other => {
-                        return Err(anyhow!("shadowsocks {key} must be a duration, got {other}"))
-                    }
-                },
-                "domain_resolver" => match val {
-                    Value::String(s) => !s.is_empty(),
-                    Value::Object(o) => !o.is_empty(),
-                    other => {
-                        return Err(anyhow!(
-                            "shadowsocks {key} must be a string or object, got {other}"
-                        ))
-                    }
-                },
-                "network_type" | "fallback_network_type" => match val {
-                    Value::String(s) => !s.is_empty(),
-                    Value::Array(a) => !a.is_empty(),
-                    other => {
-                        return Err(anyhow!(
-                            "shadowsocks {key} must be a string or array, got {other}"
-                        ))
-                    }
-                },
-                _ => s_strict(v, key, "shadowsocks")?.is_some_and(|s| !s.is_empty()),
-            },
-        };
-        if set {
-            return Err(anyhow!(
-                "shadowsocks {key} unsupported in this kernel (loud fail, not ignored)"
-            ));
-        }
+        crate::validate::check_unwired_listen_fields(v, "shadowsocks")?;
     }
     let udp_timeout = if need_server {
         if v.get("udp_timeout").is_some_and(|x| !x.is_null()) {
@@ -2266,12 +2182,17 @@ fn config_from_value_inner(
                 }
                 let mut seen_hashes: Vec<[u8; 16]> = Vec::new();
                 for (idx, d) in dest_values.iter().enumerate() {
-                    if !d.is_object() {
+                    let Some(dobj) = d.as_object() else {
                         return Err(anyhow!(
                             "shadowsocks destinations[{idx}] must be an object, got {d}"
                         ));
-                    }
+                    };
                     let d_ctx = format!("shadowsocks destinations[{idx}]");
+                    for k in dobj.keys() {
+                        if !matches!(k.as_str(), "name" | "server" | "server_port" | "password") {
+                            return Err(anyhow!("{d_ctx}: unknown field '{k}'"));
+                        }
+                    }
                     let name = s_strict(d, "name", &d_ctx)?.unwrap_or("").to_string();
                     let server = server_addr(d).map_err(|e| {
                         anyhow!("shadowsocks destination {name}: missing/invalid server/server_port: {e}")
@@ -2301,12 +2222,17 @@ fn config_from_value_inner(
                 }
             }
             for (idx, u) in user_values.iter().enumerate() {
-                if !u.is_object() {
+                let Some(uobj) = u.as_object() else {
                     return Err(anyhow!(
                         "shadowsocks users[{idx}] must be an object, got {u}"
                     ));
-                }
+                };
                 let u_ctx = format!("shadowsocks users[{idx}]");
+                for k in uobj.keys() {
+                    if !matches!(k.as_str(), "name" | "password") {
+                        return Err(anyhow!("{u_ctx}: unknown field '{k}'"));
+                    }
+                }
                 let name = s_strict(u, "name", &u_ctx)?.unwrap_or("").to_string();
                 let upw = s_strict(u, "password", &u_ctx)?
                     .ok_or_else(|| anyhow!("shadowsocks user {name}: missing password"))?;
@@ -2329,12 +2255,17 @@ fn config_from_value_inner(
             ));
         }
         for (idx, u) in user_values.iter().enumerate() {
-            if !u.is_object() {
+            let Some(uobj) = u.as_object() else {
                 return Err(anyhow!(
                     "shadowsocks users[{idx}] must be an object, got {u}"
                 ));
-            }
+            };
             let u_ctx = format!("shadowsocks users[{idx}]");
+            for k in uobj.keys() {
+                if !matches!(k.as_str(), "name" | "password") {
+                    return Err(anyhow!("{u_ctx}: unknown field '{k}'"));
+                }
+            }
             let name = s_strict(u, "name", &u_ctx)?.unwrap_or("").to_string();
             let upw = s_strict(u, "password", &u_ctx)?
                 .ok_or_else(|| anyhow!("shadowsocks user {name}: missing password"))?;
@@ -2380,44 +2311,23 @@ fn config_from_value_inner(
     })
 }
 
-/// `validate_config` entry point: method/network/plugin enum
-/// semantics via the builder's parsers (an explicit bogus value
-/// rejects; an absent method is completeness, left to the
-/// builder), plus SIP023 destinations' explicit `server_port`
-/// range. Password/PSK completeness stays with the builder.
+/// `validate_config` entry point: shares `config_from_value_inner`
+/// directly with `build_outbound` / `validate_inbound` / `serve_inbound`
+/// so required fields, 2022 PSK length/chain/chacha checks,
+/// `users`/`destinations`/`plugin` conflicts, destinations schema,
+/// method/network/plugin enums, and udp_timeout cannot drift.
 pub(crate) fn validate_semantics(v: &Value, inbound: bool) -> Result<()> {
-    if let Some(method) = s_strict(v, "method", "shadowsocks")? {
-        parse_method(method)?;
-    }
-    match s_strict(v, "network", "shadowsocks")? {
-        None | Some("") | Some("tcp") | Some("udp") => {}
-        Some(net) => {
-            return Err(anyhow!(
-                "shadowsocks invalid network '{net}' (expected tcp, udp, or omitted)"
-            ))
-        }
-    }
-    parse_plugin(v)?;
     if inbound {
-        for (idx, d) in arr_strict(v, "destinations", "shadowsocks")?
-            .into_iter()
-            .enumerate()
-        {
-            if !d.is_object() {
-                return Err(anyhow!(
-                    "shadowsocks destinations[{idx}] must be an object, got {d}"
-                ));
-            }
-            if d.get("server_port").is_some_and(|x| !x.is_null()) {
-                u_strict_range(
-                    d,
-                    "server_port",
-                    &format!("shadowsocks destinations[{idx}]"),
-                    1,
-                    u16::MAX as u64,
-                )?;
-            }
-        }
+        config_from_value(v, false)?;
+        parse_listen_ip(v, "shadowsocks inbound", "0.0.0.0")?;
+        let _ = u16_strict(v, "listen_port", "shadowsocks inbound")?;
+    } else {
+        let has_detour =
+            s_strict(v, "detour", "shadowsocks outbound")?.is_some_and(|x| !x.is_empty());
+        let raw_server = s_strict(v, "server", "shadowsocks outbound")?;
+        let _ = u16_strict(v, "server_port", "shadowsocks outbound")?;
+        let allow_omitted_server = has_detour && raw_server.is_none();
+        config_from_value_inner(v, true, allow_omitted_server)?;
     }
     Ok(())
 }
@@ -2426,6 +2336,7 @@ pub fn validate_inbound(v: &Value) -> Result<()> {
     config_from_value(v, false)?;
     parse_listen_ip(v, "shadowsocks inbound", "0.0.0.0")?;
     let _ = u16_strict(v, "listen_port", "shadowsocks inbound")?;
+    crate::validate::validate_inbound_schema_for_kind("shadowsocks", v, "shadowsocks inbound")?;
     Ok(())
 }
 
@@ -2449,6 +2360,7 @@ pub fn build_outbound(v: &Value, reg: &Registry) -> Result<Option<OutboundRef>> 
     let _ = u16_strict(v, "server_port", "shadowsocks outbound")?;
     let allow_omitted_server = detour.is_some() && raw_server.is_none();
     let cfg = config_from_value_inner(v, true, allow_omitted_server)?;
+    crate::validate::validate_outbound_schema_for_kind("shadowsocks", v, "shadowsocks outbound")?;
     Ok(Some(Arc::new(SsOutbound { cfg, detour })))
 }
 
@@ -2462,6 +2374,7 @@ pub async fn handle_stream(
     let cfg = config_from_value(v, false)?;
     parse_listen_ip(v, "shadowsocks inbound", "0.0.0.0")?;
     let _ = u16_strict(v, "listen_port", "shadowsocks inbound")?;
+    crate::validate::validate_inbound_schema_for_kind("shadowsocks", v, "shadowsocks inbound")?;
     let inbound_tag = cfg.tag.clone();
     handle_tcp_conn(stream, cfg, router, inbound_tag).await
 }
@@ -3186,6 +3099,7 @@ pub async fn serve_inbound(v: Value, router: Arc<crate::route::Router>) -> Resul
     let listen = parse_listen_ip(&v, "shadowsocks inbound", "0.0.0.0")?;
     let port = u16_strict(&v, "listen_port", "shadowsocks inbound")?
         .ok_or_else(|| anyhow!("shadowsocks inbound: missing listen_port"))?;
+    crate::validate::validate_inbound_schema_for_kind("shadowsocks", &v, "shadowsocks inbound")?;
     let bind = SocketAddr::new(listen, port);
     let inbound_tag = cfg.tag.clone();
     let network = cfg.network.clone().unwrap_or_default();

@@ -2502,87 +2502,107 @@ fn effective_port_bindings(obj: &serde_json::Map<String, Value>) -> Option<(&'st
     }
 }
 
-fn validate_inbounds(v: &Value) -> Result<()> {
-    let arr = v
-        .as_array()
-        .ok_or_else(|| anyhow!("inbounds must be a JSON array"))?;
-    let mut seen_tags = HashSet::new();
-    for (idx, item) in arr.iter().enumerate() {
-        let obj = item
-            .as_object()
-            .ok_or_else(|| anyhow!("inbounds[{idx}] must be a JSON object"))?;
-        if let Some(tv) = obj.get("type").filter(|x| !x.is_null()) {
-            check_field_type(&format!("inbounds[{idx}]"), "type", tv, FieldType::Str)?;
+pub(crate) fn check_unwired_dial_fields(v: &Value, ctx: &str) -> Result<()> {
+    let Some(obj) = v.as_object() else {
+        return Ok(());
+    };
+    for (k, val) in obj {
+        let ks = k.as_str();
+        if UNWIRED_DIAL_FIELDS.contains(&ks)
+            && typed_is_non_default(ctx, ks, val, dial_field_type(ks))?
+        {
+            return Err(anyhow!("{ctx}: dial field '{k}' is not implemented"));
         }
-        let kind = obj.get("type").and_then(|x| x.as_str()).unwrap_or("");
-        if let Some(tag_val) = obj.get("tag").filter(|x| !x.is_null()) {
-            let tag = tag_val
-                .as_str()
-                .ok_or_else(|| anyhow!("inbounds[{idx}].tag must be a string"))?;
-            if !tag.is_empty() && !seen_tags.insert(tag.to_string()) {
-                return Err(anyhow!("duplicate inbound tag '{tag}'"));
-            }
-        }
-        let tag = obj.get("tag").and_then(|x| x.as_str()).unwrap_or("");
-        let ctx = if tag.is_empty() {
-            format!("inbounds[{idx}] ({kind})")
-        } else {
-            format!("inbound '{tag}' ({kind})")
-        };
-        if !SUPPORTED_INBOUND_TYPES.contains(&kind) {
-            return Err(anyhow!("unsupported inbound type: {kind}"));
-        }
-        if kind == "tun" {
-            // Wrong-typed tun fields must not bypass the
-            // unimplemented-field gates (see validate_field_types);
-            // tun_in::parse_tun_config enforces the same on the
-            // engine check/serve path.
-            validate_field_types(
-                item,
-                &ctx,
-                &[
-                    "auto_route",
-                    "strict_route",
-                    "auto_redirect",
-                    "multi_queue",
-                    "exclude_mptcp",
-                    "gso",
-                    "endpoint_independent_nat",
-                ],
-                &[
-                    "mtu",
-                    "listen_port",
-                    "udp_nat_max",
-                    "auto_redirect_input_mark",
-                    "auto_redirect_output_mark",
-                    "auto_redirect_reset_mark",
-                    "auto_redirect_nfqueue",
-                    "auto_redirect_iproute2_fallback_rule_index",
-                    "iproute2_table_index",
-                    "iproute2_rule_index",
-                ],
-                &[
-                    "interface_name",
-                    "stack",
-                    "dns_mode",
-                    "netns",
-                    "udp_mapping",
-                    "udp_filtering",
-                    "listen",
-                ],
-            )?;
-        }
+    }
+    Ok(())
+}
 
-        type InboundSpec = (
-            &'static [&'static str],
-            &'static [&'static str],
-            Option<&'static [&'static str]>,
-            bool,
-            bool,
-            bool,
-        );
-        let (wired, unwired_specific, users_keys, has_tls, has_transport_obj, has_multiplex): InboundSpec =
-            match kind {
+pub(crate) fn check_unwired_listen_fields(v: &Value, ctx: &str) -> Result<()> {
+    let Some(obj) = v.as_object() else {
+        return Ok(());
+    };
+    for (k, val) in obj {
+        let ks = k.as_str();
+        // shadowsocks inbound implements listen udp_timeout
+        // (proto_ss::parse_inbound_udp_timeout); not unwired there.
+        if ctx == "shadowsocks" && ks == "udp_timeout" {
+            continue;
+        }
+        if (ks == "detour" || UNWIRED_LISTEN_FIELDS.contains(&ks))
+            && typed_is_non_default(ctx, ks, val, listen_field_type(ks))?
+        {
+            return Err(anyhow!("{ctx}: listen field '{k}' is not implemented"));
+        }
+    }
+    Ok(())
+}
+
+/// Schema validation for a single inbound object of known `kind`:
+/// known/unknown keys, wired field types, unwired specific/listen
+/// fields, numeric ranges, listen IP/port, and nested sub-objects
+/// (`tls`, `transport`, `multiplex`, `users`, `udp_over_tcp`,
+/// `handshake`, `handshake_for_server_name`, `portBindings`).
+/// Shared by `validate_inbounds` and direct protocol builders so
+/// unknown/unwired fields and sub-objects cannot slip past direct
+/// calls. Does NOT invoke protocol semantics parsers (no recursion).
+pub(crate) fn validate_inbound_schema_for_kind(kind: &str, item: &Value, ctx: &str) -> Result<()> {
+    let obj = item
+        .as_object()
+        .ok_or_else(|| anyhow!("{ctx} must be a JSON object"))?;
+    if !SUPPORTED_INBOUND_TYPES.contains(&kind) {
+        return Err(anyhow!("unsupported inbound type: {kind}"));
+    }
+    if kind == "tun" {
+        // Wrong-typed tun fields must not bypass the
+        // unimplemented-field gates (see validate_field_types);
+        // tun_in::parse_tun_config enforces the same on the
+        // engine check/serve path.
+        validate_field_types(
+            item,
+            ctx,
+            &[
+                "auto_route",
+                "strict_route",
+                "auto_redirect",
+                "multi_queue",
+                "exclude_mptcp",
+                "gso",
+                "endpoint_independent_nat",
+            ],
+            &[
+                "mtu",
+                "listen_port",
+                "udp_nat_max",
+                "auto_redirect_input_mark",
+                "auto_redirect_output_mark",
+                "auto_redirect_reset_mark",
+                "auto_redirect_nfqueue",
+                "auto_redirect_iproute2_fallback_rule_index",
+                "iproute2_table_index",
+                "iproute2_rule_index",
+            ],
+            &[
+                "interface_name",
+                "stack",
+                "dns_mode",
+                "netns",
+                "udp_mapping",
+                "udp_filtering",
+                "listen",
+            ],
+        )?;
+    }
+
+    type InboundSpec = (
+        &'static [&'static str],
+        &'static [&'static str],
+        Option<&'static [&'static str]>,
+        bool,
+        bool,
+        bool,
+    );
+    let (wired, unwired_specific, users_keys, has_tls, has_transport_obj, has_multiplex): InboundSpec =
+        match kind {
             "socks" => (
                 &["type", "tag", "listen", "listen_port", "users"],
                 &[],
@@ -2909,202 +2929,796 @@ fn validate_inbounds(v: &Value) -> Result<()> {
             _ => unreachable!(),
         };
 
-        for (k, val) in obj {
-            let ks = k.as_str();
-            if wired.contains(&ks) {
-                // Mieru: `portBindings` wins over `port_bindings`;
-                // the inert alias is not type-checked either
-                // (VALIDATE-MIERU-PORT-BINDINGS-ALIAS-02).
-                let inert_mieru_alias = kind == "mieru"
-                    && ks == "port_bindings"
-                    && obj.get("portBindings").is_some_and(|x| !x.is_null());
-                if !inert_mieru_alias {
-                    if let Some(ty) = wired_field_type(kind, ks) {
-                        check_field_type(&ctx, ks, val, ty)?;
-                    }
+    for (k, val) in obj {
+        let ks = k.as_str();
+        if wired.contains(&ks) {
+            // Mieru: `portBindings` wins over `port_bindings`;
+            // the inert alias is not type-checked either
+            // (VALIDATE-MIERU-PORT-BINDINGS-ALIAS-02).
+            let inert_mieru_alias = kind == "mieru"
+                && ks == "port_bindings"
+                && obj.get("portBindings").is_some_and(|x| !x.is_null());
+            if !inert_mieru_alias {
+                if let Some(ty) = wired_field_type(kind, ks) {
+                    check_field_type(ctx, ks, val, ty)?;
+                }
+            }
+            continue;
+        }
+        if unwired_specific.contains(&ks) {
+            if ks == "tls" {
+                if val.is_null() {
+                    continue;
+                }
+                let tobj = val
+                    .as_object()
+                    .ok_or_else(|| anyhow!("{ctx}.tls must be a JSON object"))?;
+                validate_tls(val, &format!("{ctx}.tls"))?;
+                if tobj.get("enabled") == Some(&Value::Bool(true)) {
+                    return Err(anyhow!("{ctx}: field 'tls' is not implemented"));
                 }
                 continue;
             }
-            if unwired_specific.contains(&ks) {
-                if ks == "tls" {
-                    if val.is_null() {
-                        continue;
-                    }
-                    let tobj = val
-                        .as_object()
-                        .ok_or_else(|| anyhow!("{ctx}.tls must be a JSON object"))?;
-                    validate_tls(val, &format!("{ctx}.tls"))?;
-                    if tobj.get("enabled") == Some(&Value::Bool(true)) {
-                        return Err(anyhow!("{ctx}: field 'tls' is not implemented"));
-                    }
-                    continue;
+            // tun listen/listen_port are not upstream TUN fields:
+            // strict upstream decoding rejects them at any value
+            // including zero (parse_tun_config parity), unlike
+            // upstream-but-unimplemented fields whose explicit
+            // zero value is accepted below.
+            if kind == "tun" && matches!(ks, "listen" | "listen_port") {
+                if let Some(ty) = specific_unwired_field_type(ks) {
+                    check_field_type(ctx, ks, val, ty)?;
                 }
-                // tun listen/listen_port are not upstream TUN fields:
-                // strict upstream decoding rejects them at any value
-                // including zero (parse_tun_config parity), unlike
-                // upstream-but-unimplemented fields whose explicit
-                // zero value is accepted below.
-                if kind == "tun" && matches!(ks, "listen" | "listen_port") {
-                    if let Some(ty) = specific_unwired_field_type(ks) {
-                        check_field_type(&ctx, ks, val, ty)?;
-                    }
-                    if !val.is_null() {
-                        return Err(anyhow!("{ctx}: field '{k}' is not a tun field"));
-                    }
-                    continue;
-                }
-                // tun stack: ""/"system" is the implemented userspace
-                // stack; gvisor/mixed loud-fail (parse_tun_config parity).
-                if kind == "tun" && ks == "stack" {
-                    check_field_type(&ctx, ks, val, FieldType::Str)?;
-                    match val.as_str() {
-                        None | Some("" | "system") => continue,
-                        Some(other) => {
-                            return Err(anyhow!(
-                                "{ctx}: field 'stack' value '{other}' is not implemented"
-                            ));
-                        }
-                    }
-                }
-                if check_unwired_trim_semantics(kind, ks, val, item, &ctx)? {
-                    continue;
-                }
-                if typed_is_non_default(&ctx, ks, val, specific_unwired_field_type(ks))? {
-                    return Err(anyhow!("{ctx}: field '{k}' is not implemented"));
+                if !val.is_null() {
+                    return Err(anyhow!("{ctx}: field '{k}' is not a tun field"));
                 }
                 continue;
             }
-            if ks == "detour" || UNWIRED_LISTEN_FIELDS.contains(&ks) {
-                // TUN has no generic listen options upstream (only
-                // netns/udp_timeout, handled above): detour and the
-                // other listen fields are unknown fields there and
-                // rejected at any non-null value, matching
-                // parse_tun_config's known-field list.
-                if kind == "tun" && ks != "netns" {
-                    if let Some(ty) = listen_field_type(ks) {
-                        check_field_type(&ctx, ks, val, ty)?;
+            // tun stack: ""/"system" is the implemented userspace
+            // stack; gvisor/mixed loud-fail (parse_tun_config parity).
+            if kind == "tun" && ks == "stack" {
+                check_field_type(ctx, ks, val, FieldType::Str)?;
+                match val.as_str() {
+                    None | Some("" | "system") => continue,
+                    Some(other) => {
+                        return Err(anyhow!(
+                            "{ctx}: field 'stack' value '{other}' is not implemented"
+                        ));
                     }
-                    if !val.is_null() {
-                        return Err(anyhow!("{ctx}: field '{k}' is not a tun field"));
-                    }
-                    continue;
                 }
-                if typed_is_non_default(&ctx, ks, val, listen_field_type(ks))? {
-                    return Err(anyhow!("{ctx}: listen field '{k}' is not implemented"));
+            }
+            if check_unwired_trim_semantics(kind, ks, val, item, ctx)? {
+                continue;
+            }
+            if typed_is_non_default(ctx, ks, val, specific_unwired_field_type(ks))? {
+                return Err(anyhow!("{ctx}: field '{k}' is not implemented"));
+            }
+            continue;
+        }
+        if ks == "detour" || UNWIRED_LISTEN_FIELDS.contains(&ks) {
+            // shadowsocks inbound implements listen udp_timeout;
+            // duration semantics checked via parse_inbound_udp_timeout.
+            if kind == "shadowsocks" && ks == "udp_timeout" {
+                continue;
+            }
+            // TUN has no generic listen options upstream (only
+            // netns/udp_timeout, handled above): detour and the
+            // other listen fields are unknown fields there and
+            // rejected at any non-null value, matching
+            // parse_tun_config's known-field list.
+            if kind == "tun" && ks != "netns" {
+                if let Some(ty) = listen_field_type(ks) {
+                    check_field_type(ctx, ks, val, ty)?;
+                }
+                if !val.is_null() {
+                    return Err(anyhow!("{ctx}: field '{k}' is not a tun field"));
                 }
                 continue;
             }
-            return Err(anyhow!("{ctx}: unknown field '{k}'"));
+            if typed_is_non_default(ctx, ks, val, listen_field_type(ks))? {
+                return Err(anyhow!("{ctx}: listen field '{k}' is not implemented"));
+            }
+            continue;
         }
-        crate::core::u16_strict(item, "listen_port", &ctx)?;
-        // Listen address format, not just type: `listen` is an IP
-        // literal for every inbound kind (tun rejects the field
-        // above); garbage would only fail at bind time
-        // (HOST-FORMAT-02). Empty = zero value/default.
-        if kind != "tun" {
-            crate::core::parse_listen_ip(item, &ctx, "0.0.0.0")?;
-        }
-        validate_numeric_ranges(kind, item, &ctx)?;
-        if kind == "tun" {
-            // Reuse the runtime parser for value semantics
-            // (dns_mode/address CIDRs/dns_address IPs/udp_timeout
-            // format/interface_name/route-requires-auto_route and
-            // unimplemented-field defaults) so validate and
-            // check/serve cannot drift.
-            crate::tun_in::validate_tun_config_fields(item)?;
-        }
+        return Err(anyhow!("{ctx}: unknown field '{k}'"));
+    }
+    crate::core::u16_strict(item, "listen_port", ctx)?;
+    // Listen address format, not just type: `listen` is an IP
+    // literal for every inbound kind (tun rejects the field
+    // above); garbage would only fail at bind time
+    // (HOST-FORMAT-02). Empty = zero value/default.
+    if kind != "tun" {
+        crate::core::parse_listen_ip(item, ctx, "0.0.0.0")?;
+    }
+    validate_numeric_ranges(kind, item, ctx)?;
 
-        if has_tls {
-            if let Some(tls) = obj.get("tls").filter(|x| !x.is_null()) {
-                validate_tls(tls, &format!("{ctx}.tls"))?;
+    if has_tls {
+        if let Some(tls) = obj.get("tls").filter(|x| !x.is_null()) {
+            validate_tls(tls, &format!("{ctx}.tls"))?;
+            if crate::tls_util::utls_enabled(tls) {
+                return Err(anyhow!(
+                    "{ctx}: tls.utls is client-only and not supported on inbounds"
+                ));
             }
         }
-        if has_transport_obj {
-            if let Some(tr) = obj.get("transport").filter(|x| !x.is_null()) {
-                validate_transport_obj(tr, &format!("{ctx}.transport"))?;
+    }
+    if has_transport_obj {
+        if let Some(tr) = obj.get("transport").filter(|x| !x.is_null()) {
+            validate_transport_obj(tr, &format!("{ctx}.transport"))?;
+        }
+    }
+    if has_multiplex {
+        if let Some(mux) = obj.get("multiplex").filter(|x| !x.is_null()) {
+            validate_multiplex(mux, &format!("{ctx}.multiplex"))?;
+        }
+    }
+    if let Some(ukeys) = users_keys {
+        if let Some(users) = obj.get("users").filter(|x| !x.is_null()) {
+            validate_users(users, ukeys, &format!("{ctx}.users"))?;
+        }
+    }
+    if kind == "hysteria2" {
+        validate_hy2_bandwidth(obj, ctx, true)?;
+        if let Some(obfs) = obj.get("obfs").filter(|x| !x.is_null()) {
+            validate_obfs(obfs, &format!("{ctx}.obfs"))?;
+        }
+    }
+    if kind == "shadowsocks" {
+        // Inbound udp_over_tcp is not a sing-box inbound field
+        // (UoT is accepted on the magic destination regardless);
+        // runtime rejects it enabled, validate mirrors that.
+        if let Some(uot) = obj.get("udp_over_tcp").filter(|x| !x.is_null()) {
+            validate_udp_over_tcp(uot, &format!("{ctx}.udp_over_tcp"), "shadowsocks-inbound")?;
+        }
+        // udp_timeout duration format/range, runtime parser.
+        crate::proto_ss::parse_inbound_udp_timeout(item)?;
+    }
+    if kind == "shadowtls" {
+        if let Some(hs) = obj.get("handshake").filter(|x| !x.is_null()) {
+            validate_handshake_obj(hs, &format!("{ctx}.handshake"))?;
+        }
+        if let Some(map_val) = obj
+            .get("handshake_for_server_name")
+            .filter(|x| !x.is_null())
+        {
+            let map = map_val
+                .as_object()
+                .ok_or_else(|| anyhow!("{ctx}.handshake_for_server_name must be a JSON object"))?;
+            for (sni, hs) in map {
+                // Map keys are exact SNI names or `*.suffix`
+                // wildcards; a garbage key can never match a
+                // ClientHello SNI (TLS-SNI-FORMAT-01 sweep).
+                crate::core::check_sni_map_key(sni, &format!("{ctx}.handshake_for_server_name"))?;
+                validate_handshake_obj(hs, &format!("{ctx}.handshake_for_server_name['{sni}']"))?;
             }
         }
-        if has_multiplex {
-            if let Some(mux) = obj.get("multiplex").filter(|x| !x.is_null()) {
-                validate_multiplex(mux, &format!("{ctx}.multiplex"))?;
+    }
+    if kind == "mieru" {
+        if let Some((pk, pb)) = effective_port_bindings(obj) {
+            validate_port_bindings(pb, &format!("{ctx}.{pk}"), None)?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_inbounds(v: &Value) -> Result<()> {
+    let arr = v
+        .as_array()
+        .ok_or_else(|| anyhow!("inbounds must be a JSON array"))?;
+    let mut seen_tags = HashSet::new();
+    for (idx, item) in arr.iter().enumerate() {
+        let obj = item
+            .as_object()
+            .ok_or_else(|| anyhow!("inbounds[{idx}] must be a JSON object"))?;
+        if let Some(tv) = obj.get("type").filter(|x| !x.is_null()) {
+            check_field_type(&format!("inbounds[{idx}]"), "type", tv, FieldType::Str)?;
+        }
+        let kind = obj.get("type").and_then(|x| x.as_str()).unwrap_or("");
+        if let Some(tag_val) = obj.get("tag").filter(|x| !x.is_null()) {
+            let tag = tag_val
+                .as_str()
+                .ok_or_else(|| anyhow!("inbounds[{idx}].tag must be a string"))?;
+            if !tag.is_empty() && !seen_tags.insert(tag.to_string()) {
+                return Err(anyhow!("duplicate inbound tag '{tag}'"));
             }
         }
-        if let Some(ukeys) = users_keys {
-            if let Some(users) = obj.get("users").filter(|x| !x.is_null()) {
-                validate_users(users, ukeys, &format!("{ctx}.users"))?;
-            }
-        }
-        if kind == "hysteria2" {
-            validate_hy2_bandwidth(obj, &ctx, true)?;
-            if let Some(obfs) = obj.get("obfs").filter(|x| !x.is_null()) {
-                validate_obfs(obfs, &format!("{ctx}.obfs"))?;
-            }
-        }
-        if kind == "shadowsocks" {
-            // Inbound udp_over_tcp is not a sing-box inbound field
-            // (UoT is accepted on the magic destination regardless);
-            // runtime rejects it enabled, validate mirrors that.
-            if let Some(uot) = obj.get("udp_over_tcp").filter(|x| !x.is_null()) {
-                validate_udp_over_tcp(uot, &format!("{ctx}.udp_over_tcp"), "shadowsocks-inbound")?;
-            }
-            // udp_timeout duration format/range, runtime parser.
-            crate::proto_ss::parse_inbound_udp_timeout(item)?;
-        }
-        if kind == "naive" {
-            crate::proto_naive::validate_inbound_semantics(item)?;
-        }
-        if kind == "shadowtls" {
-            if let Some(hs) = obj.get("handshake").filter(|x| !x.is_null()) {
-                validate_handshake_obj(hs, &format!("{ctx}.handshake"))?;
-            }
-            if let Some(map_val) = obj
-                .get("handshake_for_server_name")
-                .filter(|x| !x.is_null())
-            {
-                let map = map_val.as_object().ok_or_else(|| {
-                    anyhow!("{ctx}.handshake_for_server_name must be a JSON object")
-                })?;
-                for (sni, hs) in map {
-                    // Map keys are exact SNI names or `*.suffix`
-                    // wildcards; a garbage key can never match a
-                    // ClientHello SNI (TLS-SNI-FORMAT-01 sweep).
-                    crate::core::check_sni_map_key(
-                        sni,
-                        &format!("{ctx}.handshake_for_server_name"),
-                    )?;
-                    validate_handshake_obj(
-                        hs,
-                        &format!("{ctx}.handshake_for_server_name['{sni}']"),
-                    )?;
-                }
-            }
-        }
-        if kind == "mieru" {
-            if let Some((pk, pb)) = effective_port_bindings(obj) {
-                validate_port_bindings(pb, &format!("{ctx}.{pk}"), None)?;
-            }
-            crate::proto_mieru::validate_semantics(item, true)?;
-        }
-        // Enum/format value semantics via the builders' parsers
-        // (method/network/plugin, snell obfs/network, vmess
-        // security, vless/trojan flow + vision dependency, anytls
-        // padding_scheme, shadowtls strict_mode/version pairing).
+        let tag = obj.get("tag").and_then(|x| x.as_str()).unwrap_or("");
+        let ctx = if tag.is_empty() {
+            format!("inbounds[{idx}] ({kind})")
+        } else {
+            format!("inbound '{tag}' ({kind})")
+        };
+        validate_inbound_schema_for_kind(kind, item, &ctx)?;
         match kind {
+            "tun" => crate::tun_in::validate_tun_config_fields(item)?,
+            "socks" | "http" | "mixed" => crate::inbound_local::validate_inbound_semantics(item)?,
             "shadowsocks" => crate::proto_ss::validate_semantics(item, true)?,
-            "snell" => crate::proto_snell::validate_semantics(item)?,
+            "shadowtls" => crate::proto_shadowtls::validate_inbound_semantics(item)?,
+            "snell" => crate::proto_snell::validate_inbound_semantics(item)?,
+            "mieru" => crate::proto_mieru::validate_semantics(item, true)?,
+            "naive" => crate::proto_naive::validate_inbound_semantics(item)?,
             "vmess" => crate::proto_vmess::validate_inbound_semantics(item)?,
             "vless" | "trojan" | "anytls" => {
                 crate::proto_vless_trojan::validate_inbound_semantics(kind, item)?
             }
-            "shadowtls" if obj.get("strict_mode") == Some(&Value::Bool(true)) => {
-                let version = obj.get("version").and_then(|x| x.as_u64()).unwrap_or(3);
-                if version != 3 {
-                    return Err(anyhow!(
-                        "{ctx}: strict_mode is only supported for version 3 (got version {version})"
-                    ));
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Schema validation for a single outbound object of known `kind`:
+/// known/unknown keys, wired field types, unwired specific/dial
+/// fields, server/server_port syntax, numeric ranges, and nested
+/// sub-objects (`tls`, `transport`, `multiplex`, `udp_over_tcp`,
+/// `portBindings`). Shared by `validate_outbounds` and direct
+/// protocol builders; does NOT invoke protocol semantics parsers.
+pub(crate) fn validate_outbound_schema_for_kind(kind: &str, item: &Value, ctx: &str) -> Result<()> {
+    let obj = item
+        .as_object()
+        .ok_or_else(|| anyhow!("{ctx} must be a JSON object"))?;
+    if !SUPPORTED_OUTBOUND_TYPES.contains(&kind) {
+        return Err(anyhow!("unsupported outbound type: {kind}"));
+    }
+    if kind == "wireguard" {
+        return validate_wireguard_endpoint(item, ctx);
+    }
+
+    let (wired, unwired_specific, has_dial, has_tls, has_transport_obj, has_multiplex): (
+        &[&str],
+        &[&str],
+        bool,
+        bool,
+        bool,
+        bool,
+    ) = match kind {
+        "direct" => (
+            &["type", "tag"],
+            &["override_address", "override_port", "proxy_protocol"],
+            true,
+            false,
+            false,
+            false,
+        ),
+        "block" | "dns" => (&["type", "tag"], &[], false, false, false, false),
+        "selector" => (
+            &["type", "tag", "outbounds", "default"],
+            &["interrupt_exist_connections"],
+            false,
+            false,
+            false,
+            false,
+        ),
+        "urltest" => (
+            &["type", "tag", "outbounds", "url", "interval", "tolerance"],
+            &["idle_timeout", "interrupt_exist_connections"],
+            false,
+            false,
+            false,
+            false,
+        ),
+        "socks" => (
+            &[
+                "type",
+                "tag",
+                "server",
+                "server_port",
+                "version",
+                "username",
+                "password",
+                "udp_over_tcp",
+            ],
+            &["network"],
+            true,
+            false,
+            false,
+            false,
+        ),
+        "http" => (
+            &[
+                "type",
+                "tag",
+                "server",
+                "server_port",
+                "username",
+                "password",
+            ],
+            &["path", "headers", "tls"],
+            true,
+            false,
+            false,
+            false,
+        ),
+        "shadowsocks" => (
+            &[
+                "type",
+                "tag",
+                "server",
+                "server_port",
+                "method",
+                "password",
+                "network",
+                "plugin",
+                "plugin_opts",
+                "detour",
+                "udp_over_tcp",
+                "multiplex",
+            ],
+            &["users", "destinations", "udp_timeout"],
+            true,
+            false,
+            false,
+            true,
+        ),
+        "shadowtls" => (
+            &[
+                "type",
+                "tag",
+                "server",
+                "server_port",
+                "version",
+                "password",
+                "tls",
+                "detour",
+            ],
+            &[],
+            true,
+            true,
+            false,
+            false,
+        ),
+        "snell" => (
+            &[
+                "type",
+                "tag",
+                "server",
+                "server_port",
+                "version",
+                "psk",
+                "obfs_mode",
+                "obfs_host",
+                "network",
+                "reuse",
+                "detour",
+            ],
+            &["userkey", "mode"],
+            true,
+            false,
+            false,
+            false,
+        ),
+        "mieru" => (
+            &[
+                "type",
+                "tag",
+                "server",
+                "server_port",
+                "server_ports",
+                "port_bindings",
+                "portBindings",
+                "transport",
+                "username",
+                "password",
+                "multiplexing",
+                "handshake_mode",
+                "network",
+                "detour",
+            ],
+            &["traffic_pattern"],
+            true,
+            false,
+            false,
+            false,
+        ),
+        "vless" => (
+            &[
+                "type",
+                "tag",
+                "server",
+                "server_port",
+                "uuid",
+                "flow",
+                "encryption",
+                "tls",
+                "transport",
+                "multiplex",
+            ],
+            &["network", "encryption_cipher", "packet_encoding"],
+            true,
+            true,
+            true,
+            true,
+        ),
+        "trojan" => (
+            &[
+                "type",
+                "tag",
+                "server",
+                "server_port",
+                "password",
+                "tls",
+                "transport",
+                "multiplex",
+            ],
+            &["network", "flow"],
+            true,
+            true,
+            true,
+            true,
+        ),
+        "anytls" => (
+            &[
+                "type",
+                "tag",
+                "server",
+                "server_port",
+                "password",
+                "tls",
+                "transport",
+            ],
+            &[
+                "idle_session_check_interval",
+                "idle_session_timeout",
+                "min_idle_session",
+                "padding_scheme",
+                "network",
+            ],
+            true,
+            true,
+            true,
+            false,
+        ),
+        "naive" => (
+            &[
+                "type",
+                "tag",
+                "server",
+                "server_port",
+                "username",
+                "password",
+                "quic",
+                "quic_congestion_control",
+                "extra_headers",
+                "insecure_concurrency",
+                "connection_rotation_interval",
+                "stream_receive_window",
+                "connection_receive_window",
+                "quic_session_receive_window",
+                "tls",
+                "udp_over_tcp",
+                "multiplex",
+            ],
+            &["network"],
+            true,
+            true,
+            false,
+            true,
+        ),
+        "vmess" => (
+            &[
+                "type",
+                "tag",
+                "server",
+                "server_port",
+                "uuid",
+                "alter_id",
+                "security",
+                "tls",
+                "transport",
+                "multiplex",
+            ],
+            &[
+                "network",
+                "global_padding",
+                "authenticated_length",
+                "packet_encoding",
+            ],
+            true,
+            true,
+            true,
+            true,
+        ),
+        "hysteria2" => (
+            &[
+                "type",
+                "tag",
+                "server",
+                "server_port",
+                "password",
+                "obfs",
+                "up_mbps",
+                "down_mbps",
+                "tls",
+            ],
+            &[
+                "server_ports",
+                "hop_interval",
+                "network",
+                "brutal_debug",
+                "bbr_profile",
+            ],
+            true,
+            true,
+            false,
+            false,
+        ),
+        "tuic" => (
+            &[
+                "type",
+                "tag",
+                "server",
+                "server_port",
+                "uuid",
+                "password",
+                "udp_relay_mode",
+                "tls",
+            ],
+            &[
+                "congestion_control",
+                "udp_over_stream",
+                "zero_rtt_handshake",
+                "heartbeat",
+                "network",
+            ],
+            true,
+            true,
+            false,
+            false,
+        ),
+        "masque" => (
+            &[
+                "type",
+                "tag",
+                "server",
+                "server_port",
+                "protocol",
+                "path",
+                "ip",
+                "ipv6",
+                "mtu",
+                "tls",
+            ],
+            &["network"],
+            true,
+            true,
+            false,
+            false,
+        ),
+        "openvpn" => (
+            &[
+                "type",
+                "tag",
+                "server",
+                "server_port",
+                "username",
+                "password",
+                "tls_crypt",
+                "tls_crypt_path",
+                "tls_auth",
+                "tls_auth_path",
+                "key_direction",
+                "ca",
+                "ca_path",
+                "cert",
+                "certificate",
+                "client_cert",
+                "cert_path",
+                "certificate_path",
+                "client_cert_path",
+                "key",
+                "private_key",
+                "client_key",
+                "key_path",
+                "private_key_path",
+                "client_key_path",
+                "protocol",
+                "proto",
+                "network",
+                "transport",
+                "cipher",
+                "auth",
+                "server_name",
+                "tls_server_name",
+                "verify_x509_name",
+                "mtu",
+            ],
+            &[],
+            true,
+            false,
+            false,
+            false,
+        ),
+        "psiphon" => (
+            &[
+                "type",
+                "tag",
+                "egress_region",
+                "protocols",
+                "propagation_channel_id",
+                "sponsor_id",
+                "server_entry",
+                "server_entries",
+                "server_list_url",
+                "server_list_file",
+            ],
+            &[],
+            true,
+            false,
+            false,
+            false,
+        ),
+        _ => unreachable!(),
+    };
+
+    for (k, val) in obj {
+        let ks = k.as_str();
+        if wired.contains(&ks) {
+            // Mieru: `portBindings` wins over `port_bindings`;
+            // the inert alias is not type-checked either
+            // (VALIDATE-MIERU-PORT-BINDINGS-ALIAS-02).
+            let inert_mieru_alias = kind == "mieru"
+                && ks == "port_bindings"
+                && obj.get("portBindings").is_some_and(|x| !x.is_null());
+            if !inert_mieru_alias {
+                if let Some(ty) = wired_field_type(kind, ks) {
+                    check_field_type(ctx, ks, val, ty)?;
                 }
             }
-            _ => {}
+            continue;
+        }
+        if unwired_specific.contains(&ks) {
+            if ks == "tls" {
+                if val.is_null() {
+                    continue;
+                }
+                let tobj = val
+                    .as_object()
+                    .ok_or_else(|| anyhow!("{ctx}.tls must be a JSON object"))?;
+                validate_tls(val, &format!("{ctx}.tls"))?;
+                if tobj.get("enabled") == Some(&Value::Bool(true)) {
+                    return Err(anyhow!("{ctx}: field 'tls' is not implemented"));
+                }
+                continue;
+            }
+            // AnyTLS session-pool fields: upstream defaults
+            // (30s) are accepted by the runtime parser; only
+            // non-default values loud-fail.
+            if kind == "anytls"
+                && matches!(ks, "idle_session_check_interval" | "idle_session_timeout")
+            {
+                match duration_secs_value(val) {
+                    Some(secs) if (secs - 30.0).abs() <= f64::EPSILON => continue,
+                    Some(_) => {
+                        return Err(anyhow!("{ctx}: field '{k}' is not implemented"));
+                    }
+                    None if val.is_null() => continue,
+                    None => {
+                        return Err(anyhow!(
+                            "{ctx} {k} has wrong type: expected a duration, got {val}"
+                        ));
+                    }
+                }
+            }
+            // shadowsocks outbound udp_timeout is not an upstream
+            // outbound field (listen-only): rejected at any
+            // non-null value including 0, matching the builder.
+            if kind == "shadowsocks" && ks == "udp_timeout" {
+                check_field_type(ctx, ks, val, FieldType::Duration)?;
+                if !val.is_null() {
+                    return Err(anyhow!(
+                        "{ctx}: field 'udp_timeout' is not a shadowsocks outbound field"
+                    ));
+                }
+                continue;
+            }
+            if check_unwired_trim_semantics(kind, ks, val, item, ctx)? {
+                continue;
+            }
+            if typed_is_non_default(ctx, ks, val, specific_unwired_field_type(ks))? {
+                return Err(anyhow!("{ctx}: field '{k}' is not implemented"));
+            }
+            continue;
+        }
+        if has_dial {
+            if ks == "detour" {
+                check_field_type(ctx, ks, val, FieldType::Str)?;
+                if !DETOUR_OUTBOUND_TYPES.contains(&kind) && is_non_default(val) {
+                    return Err(anyhow!(
+                        "{ctx}: dial field 'detour' is not implemented for outbound type {kind}"
+                    ));
+                }
+                continue;
+            }
+            if UNWIRED_DIAL_FIELDS.contains(&ks) {
+                if typed_is_non_default(ctx, ks, val, dial_field_type(ks))? {
+                    return Err(anyhow!("{ctx}: dial field '{k}' is not implemented"));
+                }
+                continue;
+            }
+        }
+        return Err(anyhow!("{ctx}: unknown field '{k}'"));
+    }
+    // Explicit server_port must be a real port for every
+    // outbound builder (VALIDATE-PORT-ZERO-PARITY-01), except
+    // shadowsocks with detour and no server, where the
+    // builder leaves server/server_port inert. Absent/null
+    // is completeness, left to the builders.
+    let ss_detour_no_server = kind == "shadowsocks"
+        && obj
+            .get("detour")
+            .and_then(|x| x.as_str())
+            .is_some_and(|s| !s.is_empty())
+        && obj.get("server").is_none_or(|x| x.is_null());
+    if item.get("server_port").is_some_and(|x| !x.is_null()) {
+        if ss_detour_no_server {
+            crate::core::u16_strict(item, "server_port", ctx)?;
+        } else {
+            crate::core::u_strict_range(item, "server_port", ctx, 1, u16::MAX as u64)?;
+        }
+    }
+    // Explicit `server` must be a real host (empty/bracketed/
+    // whitespace/control reject, mirroring
+    // `core::server_addr`), except mieru /
+    // snell with a detour, whose builders treat an empty
+    // server as omitted. Absent/null is completeness.
+    if wired.contains(&"server") {
+        if let Some(server) = obj.get("server").and_then(|x| x.as_str()) {
+            let detour_omits_empty = matches!(kind, "mieru" | "snell")
+                && server.is_empty()
+                && obj
+                    .get("detour")
+                    .and_then(|x| x.as_str())
+                    .is_some_and(|s| !s.is_empty());
+            if !detour_omits_empty && !crate::core::is_valid_bare_host(server) {
+                return Err(anyhow!("{ctx}: server '{server}' is not a valid host"));
+            }
+        }
+    }
+    validate_numeric_ranges(kind, item, ctx)?;
+
+    if has_tls {
+        if let Some(tls) = obj.get("tls").filter(|x| !x.is_null()) {
+            validate_tls(tls, &format!("{ctx}.tls"))?;
+        }
+    }
+    if has_transport_obj {
+        if let Some(tr) = obj.get("transport").filter(|x| !x.is_null()) {
+            validate_transport_obj(tr, &format!("{ctx}.transport"))?;
+        }
+    }
+    if has_multiplex {
+        if let Some(mux) = obj.get("multiplex").filter(|x| !x.is_null()) {
+            validate_multiplex(mux, &format!("{ctx}.multiplex"))?;
+        }
+    }
+    if kind == "hysteria2" {
+        validate_hy2_bandwidth(obj, ctx, false)?;
+        if let Some(obfs) = obj.get("obfs").filter(|x| !x.is_null()) {
+            validate_obfs(obfs, &format!("{ctx}.obfs"))?;
+        }
+    }
+    if matches!(kind, "shadowsocks" | "socks" | "naive") {
+        if let Some(uot) = obj.get("udp_over_tcp").filter(|x| !x.is_null()) {
+            validate_udp_over_tcp(uot, &format!("{ctx}.udp_over_tcp"), kind)?;
+        }
+    }
+    if kind == "mieru" {
+        if let Some((pk, pb)) = effective_port_bindings(obj) {
+            // Outbound builder stops at the first
+            // transport-matching binding; later bindings are
+            // inert and must not be schema-checked either.
+            let limit = crate::proto_mieru::outbound_binding_check_limit(item)?;
+            validate_port_bindings(pb, &format!("{ctx}.{pk}"), limit)?;
+        }
+    }
+    if kind == "urltest" {
+        if let Some(iv) = obj.get("interval").filter(|x| !x.is_null()) {
+            let s = iv
+                .as_str()
+                .ok_or_else(|| anyhow!("{ctx}: interval must be a duration string"))?;
+            if !s.is_empty() {
+                crate::outbound_basic::parse_duration(s)
+                    .map_err(|e| anyhow!("{ctx}: interval: {e}"))?;
+            }
         }
     }
     Ok(())
@@ -3136,593 +3750,19 @@ fn validate_outbounds(v: &Value, seen_tags: &mut HashSet<String>) -> Result<()> 
         } else {
             format!("outbound '{tag}' ({kind})")
         };
-        if !SUPPORTED_OUTBOUND_TYPES.contains(&kind) {
-            return Err(anyhow!("unsupported outbound type: {kind}"));
-        }
-
+        validate_outbound_schema_for_kind(kind, item, &ctx)?;
         if kind == "wireguard" {
-            validate_wireguard_endpoint(item, &ctx)?;
             continue;
         }
-
-        let (wired, unwired_specific, has_dial, has_tls, has_transport_obj, has_multiplex): (
-            &[&str],
-            &[&str],
-            bool,
-            bool,
-            bool,
-            bool,
-        ) = match kind {
-            "direct" => (
-                &["type", "tag"],
-                &["override_address", "override_port", "proxy_protocol"],
-                true,
-                false,
-                false,
-                false,
-            ),
-            "block" | "dns" => (&["type", "tag"], &[], false, false, false, false),
-            "selector" => (
-                &["type", "tag", "outbounds", "default"],
-                &["interrupt_exist_connections"],
-                false,
-                false,
-                false,
-                false,
-            ),
-            "urltest" => (
-                &["type", "tag", "outbounds", "url", "interval", "tolerance"],
-                &["idle_timeout", "interrupt_exist_connections"],
-                false,
-                false,
-                false,
-                false,
-            ),
-            "socks" => (
-                &[
-                    "type",
-                    "tag",
-                    "server",
-                    "server_port",
-                    "version",
-                    "username",
-                    "password",
-                    "udp_over_tcp",
-                ],
-                &["network"],
-                true,
-                false,
-                false,
-                false,
-            ),
-            "http" => (
-                &[
-                    "type",
-                    "tag",
-                    "server",
-                    "server_port",
-                    "username",
-                    "password",
-                ],
-                &["path", "headers", "tls"],
-                true,
-                false,
-                false,
-                false,
-            ),
-            "shadowsocks" => (
-                &[
-                    "type",
-                    "tag",
-                    "server",
-                    "server_port",
-                    "method",
-                    "password",
-                    "network",
-                    "plugin",
-                    "plugin_opts",
-                    "detour",
-                    "udp_over_tcp",
-                    "multiplex",
-                ],
-                &["users", "destinations", "udp_timeout"],
-                true,
-                false,
-                false,
-                true,
-            ),
-            "shadowtls" => (
-                &[
-                    "type",
-                    "tag",
-                    "server",
-                    "server_port",
-                    "version",
-                    "password",
-                    "tls",
-                    "detour",
-                ],
-                &[],
-                true,
-                true,
-                false,
-                false,
-            ),
-            "snell" => (
-                &[
-                    "type",
-                    "tag",
-                    "server",
-                    "server_port",
-                    "version",
-                    "psk",
-                    "obfs_mode",
-                    "obfs_host",
-                    "network",
-                    "reuse",
-                    "detour",
-                ],
-                &["userkey", "mode"],
-                true,
-                false,
-                false,
-                false,
-            ),
-            "mieru" => (
-                &[
-                    "type",
-                    "tag",
-                    "server",
-                    "server_port",
-                    "server_ports",
-                    "port_bindings",
-                    "portBindings",
-                    "transport",
-                    "username",
-                    "password",
-                    "multiplexing",
-                    "handshake_mode",
-                    "network",
-                    "detour",
-                ],
-                &["traffic_pattern"],
-                true,
-                false,
-                false,
-                false,
-            ),
-            "vless" => (
-                &[
-                    "type",
-                    "tag",
-                    "server",
-                    "server_port",
-                    "uuid",
-                    "flow",
-                    "encryption",
-                    "tls",
-                    "transport",
-                    "multiplex",
-                ],
-                &["network", "encryption_cipher", "packet_encoding"],
-                true,
-                true,
-                true,
-                true,
-            ),
-            "trojan" => (
-                &[
-                    "type",
-                    "tag",
-                    "server",
-                    "server_port",
-                    "password",
-                    "tls",
-                    "transport",
-                    "multiplex",
-                ],
-                &["network", "flow"],
-                true,
-                true,
-                true,
-                true,
-            ),
-            "anytls" => (
-                &[
-                    "type",
-                    "tag",
-                    "server",
-                    "server_port",
-                    "password",
-                    "tls",
-                    "transport",
-                ],
-                &[
-                    "idle_session_check_interval",
-                    "idle_session_timeout",
-                    "min_idle_session",
-                    "padding_scheme",
-                    "network",
-                ],
-                true,
-                true,
-                true,
-                false,
-            ),
-            "naive" => (
-                &[
-                    "type",
-                    "tag",
-                    "server",
-                    "server_port",
-                    "username",
-                    "password",
-                    "quic",
-                    "quic_congestion_control",
-                    "extra_headers",
-                    "insecure_concurrency",
-                    "connection_rotation_interval",
-                    "stream_receive_window",
-                    "connection_receive_window",
-                    "quic_session_receive_window",
-                    "tls",
-                    "udp_over_tcp",
-                    "multiplex",
-                ],
-                &["network"],
-                true,
-                true,
-                false,
-                true,
-            ),
-            "vmess" => (
-                &[
-                    "type",
-                    "tag",
-                    "server",
-                    "server_port",
-                    "uuid",
-                    "alter_id",
-                    "security",
-                    "tls",
-                    "transport",
-                    "multiplex",
-                ],
-                &[
-                    "network",
-                    "global_padding",
-                    "authenticated_length",
-                    "packet_encoding",
-                ],
-                true,
-                true,
-                true,
-                true,
-            ),
-            "hysteria2" => (
-                &[
-                    "type",
-                    "tag",
-                    "server",
-                    "server_port",
-                    "password",
-                    "obfs",
-                    "up_mbps",
-                    "down_mbps",
-                    "tls",
-                ],
-                &[
-                    "server_ports",
-                    "hop_interval",
-                    "network",
-                    "brutal_debug",
-                    "bbr_profile",
-                ],
-                true,
-                true,
-                false,
-                false,
-            ),
-            "tuic" => (
-                &[
-                    "type",
-                    "tag",
-                    "server",
-                    "server_port",
-                    "uuid",
-                    "password",
-                    "udp_relay_mode",
-                    "tls",
-                ],
-                &[
-                    "congestion_control",
-                    "udp_over_stream",
-                    "zero_rtt_handshake",
-                    "heartbeat",
-                    "network",
-                ],
-                true,
-                true,
-                false,
-                false,
-            ),
-            "masque" => (
-                &[
-                    "type",
-                    "tag",
-                    "server",
-                    "server_port",
-                    "protocol",
-                    "path",
-                    "ip",
-                    "ipv6",
-                    "mtu",
-                    "tls",
-                ],
-                &["network"],
-                true,
-                true,
-                false,
-                false,
-            ),
-            "openvpn" => (
-                &[
-                    "type",
-                    "tag",
-                    "server",
-                    "server_port",
-                    "username",
-                    "password",
-                    "tls_crypt",
-                    "tls_crypt_path",
-                    "tls_auth",
-                    "tls_auth_path",
-                    "key_direction",
-                    "ca",
-                    "ca_path",
-                    "cert",
-                    "certificate",
-                    "client_cert",
-                    "cert_path",
-                    "certificate_path",
-                    "client_cert_path",
-                    "key",
-                    "private_key",
-                    "client_key",
-                    "key_path",
-                    "private_key_path",
-                    "client_key_path",
-                    "protocol",
-                    "proto",
-                    "network",
-                    "transport",
-                    "cipher",
-                    "auth",
-                    "server_name",
-                    "tls_server_name",
-                    "verify_x509_name",
-                    "mtu",
-                ],
-                &[],
-                true,
-                false,
-                false,
-                false,
-            ),
-            "psiphon" => (
-                &[
-                    "type",
-                    "tag",
-                    "egress_region",
-                    "protocols",
-                    "propagation_channel_id",
-                    "sponsor_id",
-                    "server_entry",
-                    "server_entries",
-                    "server_list_url",
-                    "server_list_file",
-                ],
-                &[],
-                true,
-                false,
-                false,
-                false,
-            ),
-            _ => unreachable!(),
-        };
-
-        for (k, val) in obj {
-            let ks = k.as_str();
-            if wired.contains(&ks) {
-                // Mieru: `portBindings` wins over `port_bindings`;
-                // the inert alias is not type-checked either
-                // (VALIDATE-MIERU-PORT-BINDINGS-ALIAS-02).
-                let inert_mieru_alias = kind == "mieru"
-                    && ks == "port_bindings"
-                    && obj.get("portBindings").is_some_and(|x| !x.is_null());
-                if !inert_mieru_alias {
-                    if let Some(ty) = wired_field_type(kind, ks) {
-                        check_field_type(&ctx, ks, val, ty)?;
-                    }
-                }
-                continue;
-            }
-            if unwired_specific.contains(&ks) {
-                if ks == "tls" {
-                    if val.is_null() {
-                        continue;
-                    }
-                    let tobj = val
-                        .as_object()
-                        .ok_or_else(|| anyhow!("{ctx}.tls must be a JSON object"))?;
-                    validate_tls(val, &format!("{ctx}.tls"))?;
-                    if tobj.get("enabled") == Some(&Value::Bool(true)) {
-                        return Err(anyhow!("{ctx}: field 'tls' is not implemented"));
-                    }
-                    continue;
-                }
-                // AnyTLS session-pool fields: upstream defaults
-                // (30s) are accepted by the runtime parser; only
-                // non-default values loud-fail.
-                if kind == "anytls"
-                    && matches!(ks, "idle_session_check_interval" | "idle_session_timeout")
-                {
-                    match duration_secs_value(val) {
-                        Some(secs) if (secs - 30.0).abs() <= f64::EPSILON => continue,
-                        Some(_) => {
-                            return Err(anyhow!("{ctx}: field '{k}' is not implemented"));
-                        }
-                        None if val.is_null() => continue,
-                        None => {
-                            return Err(anyhow!(
-                                "{ctx} {k} has wrong type: expected a duration, got {val}"
-                            ));
-                        }
-                    }
-                }
-                // shadowsocks outbound udp_timeout is not an upstream
-                // outbound field (listen-only): rejected at any
-                // non-null value including 0, matching the builder.
-                if kind == "shadowsocks" && ks == "udp_timeout" {
-                    check_field_type(&ctx, ks, val, FieldType::Duration)?;
-                    if !val.is_null() {
-                        return Err(anyhow!(
-                            "{ctx}: field 'udp_timeout' is not a shadowsocks outbound field"
-                        ));
-                    }
-                    continue;
-                }
-                if check_unwired_trim_semantics(kind, ks, val, item, &ctx)? {
-                    continue;
-                }
-                if typed_is_non_default(&ctx, ks, val, specific_unwired_field_type(ks))? {
-                    return Err(anyhow!("{ctx}: field '{k}' is not implemented"));
-                }
-                continue;
-            }
-            if has_dial {
-                if ks == "detour" {
-                    check_field_type(&ctx, ks, val, FieldType::Str)?;
-                    if !DETOUR_OUTBOUND_TYPES.contains(&kind) && is_non_default(val) {
-                        return Err(anyhow!(
-                            "{ctx}: dial field 'detour' is not implemented for outbound type {kind}"
-                        ));
-                    }
-                    continue;
-                }
-                if UNWIRED_DIAL_FIELDS.contains(&ks) {
-                    if typed_is_non_default(&ctx, ks, val, dial_field_type(ks))? {
-                        return Err(anyhow!("{ctx}: dial field '{k}' is not implemented"));
-                    }
-                    continue;
-                }
-            }
-            return Err(anyhow!("{ctx}: unknown field '{k}'"));
-        }
-        // Explicit server_port must be a real port for every
-        // outbound builder (VALIDATE-PORT-ZERO-PARITY-01), except
-        // shadowsocks with detour and no server, where the
-        // builder leaves server/server_port inert. Absent/null
-        // is completeness, left to the builders.
-        let ss_detour_no_server = kind == "shadowsocks"
-            && obj
-                .get("detour")
-                .and_then(|x| x.as_str())
-                .is_some_and(|s| !s.is_empty())
-            && obj.get("server").is_none_or(|x| x.is_null());
-        if item.get("server_port").is_some_and(|x| !x.is_null()) {
-            if ss_detour_no_server {
-                crate::core::u16_strict(item, "server_port", &ctx)?;
-            } else {
-                crate::core::u_strict_range(item, "server_port", &ctx, 1, u16::MAX as u64)?;
-            }
-        }
-        // Explicit `server` must be a real host (empty/bracketed/
-        // whitespace/control reject, mirroring
-        // `core::server_addr`), except mieru /
-        // snell with a detour, whose builders treat an empty
-        // server as omitted. Absent/null is completeness.
-        if wired.contains(&"server") {
-            if let Some(server) = obj.get("server").and_then(|x| x.as_str()) {
-                let detour_omits_empty = matches!(kind, "mieru" | "snell")
-                    && server.is_empty()
-                    && obj
-                        .get("detour")
-                        .and_then(|x| x.as_str())
-                        .is_some_and(|s| !s.is_empty());
-                if !detour_omits_empty && !crate::core::is_valid_bare_host(server) {
-                    return Err(anyhow!("{ctx}: server '{server}' is not a valid host"));
-                }
-            }
-        }
-        validate_numeric_ranges(kind, item, &ctx)?;
-
-        if has_tls {
-            if let Some(tls) = obj.get("tls").filter(|x| !x.is_null()) {
-                validate_tls(tls, &format!("{ctx}.tls"))?;
-            }
-        }
-        if has_transport_obj {
-            if let Some(tr) = obj.get("transport").filter(|x| !x.is_null()) {
-                validate_transport_obj(tr, &format!("{ctx}.transport"))?;
-            }
-        }
-        if has_multiplex {
-            if let Some(mux) = obj.get("multiplex").filter(|x| !x.is_null()) {
-                validate_multiplex(mux, &format!("{ctx}.multiplex"))?;
-            }
-        }
-        if kind == "hysteria2" {
-            validate_hy2_bandwidth(obj, &ctx, false)?;
-            if let Some(obfs) = obj.get("obfs").filter(|x| !x.is_null()) {
-                validate_obfs(obfs, &format!("{ctx}.obfs"))?;
-            }
-        }
-        if matches!(kind, "shadowsocks" | "socks" | "naive") {
-            if let Some(uot) = obj.get("udp_over_tcp").filter(|x| !x.is_null()) {
-                validate_udp_over_tcp(uot, &format!("{ctx}.udp_over_tcp"), kind)?;
-            }
-        }
-        if kind == "mieru" {
-            if let Some((pk, pb)) = effective_port_bindings(obj) {
-                // Outbound builder stops at the first
-                // transport-matching binding; later bindings are
-                // inert and must not be schema-checked either.
-                let limit = crate::proto_mieru::outbound_binding_check_limit(item)?;
-                validate_port_bindings(pb, &format!("{ctx}.{pk}"), limit)?;
-            }
-            crate::proto_mieru::validate_semantics(item, false)?;
-        }
-        if kind == "naive" {
-            // insecure_concurrency cap, receive-window format/
-            // overflow, connection_rotation_interval format,
-            // quic_congestion_control enum, extra_headers format:
-            // runtime parsers, shared with the builder.
-            crate::proto_naive::validate_outbound_semantics(item)?;
-        }
-        if kind == "urltest" {
-            if let Some(iv) = obj.get("interval").filter(|x| !x.is_null()) {
-                let s = iv
-                    .as_str()
-                    .ok_or_else(|| anyhow!("{ctx}: interval must be a duration string"))?;
-                if !s.is_empty() {
-                    crate::outbound_basic::parse_duration(s)
-                        .map_err(|e| anyhow!("{ctx}: interval: {e}"))?;
-                }
-            }
-        }
-        // Enum/format value semantics via the builders' parsers:
-        // socks version, urltest url, shadowsocks
-        // method/network/plugin, snell obfs/network, vmess
-        // security (incl. legacy branch), vless/trojan flow +
-        // vision dependency + encryption format, anytls session
-        // defaults, tuic udp_relay_mode, masque protocol/ip,
-        // hysteria2 obfs, openvpn protocol alias, psiphon
-        // protocols. No protocol enum field is type-checked only.
+        // Protocol semantics + builder-equivalent required-field checks via
+        // each protocol module's shared parser.
         match kind {
             "socks" | "urltest" => crate::outbound_basic::validate_semantics(kind, item)?,
             "shadowsocks" => crate::proto_ss::validate_semantics(item, false)?,
-            "snell" => crate::proto_snell::validate_semantics(item)?,
+            "shadowtls" => crate::proto_shadowtls::validate_outbound_semantics(item)?,
+            "snell" => crate::proto_snell::validate_outbound_semantics(item)?,
+            "mieru" => crate::proto_mieru::validate_semantics(item, false)?,
+            "naive" => crate::proto_naive::validate_outbound_semantics(item)?,
             "vmess" => crate::proto_vmess::validate_outbound_semantics(item)?,
             "vless" | "trojan" | "anytls" => {
                 crate::proto_vless_trojan::validate_outbound_semantics(kind, item)?
@@ -3868,7 +3908,8 @@ mod tests {
             json!({"outbounds": [{"type": "naive", "tag": "n", "server": "127.0.0.1",
                 "server_port": 443, "username": "u", "password": "p",
                 "stream_receive_window": "8MB",
-                "multiplex": {"enabled": false}}]}),
+                "multiplex": {"enabled": false},
+                "tls": {"enabled": true}}]}),
             // anytls outbound idle-session upstream defaults
             json!({"outbounds": [{"type": "anytls", "tag": "at", "server": "127.0.0.1",
                 "server_port": 443, "password": "pw",
