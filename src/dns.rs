@@ -2471,12 +2471,91 @@ fn parse_server(
         }
     };
 
+    // Server host must be a real bare host on every form (modern
+    // `server`, legacy `address` incl. bracketed IPv6 whose inner
+    // host is stored unbracketed): empty/bracketed/whitespace/
+    // control hosts only fail at lookup time (HOST-WS-01 sweep).
+    let server_host = match &kind {
+        ServerKind::Udp { host, .. }
+        | ServerKind::Tcp { host, .. }
+        | ServerKind::Tls { host, .. }
+        | ServerKind::Https { host, .. }
+        | ServerKind::Quic { host, .. }
+        | ServerKind::H3 { host, .. } => Some(host.as_str()),
+        _ => None,
+    };
+    if let Some(host) = server_host {
+        if !crate::core::is_valid_bare_host(host) {
+            return Err(anyhow!("{ctx}: server '{host}' is not a valid host"));
+        }
+    }
+
     Ok(DnsServer {
         tag,
         kind,
         strategy,
         client_subnet,
     })
+}
+
+/// `validate_config` entry point: DNS server host format only
+/// (the rest of the dns section stays with `DnsClient::new` on
+/// the Engine/check path), mirroring `parse_server`'s host gate
+/// so a whitespace/control/empty host rejects on all three
+/// paths. Absent/null `server`/`address` is completeness, left
+/// to the builder (an explicit empty string rejects like the
+/// builder's missing-server error); non-object entries and
+/// unknown types are likewise left to `DnsClient::new`.
+pub(crate) fn validate_server_hosts(cfg: &Value) -> Result<()> {
+    let Some(servers) = cfg
+        .get("dns")
+        .and_then(|d| d.get("servers"))
+        .and_then(|s| s.as_array())
+    else {
+        return Ok(());
+    };
+    for sv in servers {
+        let Some(obj) = sv.as_object() else { continue };
+        let tag = obj.get("tag").and_then(|x| x.as_str()).unwrap_or("");
+        let ctx = if tag.is_empty() {
+            "dns server".to_string()
+        } else {
+            format!("dns server '{tag}'")
+        };
+        match obj.get("type") {
+            Some(Value::String(t))
+                if matches!(t.as_str(), "udp" | "tcp" | "tls" | "https" | "quic" | "h3") =>
+            {
+                if let Some(host) = obj.get("server").and_then(|x| x.as_str()) {
+                    if !crate::core::is_valid_bare_host(host) {
+                        return Err(anyhow!("{ctx}: server '{host}' is not a valid host"));
+                    }
+                }
+            }
+            Some(Value::Null) | None => {
+                // Legacy `address` form (type absent/null).
+                let Some(addr) = obj.get("address").and_then(|x| x.as_str()) else {
+                    continue;
+                };
+                let addr_low = addr.to_ascii_lowercase();
+                if addr_low == "local" || addr_low == "fakeip" {
+                    continue;
+                }
+                let rest = match addr.split_once("://") {
+                    Some((_, r)) => r,
+                    None => addr,
+                };
+                let host_port = rest.split('/').next().unwrap_or("");
+                let (host, _) = split_host_port(host_port, 53)
+                    .map_err(|e| anyhow!("{ctx}: invalid address '{addr}': {e}"))?;
+                if !crate::core::is_valid_bare_host(&host) {
+                    return Err(anyhow!("{ctx}: server '{host}' is not a valid host"));
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 fn parse_https_headers(v: &Value, ctx: &str) -> Result<Vec<(String, String)>> {

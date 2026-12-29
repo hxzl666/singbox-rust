@@ -346,13 +346,29 @@ pub fn u16_strict(v: &Value, k: &str, ctx: &str) -> Result<Option<u16>> {
     Ok(u_strict_range(v, k, ctx, 0, u16::MAX as u64)?.map(|x| x as u16))
 }
 
+/// True when `host` contains whitespace or control characters,
+/// which no IP/domain/authority host may carry (they would only
+/// fail at dial/header time, or smuggle header structure).
+pub fn host_contains_ws_or_control(host: &str) -> bool {
+    host.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
+/// Bare config host (IP or domain, no brackets, no port):
+/// non-empty, unbracketed, no whitespace/control. Shared by
+/// `server_addr`, `validate_config`, the WG endpoint/address
+/// parsers, handshake servers and the mieru/DNS server fields so
+/// every path rejects the same garbage hosts (HOST-WS-01).
+pub fn is_valid_bare_host(host: &str) -> bool {
+    !host.is_empty() && !host.contains(['[', ']']) && !host_contains_ws_or_control(host)
+}
+
 pub fn server_addr(v: &Value) -> Result<Addr> {
     let host = s_strict(v, "server", "outbound")?.ok_or_else(|| anyhow!("missing server"))?;
-    // `server` is a bare host (IP or domain): empty or bracketed
-    // forms would only fail at dial time as an empty/garbage
-    // domain, so reject at parse time like the WG endpoint and
-    // urltest URL host rules.
-    if host.is_empty() || host.contains(['[', ']']) {
+    // `server` is a bare host (IP or domain): empty, bracketed or
+    // whitespace/control forms would only fail at dial time as an
+    // empty/garbage domain, so reject at parse time like the WG
+    // endpoint and urltest URL host rules.
+    if !is_valid_bare_host(host) {
         return Err(anyhow!("server '{host}' is not a valid host"));
     }
     let port =

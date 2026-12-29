@@ -1072,6 +1072,10 @@ pub fn validate_config(cfg: &Value) -> Result<()> {
         validate_route_section(v)?;
     }
 
+    // 11. dns server hosts (format only; the rest of the dns
+    // section is parsed by DnsClient::new on the Engine path).
+    crate::dns::validate_server_hosts(cfg)?;
+
     Ok(())
 }
 
@@ -2044,7 +2048,7 @@ fn validate_handshake_obj(v: &Value, ctx: &str) -> Result<()> {
     // Explicit handshake server must be a real host, mirroring
     // `core::server_addr` in the shadowtls/reality builders.
     if let Some(server) = v.get("server").and_then(|x| x.as_str()) {
-        if server.is_empty() || server.contains(['[', ']']) {
+        if !crate::core::is_valid_bare_host(server) {
             return Err(anyhow!("{ctx}: server '{server}' is not a valid host"));
         }
     }
@@ -2321,11 +2325,16 @@ fn validate_users(v: &Value, allowed: &[&str], ctx: &str) -> Result<()> {
     Ok(())
 }
 
-fn validate_port_bindings(v: &Value, ctx: &str) -> Result<()> {
+/// Schema-check mieru port bindings. `limit` bounds how many
+/// leading entries are checked: the outbound builder stops at
+/// the first transport-matching binding, so entries after it
+/// are inert and unchecked (MIERU-PORT-BINDINGS-LAZY-01);
+/// inbound parses every binding (`limit` = None).
+fn validate_port_bindings(v: &Value, ctx: &str, limit: Option<usize>) -> Result<()> {
     let arr = v
         .as_array()
         .ok_or_else(|| anyhow!("{ctx} must be a JSON array"))?;
-    for (i, item) in arr.iter().enumerate() {
+    for (i, item) in arr.iter().take(limit.unwrap_or(usize::MAX)).enumerate() {
         let obj = item
             .as_object()
             .ok_or_else(|| anyhow!("{ctx}[{i}] must be a JSON object"))?;
@@ -2990,7 +2999,7 @@ fn validate_inbounds(v: &Value) -> Result<()> {
         }
         if kind == "mieru" {
             if let Some((pk, pb)) = effective_port_bindings(obj) {
-                validate_port_bindings(pb, &format!("{ctx}.{pk}"))?;
+                validate_port_bindings(pb, &format!("{ctx}.{pk}"), None)?;
             }
             crate::proto_mieru::validate_semantics(item, true)?;
         }
@@ -3546,8 +3555,9 @@ fn validate_outbounds(v: &Value, seen_tags: &mut HashSet<String>) -> Result<()> 
                 crate::core::u_strict_range(item, "server_port", &ctx, 1, u16::MAX as u64)?;
             }
         }
-        // Explicit `server` must be a real host (empty/bracketed
-        // reject, mirroring `core::server_addr`), except mieru /
+        // Explicit `server` must be a real host (empty/bracketed/
+        // whitespace/control reject, mirroring
+        // `core::server_addr`), except mieru /
         // snell with a detour, whose builders treat an empty
         // server as omitted. Absent/null is completeness.
         if wired.contains(&"server") {
@@ -3558,7 +3568,7 @@ fn validate_outbounds(v: &Value, seen_tags: &mut HashSet<String>) -> Result<()> 
                         .get("detour")
                         .and_then(|x| x.as_str())
                         .is_some_and(|s| !s.is_empty());
-                if !detour_omits_empty && (server.is_empty() || server.contains(['[', ']'])) {
+                if !detour_omits_empty && !crate::core::is_valid_bare_host(server) {
                     return Err(anyhow!("{ctx}: server '{server}' is not a valid host"));
                 }
             }
@@ -3593,7 +3603,11 @@ fn validate_outbounds(v: &Value, seen_tags: &mut HashSet<String>) -> Result<()> 
         }
         if kind == "mieru" {
             if let Some((pk, pb)) = effective_port_bindings(obj) {
-                validate_port_bindings(pb, &format!("{ctx}.{pk}"))?;
+                // Outbound builder stops at the first
+                // transport-matching binding; later bindings are
+                // inert and must not be schema-checked either.
+                let limit = crate::proto_mieru::outbound_binding_check_limit(item)?;
+                validate_port_bindings(pb, &format!("{ctx}.{pk}"), limit)?;
             }
             crate::proto_mieru::validate_semantics(item, false)?;
         }
@@ -4876,5 +4890,245 @@ mod tests {
             false,
             "shadowtls handshake empty server",
         );
+    }
+    /// Nine-round rereview P2x3 (whitespace/control host,
+    /// SOCKS credential byte limit, mieru first-match binding
+    /// laziness) + same-class sweep: all three paths agree.
+    #[test]
+    fn rereview9_semantics_agree_all_paths() {
+        // ---- #1 whitespace/control host: generic server ----
+        for kind in ["socks", "http"] {
+            let base = json!({"outbounds": [{"type": kind, "tag": "o",
+                "server": "127.0.0.1", "server_port": 1080}]});
+            assert_all_paths_agree(&base, true, &format!("{kind} base"));
+            for server in [
+                "bad host",
+                "bad\thost",
+                "bad\u{1}host",
+                " example.com",
+                "example.com ",
+            ] {
+                let mut cfg = base.clone();
+                cfg["outbounds"][0]["server"] = json!(server);
+                assert_all_paths_agree(&cfg, false, &format!("{kind} server {server:?}"));
+            }
+            for server in ["example.com", "::1", "127.0.0.1"] {
+                let mut cfg = base.clone();
+                cfg["outbounds"][0]["server"] = json!(server);
+                assert_all_paths_agree(&cfg, true, &format!("{kind} server {server:?} ok"));
+            }
+        }
+        // Mieru/snell detour omits only the empty server, not a
+        // whitespace one.
+        for (kind, extra) in [
+            (
+                "mieru",
+                json!({"server_port": 8000, "username": "u", "password": "p"}),
+            ),
+            ("snell", json!({"psk": "k"})),
+        ] {
+            let mut ob = json!({"type": kind, "tag": "o", "detour": "d", "server": " "});
+            ob.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            assert_all_paths_agree(
+                &json!({"outbounds": [{"type": "direct", "tag": "d"}, ob]}),
+                false,
+                &format!("{kind} detour whitespace server"),
+            );
+        }
+        // WG endpoint / peer address / legacy server.
+        let wg_key = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+        let wg = json!({"endpoints": [{"type": "wireguard", "tag": "wg",
+                "address": ["10.0.0.2/32"], "private_key": wg_key,
+                "peers": [{"public_key": wg_key, "endpoint": "127.0.0.1:51820",
+                    "allowed_ips": ["0.0.0.0/0"]}]}],
+            "outbounds": [{"type": "direct", "tag": "d"}]});
+        for ep in ["bad host:51820", "bad\u{7f}host:51820"] {
+            let mut cfg = wg.clone();
+            cfg["endpoints"][0]["peers"][0]["endpoint"] = json!(ep);
+            assert_all_paths_agree(&cfg, false, &format!("wg endpoint {ep:?}"));
+        }
+        let mut cfg = wg.clone();
+        cfg["endpoints"][0]["peers"][0] = json!({"public_key": wg_key,
+            "address": "bad host", "port": 51820, "allowed_ips": ["0.0.0.0/0"]});
+        assert_all_paths_agree(&cfg, false, "wg peer address whitespace");
+        assert_all_paths_agree(
+            &json!({"outbounds": [{"type": "wireguard", "tag": "wg",
+                "private_key": wg_key, "peer_public_key": wg_key,
+                "server": "bad host", "server_port": 51820,
+                "allowed_ips": ["0.0.0.0/0"]}]}),
+            false,
+            "wg legacy server whitespace",
+        );
+        // Handshake server (shadowtls inbound + SNI map).
+        let st = json!({"inbounds": [
+                {"type": "socks", "tag": "in", "listen": "127.0.0.1", "listen_port": 1080},
+                {"type": "shadowtls", "tag": "st", "listen": "127.0.0.1",
+                 "listen_port": 8443, "version": 3, "password": "pw",
+                 "handshake": {"server": "127.0.0.1", "server_port": 443},
+                 "detour": "in"}],
+            "outbounds": [{"type": "direct", "tag": "d"}]});
+        assert_all_paths_agree(&st, true, "shadowtls handshake base");
+        let mut cfg = st.clone();
+        cfg["inbounds"][1]["handshake"]["server"] = json!("bad host");
+        assert_all_paths_agree(&cfg, false, "shadowtls handshake whitespace server");
+        let mut cfg = st.clone();
+        cfg["inbounds"][1]["handshake_for_server_name"] =
+            json!({"example.com": {"server": "bad host", "server_port": 443}});
+        assert_all_paths_agree(
+            &cfg,
+            false,
+            "shadowtls handshake_for_server_name whitespace",
+        );
+        // DNS server host: modern + legacy forms.
+        for (server, ok) in [
+            (
+                json!({"type": "udp", "tag": "u", "server": "bad host"}),
+                false,
+            ),
+            (
+                json!({"type": "https", "tag": "u", "server": "bad\thost"}),
+                false,
+            ),
+            (json!({"type": "udp", "tag": "u", "server": "::1"}), true),
+            (json!({"type": "udp", "tag": "u", "server": ""}), false),
+            (json!({"tag": "u", "address": ""}), false),
+            (json!({"tag": "u", "address": "bad host"}), false),
+            (json!({"tag": "u", "address": "tls://bad host:853"}), false),
+            (json!({"tag": "u", "address": "bad host:53"}), false),
+            (json!({"tag": "u", "address": ":53"}), false),
+            (json!({"tag": "u", "address": "[::1]:53"}), true),
+            (json!({"tag": "u", "address": "1.1.1.1"}), true),
+        ] {
+            assert_all_paths_agree(
+                &json!({"dns": {"servers": [server]},
+                    "outbounds": [{"type": "direct", "tag": "d"}]}),
+                ok,
+                "dns server host",
+            );
+        }
+        // Clash API external_controller host.
+        for (addr, ok) in [("127.0.0.1:9090", true), ("bad host:9090", false)] {
+            assert_all_paths_agree(
+                &json!({"experimental": {"clash_api": {"external_controller": addr}},
+                    "outbounds": [{"type": "direct", "tag": "d"}]}),
+                ok,
+                &format!("clash external_controller {addr:?}"),
+            );
+        }
+
+        // ---- #2 SOCKS credential 255-byte limit ----
+        let socks = json!({"outbounds": [{"type": "socks", "tag": "s",
+            "server": "127.0.0.1", "server_port": 1080}]});
+        for (user, pass, ok, label) in [
+            (Some("a".repeat(255)), None, true, "username 255B"),
+            (Some("a".repeat(256)), None, false, "username 256B"),
+            (
+                Some("u".to_string()),
+                Some("p".repeat(255)),
+                true,
+                "password 255B",
+            ),
+            (
+                Some("u".to_string()),
+                Some("p".repeat(256)),
+                false,
+                "password 256B",
+            ),
+            (
+                None,
+                Some("p".repeat(256)),
+                true,
+                "password inert without username",
+            ),
+            (
+                Some(String::new()),
+                Some("p".repeat(256)),
+                true,
+                "password inert empty username",
+            ),
+            (
+                Some("\u{e9}".repeat(127) + "a"),
+                None,
+                true,
+                "username 255B multibyte",
+            ),
+            (
+                Some("\u{e9}".repeat(128)),
+                None,
+                false,
+                "username 256B multibyte",
+            ),
+        ] {
+            let mut cfg = socks.clone();
+            if let Some(u) = user {
+                cfg["outbounds"][0]["username"] = json!(u);
+            }
+            if let Some(pw) = pass {
+                cfg["outbounds"][0]["password"] = json!(pw);
+            }
+            assert_all_paths_agree(&cfg, ok, label);
+        }
+
+        // ---- #3 mieru bindings after first match are inert ----
+        let mieru_out = json!({"outbounds": [{"type": "mieru", "tag": "m",
+            "server": "127.0.0.1", "server_port": 8000,
+            "username": "u", "password": "p"}]});
+        let mieru_in = json!({"inbounds": [{"type": "mieru", "tag": "m",
+                "listen": "127.0.0.1", "listen_port": 8000,
+                "users": [{"name": "u", "password": "p"}]}],
+            "outbounds": [{"type": "direct", "tag": "d"}]});
+        for (bindings, ok, label) in [
+            (
+                json!([{"protocol": "TCP", "port": 443}, {"protocol": 123, "port": 444}]),
+                true,
+                "outbound later binding wrong-typed protocol inert",
+            ),
+            (
+                json!([{"protocol": "TCP", "port": 443}, {"protocol": "TCP", "port": 444, "bogus": 1}]),
+                true,
+                "outbound later binding unknown field inert",
+            ),
+            (
+                json!([{"protocol": "TCP", "port": 443}, 123]),
+                true,
+                "outbound later binding non-object inert",
+            ),
+            (
+                json!([{"protocol": "UDP", "port": 443}, {"protocol": 123, "port": 444}]),
+                false,
+                "outbound binding before match still checked",
+            ),
+            (
+                json!([{"protocol": "UDP", "port": "abc"}, {"protocol": "TCP", "port": 443}]),
+                false,
+                "outbound non-matching binding port still parsed",
+            ),
+            (
+                json!([{"protocol": 123, "port": 443}]),
+                false,
+                "outbound first binding wrong-typed protocol",
+            ),
+        ] {
+            let mut cfg = mieru_out.clone();
+            cfg["outbounds"][0]["portBindings"] = bindings;
+            assert_all_paths_agree(&cfg, ok, label);
+        }
+        // UDP transport: first UDP binding ends the scan.
+        let mut cfg = mieru_out.clone();
+        cfg["outbounds"][0]["transport"] = json!("UDP");
+        cfg["outbounds"][0]["portBindings"] = json!([{"protocol": "TCP", "port": 443}, {"protocol": "UDP", "port": 444}, {"protocol": 123, "port": 445}]);
+        assert_all_paths_agree(&cfg, true, "mieru udp first match stops scan");
+        // Inbound parses every binding.
+        for bindings in [
+            json!([{"protocol": "TCP", "port": 443}, {"protocol": 123, "port": 444}]),
+            json!([{"protocol": "TCP", "port": 443}, {"protocol": "TCP", "port": 444, "bogus": 1}]),
+            json!([{"protocol": "TCP", "port": 443}, 123]),
+        ] {
+            let mut cfg = mieru_in.clone();
+            cfg["inbounds"][0]["portBindings"] = bindings;
+            assert_all_paths_agree(&cfg, false, "mieru inbound later binding checked");
+        }
     }
 }

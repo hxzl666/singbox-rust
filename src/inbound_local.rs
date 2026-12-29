@@ -984,8 +984,10 @@ fn parse_host_port(authority: &str, default_port: Option<u16>) -> Result<Addr> {
             .map_err(|_| anyhow!("invalid ipv6 authority: {authority}"))?;
         return Ok(Addr::Socket(SocketAddr::new(IpAddr::V6(ip), port)));
     }
-    if host.is_empty() || host.contains(['[', ']']) {
-        return Err(anyhow!("empty or bracketed host in authority: {authority}"));
+    if !is_valid_bare_host(host) {
+        return Err(anyhow!(
+            "empty, bracketed or whitespace/control host in authority: {authority}"
+        ));
     }
     if let Ok(ip) = host.parse::<IpAddr>() {
         Ok(Addr::Socket(SocketAddr::new(ip, port)))

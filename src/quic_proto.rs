@@ -2831,8 +2831,10 @@ fn parse_host_port(s: &str) -> Result<Addr> {
             port,
         )));
     }
-    if host.is_empty() || host.contains(['[', ']']) {
-        return Err(anyhow!("bad host:port {s} (empty or bracketed host)"));
+    if !core::is_valid_bare_host(host) {
+        return Err(anyhow!(
+            "bad host:port {s} (empty, bracketed or whitespace/control host)"
+        ));
     }
     Ok(Addr::Domain(host.to_string(), port))
 }

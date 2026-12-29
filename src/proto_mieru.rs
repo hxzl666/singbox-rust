@@ -418,6 +418,45 @@ fn parse_port_bindings(
     }
 }
 
+/// How many leading `portBindings` entries the outbound builder
+/// actually reads: it stops at the first binding matching the
+/// configured transport, so later bindings are inert and
+/// `validate_config` must not schema-check them either
+/// (MIERU-PORT-BINDINGS-LAZY-01). `None` = no match (or no
+/// bindings), check all. Mirrors `parse_port_bindings`'
+/// first_only loop for the object/protocol decisions that
+/// determine where it stops; port values are checked by
+/// `validate_semantics` via the same parser.
+pub(crate) fn outbound_binding_check_limit(v: &Value) -> Result<Option<usize>> {
+    let transport = parse_transport(v)?;
+    let bindings_val = v
+        .get("portBindings")
+        .filter(|x| !x.is_null())
+        .or_else(|| v.get("port_bindings").filter(|x| !x.is_null()));
+    let Some(bindings_val) = bindings_val else {
+        return Ok(None);
+    };
+    let items = bindings_val
+        .as_array()
+        .ok_or_else(|| anyhow!("mieru: portBindings must be an array, got {bindings_val}"))?;
+    for (idx, item) in items.iter().enumerate() {
+        if !item.is_object() {
+            return Err(anyhow!(
+                "mieru: portBindings[{idx}] must be an object, got {item}"
+            ));
+        }
+        let bctx = format!("mieru portBindings[{idx}]");
+        let proto = match s_strict(item, "protocol", &bctx)? {
+            None => Transport::Tcp,
+            Some(p) => parse_transport_str(p, "portBindings.protocol")?,
+        };
+        if proto == transport {
+            return Ok(Some(idx + 1));
+        }
+    }
+    Ok(None)
+}
+
 fn parse_outbound_config(v: &Value, reg: &Registry) -> Result<OutboundConfig> {
     check_traffic_pattern(v)?;
     let tag = s_strict(v, "tag", "mieru outbound")?
@@ -452,7 +491,7 @@ fn parse_outbound_config(v: &Value, reg: &Registry) -> Result<OutboundConfig> {
         .ok_or_else(|| anyhow!("mieru outbound: missing password"))?;
 
     let server = match s_strict(v, "server", "mieru outbound")?.filter(|x| !x.is_empty()) {
-        Some(host) if host.contains(['[', ']']) => {
+        Some(host) if !is_valid_bare_host(host) => {
             return Err(anyhow!(
                 "mieru outbound: server '{host}' is not a valid host"
             ));
@@ -529,11 +568,12 @@ pub(crate) fn validate_semantics(v: &Value, inbound: bool) -> Result<()> {
     // outbound stops at the first transport match, so bindings
     // after it are inert and not checked.
     parse_port_bindings(v, transport, !inbound)?;
-    // Bracketed server host rejects like the builder (empty is
-    // completeness / detour-omitted, left to the builder).
+    // Bracketed/whitespace/control server host rejects like the
+    // builder (empty is completeness / detour-omitted, left to
+    // the builder).
     if !inbound {
         if let Some(host) = s_strict(v, "server", "mieru outbound")? {
-            if host.contains(['[', ']']) {
+            if !host.is_empty() && !is_valid_bare_host(host) {
                 return Err(anyhow!(
                     "mieru outbound: server '{host}' is not a valid host"
                 ));

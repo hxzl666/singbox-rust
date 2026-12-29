@@ -15,10 +15,37 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 
+/// RFC 1929 length-prefixed credentials: username/password are
+/// each at most 255 *bytes* (UTF-8). Checked at build/validate
+/// time, not after the server picks username/password auth
+/// (SOCKS-AUTH-LEN-01). Only applies when a non-empty username
+/// makes the credentials live; an empty/absent username leaves
+/// `password` inert exactly like the builder.
+fn check_socks_auth_len(username: Option<&str>, password: Option<&str>, ctx: &str) -> Result<()> {
+    if let Some(user) = username.filter(|u| !u.is_empty()) {
+        if user.len() > 255 {
+            return Err(anyhow!(
+                "{ctx}: username exceeds 255 bytes ({} bytes)",
+                user.len()
+            ));
+        }
+        if let Some(pass) = password {
+            if pass.len() > 255 {
+                return Err(anyhow!(
+                    "{ctx}: password exceeds 255 bytes ({} bytes)",
+                    pass.len()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// `validate_config` entry point: enum/format value semantics of
 /// the basic outbounds via the builders' own rules (socks
-/// `version` must be "5" when present, urltest `url` must parse
-/// when present). Completeness stays with the builders.
+/// `version` must be "5" when present, socks credentials within
+/// the RFC 1929 255-byte limit, urltest `url` must parse when
+/// present). Completeness stays with the builders.
 pub(crate) fn validate_semantics(kind: &str, v: &Value) -> Result<()> {
     match kind {
         "socks" => {
@@ -29,6 +56,11 @@ pub(crate) fn validate_semantics(kind: &str, v: &Value) -> Result<()> {
                     ));
                 }
             }
+            check_socks_auth_len(
+                s_strict(v, "username", "socks outbound")?,
+                s_strict(v, "password", "socks outbound")?,
+                "socks outbound",
+            )?;
             Ok(())
         }
         "urltest" => {
@@ -470,6 +502,7 @@ impl SocksOutbound {
         }
         let username = s_strict(v, "username", &ctx)?;
         let password = s_strict(v, "password", &ctx)?;
+        check_socks_auth_len(username, password, &ctx)?;
         let auth = username
             .filter(|u| !u.is_empty())
             .map(|u| (u.to_string(), password.unwrap_or("").to_string()));
@@ -861,10 +894,7 @@ fn parse_url_addr(url: &str) -> Result<Addr> {
             .map_err(|_| anyhow!("invalid ipv6 in url: {url}"))?;
         return Ok(Addr::Socket(SocketAddr::new(IpAddr::V6(ip), port)));
     }
-    if host.is_empty()
-        || host.contains(['[', ']', ':'])
-        || host.chars().any(|c| c.is_whitespace() || c.is_control())
-    {
+    if !is_valid_bare_host(host) || host.contains(':') {
         return Err(anyhow!("invalid host in url: {url}"));
     }
     if let Ok(ip) = host.parse::<IpAddr>() {

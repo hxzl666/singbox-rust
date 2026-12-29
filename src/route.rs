@@ -2338,8 +2338,8 @@ fn parse_http_url(url: &str) -> Result<ParsedUrl> {
     } else {
         (authority.to_string(), default_port)
     };
-    if host.is_empty() {
-        return Err(anyhow!("empty host in url: {url}"));
+    if host.is_empty() || host_contains_ws_or_control(&host) {
+        return Err(anyhow!("invalid host in url: {url}"));
     }
 
     Ok(ParsedUrl {

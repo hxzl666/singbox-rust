@@ -39,7 +39,7 @@
 //!   write-only socket pretending to be a stream)
 
 use crate::compat::ClashApiConfig as CompatClashConfig;
-use crate::core::{arr, kind_of, s, u, Addr, Registry};
+use crate::core::{arr, is_valid_bare_host, kind_of, s, u, Addr, Registry};
 use crate::route::Router;
 use anyhow::{anyhow, Result};
 use serde_json::{json, Map, Value};
@@ -277,9 +277,9 @@ fn normalize_controller_addr(raw: &str) -> Result<String> {
     let (host, port_s) = normalized.rsplit_once(':').ok_or_else(|| {
         anyhow!("experimental.clash_api.external_controller: invalid address '{raw}'")
     })?;
-    if host.is_empty() {
+    if !is_valid_bare_host(host) {
         return Err(anyhow!(
-            "experimental.clash_api.external_controller: missing host in '{raw}'"
+            "experimental.clash_api.external_controller: invalid host in '{raw}'"
         ));
     }
     let _port: u16 = port_s.parse().map_err(|_| {

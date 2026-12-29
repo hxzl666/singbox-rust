@@ -1391,8 +1391,10 @@ fn parse_wg_endpoint(ep: &str) -> Result<Addr> {
             .map_err(|_| anyhow!("bad wg endpoint '{ep}' (bracketed host must be IPv6)"))?;
         return Ok(Addr::Socket(SocketAddr::new(IpAddr::V6(ip), port)));
     }
-    if h.is_empty() || h.contains(['[', ']']) {
-        return Err(anyhow!("bad wg endpoint '{ep}' (empty or bracketed host)"));
+    if !core::is_valid_bare_host(h) {
+        return Err(anyhow!(
+            "bad wg endpoint '{ep}' (empty, bracketed or whitespace/control host)"
+        ));
     }
     Ok(match h.parse::<IpAddr>() {
         Ok(ip) => Addr::Socket(SocketAddr::new(ip, port)),
@@ -1405,7 +1407,7 @@ fn parse_wg_endpoint(ep: &str) -> Result<Addr> {
 /// the builder and `validate_config` so an empty/bracketed host
 /// cannot slip through as an empty domain.
 fn parse_wg_peer_address(host: &str, port: u16, ctx: &str) -> Result<Addr> {
-    if host.is_empty() || host.contains(['[', ']']) {
+    if !core::is_valid_bare_host(host) {
         return Err(anyhow!("{ctx} address '{host}' is not a valid host"));
     }
     Ok(match host.parse::<IpAddr>() {
@@ -1445,7 +1447,7 @@ pub(crate) fn validate_wireguard_semantics(v: &Value) -> Result<()> {
             core::u_strict_range(v, "server_port", "wireguard", 1, u16::MAX as u64)?;
         }
         if let Some(server) = core::s_strict(v, "server", "wireguard")? {
-            if server.is_empty() || server.contains(['[', ']']) {
+            if !core::is_valid_bare_host(server) {
                 return Err(anyhow!("wireguard server '{server}' is not a valid host"));
             }
         }
