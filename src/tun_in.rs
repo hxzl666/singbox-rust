@@ -2110,10 +2110,8 @@ pub(crate) fn parse_transparent_config(v: &Value, tproxy: bool) -> Result<(Strin
     } else {
         format!("{kind} inbound '{tag}'")
     };
-    if tproxy {
-        if core::s_strict(v, "network", &ctx)?.is_some_and(|s| !s.is_empty()) {
-            return Err(anyhow!("{ctx}: field 'network' is not implemented"));
-        }
+    if tproxy && core::s_strict(v, "network", &ctx)?.is_some_and(|s| !s.is_empty()) {
+        return Err(anyhow!("{ctx}: field 'network' is not implemented"));
     }
     let ip = core::parse_listen_ip(v, &ctx, "0.0.0.0")?;
     // 0..=65535 allows ephemeral listen while preventing narrowing wraps (e.g. 65537 -> 1).

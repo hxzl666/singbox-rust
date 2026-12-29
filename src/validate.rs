@@ -1046,7 +1046,12 @@ pub fn validate_config(cfg: &Value) -> Result<()> {
     }
 
     // 7 & 9. endpoints + outbounds share one tag namespace in Registry.
+    // Outbounds first so endpoint/outbound duplicate tags are
+    // reported before endpoint semantics errors.
     let mut outbound_tags = HashSet::new();
+    if let Some(v) = obj.get("outbounds").filter(|v| !v.is_null()) {
+        validate_outbounds(v, &mut outbound_tags)?;
+    }
     if let Some(v) = obj.get("endpoints").filter(|v| !v.is_null()) {
         validate_endpoints(v, &mut outbound_tags)?;
     }
@@ -1054,11 +1059,6 @@ pub fn validate_config(cfg: &Value) -> Result<()> {
     // 8. inbounds
     if let Some(v) = obj.get("inbounds").filter(|v| !v.is_null()) {
         validate_inbounds(v)?;
-    }
-
-    // 9. outbounds
-    if let Some(v) = obj.get("outbounds").filter(|v| !v.is_null()) {
-        validate_outbounds(v, &mut outbound_tags)?;
     }
 
     // 9b. Outbound/endpoint dependency graph (detour + selector/urltest
@@ -1319,6 +1319,8 @@ fn validate_endpoints(v: &Value, seen_tags: &mut HashSet<String>) -> Result<()> 
     let arr = v
         .as_array()
         .ok_or_else(|| anyhow!("endpoints must be a JSON array"))?;
+    // Pass 1: tags/types only, so duplicate outbound/endpoint tags
+    // are reported before per-endpoint semantics errors.
     for (idx, ep) in arr.iter().enumerate() {
         let obj = ep
             .as_object()
@@ -1336,6 +1338,10 @@ fn validate_endpoints(v: &Value, seen_tags: &mut HashSet<String>) -> Result<()> 
         if let Some(tv) = obj.get("type").filter(|x| !x.is_null()) {
             check_field_type(&format!("endpoints[{idx}]"), "type", tv, FieldType::Str)?;
         }
+    }
+    // Pass 2: per-endpoint semantics.
+    for (idx, ep) in arr.iter().enumerate() {
+        let obj = ep.as_object().expect("checked in pass 1");
         let kind = obj.get("type").and_then(|x| x.as_str()).unwrap_or("");
         match kind {
             "wireguard" => validate_wireguard_endpoint(ep, &format!("endpoints[{idx}]"))?,

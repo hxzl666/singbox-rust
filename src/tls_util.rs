@@ -34,7 +34,7 @@
 //! | Byte-level ClientHello / JA3 / JA4 equivalence | not implemented, never claimed |
 //! | QUIC / REALITY / shadowtls transports | shaping not applied (one-time warning) |
 
-use crate::core::{b, b_strict, check_tls_server_name, s, s_strict, BoxStream};
+use crate::core::{b, b_strict, s, s_strict, BoxStream};
 use anyhow::{anyhow, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};

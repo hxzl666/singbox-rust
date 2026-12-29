@@ -42,8 +42,7 @@
 //! backend is tracked on the merge branch, do not claim L4 here.
 
 use crate::core::{
-    b, b_strict, check_server_name, is_valid_bare_host, kind_of, s_strict, u_strict_range, Addr,
-    BoxStream,
+    b, b_strict, check_server_name, is_valid_bare_host, s_strict, u_strict_range, Addr, BoxStream,
 };
 use crate::tls_util::{RecordGatedStream, VisionWire};
 use anyhow::{anyhow, Result};
