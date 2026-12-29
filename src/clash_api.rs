@@ -19,11 +19,37 @@
 //!   concept in this kernel's config model; truthful empty, not faked data)
 //! - `GET /dns/query?name=&type=` — real DNS exchange via the router's
 //!   DNS client
+//! - `GET /traffic` — real measured upload/download rate (`{"up", "down"}`
+//!   in bytes/sec) from metered TCP relay totals; supports both plain HTTP
+//!   (sampled delta since previous call, first call `0/0`) and RFC6455
+//!   WebSocket streaming (1s interval, per-WS-connection delta)
+//! - `GET /connections` — live connection snapshot + cumulative global
+//!   `uploadTotal`/`downloadTotal`; supports both plain HTTP and RFC6455
+//!   WebSocket streaming (1s interval)
+//! - `GET /connections/{id}` — single live connection snapshot (or 404)
+//! - `DELETE /connections` — closes all live metered relays (204)
+//! - `DELETE /connections/{id}` — closes a single live metered relay (204,
+//!   or 404 if not found)
 //! - `GET /ui/*` — static `external_ui` directory (traversal-guarded,
 //!   served without auth like mihomo; download is not implemented and
 //!   `external_ui_download_url` is rejected at config time)
 //! - `OPTIONS *` — CORS preflight honoring `access_control_allow_origin` and
 //!   `access_control_allow_private_network`
+//!
+//! Traffic & connection tracking approximations (explicit, never fabricated):
+//! - Counted bytes come from metered TCP relays (`a -> b` upload, `b -> a`
+//!   download), including QUIC/Hysteria2/TUIC TCP streams via
+//!   `relay_split_counted`.
+//! - NOT counted: UDP datagram paths, protocol-internal unmetered pumps
+//!   (`relay_split_unmetered`, by design to avoid double counting),
+//!   handshake/leftover bytes written before a relay starts, and DNS hijack.
+//! - ShadowTLS unauthenticated probe splice is metered, so its bytes count
+//!   as traffic.
+//! - `/connections` metadata is approximate: the relay layer has no
+//!   destination/inbound/outbound metadata, so `network` is `"tcp"` and
+//!   unavailable metadata fields are empty strings (never fabricated).
+//! - Plain `GET /traffic` returns a sampled delta rate over elapsed time
+//!   since the prior call (first call returns `0/0`).
 //!
 //! Cache file (`experimental.cache_file`, incl. legacy `clash_api`
 //! store_*/cache_file/cache_id migration via `crate::compat`): atomic
@@ -33,27 +59,30 @@
 //!
 //! Explicitly unimplemented (`501 Not Implemented` JSON, never fake success):
 //! - `PUT /configs` — config reload not implemented (API-01; was unconditional 204)
-//! - `GET /connections` — live connection tracking not implemented
-//! - `GET /traffic`, `GET /logs`, `GET /memory` — WebSocket streaming not
-//!   implemented (API-04; 501 also when `Upgrade: websocket` is sent, no
-//!   write-only socket pretending to be a stream)
+//! - `GET /logs`, `GET /memory` — WebSocket streaming not implemented
+//!   (API-04; 501 also when `Upgrade: websocket` is sent, no write-only
+//!   socket pretending to be a stream)
 
 use crate::compat::ClashApiConfig as CompatClashConfig;
 use crate::core::{arr, is_valid_bare_host, kind_of, s, u, Addr, Registry};
 use crate::route::Router;
 use anyhow::{anyhow, Result};
+use base64::Engine as _;
 use serde_json::{json, Map, Value};
+use sha1::{Digest, Sha1};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
 
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_BODY_BYTES: usize = 1024 * 1024;
+const MAX_WS_CLIENT_FRAME: usize = 64 * 1024;
+const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
 
 // ---------------------------------------------------------------------------
@@ -489,6 +518,7 @@ pub struct ClashApi {
     snapshot: ConfigSnapshot,
     rules: Vec<Value>,
     final_outbound: String,
+    rate_sampler: crate::traffic::RateSampler,
 }
 
 impl ClashApi {
@@ -615,6 +645,7 @@ impl ClashApi {
             snapshot,
             rules,
             final_outbound,
+            rate_sampler: crate::traffic::RateSampler::new(),
         })))
     }
 
@@ -746,6 +777,20 @@ impl ClashApi {
         auth.strip_prefix("Bearer ") == Some(expected)
     }
 
+    /// Auth for WebSocket upgrades: accepts `Authorization: Bearer <secret>`
+    /// or `?token=<secret>` query fallback (browsers cannot set custom headers
+    /// on WebSocket handshakes; mihomo behaviour). Open when no secret is set.
+    fn check_ws_auth(&self, req: &HttpRequest) -> bool {
+        let Some(expected) = self.cfg.secret.as_deref() else {
+            return true;
+        };
+        if self.check_auth(&req.headers) {
+            return true;
+        }
+        let query = parse_query_string(&req.target);
+        query.get("token").map(|s| s.as_str()) == Some(expected)
+    }
+
     fn dispatch(&self, req: &HttpRequest) -> HttpResponse {
         let origin = req.headers.get("origin").map(|s| s.as_str());
 
@@ -830,16 +875,35 @@ impl ClashApi {
                 _ => HttpResponse::method_not_allowed(),
             },
             "/connections" => match req.method.as_str() {
-                "GET" | "DELETE" => HttpResponse::json(
+                "GET" if is_ws_upgrade_attempt(req) => HttpResponse::json(
                     501,
                     "Not Implemented",
                     &json!({
-                        "message": "connection tracking is not implemented in this kernel"
+                        "message": "WebSocket streaming for /connections requires the async server path"
                     }),
                 ),
+                "GET" => HttpResponse::json(200, "OK", &connections_snapshot_json()),
+                "DELETE" => {
+                    let _ = crate::traffic::close_all();
+                    HttpResponse::no_content()
+                }
                 _ => HttpResponse::method_not_allowed(),
             },
-            "/traffic" | "/logs" | "/memory" => match req.method.as_str() {
+            "/traffic" => match req.method.as_str() {
+                "GET" if is_ws_upgrade_attempt(req) => HttpResponse::json(
+                    501,
+                    "Not Implemented",
+                    &json!({
+                        "message": "WebSocket streaming for /traffic requires the async server path"
+                    }),
+                ),
+                "GET" => {
+                    let (up, down) = self.rate_sampler.sample();
+                    HttpResponse::json(200, "OK", &json!({ "up": up, "down": down }))
+                }
+                _ => HttpResponse::method_not_allowed(),
+            },
+            "/logs" | "/memory" => match req.method.as_str() {
                 "GET" => HttpResponse::json(
                     501,
                     "Not Implemented",
@@ -881,17 +945,29 @@ impl ClashApi {
                         self.handle_proxy_subroute(&req.method, rest, &req.body)
                     }
                 } else if let Some(rest) = path.strip_prefix("/connections/") {
-                    // DELETE /connections/{id}: same explicit 501 as the list.
                     if !rest.is_empty() && !rest.contains('/') {
-                        match req.method.as_str() {
-                            "DELETE" | "GET" => HttpResponse::json(
-                                501,
-                                "Not Implemented",
-                                &json!({
-                                    "message": "connection tracking is not implemented in this kernel"
-                                }),
-                            ),
-                            _ => HttpResponse::method_not_allowed(),
+                        match percent_decode(rest) {
+                            Err(e) => HttpResponse::bad_request(&format!(
+                                "invalid connection id encoding: {e}"
+                            )),
+                            Ok(id) => match req.method.as_str() {
+                                "GET" => match crate::traffic::get(&id) {
+                                    Some(c) => HttpResponse::json(200, "OK", &connection_json(&c)),
+                                    None => HttpResponse::not_found(&format!(
+                                        "connection not found: {id}"
+                                    )),
+                                },
+                                "DELETE" => {
+                                    if crate::traffic::close(&id) {
+                                        HttpResponse::no_content()
+                                    } else {
+                                        HttpResponse::not_found(&format!(
+                                            "connection not found: {id}"
+                                        ))
+                                    }
+                                }
+                                _ => HttpResponse::method_not_allowed(),
+                            },
                         }
                     } else {
                         HttpResponse::not_found("not found")
@@ -1589,7 +1665,7 @@ impl HttpResponse {
     }
 }
 
-async fn read_http_request(stream: &mut TcpStream) -> Result<Option<HttpRequest>> {
+async fn read_http_request(stream: &mut TcpStream) -> Result<Option<(HttpRequest, Vec<u8>)>> {
     let mut buf = Vec::with_capacity(1024);
     let mut tmp = [0u8; 2048];
 
@@ -1670,35 +1746,369 @@ async fn read_http_request(stream: &mut TcpStream) -> Result<Option<HttpRequest>
         }
         body.extend_from_slice(&tmp[..n]);
     }
-    body.truncate(content_length);
+    let leftover = body.split_off(content_length);
 
-    Ok(Some(HttpRequest {
-        method,
-        target,
-        headers,
-        body,
-    }))
+    Ok(Some((
+        HttpRequest {
+            method,
+            target,
+            headers,
+            body,
+        },
+        leftover,
+    )))
 }
 
 fn find_header_end(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|w| w == b"\r\n\r\n")
 }
 
-async fn handle_connection(mut stream: TcpStream, api: Arc<ClashApi>) -> Result<()> {
-    let resp = match read_http_request(&mut stream).await {
-        Ok(Some(req)) => match api.dispatch_async(&req).await {
-            Some(resp) => resp,
-            None => api.dispatch(&req),
+/// Build mihomo-compatible single connection JSON.
+/// Metadata is approximate (`network: "tcp"`, unavailable fields left empty).
+fn connection_json(c: &crate::traffic::ConnSnapshot) -> Value {
+    json!({
+        "id": c.id,
+        "metadata": {
+            "network": "tcp",
+            "type": "",
+            "sourceIP": "",
+            "destinationIP": "",
+            "sourcePort": "",
+            "destinationPort": "",
+            "inboundIP": "",
+            "inboundPort": "",
+            "inboundName": "",
+            "inboundUser": "",
+            "host": "",
+            "dnsMode": "",
+            "uid": 0,
+            "process": "",
+            "processPath": "",
+            "specialProxy": "",
+            "specialRules": "",
+            "remoteDestination": "",
+            "sniffHost": ""
         },
-        Ok(None) => return Ok(()),
-        Err(e) => HttpResponse::bad_request(&e.to_string()),
+        "upload": c.upload,
+        "download": c.download,
+        "start": crate::traffic::format_rfc3339_utc(c.start),
+        "chains": [],
+        "rule": "",
+        "rulePayload": ""
+    })
+}
+
+fn connections_snapshot_json() -> Value {
+    let (upload_total, download_total) = crate::traffic::totals();
+    let conns: Vec<Value> = crate::traffic::snapshot()
+        .iter()
+        .map(connection_json)
+        .collect();
+    json!({
+        "downloadTotal": download_total,
+        "uploadTotal": upload_total,
+        "connections": conns
+    })
+}
+
+fn is_ws_upgrade_attempt(req: &HttpRequest) -> bool {
+    req.headers.contains_key("upgrade")
+        || req.headers.contains_key("sec-websocket-key")
+        || req.headers.get("connection").is_some_and(|v| {
+            v.split(',')
+                .any(|tok| tok.trim().eq_ignore_ascii_case("upgrade"))
+        })
+}
+
+fn ws_accept_key(key: &str) -> String {
+    let mut hasher = Sha1::new();
+    hasher.update(key.as_bytes());
+    hasher.update(WS_GUID.as_bytes());
+    base64::engine::general_purpose::STANDARD.encode(hasher.finalize())
+}
+
+/// Encode a single unmasked RFC6455 server->client frame (FIN=1).
+fn encode_ws_frame(opcode: u8, payload: &[u8]) -> Vec<u8> {
+    let len = payload.len();
+    let hdr_len = if len < 126 {
+        2
+    } else if len <= u16::MAX as usize {
+        4
+    } else {
+        10
     };
+    let mut out = Vec::with_capacity(hdr_len + len);
+    out.push(0x80 | (opcode & 0x0F));
+    if len < 126 {
+        out.push(len as u8);
+    } else if len <= u16::MAX as usize {
+        out.push(126);
+        out.extend_from_slice(&(len as u16).to_be_bytes());
+    } else {
+        out.push(127);
+        out.extend_from_slice(&(len as u64).to_be_bytes());
+    }
+    out.extend_from_slice(payload);
+    out
+}
+
+/// Parse one RFC6455 frame from `buf` if complete; returns `Ok(None)` when
+/// more bytes are needed. Drains consumed bytes on success.
+fn try_parse_ws_frame(buf: &mut Vec<u8>) -> Result<Option<(u8, Vec<u8>)>> {
+    if buf.len() < 2 {
+        return Ok(None);
+    }
+    let opcode = buf[0] & 0x0F;
+    let masked = (buf[1] & 0x80) != 0;
+    let len7 = (buf[1] & 0x7F) as usize;
+    let (hdr_len, payload_len): (usize, u64) = if len7 < 126 {
+        (2, len7 as u64)
+    } else if len7 == 126 {
+        if buf.len() < 4 {
+            return Ok(None);
+        }
+        (4, u16::from_be_bytes([buf[2], buf[3]]) as u64)
+    } else {
+        if buf.len() < 10 {
+            return Ok(None);
+        }
+        let n = u64::from_be_bytes(buf[2..10].try_into().unwrap());
+        if (n & (1 << 63)) != 0 {
+            return Err(anyhow!("ws frame length has MSB set"));
+        }
+        (10, n)
+    };
+
+    // RFC6455 §5.5: control frames (opcodes 0x8..=0xF) must have payload <= 125.
+    if (opcode & 0x08) != 0 && payload_len > 125 {
+        return Err(anyhow!("ws control frame payload exceeds 125 bytes"));
+    }
+    if payload_len > MAX_WS_CLIENT_FRAME as u64 {
+        return Err(anyhow!("ws client frame payload exceeds limit"));
+    }
+
+    let mask_len = if masked { 4 } else { 0 };
+    let total_len = hdr_len + mask_len + payload_len as usize;
+    if buf.len() < total_len {
+        return Ok(None);
+    }
+
+    let mut payload = buf[hdr_len + mask_len..total_len].to_vec();
+    if masked {
+        let mask = [
+            buf[hdr_len],
+            buf[hdr_len + 1],
+            buf[hdr_len + 2],
+            buf[hdr_len + 3],
+        ];
+        for (i, b) in payload.iter_mut().enumerate() {
+            *b ^= mask[i & 3];
+        }
+    }
+    buf.drain(..total_len);
+    Ok(Some((opcode, payload)))
+}
+
+/// Cancel-safe RFC6455 frame reader over an `AsyncRead`.
+struct WsFrameReader<R> {
+    reader: R,
+    buf: Vec<u8>,
+}
+
+impl<R: AsyncRead + Unpin> WsFrameReader<R> {
+    fn new(reader: R, leftover: Vec<u8>) -> Self {
+        Self {
+            reader,
+            buf: leftover,
+        }
+    }
+
+    async fn next_frame(&mut self) -> Result<Option<(u8, Vec<u8>)>> {
+        loop {
+            if let Some(frame) = try_parse_ws_frame(&mut self.buf)? {
+                return Ok(Some(frame));
+            }
+            if self.buf.len() > MAX_WS_CLIENT_FRAME + 14 {
+                return Err(anyhow!("ws client frame buffer exceeded limit"));
+            }
+            let mut tmp = [0u8; 1024];
+            let n = self.reader.read(&mut tmp).await?;
+            if n == 0 {
+                return Ok(None);
+            }
+            self.buf.extend_from_slice(&tmp[..n]);
+        }
+    }
+}
+
+async fn write_http_response(stream: &mut TcpStream, resp: &HttpResponse) -> Result<()> {
     let encoded = resp.encode();
     tokio::time::timeout(IO_TIMEOUT, stream.write_all(&encoded))
         .await
         .map_err(|_| anyhow!("http write timeout"))??;
     let _ = stream.shutdown().await;
     Ok(())
+}
+
+async fn handle_ws_upgrade(
+    mut stream: TcpStream,
+    api: &ClashApi,
+    req: &HttpRequest,
+    path: &str,
+    leftover: Vec<u8>,
+) -> Result<()> {
+    let origin = req.headers.get("origin").map(|s| s.as_str());
+    let cors = api.cors_headers(origin, false);
+
+    // Auth BEFORE upgrade (Bearer header or ?token=<secret> fallback for WS).
+    if !api.check_ws_auth(req) {
+        let mut resp =
+            HttpResponse::json(401, "Unauthorized", &json!({"message": "Unauthorized"}));
+        resp.extra_headers = cors;
+        resp.extra_headers
+            .push(("WWW-Authenticate".to_string(), "Bearer".to_string()));
+        return write_http_response(&mut stream, &resp).await;
+    }
+
+    // Validate RFC6455 upgrade handshake.
+    let valid_method = req.method == "GET";
+    let valid_upgrade = req
+        .headers
+        .get("upgrade")
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("websocket"));
+    let valid_conn = req.headers.get("connection").is_some_and(|v| {
+        v.split(',')
+            .any(|tok| tok.trim().eq_ignore_ascii_case("upgrade"))
+    });
+    let ws_key = req
+        .headers
+        .get("sec-websocket-key")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty());
+
+    let Some(key) = ws_key.filter(|_| valid_method && valid_upgrade && valid_conn) else {
+        let mut resp = HttpResponse::bad_request("invalid WebSocket upgrade request");
+        resp.extra_headers = cors;
+        return write_http_response(&mut stream, &resp).await;
+    };
+
+    let accept = ws_accept_key(key);
+    let mut head = format!(
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n"
+    );
+    for (k, v) in &cors {
+        head.push_str(&format!("{k}: {v}\r\n"));
+    }
+    head.push_str("\r\n");
+
+    tokio::time::timeout(IO_TIMEOUT, stream.write_all(head.as_bytes()))
+        .await
+        .map_err(|_| anyhow!("ws handshake write timeout"))??;
+    tokio::time::timeout(IO_TIMEOUT, stream.flush())
+        .await
+        .map_err(|_| anyhow!("ws handshake flush timeout"))??;
+
+    let (read_half, mut write_half) = stream.into_split();
+    let mut ws_reader = WsFrameReader::new(read_half, leftover);
+    let ws_sampler = crate::traffic::RateSampler::new();
+    let mut tick = tokio::time::interval(Duration::from_secs(1));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+    loop {
+        tokio::select! {
+            _ = tick.tick() => {
+                let payload = if path == "/traffic" {
+                    let (up, down) = ws_sampler.sample();
+                    serde_json::to_vec(&json!({ "up": up, "down": down }))
+                        .unwrap_or_else(|_| b"{\"up\":0,\"down\":0}".to_vec())
+                } else {
+                    serde_json::to_vec(&connections_snapshot_json())
+                        .unwrap_or_else(|_| b"{}".to_vec())
+                };
+                let frame = encode_ws_frame(0x1, &payload);
+                if tokio::time::timeout(IO_TIMEOUT, write_half.write_all(&frame))
+                    .await
+                    .map_err(|_| anyhow!("ws write timeout"))
+                    .and_then(|r| r.map_err(Into::into))
+                    .is_err()
+                {
+                    break;
+                }
+                if tokio::time::timeout(IO_TIMEOUT, write_half.flush())
+                    .await
+                    .map_err(|_| anyhow!("ws flush timeout"))
+                    .and_then(|r| r.map_err(Into::into))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            frame = ws_reader.next_frame() => {
+                match frame {
+                    Ok(Some((0x9, payload))) => {
+                        // Ping -> Pong with identical payload.
+                        let pong = encode_ws_frame(0xA, &payload);
+                        if tokio::time::timeout(IO_TIMEOUT, write_half.write_all(&pong))
+                            .await
+                            .map_err(|_| anyhow!("ws pong write timeout"))
+                            .and_then(|r| r.map_err(Into::into))
+                            .is_err()
+                        {
+                            break;
+                        }
+                        if tokio::time::timeout(IO_TIMEOUT, write_half.flush())
+                            .await
+                            .map_err(|_| anyhow!("ws pong flush timeout"))
+                            .and_then(|r| r.map_err(Into::into))
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Ok(Some((0x8, payload))) => {
+                        // Close -> echo status code if present and exit cleanly.
+                        let close_payload = if payload.len() >= 2 { &payload[..2] } else { &[] };
+                        let close = encode_ws_frame(0x8, close_payload);
+                        let _ = tokio::time::timeout(IO_TIMEOUT, write_half.write_all(&close)).await;
+                        let _ = tokio::time::timeout(IO_TIMEOUT, write_half.flush()).await;
+                        break;
+                    }
+                    Ok(Some(_)) => {
+                        // Ignore Pong and client data frames.
+                    }
+                    Ok(None) | Err(_) => break,
+                }
+            }
+        }
+    }
+
+    let _ = write_half.shutdown().await;
+    Ok(())
+}
+
+async fn handle_connection(mut stream: TcpStream, api: Arc<ClashApi>) -> Result<()> {
+    let (req, leftover) = match read_http_request(&mut stream).await {
+        Ok(Some(v)) => v,
+        Ok(None) => return Ok(()),
+        Err(e) => {
+            let resp = HttpResponse::bad_request(&e.to_string());
+            return write_http_response(&mut stream, &resp).await;
+        }
+    };
+
+    let path = req.target.split('?').next().unwrap_or(&req.target);
+    if (path == "/traffic" || path == "/connections")
+        && req.method != "OPTIONS"
+        && is_ws_upgrade_attempt(&req)
+    {
+        return handle_ws_upgrade(stream, &api, &req, path, leftover).await;
+    }
+
+    let resp = match api.dispatch_async(&req).await {
+        Some(resp) => resp,
+        None => api.dispatch(&req),
+    };
+    write_http_response(&mut stream, &resp).await
 }
 
 #[cfg(test)]
@@ -1757,9 +2167,9 @@ mod tests {
             b"{\"mode\":\"rule\",\"port\":7890}",
         ));
         assert_eq!(resp.status, 501);
-        // DELETE /connections/{id}: explicit 501, not 404.
+        // DELETE /connections/{id}: implemented; unknown id returns 404.
         let resp = api.dispatch(&req("DELETE", "/connections/abc-123", &[], b""));
-        assert_eq!(resp.status, 501);
+        assert_eq!(resp.status, 404);
     }
 
     #[test]
@@ -1825,8 +2235,11 @@ mod tests {
     }
 
     #[test]
-    fn api04_websocket_endpoints_are_501_even_with_upgrade() {
+    fn api04_websocket_endpoints_are_501_in_sync_dispatch() {
         let api = test_api(false);
+        // /logs and /memory remain unimplemented everywhere (501);
+        // /traffic and /connections WS upgrades require the async server path
+        // (501 in sync dispatch, real RFC6455 101 in handle_connection).
         for path in ["/traffic", "/logs", "/memory", "/connections"] {
             let resp = api.dispatch(&req(
                 "GET",
@@ -1839,7 +2252,374 @@ mod tests {
                 ],
                 b"",
             ));
-            assert_eq!(resp.status, 501, "{path} must not fake a WS stream");
+            assert_eq!(resp.status, 501, "{path} must not fake a WS stream in sync dispatch");
         }
+        // Non-WS /logs and /memory stay 501 as well.
+        for path in ["/logs", "/memory"] {
+            let resp = api.dispatch(&req("GET", path, &[], b""));
+            assert_eq!(resp.status, 501, "{path} must remain 501");
+        }
+    }
+
+    fn test_api_with_secret(secret: &str) -> Arc<ClashApi> {
+        let cfg = json!({
+            "experimental": {
+                "clash_api": {
+                    "external_controller": "127.0.0.1:0",
+                    "secret": secret
+                }
+            },
+            "outbounds": [{ "type": "direct", "tag": "direct" }]
+        });
+        ClashApi::from_config(&cfg, Registry::default())
+            .expect("clash api config")
+            .expect("clash api present")
+    }
+
+    #[test]
+    fn ws_frame_encoding_and_parsing_all_length_tiers() {
+        for len in [0usize, 1, 125, 126, 1024, 65_535, 65_536] {
+            let payload = vec![0x5Au8; len];
+            let frame = encode_ws_frame(0x1, &payload);
+            assert_eq!(frame[0], 0x81);
+            if len < 126 {
+                assert_eq!(frame[1], len as u8);
+                assert_eq!(frame.len(), 2 + len);
+            } else if len <= 65_535 {
+                assert_eq!(frame[1], 126);
+                assert_eq!(u16::from_be_bytes([frame[2], frame[3]]) as usize, len);
+                assert_eq!(frame.len(), 4 + len);
+            } else {
+                assert_eq!(frame[1], 127);
+                assert_eq!(u64::from_be_bytes(frame[2..10].try_into().unwrap()) as usize, len);
+                assert_eq!(frame.len(), 10 + len);
+            }
+        }
+        // RFC6455 section 1.3 test vector for Sec-WebSocket-Accept.
+        assert_eq!(
+            ws_accept_key("dGhlIHNhbXBsZSBub25jZQ=="),
+            "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+        );
+    }
+
+    #[tokio::test]
+    async fn connections_snapshot_and_delete_via_dispatch() {
+        let api = test_api(false);
+        let before_ids: std::collections::HashSet<String> = crate::traffic::snapshot()
+            .into_iter()
+            .map(|c| c.id)
+            .collect();
+
+        // Spawn a live counted relay.
+        let permit = crate::relay::try_acquire_established().expect("established permit");
+        let (mut ca, mut ra) = tokio::io::duplex(65_536);
+        let (mut cb, mut rb) = tokio::io::duplex(65_536);
+        let task = tokio::spawn(async move {
+            crate::relay::relay_bidirectional_with_permit(&mut ra, &mut rb, permit).await
+        });
+
+        // Transfer distinct upload (a->b) and download (b->a) byte counts.
+        ca.write_all(&vec![b'a'; 777]).await.unwrap();
+        let mut buf_up = vec![0u8; 777];
+        cb.read_exact(&mut buf_up).await.unwrap();
+        cb.write_all(&vec![b'b'; 1234]).await.unwrap();
+        let mut buf_dn = vec![0u8; 1234];
+        ca.read_exact(&mut buf_dn).await.unwrap();
+
+        // Find our connection via GET /connections.
+        let mut conn_id = None;
+        for _ in 0..50 {
+            let resp = api.dispatch(&req("GET", "/connections", &[], b""));
+            assert_eq!(resp.status, 200);
+            let body: Value = serde_json::from_slice(resp.body.as_ref().unwrap()).unwrap();
+            assert!(body["uploadTotal"].is_u64());
+            assert!(body["downloadTotal"].is_u64());
+            if let Some(arr) = body["connections"].as_array() {
+                if let Some(found) = arr.iter().find(|c| {
+                    let id = c["id"].as_str().unwrap_or("");
+                    !before_ids.contains(id) && c["upload"] == 777 && c["download"] == 1234
+                }) {
+                    assert_eq!(found["metadata"]["network"], "tcp");
+                    assert_eq!(found["metadata"]["host"], "");
+                    assert!(found["start"].as_str().unwrap_or("").ends_with('Z'));
+                    conn_id = Some(found["id"].as_str().unwrap().to_string());
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let id = conn_id.expect("live relay must appear in GET /connections");
+
+        // GET /connections/{id} returns single connection JSON.
+        let single = api.dispatch(&req("GET", &format!("/connections/{id}"), &[], b""));
+        assert_eq!(single.status, 200);
+        let sj: Value = serde_json::from_slice(single.body.as_ref().unwrap()).unwrap();
+        assert_eq!(sj["id"], id);
+        assert_eq!(sj["upload"], 777);
+        assert_eq!(sj["download"], 1234);
+
+        // DELETE /connections/{id} terminates the idle relay promptly.
+        let del = api.dispatch(&req("DELETE", &format!("/connections/{id}"), &[], b""));
+        assert_eq!(del.status, 204);
+        let res = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("DELETE /connections/{id} must terminate idle relay promptly")
+            .unwrap()
+            .unwrap();
+        assert_eq!(res, (777, 1234));
+
+        // After relay ends, connection disappears and GET/DELETE return 404.
+        let gone = api.dispatch(&req("GET", &format!("/connections/{id}"), &[], b""));
+        assert_eq!(gone.status, 404);
+        let del_again = api.dispatch(&req("DELETE", &format!("/connections/{id}"), &[], b""));
+        assert_eq!(del_again.status, 404);
+        drop((ca, cb));
+    }
+
+    #[test]
+    fn get_traffic_reports_real_directional_rate() {
+        let api = test_api(false);
+        // First call initializes baseline and returns numeric up/down.
+        let r0 = api.dispatch(&req("GET", "/traffic", &[], b""));
+        assert_eq!(r0.status, 200);
+        let j0: Value = serde_json::from_slice(r0.body.as_ref().unwrap()).unwrap();
+        assert!(j0["up"].is_u64());
+        assert!(j0["down"].is_u64());
+
+        // Inject upload bytes and set last sample 1 second earlier deterministically.
+        let (up0, down0) = crate::traffic::totals();
+        let guard = crate::traffic::register_guard();
+        crate::traffic::add(guard.entry(), 50_000, 0);
+        api.rate_sampler.set_last_for_test(
+            std::time::Instant::now()
+                .checked_sub(Duration::from_secs(1))
+                .unwrap_or_else(std::time::Instant::now),
+            up0,
+            down0,
+        );
+        let r1 = api.dispatch(&req("GET", "/traffic", &[], b""));
+        assert_eq!(r1.status, 200);
+        let j1: Value = serde_json::from_slice(r1.body.as_ref().unwrap()).unwrap();
+        assert!(
+            j1["up"].as_u64().unwrap() >= 40_000,
+            "expected upload rate > 0, got {j1}"
+        );
+
+        // Now inject download bytes and sample again.
+        let (up1, down1) = crate::traffic::totals();
+        crate::traffic::add(guard.entry(), 0, 80_000);
+        api.rate_sampler.set_last_for_test(
+            std::time::Instant::now()
+                .checked_sub(Duration::from_secs(1))
+                .unwrap_or_else(std::time::Instant::now),
+            up1,
+            down1,
+        );
+        let r2 = api.dispatch(&req("GET", "/traffic", &[], b""));
+        assert_eq!(r2.status, 200);
+        let j2: Value = serde_json::from_slice(r2.body.as_ref().unwrap()).unwrap();
+        assert!(
+            j2["down"].as_u64().unwrap() >= 60_000,
+            "expected download rate > 0, got {j2}"
+        );
+        drop(guard);
+    }
+
+    async fn read_ws_http_head(stream: &mut TcpStream) -> (String, Vec<u8>) {
+        let mut buf = Vec::with_capacity(512);
+        let mut tmp = [0u8; 512];
+        loop {
+            if let Some(pos) = find_header_end(&buf) {
+                let head = String::from_utf8(buf[..pos].to_vec()).unwrap();
+                let rest = buf[pos + 4..].to_vec();
+                return (head, rest);
+            }
+            let n = tokio::time::timeout(Duration::from_secs(3), stream.read(&mut tmp))
+                .await
+                .expect("read ws head timeout")
+                .unwrap();
+            assert!(n > 0, "unexpected EOF reading ws head");
+            buf.extend_from_slice(&tmp[..n]);
+        }
+    }
+
+    fn build_masked_client_frame(opcode: u8, payload: &[u8]) -> Vec<u8> {
+        let mask = [0x12u8, 0x34, 0x56, 0x78];
+        let mut out = Vec::with_capacity(6 + payload.len());
+        out.push(0x80 | (opcode & 0x0F));
+        assert!(payload.len() < 126);
+        out.push(0x80 | (payload.len() as u8));
+        out.extend_from_slice(&mask);
+        for (i, b) in payload.iter().enumerate() {
+            out.push(b ^ mask[i & 3]);
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn websocket_traffic_and_connections_stream_and_control_frames() {
+        let api = test_api(false);
+        let (addr, handle) = api.spawn().await.expect("spawn clash api");
+
+        // 1. /traffic WS upgrade + RFC6455 accept key + first text frame + ping/pong + close.
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        let ws_key = "dGhlIHNhbXBsZSBub25jZQ==";
+        let expected_accept = "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=";
+        let req_str = format!(
+            "GET /traffic HTTP/1.1\r\nHost: {addr}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {ws_key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        );
+        s.write_all(req_str.as_bytes()).await.unwrap();
+        let (head, leftover) = read_ws_http_head(&mut s).await;
+        assert!(
+            head.starts_with("HTTP/1.1 101 "),
+            "expected 101 Switching Protocols, got: {head}"
+        );
+        assert!(
+            head.contains(&format!("Sec-WebSocket-Accept: {expected_accept}")),
+            "missing/wrong Sec-WebSocket-Accept: {head}"
+        );
+
+        let (read_half, mut write_half) = s.into_split();
+        let mut reader = WsFrameReader::new(read_half, leftover);
+        let (op, payload) = tokio::time::timeout(Duration::from_secs(3), reader.next_frame())
+            .await
+            .expect("first /traffic ws frame timeout")
+            .unwrap()
+            .expect("expected ws text frame");
+        assert_eq!(op, 0x1, "expected text frame");
+        let j: Value = serde_json::from_slice(&payload).unwrap();
+        assert!(j["up"].is_u64(), "up must be numeric: {j}");
+        assert!(j["down"].is_u64(), "down must be numeric: {j}");
+
+        // Send masked Ping -> expect Pong with identical payload.
+        let ping = build_masked_client_frame(0x9, b"ping-data");
+        write_half.write_all(&ping).await.unwrap();
+        loop {
+            let (op, p) = tokio::time::timeout(Duration::from_secs(3), reader.next_frame())
+                .await
+                .expect("pong timeout")
+                .unwrap()
+                .expect("expected pong frame");
+            if op == 0xA {
+                assert_eq!(p, b"ping-data");
+                break;
+            }
+        }
+
+        // Send masked Close -> expect Close reply and clean EOF.
+        let close = build_masked_client_frame(0x8, &1000u16.to_be_bytes());
+        write_half.write_all(&close).await.unwrap();
+        loop {
+            let (op, p) = tokio::time::timeout(Duration::from_secs(3), reader.next_frame())
+                .await
+                .expect("close reply timeout")
+                .unwrap()
+                .expect("expected close frame");
+            if op == 0x8 {
+                assert_eq!(p, 1000u16.to_be_bytes());
+                break;
+            }
+        }
+
+        // 2. /connections WS upgrade + first text frame has downloadTotal/uploadTotal/connections.
+        let mut s2 = TcpStream::connect(addr).await.unwrap();
+        let req2 = format!(
+            "GET /connections HTTP/1.1\r\nHost: {addr}\r\nUpgrade: WebSocket\r\nConnection: keep-alive, Upgrade\r\nSec-WebSocket-Key: {ws_key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        );
+        s2.write_all(req2.as_bytes()).await.unwrap();
+        let (head2, leftover2) = read_ws_http_head(&mut s2).await;
+        assert!(head2.starts_with("HTTP/1.1 101 "));
+        let (r2, _w2) = s2.into_split();
+        let mut reader2 = WsFrameReader::new(r2, leftover2);
+        let (op2, payload2) = tokio::time::timeout(Duration::from_secs(3), reader2.next_frame())
+            .await
+            .expect("first /connections ws frame timeout")
+            .unwrap()
+            .expect("expected /connections text frame");
+        assert_eq!(op2, 0x1);
+        let cj: Value = serde_json::from_slice(&payload2).unwrap();
+        assert!(cj["downloadTotal"].is_u64());
+        assert!(cj["uploadTotal"].is_u64());
+        assert!(cj["connections"].is_array());
+
+        // 3. Malformed WS upgrade (missing Sec-WebSocket-Key) -> 400.
+        let mut s3 = TcpStream::connect(addr).await.unwrap();
+        let bad_req = format!(
+            "GET /traffic HTTP/1.1\r\nHost: {addr}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n"
+        );
+        s3.write_all(bad_req.as_bytes()).await.unwrap();
+        let (head3, _) = read_ws_http_head(&mut s3).await;
+        assert!(
+            head3.starts_with("HTTP/1.1 400 "),
+            "expected 400 for missing key, got: {head3}"
+        );
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn traffic_and_connections_auth_enforcement_rest_and_ws() {
+        let api = test_api_with_secret("s3cr3t");
+        let (addr, handle) = api
+            .clone()
+            .spawn()
+            .await
+            .expect("spawn clash api with secret");
+
+        // Plain GET without auth -> 401.
+        for ep in ["/traffic", "/connections", "/traffic?token=s3cr3t"] {
+            let resp = api.dispatch(&req("GET", ep, &[], b""));
+            assert_eq!(resp.status, 401, "{ep} must require Bearer auth on plain REST");
+        }
+
+        // WS upgrade without auth -> 401 BEFORE 101.
+        for ep in ["/traffic", "/connections"] {
+            let mut s = TcpStream::connect(addr).await.unwrap();
+            let raw = format!(
+                "GET {ep} HTTP/1.1\r\nHost: {addr}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+            );
+            s.write_all(raw.as_bytes()).await.unwrap();
+            let (head, _) = read_ws_http_head(&mut s).await;
+            assert!(
+                head.starts_with("HTTP/1.1 401 "),
+                "WS {ep} without auth must return 401, got: {head}"
+            );
+        }
+
+        // WS upgrade with ?token=s3cr3t -> 101 + valid first frame.
+        let mut s_tok = TcpStream::connect(addr).await.unwrap();
+        let raw_tok = format!(
+            "GET /traffic?token=s3cr3t HTTP/1.1\r\nHost: {addr}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        );
+        s_tok.write_all(raw_tok.as_bytes()).await.unwrap();
+        let (head_tok, leftover_tok) = read_ws_http_head(&mut s_tok).await;
+        assert!(
+            head_tok.starts_with("HTTP/1.1 101 "),
+            "WS ?token= auth must upgrade, got: {head_tok}"
+        );
+        let (rt, _wt) = s_tok.into_split();
+        let mut reader_t = WsFrameReader::new(rt, leftover_tok);
+        let (op, payload) = tokio::time::timeout(Duration::from_secs(3), reader_t.next_frame())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(op, 0x1);
+        let j: Value = serde_json::from_slice(&payload).unwrap();
+        assert!(j["up"].is_u64() && j["down"].is_u64());
+
+        // WS upgrade with Authorization: Bearer s3cr3t -> 101.
+        let mut s_hdr = TcpStream::connect(addr).await.unwrap();
+        let raw_hdr = format!(
+            "GET /connections HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer s3cr3t\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        );
+        s_hdr.write_all(raw_hdr.as_bytes()).await.unwrap();
+        let (head_hdr, _) = read_ws_http_head(&mut s_hdr).await;
+        assert!(
+            head_hdr.starts_with("HTTP/1.1 101 "),
+            "WS Bearer auth must upgrade, got: {head_hdr}"
+        );
+
+        handle.abort();
     }
 }

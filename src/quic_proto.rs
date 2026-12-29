@@ -2933,13 +2933,14 @@ pub(crate) async fn relay_bidi<AW: AsyncWrite + Unpin>(
     let (mut up_r, mut up_w) = tokio::io::split(upstream);
     // Unified relay: half-close propagation + idle/half-close
     // reaping. Established quota was taken before dialling and the
-    // permit rides inside `upstream`, hence the unmetered entry
-    // point. Previously paired io::copy tasks waited forever on a
-    // silent half-closed peer, pinning the QUIC stream (and its
-    // flow-control buffers) indefinitely.
+    // permit rides inside `upstream`, so we use `relay_split_counted`
+    // (registers + counts traffic without taking a second permit).
+    // Previously paired io::copy tasks waited forever on a silent
+    // half-closed peer, pinning the QUIC stream (and its flow-control
+    // buffers) indefinitely.
     crate::relay::release_pending();
     let _ =
-        crate::relay::relay_split_unmetered(&mut a_recv, &mut a_send, &mut up_r, &mut up_w).await;
+        crate::relay::relay_split_counted(&mut a_recv, &mut a_send, &mut up_r, &mut up_w).await;
     // relay_split propagates shutdown(Write) on EOF; the explicit
     // finish() the concrete SendStream version did is subsumed.
 }

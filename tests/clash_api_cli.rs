@@ -312,7 +312,7 @@ async fn clash_api_full_tcp_localhost() {
     .await;
     assert_eq!(put_missing.status, 404);
 
-    // 7. GET /rules & GET /connections (explicit 501)
+    // 7. GET /rules & GET /connections (real live snapshot + totals)
     let rules = http_req(addr, "GET", "/rules", &auth, None).await;
     assert_eq!(rules.status, 200);
     let rj: Value = serde_json::from_str(&rules.body).unwrap();
@@ -321,9 +321,16 @@ async fn clash_api_full_tcp_localhost() {
     assert_eq!(rj["rules"][1]["proxy"], "reject");
 
     let conns = http_req(addr, "GET", "/connections", &auth, None).await;
-    assert_eq!(conns.status, 501);
+    assert_eq!(conns.status, 200);
     let cj: Value = serde_json::from_str(&conns.body).unwrap();
-    assert!(cj.get("message").is_some());
+    assert!(cj["downloadTotal"].is_u64());
+    assert!(cj["uploadTotal"].is_u64());
+    assert!(cj["connections"].is_array());
+
+    let del_missing = http_req(addr, "DELETE", "/connections/no-such-id", &auth, None).await;
+    assert_eq!(del_missing.status, 404);
+    let del_all = http_req(addr, "DELETE", "/connections", &auth, None).await;
+    assert_eq!(del_all.status, 204);
 
     // 8. Delay on unknown proxy returns 404 before 501; existing proxy returns 501.
     let delay_missing = http_req(
@@ -365,8 +372,14 @@ async fn clash_api_full_tcp_localhost() {
     }
     probe_srv.abort();
 
-    // Explicit 501 endpoints: traffic, logs, memory (no fake WS zeroes).
-    for ep in ["/traffic", "/logs", "/memory"] {
+    // GET /traffic returns numeric up/down rates; /logs and /memory remain 501.
+    let traffic_r = http_req(addr, "GET", "/traffic", &auth, None).await;
+    assert_eq!(traffic_r.status, 200, "GET /traffic failed: {}", traffic_r.body);
+    let tj: Value = serde_json::from_str(&traffic_r.body).expect("traffic body must be JSON");
+    assert!(tj["up"].is_u64(), "traffic up must be numeric: {tj}");
+    assert!(tj["down"].is_u64(), "traffic down must be numeric: {tj}");
+
+    for ep in ["/logs", "/memory"] {
         let r = http_req(addr, "GET", ep, &auth, None).await;
         assert_eq!(r.status, 501, "expected 501 for {ep}, got {}", r.status);
         let j: Value = serde_json::from_str(&r.body).expect("501 body must be JSON");

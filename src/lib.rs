@@ -25,6 +25,7 @@ pub mod reality;
 pub mod relay;
 pub mod route;
 pub mod tls_util;
+pub mod traffic;
 pub mod transport;
 pub mod transport_http;
 pub mod tun_in;
