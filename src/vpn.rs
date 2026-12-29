@@ -1635,6 +1635,212 @@ const OVPN_P_ACK_V1: u8 = 5;
 const OVPN_P_DATA_V2: u8 = 9;
 /// Max TLS payload chunk per P_CONTROL_V1 packet (stays comfortably inside OpenVPN tls-mtu 1250).
 const OVPN_CTRL_CHUNK_SIZE: usize = 1000;
+/// Bounded sliding replay window (64 packets, matching OpenVPN's default `--replay-window 64`).
+const OVPN_REPLAY_WINDOW_SIZE: u32 = 64;
+/// Maximum allowed clock skew for initial/new-epoch control-channel timestamps.
+const OVPN_CTRL_MAX_TS_SKEW_SECS: u32 = 300;
+/// Maximum age for accepting out-of-order lower packet IDs within the control replay window.
+const OVPN_CTRL_REPLAY_TIME_SECS: u32 = 60;
+/// Hard stop for outgoing 32-bit packet IDs before wrap (mirrors OpenVPN `PACKET_ID_WRAP_TRIGGER`),
+/// preventing GCM nonce (`packet_id || implicit_iv`) reuse under the same session key.
+const OVPN_DATA_PID_LIMIT: u32 = 0xff00_0000;
+
+fn ovpn_now_secs() -> u32 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs().min(u32::MAX as u64) as u32)
+        .unwrap_or(1)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OvpnCipher {
+    Aes128Gcm,
+    Aes256Gcm,
+    Aes128Cbc,
+    Aes256Cbc,
+}
+impl OvpnCipher {
+    fn parse(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_uppercase().as_str() {
+            "AES-128-GCM" => Ok(Self::Aes128Gcm),
+            "AES-256-GCM" => Ok(Self::Aes256Gcm),
+            "AES-128-CBC" => Ok(Self::Aes128Cbc),
+            "AES-256-CBC" => Ok(Self::Aes256Cbc),
+            _ => bail!(
+                "openvpn cipher unsupported: {s} (supported: AES-128-GCM, AES-256-GCM, AES-128-CBC, AES-256-CBC)"
+            ),
+        }
+    }
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Aes128Gcm => "AES-128-GCM",
+            Self::Aes256Gcm => "AES-256-GCM",
+            Self::Aes128Cbc => "AES-128-CBC",
+            Self::Aes256Cbc => "AES-256-CBC",
+        }
+    }
+    fn key_bits(self) -> usize {
+        match self {
+            Self::Aes128Gcm | Self::Aes128Cbc => 128,
+            Self::Aes256Gcm | Self::Aes256Cbc => 256,
+        }
+    }
+}
+
+/// Bounded 64-packet sliding replay window for 32-bit OpenVPN packet IDs.
+/// Rejects `pid == 0`, duplicate packet IDs, and packets older than `max_id - 63`.
+#[derive(Default, Debug)]
+struct OvpnReplayWindow {
+    max_id: u32,
+    bitmap: u64,
+}
+impl OvpnReplayWindow {
+    fn new() -> Self {
+        Self::default()
+    }
+    fn check_and_accept(&mut self, pid: u32) -> Result<()> {
+        if pid == 0 {
+            bail!("openvpn replay: packet_id 0 rejected");
+        }
+        if self.max_id == 0 {
+            self.max_id = pid;
+            self.bitmap = 1;
+            return Ok(());
+        }
+        if pid > self.max_id {
+            let shift = pid - self.max_id;
+            if shift >= OVPN_REPLAY_WINDOW_SIZE {
+                self.bitmap = 1;
+            } else {
+                self.bitmap = (self.bitmap << shift) | 1;
+            }
+            self.max_id = pid;
+            return Ok(());
+        }
+        let diff = self.max_id - pid;
+        if diff >= OVPN_REPLAY_WINDOW_SIZE {
+            bail!(
+                "openvpn replay: packet_id {pid} outside window (max {})",
+                self.max_id
+            );
+        }
+        let mask = 1u64 << diff;
+        if (self.bitmap & mask) != 0 {
+            bail!("openvpn replay: duplicate packet_id {pid}");
+        }
+        self.bitmap |= mask;
+        Ok(())
+    }
+}
+
+/// Session-scoped control-channel replay window for `tls-auth` / `tls-crypt`
+/// long-form packet IDs `(ts, pid)`. Must only be updated after authentication succeeds.
+#[derive(Default, Debug)]
+struct OvpnCtrlReplayWindow {
+    initialized: bool,
+    max_ts: u32,
+    last_advance_secs: u32,
+    pid_window: OvpnReplayWindow,
+}
+impl OvpnCtrlReplayWindow {
+    fn new() -> Self {
+        Self::default()
+    }
+    fn check_and_accept(&mut self, pid: u32, ts: u32, now_secs: u32) -> Result<()> {
+        if pid == 0 || ts == 0 {
+            bail!("openvpn control replay: invalid pid={pid} ts={ts}");
+        }
+        if !self.initialized {
+            if ts.abs_diff(now_secs) > OVPN_CTRL_MAX_TS_SKEW_SECS {
+                bail!(
+                    "openvpn control replay: initial timestamp {ts} outside allowed skew from {now_secs}"
+                );
+            }
+            self.initialized = true;
+            self.max_ts = ts;
+            self.last_advance_secs = now_secs;
+            self.pid_window = OvpnReplayWindow::new();
+            return self.pid_window.check_and_accept(pid);
+        }
+        if ts < self.max_ts {
+            bail!(
+                "openvpn control replay: stale timestamp {ts} < {}",
+                self.max_ts
+            );
+        }
+        if ts > self.max_ts {
+            if ts > now_secs.saturating_add(OVPN_CTRL_MAX_TS_SKEW_SECS) {
+                bail!(
+                    "openvpn control replay: future timestamp {ts} exceeds allowed skew from {now_secs}"
+                );
+            }
+            self.max_ts = ts;
+            self.last_advance_secs = now_secs;
+            self.pid_window = OvpnReplayWindow::new();
+            return self.pid_window.check_and_accept(pid);
+        }
+        // Same timestamp epoch (`ts == self.max_ts`).
+        if pid <= self.pid_window.max_id
+            && now_secs.saturating_sub(self.last_advance_secs) > OVPN_CTRL_REPLAY_TIME_SECS
+        {
+            bail!(
+                "openvpn control replay: out-of-order pid={pid} expired (max {})",
+                self.pid_window.max_id
+            );
+        }
+        let advancing = pid > self.pid_window.max_id;
+        self.pid_window.check_and_accept(pid)?;
+        if advancing {
+            self.last_advance_secs = now_secs;
+        }
+        Ok(())
+    }
+}
+
+/// Strictly monotonic data-channel packet ID allocator that stops before wrapping
+/// so a session key can never reuse a 96-bit GCM nonce (`pid || implicit_iv`).
+#[derive(Debug, Clone)]
+struct OvpnDataPidAllocator {
+    next_pid: u32,
+    exhausted: bool,
+}
+impl OvpnDataPidAllocator {
+    fn new() -> Self {
+        Self::starting_at(1)
+    }
+    fn starting_at(start: u32) -> Self {
+        Self {
+            next_pid: start,
+            exhausted: start == 0 || start > OVPN_DATA_PID_LIMIT,
+        }
+    }
+    fn alloc(&mut self) -> Result<u32> {
+        if self.exhausted || self.next_pid == 0 || self.next_pid > OVPN_DATA_PID_LIMIT {
+            self.exhausted = true;
+            bail!("openvpn data packet_id limit reached; refusing nonce reuse");
+        }
+        let pid = self.next_pid;
+        if pid == OVPN_DATA_PID_LIMIT {
+            self.exhausted = true;
+        } else {
+            self.next_pid = pid + 1;
+        }
+        Ok(pid)
+    }
+}
+
+fn alloc_ctrl_wrap_pid(counter: &AtomicU32) -> Result<u32> {
+    let mut cur = counter.load(Ordering::Relaxed);
+    loop {
+        if cur == 0 || cur > OVPN_DATA_PID_LIMIT {
+            bail!("openvpn control wrap packet_id limit reached");
+        }
+        match counter.compare_exchange_weak(cur, cur + 1, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(pid) => return Ok(pid),
+            Err(next) => cur = next,
+        }
+    }
+}
 
 fn parse_static_key(text: &str) -> Result<[u8; 256]> {
     let mut hex_str = String::new();
@@ -1672,19 +1878,22 @@ enum OvpnAuthDigest {
 }
 impl OvpnAuthDigest {
     fn parse(s: &str) -> Result<Self> {
-        let norm: String = s
-            .trim()
-            .chars()
-            .filter(|c| *c != '-' && *c != '_')
-            .map(|c| c.to_ascii_uppercase())
-            .collect();
-        match norm.as_str() {
+        match s.trim().to_ascii_uppercase().as_str() {
             "MD5" => Ok(Self::Md5),
-            "SHA1" => Ok(Self::Sha1),
-            "SHA256" => Ok(Self::Sha256),
-            "SHA384" => Ok(Self::Sha384),
-            "SHA512" => Ok(Self::Sha512),
+            "SHA1" | "SHA-1" => Ok(Self::Sha1),
+            "SHA256" | "SHA-256" => Ok(Self::Sha256),
+            "SHA384" | "SHA-384" => Ok(Self::Sha384),
+            "SHA512" | "SHA-512" => Ok(Self::Sha512),
             _ => bail!("openvpn auth digest unsupported: {s}"),
+        }
+    }
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Md5 => "MD5",
+            Self::Sha1 => "SHA1",
+            Self::Sha256 => "SHA256",
+            Self::Sha384 => "SHA384",
+            Self::Sha512 => "SHA512",
         }
     }
     fn digest_len(self) -> usize {
@@ -1893,7 +2102,12 @@ impl OvpnTlsWrap {
             }
         }
     }
-    fn unwrap(&self, packet: &[u8]) -> Result<Vec<u8>> {
+    fn unwrap(
+        &self,
+        packet: &[u8],
+        replay: &mut OvpnCtrlReplayWindow,
+        now_secs: u32,
+    ) -> Result<Vec<u8>> {
         use hmac::{Hmac, Mac};
         match self {
             OvpnTlsWrap::None => Ok(packet.to_vec()),
@@ -1909,6 +2123,10 @@ impl OvpnTlsWrap {
                 let rest = &packet[9 + hlen + 8..];
                 // Pre-swap HMAC input: [replay_pid(4)][ts(4)][opcode(1)][session_id(8)][rest...]
                 digest.verify(hmac_key, &[pid_ts, hdr, rest], tag)?;
+                // Only check and update the replay window AFTER authentication succeeds.
+                let replay_pid = u32::from_be_bytes(pid_ts[..4].try_into().unwrap());
+                let replay_ts = u32::from_be_bytes(pid_ts[4..8].try_into().unwrap());
+                replay.check_and_accept(replay_pid, replay_ts, now_secs)?;
                 let mut out = Vec::with_capacity(9 + rest.len());
                 out.extend_from_slice(hdr);
                 out.extend_from_slice(rest);
@@ -1928,6 +2146,10 @@ impl OvpnTlsWrap {
                 mac.update(&pt);
                 mac.verify_slice(tag)
                     .map_err(|_| anyhow!("tls-crypt HMAC mismatch"))?;
+                // Only check and update the replay window AFTER authentication succeeds.
+                let replay_pid = u32::from_be_bytes(header[9..13].try_into().unwrap());
+                let replay_ts = u32::from_be_bytes(header[13..17].try_into().unwrap());
+                replay.check_and_accept(replay_pid, replay_ts, now_secs)?;
                 let mut out = Vec::with_capacity(9 + pt.len());
                 out.extend_from_slice(&packet[..9]);
                 out.extend_from_slice(&pt);
@@ -2004,7 +2226,9 @@ struct OvpnDataKeys {
     recv_hmac: [u8; 64],
     recv_iv: [u8; 8],
     peer_id: u32,
-    cbc: bool,
+    cipher: OvpnCipher,
+    auth: OvpnAuthDigest,
+    recv_replay: std::sync::Mutex<OvpnReplayWindow>,
 }
 fn ovpn_derive_keys(
     pre_master: &[u8; 48],
@@ -2046,129 +2270,214 @@ fn ovpn_derive_keys(
         recv_hmac,
         recv_iv,
         peer_id: 0,
-        cbc: false,
+        cipher: OvpnCipher::Aes256Gcm,
+        auth: OvpnAuthDigest::Sha256,
+        recv_replay: std::sync::Mutex::new(OvpnReplayWindow::new()),
     }
 }
-fn ovpn_cbc_xform(key: &[u8], iv: &[u8; 16], data: &mut [u8], encrypt: bool) {
+fn ovpn_cbc_xform(key: &[u8], iv: &[u8; 16], data: &mut [u8], encrypt: bool, aes256: bool) {
     use aes::cipher::{BlockDecrypt, BlockEncrypt, KeyInit};
-    let cipher = aes::Aes128::new_from_slice(&key[..16]).unwrap();
     let mut prev = *iv;
-    for chunk in data.chunks_mut(16) {
-        if chunk.len() < 16 {
-            break;
+    if aes256 {
+        let cipher = aes::Aes256::new_from_slice(&key[..32]).unwrap();
+        for chunk in data.chunks_mut(16) {
+            if chunk.len() < 16 {
+                break;
+            }
+            let mut block = aes::Block::clone_from_slice(chunk);
+            if encrypt {
+                for i in 0..16 {
+                    block[i] ^= prev[i];
+                }
+                cipher.encrypt_block(&mut block);
+                prev.copy_from_slice(&block);
+                chunk.copy_from_slice(&block);
+            } else {
+                let ct = *chunk.first_chunk::<16>().unwrap();
+                cipher.decrypt_block(&mut block);
+                for i in 0..16 {
+                    block[i] ^= prev[i];
+                }
+                prev = ct;
+                chunk.copy_from_slice(&block);
+            }
         }
-        let mut block = aes::Block::clone_from_slice(chunk);
-        if encrypt {
-            for i in 0..16 {
-                block[i] ^= prev[i];
+    } else {
+        let cipher = aes::Aes128::new_from_slice(&key[..16]).unwrap();
+        for chunk in data.chunks_mut(16) {
+            if chunk.len() < 16 {
+                break;
             }
-            cipher.encrypt_block(&mut block);
-            prev.copy_from_slice(&block);
-            chunk.copy_from_slice(&block);
-        } else {
-            let ct = *chunk.first_chunk::<16>().unwrap();
-            cipher.decrypt_block(&mut block);
-            for i in 0..16 {
-                block[i] ^= prev[i];
+            let mut block = aes::Block::clone_from_slice(chunk);
+            if encrypt {
+                for i in 0..16 {
+                    block[i] ^= prev[i];
+                }
+                cipher.encrypt_block(&mut block);
+                prev.copy_from_slice(&block);
+                chunk.copy_from_slice(&block);
+            } else {
+                let ct = *chunk.first_chunk::<16>().unwrap();
+                cipher.decrypt_block(&mut block);
+                for i in 0..16 {
+                    block[i] ^= prev[i];
+                }
+                prev = ct;
+                chunk.copy_from_slice(&block);
             }
-            prev = ct;
-            chunk.copy_from_slice(&block);
         }
     }
 }
-fn ovpn_data_encrypt(keys: &OvpnDataKeys, packet_id: u32, ip_pkt: &[u8]) -> Vec<u8> {
-    if keys.cbc {
-        // P_DATA_V1 CBC: [opcode 6<<3][HMAC-SHA1 20B][packet_id][IV 16B][AES-128-CBC]
-        use hmac::{Hmac, Mac};
-        let iv: [u8; 16] = rand::random();
-        let mut plain = Vec::with_capacity(4 + ip_pkt.len() + 16);
-        plain.extend_from_slice(&packet_id.to_be_bytes());
-        plain.extend_from_slice(ip_pkt);
-        let pad = 16 - (plain.len() % 16);
-        plain.extend(std::iter::repeat_n(pad as u8, pad));
-        ovpn_cbc_xform(&keys.send_key, &iv, &mut plain, true);
-        let mut body = Vec::new();
-        body.extend_from_slice(&iv);
-        body.extend_from_slice(&plain);
-        let mut mac = <Hmac<sha1::Sha1> as Mac>::new_from_slice(&keys.send_hmac[..20]).unwrap();
-        mac.update(&body);
-        let tag = mac.finalize().into_bytes();
-        let mut out = vec![6 << 3];
-        out.extend_from_slice(&tag);
-        out.extend_from_slice(&body);
-        return out;
+fn ovpn_data_encrypt(keys: &OvpnDataKeys, packet_id: u32, ip_pkt: &[u8]) -> Result<Vec<u8>> {
+    if packet_id == 0 {
+        bail!("openvpn data encrypt: packet_id 0 rejected");
     }
-    use aes_gcm::aead::AeadInPlace;
-    use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
-    // OpenVPN P_DATA_V2 AEAD wire layout:
-    //   [opcode 9<<3|key_id (1B)][peer_id (3B BE)][packet_id (4B BE)][GCM tag (16B)][ciphertext]
-    //   nonce = packet_id (4B BE) || implicit_iv (8B), AAD = packet[..8]
-    let mut out = Vec::with_capacity(8 + 16 + ip_pkt.len());
-    out.push(OVPN_P_DATA_V2 << 3);
-    out.extend_from_slice(&keys.peer_id.to_be_bytes()[1..]); // peer_id 3B
-    out.extend_from_slice(&packet_id.to_be_bytes());
-    let mut nonce = [0u8; 12];
-    nonce[..4].copy_from_slice(&packet_id.to_be_bytes());
-    nonce[4..].copy_from_slice(&keys.send_iv);
-    let cipher = Aes256Gcm::new_from_slice(&keys.send_key).unwrap();
-    let mut ct = ip_pkt.to_vec();
-    let tag = cipher
-        .encrypt_in_place_detached(Nonce::from_slice(&nonce), &out, &mut ct)
-        .expect("aes-256-gcm encrypt");
-    out.extend_from_slice(&tag);
-    out.extend_from_slice(&ct);
-    out
+    match keys.cipher {
+        OvpnCipher::Aes128Cbc | OvpnCipher::Aes256Cbc => {
+            // P_DATA_V1 CBC: [opcode 6<<3][HMAC(auth)][IV 16B][AES-{128,256}-CBC(pid || payload || PKCS7)]
+            let iv: [u8; 16] = rand::random();
+            let mut plain = Vec::with_capacity(4 + ip_pkt.len() + 16);
+            plain.extend_from_slice(&packet_id.to_be_bytes());
+            plain.extend_from_slice(ip_pkt);
+            let pad = 16 - (plain.len() % 16);
+            plain.extend(std::iter::repeat_n(pad as u8, pad));
+            ovpn_cbc_xform(
+                &keys.send_key,
+                &iv,
+                &mut plain,
+                true,
+                keys.cipher == OvpnCipher::Aes256Cbc,
+            );
+            let mut body = Vec::with_capacity(16 + plain.len());
+            body.extend_from_slice(&iv);
+            body.extend_from_slice(&plain);
+            let tag = keys.auth.hmac(&keys.send_hmac, &[&body]);
+            let mut out = Vec::with_capacity(1 + tag.len() + body.len());
+            out.push(6 << 3);
+            out.extend_from_slice(&tag);
+            out.extend_from_slice(&body);
+            Ok(out)
+        }
+        OvpnCipher::Aes128Gcm | OvpnCipher::Aes256Gcm => {
+            use aes_gcm::aead::AeadInPlace;
+            use aes_gcm::{Aes128Gcm, Aes256Gcm, KeyInit, Nonce};
+            // OpenVPN P_DATA_V2 AEAD wire layout:
+            //   [opcode 9<<3|key_id (1B)][peer_id (3B BE)][packet_id (4B BE)][GCM tag (16B)][ciphertext]
+            //   nonce = packet_id (4B BE) || implicit_iv (8B), AAD = packet[..8]
+            let mut out = Vec::with_capacity(8 + 16 + ip_pkt.len());
+            out.push(OVPN_P_DATA_V2 << 3);
+            out.extend_from_slice(&keys.peer_id.to_be_bytes()[1..]); // peer_id 3B
+            out.extend_from_slice(&packet_id.to_be_bytes());
+            let mut nonce = [0u8; 12];
+            nonce[..4].copy_from_slice(&packet_id.to_be_bytes());
+            nonce[4..].copy_from_slice(&keys.send_iv);
+            let mut ct = ip_pkt.to_vec();
+            let tag = match keys.cipher {
+                OvpnCipher::Aes128Gcm => {
+                    let cipher = Aes128Gcm::new_from_slice(&keys.send_key[..16]).unwrap();
+                    cipher
+                        .encrypt_in_place_detached(Nonce::from_slice(&nonce), &out, &mut ct)
+                        .map_err(|_| anyhow!("aes-128-gcm encrypt failed"))?
+                }
+                OvpnCipher::Aes256Gcm => {
+                    let cipher = Aes256Gcm::new_from_slice(&keys.send_key[..32]).unwrap();
+                    cipher
+                        .encrypt_in_place_detached(Nonce::from_slice(&nonce), &out, &mut ct)
+                        .map_err(|_| anyhow!("aes-256-gcm encrypt failed"))?
+                }
+                _ => unreachable!(),
+            };
+            out.extend_from_slice(&tag);
+            out.extend_from_slice(&ct);
+            Ok(out)
+        }
+    }
 }
 fn ovpn_data_decrypt(keys: &OvpnDataKeys, packet: &[u8]) -> Result<Vec<u8>> {
-    if keys.cbc {
-        use hmac::{Hmac, Mac};
-        // [opcode][HMAC 20B][IV 16B][ct(pid+payload)]
-        if packet.len() < 1 + 20 + 16 + 16 {
-            bail!("cbc data packet too short");
+    match keys.cipher {
+        OvpnCipher::Aes128Cbc | OvpnCipher::Aes256Cbc => {
+            // [opcode][HMAC(auth)][IV 16B][ct(pid+payload+pad)]
+            let hlen = keys.auth.digest_len();
+            if packet.len() < 1 + hlen + 16 + 16 {
+                bail!("cbc data packet too short");
+            }
+            let tag = &packet[1..1 + hlen];
+            let body = &packet[1 + hlen..];
+            keys.auth
+                .verify(&keys.recv_hmac, &[body], tag)
+                .map_err(|_| anyhow!("openvpn cbc HMAC mismatch"))?;
+            let iv: [u8; 16] = body[0..16].try_into().unwrap();
+            let mut plain = body[16..].to_vec();
+            if !plain.len().is_multiple_of(16) {
+                bail!("cbc ct not block aligned");
+            }
+            ovpn_cbc_xform(
+                &keys.recv_key,
+                &iv,
+                &mut plain,
+                false,
+                keys.cipher == OvpnCipher::Aes256Cbc,
+            );
+            let pad = *plain.last().unwrap_or(&0) as usize;
+            if pad == 0
+                || pad > 16
+                || pad > plain.len()
+                || !plain[plain.len() - pad..].iter().all(|&b| b == pad as u8)
+            {
+                bail!("cbc bad padding");
+            }
+            plain.truncate(plain.len() - pad);
+            if plain.len() < 4 {
+                bail!("cbc plain too short");
+            }
+            let packet_id = u32::from_be_bytes(plain[..4].try_into().unwrap());
+            // Check and update key-scoped replay window AFTER HMAC & decryption succeed.
+            keys.recv_replay
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .check_and_accept(packet_id)?;
+            Ok(plain[4..].to_vec())
         }
-        let tag = &packet[1..21];
-        let body = &packet[21..];
-        let mut mac = <Hmac<sha1::Sha1> as Mac>::new_from_slice(&keys.recv_hmac[..20]).unwrap();
-        mac.update(body);
-        mac.verify_slice(tag)
-            .map_err(|_| anyhow!("openvpn cbc HMAC mismatch"))?;
-        let iv: [u8; 16] = body[0..16].try_into().unwrap();
-        let mut plain = body[16..].to_vec();
-        if !plain.len().is_multiple_of(16) {
-            bail!("cbc ct not block aligned");
+        OvpnCipher::Aes128Gcm | OvpnCipher::Aes256Gcm => {
+            use aes_gcm::aead::AeadInPlace;
+            use aes_gcm::{Aes128Gcm, Aes256Gcm, KeyInit, Nonce};
+            // P_DATA_V2: [opcode(1)][peer_id(3)][packet_id(4)][tag(16)][ct], AAD = packet[..8]
+            // P_DATA_V1: [opcode(1)][packet_id(4)][tag(16)][ct],             AAD = packet[1..5]
+            let is_v1 = packet.first().map(|b| b >> 3) == Some(6);
+            let hdr_len = if is_v1 { 5 } else { 8 };
+            if packet.len() < hdr_len + 16 {
+                bail!("data packet too short");
+            }
+            let packet_id = u32::from_be_bytes(packet[hdr_len - 4..hdr_len].try_into().unwrap());
+            let mut nonce = [0u8; 12];
+            nonce[..4].copy_from_slice(&packet_id.to_be_bytes());
+            nonce[4..].copy_from_slice(&keys.recv_iv);
+            let aad = if is_v1 { &packet[1..5] } else { &packet[..8] };
+            let tag = aes_gcm::Tag::from_slice(&packet[hdr_len..hdr_len + 16]);
+            let mut pt = packet[hdr_len + 16..].to_vec();
+            match keys.cipher {
+                OvpnCipher::Aes128Gcm => {
+                    let cipher = Aes128Gcm::new_from_slice(&keys.recv_key[..16]).unwrap();
+                    cipher
+                        .decrypt_in_place_detached(Nonce::from_slice(&nonce), aad, &mut pt, tag)
+                        .map_err(|_| anyhow!("openvpn data decrypt failed"))?;
+                }
+                OvpnCipher::Aes256Gcm => {
+                    let cipher = Aes256Gcm::new_from_slice(&keys.recv_key[..32]).unwrap();
+                    cipher
+                        .decrypt_in_place_detached(Nonce::from_slice(&nonce), aad, &mut pt, tag)
+                        .map_err(|_| anyhow!("openvpn data decrypt failed"))?;
+                }
+                _ => unreachable!(),
+            }
+            // Check and update key-scoped replay window AFTER AEAD authentication succeeds.
+            keys.recv_replay
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .check_and_accept(packet_id)?;
+            Ok(pt)
         }
-        ovpn_cbc_xform(&keys.recv_key, &iv, &mut plain, false);
-        let pad = *plain.last().unwrap_or(&0) as usize;
-        if pad == 0 || pad > 16 || pad > plain.len() {
-            bail!("cbc bad padding");
-        }
-        plain.truncate(plain.len() - pad);
-        if plain.len() < 4 {
-            bail!("cbc plain too short");
-        }
-        return Ok(plain[4..].to_vec());
     }
-    use aes_gcm::aead::AeadInPlace;
-    use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
-    // P_DATA_V2: [opcode(1)][peer_id(3)][packet_id(4)][tag(16)][ct], AAD = packet[..8]
-    // P_DATA_V1: [opcode(1)][packet_id(4)][tag(16)][ct],             AAD = packet[1..5]
-    let is_v1 = packet.first().map(|b| b >> 3) == Some(6);
-    let hdr_len = if is_v1 { 5 } else { 8 };
-    if packet.len() < hdr_len + 16 {
-        bail!("data packet too short");
-    }
-    let packet_id = u32::from_be_bytes(packet[hdr_len - 4..hdr_len].try_into().unwrap());
-    let mut nonce = [0u8; 12];
-    nonce[..4].copy_from_slice(&packet_id.to_be_bytes());
-    nonce[4..].copy_from_slice(&keys.recv_iv);
-    let aad = if is_v1 { &packet[1..5] } else { &packet[..8] };
-    let tag = aes_gcm::Tag::from_slice(&packet[hdr_len..hdr_len + 16]);
-    let mut pt = packet[hdr_len + 16..].to_vec();
-    let cipher = Aes256Gcm::new_from_slice(&keys.recv_key).unwrap();
-    cipher
-        .decrypt_in_place_detached(Nonce::from_slice(&nonce), aad, &mut pt, tag)
-        .map_err(|_| anyhow!("openvpn data decrypt failed"))?;
-    Ok(pt)
 }
 
 struct OvpnOutbound {
@@ -2181,11 +2490,11 @@ struct OvpnOutbound {
     cert_pem: Option<String>,
     key_pem: Option<String>,
     server_name: Option<String>,
-    cipher: String,
-    auth: String,
+    cipher: OvpnCipher,
+    auth: OvpnAuthDigest,
     tcp: bool,
     mtu: usize,
-    stack: Mutex<Option<StackHandle>>,
+    stack: Mutex<Option<(StackHandle, Arc<AtomicBool>)>>,
 }
 
 fn parse_pem_private_key(pem: &str) -> Result<rustls::pki_types::PrivateKeyDer<'static>> {
@@ -2331,6 +2640,7 @@ struct OvpnAckCtx {
 async fn handle_ovpn_packet(
     packet: &[u8],
     wrap: &OvpnTlsWrap,
+    ctrl_replay: &Arc<Mutex<OvpnCtrlReplayWindow>>,
     server_session: &Arc<Mutex<[u8; 8]>>,
     pending_acks: &Arc<Mutex<Vec<u32>>>,
     unacked: &Arc<Mutex<HashMap<u32, Vec<u8>>>>,
@@ -2358,11 +2668,14 @@ async fn handle_ovpn_packet(
         }
         return;
     }
-    let plain = match wrap.unwrap(packet) {
-        Ok(p) => p,
-        Err(e) => {
-            tracing::debug!("openvpn unwrap failed: {e}");
-            return;
+    let plain = {
+        let mut replay = ctrl_replay.lock().await;
+        match wrap.unwrap(packet, &mut replay, ovpn_now_secs()) {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::debug!("openvpn unwrap failed: {e}");
+                return;
+            }
         }
     };
     if plain.len() < 10 {
@@ -2395,7 +2708,10 @@ async fn handle_ovpn_packet(
     pending_acks.lock().await.push(pid);
     // 立即纯 ACK（仅 UDP；TCP 可靠且 SoftEther 对纯 ACK 敏感）
     if ack_ctx.send_immediate_ack {
-        let wrap_pid = ack_ctx.next_wrap_pid.fetch_add(1, Ordering::Relaxed);
+        let Ok(wrap_pid) = alloc_ctrl_wrap_pid(&ack_ctx.next_wrap_pid) else {
+            tracing::error!("openvpn control wrap pid limit reached; dropping immediate ACK");
+            return;
+        };
         let mut ack_pkt = vec![OVPN_P_ACK_V1 << 3];
         ack_pkt.extend_from_slice(&ack_ctx.client_session);
         ack_pkt.push(1);
@@ -2441,7 +2757,7 @@ async fn handle_ovpn_packet(
 }
 
 impl OvpnOutbound {
-    async fn connect_stack(&self) -> Result<StackHandle> {
+    async fn connect_stack(&self) -> Result<(StackHandle, Arc<AtomicBool>)> {
         let server_sa = self.server.resolve().await?;
         // 统一包通道：UDP 直接发包；TCP 按 OpenVPN TCP 帧 [u16BE 长度][包] 收发
         let (pkt_tx, mut pkt_rx) = mpsc::channel::<Vec<u8>>(512);
@@ -2449,6 +2765,8 @@ impl OvpnOutbound {
         let (data_in_tx, mut data_in_rx) = mpsc::channel::<Vec<u8>>(256);
         let tap_state = Arc::new(Mutex::new(TapState::default()));
         let data_keys: Arc<Mutex<Option<Arc<OvpnDataKeys>>>> = Arc::new(Mutex::new(None));
+        let ctrl_replay = Arc::new(Mutex::new(OvpnCtrlReplayWindow::new()));
+        let session_dead = Arc::new(AtomicBool::new(false));
         let server_session = Arc::new(Mutex::new([0u8; 8]));
         let pending_acks = Arc::new(Mutex::new(Vec::<u32>::new()));
         let unacked = Arc::new(Mutex::new(HashMap::<u32, Vec<u8>>::new()));
@@ -2457,10 +2775,7 @@ impl OvpnOutbound {
         // Control-channel replay-protection packet_id starts at 1 (OpenVPN rejects 0)
         // and is shared across HARD_RESET, P_CONTROL_V1, P_ACK_V1, and retransmits.
         let next_wrap_pid = Arc::new(AtomicU32::new(1));
-        let wrap_ts = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs() as u32)
-            .unwrap_or(1);
+        let wrap_ts = ovpn_now_secs();
         let hard_reset_ready = Arc::new(tokio::sync::Notify::new());
         let ctrl_state = Arc::new(Mutex::new(OvpnCtrlState::default()));
         let ack_ctx = OvpnAckCtx {
@@ -2481,6 +2796,7 @@ impl OvpnOutbound {
             .map_err(|_| anyhow!("openvpn TCP connect timeout"))??;
             let _ = stream.set_nodelay(true);
             let (mut rd, mut wr) = stream.into_split();
+            let dead_wr = session_dead.clone();
             tokio::spawn(async move {
                 while let Some(pkt) = pkt_rx.recv().await {
                     if pkt.len() > u16::MAX as usize {
@@ -2495,8 +2811,10 @@ impl OvpnOutbound {
                         break;
                     }
                 }
+                dead_wr.store(true, Ordering::Release);
             });
             let wrap = self.wrap.clone();
+            let ctrl_replay = ctrl_replay.clone();
             let (ss, pa, ua, dk) = (
                 server_session.clone(),
                 pending_acks.clone(),
@@ -2505,6 +2823,7 @@ impl OvpnOutbound {
             );
             let ctrl_state = ctrl_state.clone();
             let ack_ctx = ack_ctx.clone();
+            let dead_rd = session_dead.clone();
             tokio::spawn(async move {
                 loop {
                     let mut len_buf = [0u8; 2];
@@ -2519,6 +2838,7 @@ impl OvpnOutbound {
                     handle_ovpn_packet(
                         &packet,
                         &wrap,
+                        &ctrl_replay,
                         &ss,
                         &pa,
                         &ua,
@@ -2530,17 +2850,21 @@ impl OvpnOutbound {
                     )
                     .await;
                 }
+                dead_rd.store(true, Ordering::Release);
             });
         } else {
             let udp = Arc::new(tokio::net::UdpSocket::bind("0.0.0.0:0").await?);
             udp.connect(server_sa).await?;
             let udp_tx = udp.clone();
+            let dead_wr = session_dead.clone();
             tokio::spawn(async move {
                 while let Some(pkt) = pkt_rx.recv().await {
                     let _ = udp_tx.send(&pkt).await;
                 }
+                dead_wr.store(true, Ordering::Release);
             });
             let wrap = self.wrap.clone();
+            let ctrl_replay = ctrl_replay.clone();
             let (ss, pa, ua, dk) = (
                 server_session.clone(),
                 pending_acks.clone(),
@@ -2549,6 +2873,7 @@ impl OvpnOutbound {
             );
             let ctrl_state = ctrl_state.clone();
             let ack_ctx = ack_ctx.clone();
+            let dead_rd = session_dead.clone();
             tokio::spawn(async move {
                 let mut buf = vec![0u8; 65536];
                 loop {
@@ -2559,6 +2884,7 @@ impl OvpnOutbound {
                     handle_ovpn_packet(
                         &buf[..n],
                         &wrap,
+                        &ctrl_replay,
                         &ss,
                         &pa,
                         &ua,
@@ -2570,6 +2896,7 @@ impl OvpnOutbound {
                     )
                     .await;
                 }
+                dead_rd.store(true, Ordering::Release);
             });
         }
         // 控制包发送闭包
@@ -2613,7 +2940,10 @@ impl OvpnOutbound {
                     pkt.extend_from_slice(&payload);
                     // Store plain control packet so UDP retransmits allocate a fresh replay pid.
                     unacked.lock().await.insert(msg_pid, pkt.clone());
-                    let wrap_pid = next_wrap_pid.fetch_add(1, Ordering::Relaxed);
+                    let Ok(wrap_pid) = alloc_ctrl_wrap_pid(&next_wrap_pid) else {
+                        tracing::error!("openvpn control wrap pid limit reached");
+                        return msg_pid;
+                    };
                     let wrapped = wrap.wrap(wrap_pid, wrap_ts, &pkt);
                     let _ = pkt_tx.send(wrapped).await;
                     msg_pid
@@ -2638,7 +2968,9 @@ impl OvpnOutbound {
                     }
                     let pkts: Vec<Vec<u8>> = unacked.lock().await.values().cloned().collect();
                     for p in pkts {
-                        let wrap_pid = next_wrap_pid.fetch_add(1, Ordering::Relaxed);
+                        let Ok(wrap_pid) = alloc_ctrl_wrap_pid(&next_wrap_pid) else {
+                            return;
+                        };
                         let wrapped = wrap.wrap(wrap_pid, wrap_ts, &p);
                         if pkt_tx.send(wrapped).await.is_err() {
                             return;
@@ -2736,12 +3068,12 @@ impl OvpnOutbound {
         let client_r1: [u8; 32] = rand::random();
         let client_r2: [u8; 32] = rand::random();
         let proto_name = if self.tcp { "TCPv4_CLIENT" } else { "UDPv4" };
-        let keysize = if self.cipher.contains("128") {
-            128
-        } else {
-            256
-        };
-        let options = format!("V4,dev-type tun,link-mtu 1550,tun-mtu 1500,proto {proto_name},cipher {},auth {},keysize {keysize},key-method 2,tls-client", self.cipher, self.auth);
+        let keysize = self.cipher.key_bits();
+        let options = format!(
+            "V4,dev-type tun,link-mtu 1550,tun-mtu 1500,proto {proto_name},cipher {},auth {},keysize {keysize},key-method 2,tls-client",
+            self.cipher.as_str(),
+            self.auth.as_str()
+        );
         let mut key_msg = Vec::new();
         key_msg.extend_from_slice(&0u32.to_be_bytes());
         key_msg.push(2); // key method
@@ -2765,7 +3097,7 @@ impl OvpnOutbound {
         let peer_info = format!(
             "IV_VER=2.5.11\nIV_PLAT=linux\nIV_NCP=2\nIV_PROTO={}\nIV_CIPHERS={}\nIV_TCPNL=1\n",
             (1 << 1) | (1 << 2) | (1 << 4),
-            self.cipher
+            self.cipher.as_str()
         );
         key_msg.extend_from_slice(&(peer_info.len() as u16 + 1).to_be_bytes());
         key_msg.extend_from_slice(peer_info.as_bytes());
@@ -2826,12 +3158,16 @@ impl OvpnOutbound {
         if let Some(pid) = parse_push_peer_id(&push) {
             keys.peer_id = pid;
         }
-        keys.cbc = self.cipher.to_ascii_uppercase().contains("CBC")
-            || push.to_ascii_uppercase().contains("CIPHER AES-128-CBC")
-            || push.to_ascii_uppercase().contains("CIPHER AES-256-CBC");
+        keys.cipher = match parse_push_cipher(&push) {
+            Some(pushed) => OvpnCipher::parse(pushed)
+                .map_err(|_| anyhow!("openvpn server negotiated unsupported cipher: {pushed}"))?,
+            None => self.cipher,
+        };
+        keys.auth = self.auth;
         let keys = Arc::new(keys);
         *data_keys.lock().await = Some(keys.clone());
         // 保持 TLS 连接存活（控制通道 ping/renegotiation 未实现）
+        let dead_tls = session_dead.clone();
         tokio::spawn(async move {
             let mut b = [0u8; 4096];
             loop {
@@ -2840,15 +3176,29 @@ impl OvpnOutbound {
                     _ => continue,
                 }
             }
+            dead_tls.store(true, Ordering::Release);
         });
         // 数据通道发送
         let (out_tx, mut out_rx) = mpsc::channel::<Vec<u8>>(256);
         {
             let pkt_tx = pkt_tx.clone();
             let tap_out = tap_state.clone();
+            let dead_tx = session_dead.clone();
+            let data_keys_tx = data_keys.clone();
             tokio::spawn(async move {
-                let mut pid: u32 = 1;
+                let mut pid_alloc = OvpnDataPidAllocator::new();
                 while let Some(ip_pkt) = out_rx.recv().await {
+                    let pid = match pid_alloc.alloc() {
+                        Ok(pid) => pid,
+                        Err(e) => {
+                            tracing::error!(
+                                "{e}; terminating openvpn data session to prevent nonce reuse"
+                            );
+                            dead_tx.store(true, Ordering::Release);
+                            *data_keys_tx.lock().await = None;
+                            break;
+                        }
+                    };
                     let payload = {
                         let st = tap_out.lock().await;
                         if st.enabled && !ip_pkt.is_empty() && ip_pkt[0] >> 4 == 4 {
@@ -2864,10 +3214,20 @@ impl OvpnOutbound {
                             ip_pkt.clone()
                         }
                     };
-                    let pkt = ovpn_data_encrypt(&keys, pid, &payload);
-                    pid = pid.wrapping_add(1);
-                    let _ = pkt_tx.send(pkt).await;
+                    let pkt = match ovpn_data_encrypt(&keys, pid, &payload) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            tracing::error!("openvpn data encrypt failed: {e}");
+                            dead_tx.store(true, Ordering::Release);
+                            *data_keys_tx.lock().await = None;
+                            break;
+                        }
+                    };
+                    if pkt_tx.send(pkt).await.is_err() {
+                        break;
+                    }
                 }
+                dead_tx.store(true, Ordering::Release);
             });
         }
         let mut local_ip = local_ip;
@@ -2990,15 +3350,21 @@ impl OvpnOutbound {
             local_ip = IpAddr::V4(ip);
             tracing::info!("openvpn tap dhcp ip={ip} gateway={gateway:?}");
         }
-        Ok(spawn_stack(vec![local_ip], self.mtu, stack_in_rx, out_tx))
+        Ok((
+            spawn_stack(vec![local_ip], self.mtu, stack_in_rx, out_tx),
+            session_dead,
+        ))
     }
     async fn stack(&self) -> Result<StackHandle> {
         let mut guard = self.stack.lock().await;
-        if let Some(s) = guard.as_ref() {
-            return Ok(s.clone());
+        if let Some((s, dead)) = guard.as_ref() {
+            if !dead.load(Ordering::Acquire) {
+                return Ok(s.clone());
+            }
+            *guard = None;
         }
-        let s = self.connect_stack().await?;
-        *guard = Some(s.clone());
+        let (s, dead) = self.connect_stack().await?;
+        *guard = Some((s.clone(), dead));
         Ok(s)
     }
 }
@@ -3139,6 +3505,20 @@ fn parse_push_peer_id(push: &str) -> Option<u32> {
     let idx = push.find("peer-id ")?;
     push[idx + 8..].split([' ', ',']).next()?.parse().ok()
 }
+fn parse_push_cipher(push: &str) -> Option<&str> {
+    for part in push.split(',') {
+        let mut words = part.split_whitespace();
+        if words
+            .next()
+            .is_some_and(|w| w.eq_ignore_ascii_case("cipher"))
+        {
+            if let Some(c) = words.next() {
+                return Some(c);
+            }
+        }
+    }
+    None
+}
 fn parse_push_ifconfig(push: &str) -> Option<IpAddr> {
     // PUSH_REPLY,...,ifconfig 10.8.0.2 255.255.255.0,...
     let idx = push.find("ifconfig ")?;
@@ -3245,11 +3625,24 @@ fn ovpn_str_or_list(v: &Value, key: &str) -> Result<Option<String>> {
     }
 }
 
-fn parse_openvpn_tls_wrap(v: &Value) -> Result<OvpnTlsWrap> {
+fn parse_openvpn_cipher(v: &Value) -> Result<OvpnCipher> {
+    match core::s_strict(v, "cipher", "openvpn")? {
+        Some(s) => OvpnCipher::parse(s),
+        None => Ok(OvpnCipher::Aes256Gcm),
+    }
+}
+
+fn parse_openvpn_auth(v: &Value) -> Result<OvpnAuthDigest> {
+    match core::s_strict(v, "auth", "openvpn")? {
+        Some(s) => OvpnAuthDigest::parse(s),
+        None => Ok(OvpnAuthDigest::Sha256),
+    }
+}
+
+fn parse_openvpn_tls_wrap(v: &Value, auth: OvpnAuthDigest) -> Result<OvpnTlsWrap> {
     // OvpnTlsWrap::Auth computes `1 - *direction`, so only 0 and 1 are valid (matching upstream).
     let key_direction =
         core::u_strict_range(v, "key_direction", "openvpn", 0, 1)?.unwrap_or(1) as u8;
-    let auth_name = core::s_strict(v, "auth", "openvpn")?.unwrap_or("SHA256");
     let tls_crypt_inline = ovpn_str_or_list(v, "tls_crypt")?;
     let tls_crypt_path = core::s_strict(v, "tls_crypt_path", "openvpn")?.filter(|s| !s.is_empty());
     let tls_auth_inline = ovpn_str_or_list(v, "tls_auth")?;
@@ -3276,11 +3669,10 @@ fn parse_openvpn_tls_wrap(v: &Value) -> Result<OvpnTlsWrap> {
         // tls-crypt always uses KEY_DIRECTION_INVERSE (1) on client.
         Ok(OvpnTlsWrap::Crypt { key, direction: 1 })
     } else if let Some(key) = auth_key {
-        let digest = OvpnAuthDigest::parse(auth_name)?;
         Ok(OvpnTlsWrap::Auth {
             key,
             direction: key_direction,
-            digest,
+            digest: auth,
         })
     } else {
         Ok(OvpnTlsWrap::None)
@@ -3333,17 +3725,19 @@ fn parse_openvpn_pems(v: &Value) -> Result<(Option<String>, Option<String>, Opti
 }
 
 /// `validate_config` entry point (openvpn): required server/port,
-/// protocol alias enum, verify name, tls_crypt/tls_auth static
-/// key format/file, and CA/cert/key path readability via the
-/// builder's shared parsers.
+/// protocol alias enum, cipher/auth whitelist, verify name,
+/// tls_crypt/tls_auth static key format/file, and CA/cert/key path
+/// readability via the builder's shared parsers.
 pub(crate) fn validate_openvpn_semantics(v: &Value) -> Result<()> {
     let server = core::server_addr(v)?;
     if server.port() == 0 {
         return Err(anyhow!("openvpn server_port must be in 1..=65535, got 0"));
     }
     parse_openvpn_proto(v)?;
+    parse_openvpn_cipher(v)?;
+    let auth = parse_openvpn_auth(v)?;
     parse_openvpn_server_name(v)?;
-    parse_openvpn_tls_wrap(v)?;
+    parse_openvpn_tls_wrap(v, auth)?;
     parse_openvpn_pems(v)?;
     Ok(())
 }
@@ -3360,7 +3754,9 @@ fn parse_openvpn(v: &Value) -> Result<OutboundRef> {
         return Err(anyhow!("openvpn must be an object, got {v}"));
     }
     crate::validate::validate_outbound_schema_for("openvpn", v, "openvpn")?;
-    let wrap = parse_openvpn_tls_wrap(v)?;
+    let cipher = parse_openvpn_cipher(v)?;
+    let auth = parse_openvpn_auth(v)?;
+    let wrap = parse_openvpn_tls_wrap(v, auth)?;
     let (ca_pem, cert_pem, key_pem) = parse_openvpn_pems(v)?;
     let tcp = parse_openvpn_proto(v)?;
     let tag = core::s_strict(v, "tag", "openvpn")?
@@ -3375,12 +3771,6 @@ fn parse_openvpn(v: &Value) -> Result<OutboundRef> {
         .to_string();
     let password = core::s_strict(v, "password", "openvpn")?
         .unwrap_or("")
-        .to_string();
-    let cipher = core::s_strict(v, "cipher", "openvpn")?
-        .unwrap_or("AES-256-GCM")
-        .to_string();
-    let auth = core::s_strict(v, "auth", "openvpn")?
-        .unwrap_or("SHA256")
         .to_string();
     let server_name = parse_openvpn_server_name(v)?;
     let mtu = core::u_strict_range(v, "mtu", "openvpn", 576, 65535)?.unwrap_or(1400) as usize;
@@ -3920,16 +4310,25 @@ mod tests {
         assert_eq!(client_tail_mut.wrap(replay_pid, ts, &hard_reset), wrapped);
 
         // Server unwraps client packet, and client unwraps server packet (uses keys[0].hmac[0..32] = key[64..96])
-        assert_eq!(server.unwrap(&wrapped).unwrap(), hard_reset);
+        let mut srv_replay = OvpnCtrlReplayWindow::new();
+        let mut cli_replay = OvpnCtrlReplayWindow::new();
+        assert_eq!(
+            server.unwrap(&wrapped, &mut srv_replay, ts).unwrap(),
+            hard_reset
+        );
         let srv_wrapped = server.wrap(1, ts, &hard_reset);
-        assert_eq!(client.unwrap(&srv_wrapped).unwrap(), hard_reset);
+        assert_eq!(
+            client.unwrap(&srv_wrapped, &mut cli_replay, ts).unwrap(),
+            hard_reset
+        );
 
         // Tampering opcode, session_id, tag, replay_pid, ts, or payload must all fail
         for idx in [0, 4, 10, 42, 46, wrapped.len() - 1] {
             let mut bad = wrapped.clone();
             bad[idx] ^= 1;
+            let mut r = OvpnCtrlReplayWindow::new();
             assert!(
-                server.unwrap(&bad).is_err(),
+                server.unwrap(&bad, &mut r, ts).is_err(),
                 "tampering byte {idx} must fail"
             );
         }
@@ -3960,7 +4359,8 @@ mod tests {
         mac1.update(&ts.to_be_bytes());
         mac1.update(&plain);
         assert_eq!(&w_sha1[9..29], mac1.finalize().into_bytes().as_slice());
-        assert_eq!(s_sha1.unwrap(&w_sha1).unwrap(), plain);
+        let mut sha1_replay = OvpnCtrlReplayWindow::new();
+        assert_eq!(s_sha1.unwrap(&w_sha1, &mut sha1_replay, ts).unwrap(), plain);
     }
 
     #[test]
@@ -4014,7 +4414,9 @@ mod tests {
         assert_eq!(client_tail_mut.wrap(replay_pid, ts, &plain), wrapped);
 
         // Bidirectional client <-> server roundtrip
-        assert_eq!(server.unwrap(&wrapped).unwrap(), plain);
+        let mut srv_replay = OvpnCtrlReplayWindow::new();
+        let mut cli_replay = OvpnCtrlReplayWindow::new();
+        assert_eq!(server.unwrap(&wrapped, &mut srv_replay, ts).unwrap(), plain);
         let srv_msg = {
             let mut p = vec![OVPN_P_CONTROL_V1 << 3];
             p.extend_from_slice(&[0x10; 8]);
@@ -4026,14 +4428,18 @@ mod tests {
             p
         };
         let srv_wrapped = server.wrap(1, ts, &srv_msg);
-        assert_eq!(client.unwrap(&srv_wrapped).unwrap(), srv_msg);
+        assert_eq!(
+            client.unwrap(&srv_wrapped, &mut cli_replay, ts).unwrap(),
+            srv_msg
+        );
 
         // Tampering opcode, sid, pid, ts, tag, or ciphertext must fail
         for idx in [0, 5, 10, 14, 20, wrapped.len() - 1] {
             let mut bad = wrapped.clone();
             bad[idx] ^= 1;
+            let mut r = OvpnCtrlReplayWindow::new();
             assert!(
-                server.unwrap(&bad).is_err(),
+                server.unwrap(&bad, &mut r, ts).is_err(),
                 "tls-crypt tamper at byte {idx} must fail"
             );
         }
@@ -4052,10 +4458,12 @@ mod tests {
             recv_hmac: [0u8; 64],
             recv_iv: [4u8; 8],
             peer_id: 0x010203,
-            cbc: false,
+            cipher: OvpnCipher::Aes256Gcm,
+            auth: OvpnAuthDigest::Sha256,
+            recv_replay: std::sync::Mutex::new(OvpnReplayWindow::new()),
         };
         let ip_pkt = [0x45u8; 40];
-        let enc = ovpn_data_encrypt(&keys, 42, &ip_pkt);
+        let enc = ovpn_data_encrypt(&keys, 42, &ip_pkt).unwrap();
         // OpenVPN P_DATA_V2 AEAD wire layout:
         //   [opcode(1)][peer_id(3)][packet_id(4)][GCM tag(16)][ciphertext(40)] = 64B
         assert_eq!(enc.len(), 8 + 16 + ip_pkt.len());
@@ -4114,6 +4522,539 @@ mod tests {
         assert_eq!(r1, [0xaa; 32]);
         assert_eq!(r2, [0xbb; 32]);
         assert_eq!(push, "PUSH_REPLY,ifconfig 10.8.0.2 255.255.255.0,peer-id 0");
+    }
+
+    #[tokio::test]
+    async fn openvpn_inbound_replay_protection() {
+        let mut key = [0u8; 256];
+        for (i, b) in key.iter_mut().enumerate() {
+            *b = (i as u8).wrapping_mul(29).wrapping_add(7);
+        }
+        let plain = {
+            let mut p = vec![OVPN_P_CONTROL_V1 << 3];
+            p.extend_from_slice(&[0xaa; 8]);
+            p.push(0);
+            p.extend_from_slice(&1u32.to_be_bytes());
+            p.extend_from_slice(b"ctrl-payload");
+            p
+        };
+        let now: u32 = 1_750_000_000;
+
+        // 1) Control channel tls-auth and tls-crypt replay windows
+        let wraps = [
+            (
+                "tls-auth",
+                OvpnTlsWrap::Auth {
+                    key,
+                    direction: 1,
+                    digest: OvpnAuthDigest::Sha256,
+                },
+                OvpnTlsWrap::Auth {
+                    key,
+                    direction: 0,
+                    digest: OvpnAuthDigest::Sha256,
+                },
+            ),
+            (
+                "tls-crypt",
+                OvpnTlsWrap::Crypt { key, direction: 1 },
+                OvpnTlsWrap::Crypt { key, direction: 0 },
+            ),
+        ];
+        for (label, sender, receiver) in wraps {
+            let mut replay = OvpnCtrlReplayWindow::new();
+
+            // pid=0 or ts=0 must be rejected even with valid MAC
+            let bad_pid0 = sender.wrap(0, now, &plain);
+            assert!(
+                receiver.unwrap(&bad_pid0, &mut replay, now).is_err(),
+                "{label}: pid=0 must fail"
+            );
+            let bad_ts0 = sender.wrap(1, 0, &plain);
+            assert!(
+                receiver.unwrap(&bad_ts0, &mut replay, now).is_err(),
+                "{label}: ts=0 must fail"
+            );
+
+            // Initial packet outside clock-skew tolerance must be rejected without initializing window
+            let stale_init = sender.wrap(1, now - OVPN_CTRL_MAX_TS_SKEW_SECS - 1, &plain);
+            assert!(
+                receiver.unwrap(&stale_init, &mut replay, now).is_err(),
+                "{label}: stale initial ts must fail"
+            );
+            let future_init = sender.wrap(1, now + OVPN_CTRL_MAX_TS_SKEW_SECS + 1, &plain);
+            assert!(
+                receiver.unwrap(&future_init, &mut replay, now).is_err(),
+                "{label}: far-future initial ts must fail"
+            );
+
+            // Legitimate pid=1 succeeds; exact replay fails
+            let p1 = sender.wrap(1, now, &plain);
+            assert_eq!(receiver.unwrap(&p1, &mut replay, now).unwrap(), plain);
+            assert!(
+                receiver.unwrap(&p1, &mut replay, now).is_err(),
+                "{label}: duplicate pid=1 must fail"
+            );
+
+            // Forged/tampered packet with huge pid must fail auth and MUST NOT advance replay window
+            let mut forged = sender.wrap(9999, now, &plain);
+            let last = forged.len() - 1;
+            forged[last] ^= 0xff;
+            assert!(receiver.unwrap(&forged, &mut replay, now).is_err());
+
+            // Legitimate pid=2 still succeeds after forged high-pid packet
+            let p2 = sender.wrap(2, now, &plain);
+            assert_eq!(receiver.unwrap(&p2, &mut replay, now).unwrap(), plain);
+
+            // Out-of-order within window: jump to 10, then accept 7 once, reject 7 replay
+            let p10 = sender.wrap(10, now, &plain);
+            assert_eq!(receiver.unwrap(&p10, &mut replay, now).unwrap(), plain);
+            let p7 = sender.wrap(7, now, &plain);
+            assert_eq!(receiver.unwrap(&p7, &mut replay, now).unwrap(), plain);
+            assert!(receiver.unwrap(&p7, &mut replay, now).is_err());
+
+            // Out-of-order packet rejected after replay time window expires, while advancing pid still works
+            let p6 = sender.wrap(6, now, &plain);
+            assert!(
+                receiver
+                    .unwrap(&p6, &mut replay, now + OVPN_CTRL_REPLAY_TIME_SECS + 1)
+                    .is_err(),
+                "{label}: expired out-of-order pid must fail"
+            );
+            let p100 = sender.wrap(100, now, &plain);
+            assert_eq!(
+                receiver.unwrap(&p100, &mut replay, now + 3600).unwrap(),
+                plain,
+                "{label}: advancing pid in same epoch must still succeed later"
+            );
+
+            // Outside 64-packet window: max=100 -> pid=36 (diff=64) fails, pid=37 (diff=63) succeeds
+            let p36 = sender.wrap(36, now, &plain);
+            assert!(
+                receiver.unwrap(&p36, &mut replay, now + 3600).is_err(),
+                "{label}: pid=36 outside 64-pkt window must fail"
+            );
+            let p37 = sender.wrap(37, now, &plain);
+            assert_eq!(
+                receiver.unwrap(&p37, &mut replay, now + 3600).unwrap(),
+                plain,
+                "{label}: pid=37 on window boundary must succeed"
+            );
+
+            // Timestamp epoch jump accepted; older timestamp epoch then rejected
+            let new_ts = now + 3610;
+            let p_new_epoch = sender.wrap(1, new_ts, &plain);
+            assert_eq!(
+                receiver.unwrap(&p_new_epoch, &mut replay, new_ts).unwrap(),
+                plain
+            );
+            let p_old_epoch = sender.wrap(101, now, &plain);
+            assert!(
+                receiver.unwrap(&p_old_epoch, &mut replay, new_ts).is_err(),
+                "{label}: old ts after epoch advance must fail"
+            );
+
+            // Separate session replay window is independent
+            let mut other_session = OvpnCtrlReplayWindow::new();
+            assert_eq!(
+                receiver.unwrap(&p1, &mut other_session, now).unwrap(),
+                plain
+            );
+        }
+
+        // 2) Data channel replay window across GCM (128 & 256) and CBC (128 & 256)
+        let mk_keys = |cipher: OvpnCipher| OvpnDataKeys {
+            send_key: [0x11; 32],
+            send_hmac: [0x22; 64],
+            send_iv: [0x33; 8],
+            recv_key: [0x11; 32],
+            recv_hmac: [0x22; 64],
+            recv_iv: [0x33; 8],
+            peer_id: 7,
+            cipher,
+            auth: OvpnAuthDigest::Sha256,
+            recv_replay: std::sync::Mutex::new(OvpnReplayWindow::new()),
+        };
+        let ip_pkt = [0x45u8; 40];
+        for cipher in [
+            OvpnCipher::Aes128Gcm,
+            OvpnCipher::Aes256Gcm,
+            OvpnCipher::Aes128Cbc,
+            OvpnCipher::Aes256Cbc,
+        ] {
+            let keys = mk_keys(cipher);
+            assert!(ovpn_data_encrypt(&keys, 0, &ip_pkt).is_err());
+
+            let d1 = ovpn_data_encrypt(&keys, 1, &ip_pkt).unwrap();
+            assert_eq!(ovpn_data_decrypt(&keys, &d1).unwrap(), ip_pkt);
+            assert!(
+                ovpn_data_decrypt(&keys, &d1).is_err(),
+                "{cipher:?}: duplicate data packet must be rejected"
+            );
+
+            // Forged high-pid packet must fail auth without advancing replay window
+            let mut forged = ovpn_data_encrypt(&keys, 5000, &ip_pkt).unwrap();
+            let last = forged.len() - 1;
+            forged[last] ^= 0x55;
+            assert!(ovpn_data_decrypt(&keys, &forged).is_err());
+
+            let d2 = ovpn_data_encrypt(&keys, 2, &ip_pkt).unwrap();
+            assert_eq!(ovpn_data_decrypt(&keys, &d2).unwrap(), ip_pkt);
+
+            // Out-of-order & window boundary
+            let d100 = ovpn_data_encrypt(&keys, 100, &ip_pkt).unwrap();
+            assert_eq!(ovpn_data_decrypt(&keys, &d100).unwrap(), ip_pkt);
+            let d36 = ovpn_data_encrypt(&keys, 36, &ip_pkt).unwrap();
+            assert!(
+                ovpn_data_decrypt(&keys, &d36).is_err(),
+                "{cipher:?}: pid=36 outside window must fail"
+            );
+            let d37 = ovpn_data_encrypt(&keys, 37, &ip_pkt).unwrap();
+            assert_eq!(ovpn_data_decrypt(&keys, &d37).unwrap(), ip_pkt);
+            assert!(ovpn_data_decrypt(&keys, &d37).is_err());
+
+            // Fresh derived keys have an independent replay window
+            let keys2 = mk_keys(cipher);
+            assert_eq!(ovpn_data_decrypt(&keys2, &d1).unwrap(), ip_pkt);
+        }
+
+        // 3) End-to-end handle_ovpn_packet drops replayed control and data packets
+        let wrap_cli = OvpnTlsWrap::Auth {
+            key,
+            direction: 1,
+            digest: OvpnAuthDigest::Sha256,
+        };
+        let wrap_srv = OvpnTlsWrap::Auth {
+            key,
+            direction: 0,
+            digest: OvpnAuthDigest::Sha256,
+        };
+        let ctrl_replay = Arc::new(Mutex::new(OvpnCtrlReplayWindow::new()));
+        let server_session = Arc::new(Mutex::new([0u8; 8]));
+        let pending_acks = Arc::new(Mutex::new(Vec::new()));
+        let unacked = Arc::new(Mutex::new(HashMap::new()));
+        let keys = Arc::new(mk_keys(OvpnCipher::Aes128Gcm));
+        let data_keys = Arc::new(Mutex::new(Some(keys.clone())));
+        let (pkt_tx, mut pkt_rx) = mpsc::channel(16);
+        let (ctrl_in_tx, mut ctrl_in_rx) = mpsc::channel(16);
+        let (data_in_tx, mut data_in_rx) = mpsc::channel(16);
+        let ctrl_state = Arc::new(Mutex::new(OvpnCtrlState {
+            next_expected: 1,
+            buffer: std::collections::BTreeMap::new(),
+        }));
+        let ack_ctx = OvpnAckCtx {
+            pkt_tx,
+            client_session: [0xbb; 8],
+            wrap: wrap_cli.clone(),
+            next_wrap_pid: Arc::new(AtomicU32::new(1)),
+            wrap_ts: ovpn_now_secs(),
+            send_immediate_ack: true,
+            hard_reset_ready: Arc::new(tokio::sync::Notify::new()),
+        };
+
+        // Replayed data packet delivered only once
+        let d_pkt = ovpn_data_encrypt(&keys, 1, &ip_pkt).unwrap();
+        handle_ovpn_packet(
+            &d_pkt,
+            &wrap_cli,
+            &ctrl_replay,
+            &server_session,
+            &pending_acks,
+            &unacked,
+            &data_keys,
+            &ctrl_in_tx,
+            &data_in_tx,
+            &ctrl_state,
+            &ack_ctx,
+        )
+        .await;
+        assert_eq!(data_in_rx.try_recv().unwrap(), ip_pkt);
+        handle_ovpn_packet(
+            &d_pkt,
+            &wrap_cli,
+            &ctrl_replay,
+            &server_session,
+            &pending_acks,
+            &unacked,
+            &data_keys,
+            &ctrl_in_tx,
+            &data_in_tx,
+            &ctrl_state,
+            &ack_ctx,
+        )
+        .await;
+        assert!(data_in_rx.try_recv().is_err());
+
+        // Replayed tls-auth control packet delivered and ACKed only once
+        let c_pkt = wrap_srv.wrap(1, ovpn_now_secs(), &plain);
+        handle_ovpn_packet(
+            &c_pkt,
+            &wrap_cli,
+            &ctrl_replay,
+            &server_session,
+            &pending_acks,
+            &unacked,
+            &data_keys,
+            &ctrl_in_tx,
+            &data_in_tx,
+            &ctrl_state,
+            &ack_ctx,
+        )
+        .await;
+        assert_eq!(ctrl_in_rx.try_recv().unwrap(), b"ctrl-payload");
+        assert!(pkt_rx.try_recv().is_ok()); // immediate ACK emitted once
+        handle_ovpn_packet(
+            &c_pkt,
+            &wrap_cli,
+            &ctrl_replay,
+            &server_session,
+            &pending_acks,
+            &unacked,
+            &data_keys,
+            &ctrl_in_tx,
+            &data_in_tx,
+            &ctrl_state,
+            &ack_ctx,
+        )
+        .await;
+        assert!(ctrl_in_rx.try_recv().is_err());
+        assert!(pkt_rx.try_recv().is_err()); // no duplicate ACK on replayed control packet
+    }
+
+    #[test]
+    fn openvpn_cipher_variants_and_whitelist_parity() {
+        use aes_gcm::aead::AeadInPlace;
+        use aes_gcm::{Aes128Gcm, KeyInit, Nonce};
+
+        // 1) AES-128-GCM uses 16-byte key (bytes [16..32] ignored) and interoperates with Aes128Gcm
+        let mut send_key = [0u8; 32];
+        for (i, b) in send_key.iter_mut().enumerate() {
+            *b = i as u8 + 1;
+        }
+        let mut send_key_tail_mut = send_key;
+        send_key_tail_mut[16] ^= 0xff;
+        let k128 = OvpnDataKeys {
+            send_key,
+            send_hmac: [0x55; 64],
+            send_iv: [0x77; 8],
+            recv_key: send_key,
+            recv_hmac: [0x55; 64],
+            recv_iv: [0x77; 8],
+            peer_id: 0x0a0b0c,
+            cipher: OvpnCipher::Aes128Gcm,
+            auth: OvpnAuthDigest::Sha256,
+            recv_replay: std::sync::Mutex::new(OvpnReplayWindow::new()),
+        };
+        let k128_tail = OvpnDataKeys {
+            send_key: send_key_tail_mut,
+            recv_key: send_key_tail_mut,
+            ..OvpnDataKeys {
+                send_key,
+                send_hmac: [0x55; 64],
+                send_iv: [0x77; 8],
+                recv_key: send_key,
+                recv_hmac: [0x55; 64],
+                recv_iv: [0x77; 8],
+                peer_id: 0x0a0b0c,
+                cipher: OvpnCipher::Aes128Gcm,
+                auth: OvpnAuthDigest::Sha256,
+                recv_replay: std::sync::Mutex::new(OvpnReplayWindow::new()),
+            }
+        };
+        let ip_pkt = [0x45u8; 36];
+        let enc128 = ovpn_data_encrypt(&k128, 9, &ip_pkt).unwrap();
+        assert_eq!(enc128, ovpn_data_encrypt(&k128_tail, 9, &ip_pkt).unwrap());
+        let mut nonce = [0u8; 12];
+        nonce[..4].copy_from_slice(&9u32.to_be_bytes());
+        nonce[4..].copy_from_slice(&k128.send_iv);
+        let mut expected_ct = ip_pkt.to_vec();
+        let expected_tag = Aes128Gcm::new_from_slice(&send_key[..16])
+            .unwrap()
+            .encrypt_in_place_detached(Nonce::from_slice(&nonce), &enc128[..8], &mut expected_ct)
+            .unwrap();
+        assert_eq!(&enc128[8..24], expected_tag.as_slice());
+        assert_eq!(&enc128[24..], expected_ct.as_slice());
+        assert_eq!(ovpn_data_decrypt(&k128, &enc128).unwrap(), ip_pkt);
+
+        // AES-256-GCM receiver must NOT decrypt AES-128-GCM ciphertext
+        let k256 = OvpnDataKeys {
+            send_key,
+            send_hmac: [0x55; 64],
+            send_iv: [0x77; 8],
+            recv_key: send_key,
+            recv_hmac: [0x55; 64],
+            recv_iv: [0x77; 8],
+            peer_id: 0x0a0b0c,
+            cipher: OvpnCipher::Aes256Gcm,
+            auth: OvpnAuthDigest::Sha256,
+            recv_replay: std::sync::Mutex::new(OvpnReplayWindow::new()),
+        };
+        assert!(ovpn_data_decrypt(&k256, &enc128).is_err());
+
+        // 2) AES-128-CBC vs AES-256-CBC use distinct key lengths & configured auth digest
+        let k_cbc128 = OvpnDataKeys {
+            send_key,
+            send_hmac: [0x99; 64],
+            send_iv: [0; 8],
+            recv_key: send_key_tail_mut, // bytes [16..32] differ -> still decrypts AES-128-CBC
+            recv_hmac: [0x99; 64],
+            recv_iv: [0; 8],
+            peer_id: 0,
+            cipher: OvpnCipher::Aes128Cbc,
+            auth: OvpnAuthDigest::Sha1,
+            recv_replay: std::sync::Mutex::new(OvpnReplayWindow::new()),
+        };
+        let enc_cbc128 = ovpn_data_encrypt(&k_cbc128, 3, &ip_pkt).unwrap();
+        assert_eq!(ovpn_data_decrypt(&k_cbc128, &enc_cbc128).unwrap(), ip_pkt);
+
+        let k_cbc256_ok = OvpnDataKeys {
+            send_key,
+            send_hmac: [0x99; 64],
+            send_iv: [0; 8],
+            recv_key: send_key,
+            recv_hmac: [0x99; 64],
+            recv_iv: [0; 8],
+            peer_id: 0,
+            cipher: OvpnCipher::Aes256Cbc,
+            auth: OvpnAuthDigest::Sha256,
+            recv_replay: std::sync::Mutex::new(OvpnReplayWindow::new()),
+        };
+        let k_cbc256_bad_tail = OvpnDataKeys {
+            send_key,
+            send_hmac: [0x99; 64],
+            send_iv: [0; 8],
+            recv_key: send_key_tail_mut, // mutating upper 16B breaks AES-256-CBC
+            recv_hmac: [0x99; 64],
+            recv_iv: [0; 8],
+            peer_id: 0,
+            cipher: OvpnCipher::Aes256Cbc,
+            auth: OvpnAuthDigest::Sha256,
+            recv_replay: std::sync::Mutex::new(OvpnReplayWindow::new()),
+        };
+        let enc_cbc256 = ovpn_data_encrypt(&k_cbc256_ok, 4, &ip_pkt).unwrap();
+        assert_eq!(
+            ovpn_data_decrypt(&k_cbc256_ok, &enc_cbc256).unwrap(),
+            ip_pkt
+        );
+        // Either padding fails or decrypted plaintext mismatches when upper 16 key bytes differ
+        if let Ok(pt) = ovpn_data_decrypt(&k_cbc256_bad_tail, &enc_cbc256) {
+            assert_ne!(pt, ip_pkt);
+        }
+
+        // 3) PUSH_REPLY cipher negotiation parser
+        assert_eq!(
+            parse_push_cipher(
+                "PUSH_REPLY,ifconfig 10.8.0.2 255.255.255.0,peer-id 0,cipher AES-128-GCM"
+            ),
+            Some("AES-128-GCM")
+        );
+        assert_eq!(
+            parse_push_cipher("PUSH_REPLY,route 10.8.0.1,cipher AES-256-CBC,peer-id 1"),
+            Some("AES-256-CBC")
+        );
+        assert_eq!(
+            parse_push_cipher("PUSH_REPLY,ifconfig 10.8.0.2 255.255.255.0"),
+            None
+        );
+
+        // 4) Validate + builder whitelist parity for cipher and auth (even without tls-auth)
+        let base = serde_json::json!({
+            "type": "openvpn",
+            "tag": "ovpn",
+            "server": "127.0.0.1",
+            "server_port": 1194
+        });
+        for ok_cipher in [
+            "AES-128-GCM",
+            "AES-256-GCM",
+            "AES-128-CBC",
+            "AES-256-CBC",
+            "aes-128-gcm",
+        ] {
+            let mut v = base.clone();
+            v["cipher"] = serde_json::json!(ok_cipher);
+            assert!(
+                validate_openvpn_semantics(&v).is_ok(),
+                "ok cipher {ok_cipher}"
+            );
+            assert!(parse_openvpn(&v).is_ok(), "parse ok cipher {ok_cipher}");
+            assert!(
+                crate::validate::validate_config(&serde_json::json!({"outbounds": [v]})).is_ok(),
+                "validate_config ok cipher {ok_cipher}"
+            );
+        }
+        for bad_cipher in [
+            "BF-CBC",
+            "CHACHA20-POLY1305",
+            "AES-192-GCM",
+            "none",
+            "",
+            "AES-128-CTR",
+        ] {
+            let mut v = base.clone();
+            v["cipher"] = serde_json::json!(bad_cipher);
+            assert!(
+                validate_openvpn_semantics(&v).is_err(),
+                "bad cipher {bad_cipher}"
+            );
+            assert!(parse_openvpn(&v).is_err(), "parse bad cipher {bad_cipher}");
+            assert!(
+                crate::validate::validate_config(&serde_json::json!({"outbounds": [v]})).is_err(),
+                "validate_config bad cipher {bad_cipher}"
+            );
+        }
+        for ok_auth in [
+            "MD5", "SHA1", "SHA-1", "SHA256", "SHA-256", "SHA384", "SHA-384", "SHA512", "sha256",
+        ] {
+            let mut v = base.clone();
+            v["auth"] = serde_json::json!(ok_auth);
+            assert!(validate_openvpn_semantics(&v).is_ok(), "ok auth {ok_auth}");
+            assert!(parse_openvpn(&v).is_ok(), "parse ok auth {ok_auth}");
+            assert!(
+                crate::validate::validate_config(&serde_json::json!({"outbounds": [v]})).is_ok(),
+                "validate_config ok auth {ok_auth}"
+            );
+        }
+        for bad_auth in ["NOT-A-DIGEST", "SHA224", "BLAKE2S", "none", "", "S_H_A_1"] {
+            let mut v = base.clone();
+            v["auth"] = serde_json::json!(bad_auth);
+            assert!(
+                validate_openvpn_semantics(&v).is_err(),
+                "bad auth {bad_auth}"
+            );
+            assert!(parse_openvpn(&v).is_err(), "parse bad auth {bad_auth}");
+            assert!(
+                crate::validate::validate_config(&serde_json::json!({"outbounds": [v]})).is_err(),
+                "validate_config bad auth {bad_auth}"
+            );
+        }
+    }
+
+    #[test]
+    fn openvpn_data_pid_allocator_no_wrap() {
+        let mut alloc = OvpnDataPidAllocator::new();
+        assert_eq!(alloc.alloc().unwrap(), 1);
+        assert_eq!(alloc.alloc().unwrap(), 2);
+
+        // Boundary at OVPN_DATA_PID_LIMIT: last allowed value succeeds, next fails permanently (no wrap)
+        let mut near_end = OvpnDataPidAllocator::starting_at(OVPN_DATA_PID_LIMIT - 1);
+        assert_eq!(near_end.alloc().unwrap(), OVPN_DATA_PID_LIMIT - 1);
+        assert_eq!(near_end.alloc().unwrap(), OVPN_DATA_PID_LIMIT);
+        assert!(near_end.alloc().is_err());
+        assert!(near_end.alloc().is_err());
+
+        // Invalid starting points (0 or above limit) fail immediately
+        assert!(OvpnDataPidAllocator::starting_at(0).alloc().is_err());
+        assert!(OvpnDataPidAllocator::starting_at(OVPN_DATA_PID_LIMIT + 1)
+            .alloc()
+            .is_err());
+        assert!(OvpnDataPidAllocator::starting_at(u32::MAX).alloc().is_err());
+
+        // Control wrap PID atomic allocator also stops before wrapping
+        let ctrl_pid = AtomicU32::new(OVPN_DATA_PID_LIMIT);
+        assert_eq!(alloc_ctrl_wrap_pid(&ctrl_pid).unwrap(), OVPN_DATA_PID_LIMIT);
+        assert!(alloc_ctrl_wrap_pid(&ctrl_pid).is_err());
+        assert!(alloc_ctrl_wrap_pid(&ctrl_pid).is_err());
     }
 
     #[test]

@@ -87,11 +87,32 @@ fn parse_config_inner(v: &Value, check_schema: bool) -> Result<LocalInboundConfi
         if !uval.is_object() {
             return Err(anyhow!("{uctx} must be an object, got {uval}"));
         }
+        // Validate field types first so wrong-typed password reports `password`.
         let uname = s_strict(uval, "username", &uctx)?;
         let pass = s_strict(uval, "password", &uctx)?;
-        if let Some(uname) = uname {
-            users.push((uname.to_string(), pass.unwrap_or("").to_string()));
+        // Every user entry must provide a non-empty `username` so an incomplete
+        // object (e.g. `users: [{}]`) can never be silently dropped and downgrade
+        // the inbound to no-auth. `password` is explicitly optional and defaults
+        // to `""` (empty password is valid in RFC 1929 SOCKS5 and HTTP Basic auth).
+        let uname = match uname {
+            Some(u) if !u.is_empty() => u,
+            _ => return Err(anyhow!("{uctx}: missing or empty 'username'")),
+        };
+        let pass = pass.unwrap_or("");
+        if matches!(kind.as_str(), "socks" | "mixed") {
+            if uname.len() > 255 {
+                return Err(anyhow!("{uctx}: 'username' exceeds SOCKS5 255-byte limit"));
+            }
+            if pass.len() > 255 {
+                return Err(anyhow!("{uctx}: 'password' exceeds SOCKS5 255-byte limit"));
+            }
         }
+        if matches!(kind.as_str(), "http" | "mixed") && uname.contains(':') {
+            return Err(anyhow!(
+                "{uctx}: 'username' must not contain ':' in HTTP Basic auth"
+            ));
+        }
+        users.push((uname.to_string(), pass.to_string()));
     }
 
     Ok(LocalInboundConfig {
@@ -1500,5 +1521,151 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(err.contains("password"), "expected password in: {err}");
+    }
+
+    #[test]
+    fn test_local_inbound_users_username_and_password_parity() {
+        let check_all = |inb: &Value, expect_ok: bool, label: &str| {
+            let full_cfg = json!({
+                "inbounds": [inb],
+                "outbounds": [{"type": "direct", "tag": "d"}]
+            });
+            let r_val = crate::validate::validate_config(&full_cfg);
+            let r_sem = validate_inbound_semantics(inb);
+            let r_inb = validate_inbound(inb);
+            let r_parse = parse_config(inb);
+            assert_eq!(
+                r_val.is_ok(),
+                expect_ok,
+                "{label}: validate_config={r_val:?}"
+            );
+            assert_eq!(
+                r_sem.is_ok(),
+                expect_ok,
+                "{label}: validate_inbound_semantics={r_sem:?}"
+            );
+            assert_eq!(
+                r_inb.is_ok(),
+                expect_ok,
+                "{label}: validate_inbound={r_inb:?}"
+            );
+            assert_eq!(
+                r_parse.is_ok(),
+                expect_ok,
+                "{label}: parse_config={r_parse:?}"
+            );
+        };
+
+        for kind in ["socks", "http", "mixed"] {
+            // Missing or empty username MUST fail everywhere (never silently drop to no-auth)
+            for (label, users) in [
+                ("empty user object", json!([{}])),
+                ("password only", json!([{"password": "secret"}])),
+                ("empty username", json!([{"username": ""}])),
+                (
+                    "empty username with password",
+                    json!([{"username": "", "password": "secret"}]),
+                ),
+                (
+                    "null username",
+                    json!([{"username": null, "password": "secret"}]),
+                ),
+                (
+                    "valid user followed by empty object",
+                    json!([{"username": "alice", "password": "pw"}, {}]),
+                ),
+            ] {
+                let inb = json!({
+                    "type": kind,
+                    "tag": "in",
+                    "listen_port": 1080,
+                    "users": users
+                });
+                check_all(&inb, false, &format!("{kind} {label}"));
+            }
+
+            // Explicit password rules: optional / empty / null password allowed with non-empty username,
+            // and auth remains enabled (users vec is non-empty).
+            for (label, users, expected_pass) in [
+                ("username only", json!([{"username": "alice"}]), ""),
+                (
+                    "explicit empty password",
+                    json!([{"username": "alice", "password": ""}]),
+                    "",
+                ),
+                (
+                    "null password",
+                    json!([{"username": "alice", "password": null}]),
+                    "",
+                ),
+                (
+                    "username and password",
+                    json!([{"username": "alice", "password": "secret"}]),
+                    "secret",
+                ),
+            ] {
+                let inb = json!({
+                    "type": kind,
+                    "tag": "in",
+                    "listen_port": 1080,
+                    "users": users
+                });
+                check_all(&inb, true, &format!("{kind} {label}"));
+                let parsed = parse_config(&inb).unwrap();
+                assert_eq!(
+                    parsed.users,
+                    vec![("alice".to_string(), expected_pass.to_string())],
+                    "{kind} {label}"
+                );
+            }
+
+            // Omitted or empty users array remains no-auth
+            for (label, inb) in [
+                (
+                    "omitted users",
+                    json!({"type": kind, "tag": "in", "listen_port": 1080}),
+                ),
+                (
+                    "empty users array",
+                    json!({"type": kind, "tag": "in", "listen_port": 1080, "users": []}),
+                ),
+            ] {
+                check_all(&inb, true, &format!("{kind} {label}"));
+                assert!(parse_config(&inb).unwrap().users.is_empty());
+            }
+        }
+
+        // Protocol-specific credential constraints:
+        // SOCKS5 RFC 1929 255-byte limit on username/password (socks + mixed)
+        let long_str = "a".repeat(256);
+        for kind in ["socks", "mixed"] {
+            check_all(
+                &json!({
+                    "type": kind, "tag": "in", "listen_port": 1080,
+                    "users": [{"username": long_str, "password": "p"}]
+                }),
+                false,
+                &format!("{kind} username > 255B"),
+            );
+            check_all(
+                &json!({
+                    "type": kind, "tag": "in", "listen_port": 1080,
+                    "users": [{"username": "alice", "password": long_str}]
+                }),
+                false,
+                &format!("{kind} password > 255B"),
+            );
+        }
+        // HTTP Basic auth forbids ':' in username (http + mixed)
+        for kind in ["http", "mixed"] {
+            check_all(
+                &json!({
+                    "type": kind, "tag": "in", "listen_port": 8080,
+                    "users": [{"username": "a:b", "password": "p"}]
+                }),
+                false,
+                &format!("{kind} username with colon"),
+            );
+        }
     }
 }
