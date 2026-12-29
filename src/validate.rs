@@ -1072,9 +1072,10 @@ pub fn validate_config(cfg: &Value) -> Result<()> {
         validate_route_section(v)?;
     }
 
-    // 11. dns server hosts (format only; the rest of the dns
-    // section is parsed by DnsClient::new on the Engine path).
-    crate::dns::validate_server_hosts(cfg)?;
+    // 11. dns section: builder-equivalent shared parse
+    // (DnsClient::new), including required fields and
+    // server_port type/range (DNS-SERVER-SHAPE-02).
+    crate::dns::validate_dns_section(cfg)?;
 
     Ok(())
 }
@@ -5698,5 +5699,230 @@ mod tests {
                 json!({key: {"server": "127.0.0.1", "server_port": 443}});
             assert_all_paths_agree(&cfg, ok, &format!("shadowtls sni map key {key:?}"));
         }
+    }
+    /// Twelve-round rereview P2 DNS-SERVER-SHAPE-02: validate
+    /// must do the builder-equivalent required-field and
+    /// server_port type/range checks for dns.servers (and the
+    /// rest of the dns section) via the shared DnsClient parse
+    /// -- validate_config, Engine::new and check agree.
+    #[test]
+    fn rereview12_dns_server_shape02_agree_all_paths() {
+        let wrap = |dns: Value| json!({"dns": dns, "outbounds": [{"type": "direct", "tag": "d"}]});
+        let srv = |server: Value| wrap(json!({"servers": [server]}));
+
+        // ---- required fields: empty / missing type+address ----
+        for server in [
+            json!({}),
+            json!({"tag": "u"}),
+            json!({"type": null}),
+            json!({"address": ""}),
+            json!({"address": null}),
+            json!({"type": ""}),
+        ] {
+            assert_all_paths_agree(&srv(server), false, "dns server missing type/address");
+        }
+        // ---- each remote type: server required, port checked ----
+        for kind in ["udp", "tcp", "tls", "https", "quic", "h3"] {
+            for server in [
+                json!({"type": kind, "tag": "u"}),
+                json!({"type": kind, "tag": "u", "server": ""}),
+                json!({"type": kind, "tag": "u", "server": null}),
+            ] {
+                assert_all_paths_agree(&srv(server), false, &format!("dns {kind} missing server"));
+            }
+            for port in [
+                json!(65536),
+                json!(65537),
+                json!(-1),
+                json!(53.5),
+                json!("53"),
+                json!(true),
+                json!([]),
+            ] {
+                assert_all_paths_agree(
+                    &srv(json!({"type": kind, "tag": "u", "server": "8.8.8.8",
+                                "server_port": port})),
+                    false,
+                    &format!("dns {kind} bad server_port"),
+                );
+            }
+            // Absent/null/0 port = type default; valid port ok.
+            for port in [json!(null), json!(0), json!(53), json!(65535)] {
+                assert_all_paths_agree(
+                    &srv(json!({"type": kind, "tag": "u", "server": "8.8.8.8",
+                                "server_port": port})),
+                    true,
+                    &format!("dns {kind} server_port ok"),
+                );
+            }
+            assert_all_paths_agree(
+                &srv(json!({"type": kind, "tag": "u", "server": "8.8.8.8"})),
+                true,
+                &format!("dns {kind} minimal ok"),
+            );
+        }
+        // Legacy inert server/server_port/path are still
+        // type/range-checked; well-typed inert fields accept,
+        // explicit :0 in the address means the default port.
+        for server in [
+            json!({"tag": "u", "address": "8.8.8.8", "server_port": 65536}),
+            json!({"tag": "u", "address": "8.8.8.8", "server_port": "53"}),
+            json!({"tag": "u", "address": "8.8.8.8", "server": 123}),
+            json!({"tag": "u", "address": "https://dns.example/dns-query", "path": 123}),
+            json!({"tag": "u", "address": "8.8.8.8:65536"}),
+            json!({"tag": "u", "address": "tls://dns.example:bad"}),
+        ] {
+            assert_all_paths_agree(&srv(server), false, "dns legacy inert field bad");
+        }
+        for server in [
+            json!({"tag": "u", "address": "8.8.8.8", "server": "1.1.1.1",
+                   "server_port": 5353}),
+            json!({"tag": "u", "address": "8.8.8.8:0"}),
+            json!({"tag": "u", "address": "tls://dns.example:0"}),
+            json!({"tag": "u", "address": "[::1]:0"}),
+        ] {
+            assert_all_paths_agree(&srv(server), true, "dns legacy inert/default ok");
+        }
+
+        // ---- type-specific fields ----
+        for server in [
+            json!({"type": "local", "tag": "u", "server": "8.8.8.8"}),
+            json!({"type": "local", "tag": "u", "server_port": 53}),
+            json!({"type": "fakeip", "tag": "u", "server": "8.8.8.8",
+                   "inet4_range": "198.18.0.0/15"}),
+            json!({"type": "hosts", "tag": "u", "server_port": 53}),
+            json!({"type": "udp", "tag": "u", "server": "8.8.8.8", "path": "/x"}),
+            json!({"type": "udp", "tag": "u", "server": "8.8.8.8", "headers": {}}),
+            json!({"type": "udp", "tag": "u", "server": "8.8.8.8", "tls": {}}),
+            json!({"type": "tcp", "tag": "u", "server": "8.8.8.8", "tls": {}}),
+            json!({"type": "https", "tag": "u", "server": "8.8.8.8",
+                   "inet4_range": "198.18.0.0/15"}),
+            json!({"type": "udp", "tag": "u", "server": "8.8.8.8",
+                   "address": "1.1.1.1"}),
+            json!({"type": "quic", "tag": "u", "server": "8.8.8.8", "headers": {}}),
+            json!({"type": "https", "tag": "u", "server": "8.8.8.8", "path": 123}),
+            json!({"type": "https", "tag": "u", "server": "8.8.8.8", "headers": []}),
+            json!({"type": "https", "tag": "u", "server": "8.8.8.8",
+                   "headers": {"X-Test": 123}}),
+            json!({"type": "https", "tag": "u", "server": "8.8.8.8",
+                   "tls": {"server_name": "dns.example"}}),
+            json!({"type": "tls", "tag": "u", "server": "8.8.8.8", "tls": false}),
+            json!({"type": "quic", "tag": "u", "server": "8.8.8.8",
+                   "tls": {"enabled": false}}),
+            json!({"type": "quic", "tag": "u", "server": "8.8.8.8",
+                   "tls": {"alpn": ["doq"]}}),
+            json!({"type": "udp", "tag": "u", "server": "8.8.8.8",
+                   "strategy": "bogus"}),
+            json!({"type": "udp", "tag": "u", "server": "8.8.8.8",
+                   "client_subnet": "999.0.0.0/24"}),
+            json!({"type": "udp", "tag": "u", "server": "8.8.8.8", "detour": "x"}),
+            json!({"type": "udp", "tag": "u", "server": "8.8.8.8", "detour": false}),
+        ] {
+            assert_all_paths_agree(&srv(server), false, "dns type-specific field bad");
+        }
+        for server in [
+            json!({"type": "local", "tag": "u"}),
+            json!({"type": "hosts", "tag": "u"}),
+            json!({"type": "hosts", "tag": "u",
+                   "predefined": {"a.example": "1.2.3.4"}}),
+            json!({"type": "https", "tag": "u", "server": "8.8.8.8", "path": ""}),
+            json!({"type": "https", "tag": "u", "server": "8.8.8.8",
+                   "path": "/custom", "headers": {"X-Test": "v"}}),
+            json!({"type": "h3", "tag": "u", "server": "8.8.8.8",
+                   "headers": {"X-Test": ["v"]}}),
+        ] {
+            assert_all_paths_agree(&srv(server), true, "dns type-specific ok");
+        }
+
+        // ---- fakeip / hosts required + value checks ----
+        for dns in [
+            json!({"servers": [{"type": "fakeip", "tag": "f"}]}),
+            json!({"servers": [{"type": "fakeip", "tag": "f",
+                                "inet4_range": "bad"}]}),
+            json!({"servers": [{"type": "fakeip", "tag": "f",
+                                "inet4_range": 123}]}),
+            json!({"fakeip": {"enabled": false, "inet4_range": "198.18.0.0/15"},
+                   "servers": [{"type": "fakeip", "tag": "f"}]}),
+            json!({"fakeip": {"inet4_range": "bad"}}),
+            json!({"fakeip": {"enabled": "yes"}}),
+            json!({"fakeip": {"bogus": true}}),
+            json!({"servers": [{"type": "hosts", "tag": "h", "predefined": []}]}),
+            json!({"servers": [{"type": "hosts", "tag": "h",
+                                "predefined": {"a.example": 123}}]}),
+            json!({"servers": [{"type": "hosts", "tag": "h",
+                                "predefined": {"a.example": "999.1.1.1"}}]}),
+            json!({"servers": [{"type": "hosts", "tag": "h", "hosts_path": 123}]}),
+            json!({"servers": [{"type": "hosts", "tag": "h",
+                                "hosts_path": "/nonexistent/dns-hosts-xyz"}]}),
+        ] {
+            assert_all_paths_agree(&wrap(dns), false, "dns fakeip/hosts bad");
+        }
+        for dns in [
+            json!({"servers": [{"type": "fakeip", "tag": "f",
+                                "inet4_range": "198.18.0.0/15"}]}),
+            json!({"fakeip": {"inet4_range": "198.18.0.0/15"},
+                   "servers": [{"type": "fakeip", "tag": "f"}]}),
+            json!({}),
+            json!({"servers": []}),
+            json!({"servers": null}),
+        ] {
+            assert_all_paths_agree(&wrap(dns), true, "dns fakeip/empty ok");
+        }
+
+        // ---- rest of the dns section ----
+        for dns in [
+            json!({"bogus": true}),
+            json!({"disable_cache": "yes"}),
+            json!({"cache_capacity": -1}),
+            json!({"cache_capacity": "4096"}),
+            json!({"cache_capacity": 1.5}),
+            json!({"reverse_mapping": true}),
+            json!({"optimistic": true}),
+            json!({"strategy": "bogus"}),
+            json!({"strategy": 123}),
+            json!({"client_subnet": "999.0.0.0/24"}),
+            json!({"final": "nope"}),
+            json!({"final": 123}),
+            json!({"servers": [{"type": "udp", "tag": "u", "server": "8.8.8.8"}],
+                   "final": "nope"}),
+            json!({"servers": [{"type": "udp", "tag": "u", "server": "8.8.8.8"},
+                               {"type": "tcp", "tag": "u", "server": "8.8.8.8"}]}),
+            json!({"rules": false}),
+            json!({"rules": [false]}),
+            json!({"servers": [{"type": "udp", "tag": "u", "server": "8.8.8.8"}],
+                   "rules": [{}]}),
+            json!({"servers": [{"type": "udp", "tag": "u", "server": "8.8.8.8"}],
+                   "rules": [{"server": "nope"}]}),
+            json!({"servers": [{"type": "udp", "tag": "u", "server": "8.8.8.8"}],
+                   "rules": [{"action": "bogus", "server": "u"}]}),
+            json!({"servers": [{"type": "udp", "tag": "u", "server": "8.8.8.8"}],
+                   "rules": [{"action": "reject", "method": "bogus"}]}),
+            json!({"servers": [{"type": "udp", "tag": "u", "server": "8.8.8.8"}],
+                   "rules": [{"action": "predefined", "rcode": 16}]}),
+            json!({"servers": [{"type": "udp", "tag": "u", "server": "8.8.8.8"}],
+                   "rules": [{"type": "logical", "server": "u"}]}),
+            json!({"servers": [{"type": "udp", "tag": "u", "server": "8.8.8.8"}],
+                   "rules": [{"type": "logical", "mode": "and", "server": "u"}]}),
+        ] {
+            assert_all_paths_agree(&wrap(dns), false, "dns section bad");
+        }
+        assert_all_paths_agree(
+            &wrap(json!({"servers": [{"type": "udp", "tag": "u",
+                                      "server": "8.8.8.8"}],
+                         "final": "u", "strategy": "prefer_ipv6",
+                         "rules": [{"server": "u",
+                                    "domain_suffix": ["example"]},
+                                   {"action": "reject", "method": "drop",
+                                    "domain": ["ads.example"]},
+                                   {"action": "predefined",
+                                    "rcode": "NXDOMAIN",
+                                    "domain": ["x.example"]},
+                                   {"type": "logical", "mode": "and",
+                                    "server": "u",
+                                    "rules": [{"domain_suffix":
+                                               ["example"]}]}]})),
+            true,
+            "dns section ok",
+        );
     }
 }

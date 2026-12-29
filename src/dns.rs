@@ -2169,7 +2169,7 @@ struct LegacyAddress {
 }
 
 /// Shared legacy `address` parser for the builder (`parse_server`)
-/// and `validate_config` (`validate_server_hosts`), so the two
+/// and `validate_config` (`validate_dns_section`), so the two
 /// paths cannot drift on scheme whitelist, URL userinfo, or
 /// host/port/path splitting (DNS-URL-USERINFO-01).
 ///
@@ -2266,6 +2266,49 @@ const SERVER_COMMON_FIELDS: &[&str] = &[
     "address_strategy",
     "address_fallback_delay",
 ];
+
+/// Remote-server `server`/`server_port` for the modern form,
+/// with the legacy `address` form taking host/port from the
+/// address. The fields are type/range-checked even on the
+/// legacy form, where they are inert: a wrong-typed or
+/// out-of-range `server_port` (e.g. 65536) must not slip past
+/// as "unused" on any path. Modern form requires a non-empty
+/// `server`; absent/null/0 `server_port` means the type
+/// default (upstream zero-value semantics), never port 0.
+fn parse_remote_server(
+    v: &Value,
+    ctx: &str,
+    kind_label: &str,
+    tag: &str,
+    legacy: Option<&LegacyAddress>,
+    default_port: u16,
+) -> Result<(String, u16)> {
+    let server_field = parse_opt_str(v, "server", ctx)?;
+    let port_field = parse_opt_u16(v, "server_port", ctx)?;
+    if let Some(legacy) = legacy {
+        return Ok((legacy.host.clone(), legacy.port));
+    }
+    let host = server_field
+        .filter(|h| !h.is_empty())
+        .ok_or_else(|| anyhow!("dns {kind_label} server '{tag}' missing server"))?
+        .to_string();
+    let port = match port_field {
+        None | Some(0) => default_port,
+        Some(p) => p,
+    };
+    Ok((host, port))
+}
+
+/// https/h3 `path`: type-checked even when a legacy address
+/// path wins over it; absent/null/empty means `/dns-query`
+/// (upstream zero-value semantics).
+fn parse_dns_path(v: &Value, ctx: &str, legacy: Option<&LegacyAddress>) -> Result<String> {
+    let path_field = parse_opt_str(v, "path", ctx)?.filter(|p| !p.is_empty());
+    if let Some(path) = legacy.and_then(|l| l.path.as_deref()) {
+        return Ok(path.to_string());
+    }
+    Ok(path_field.unwrap_or("/dns-query").to_string())
+}
 
 fn parse_server(
     v: &Value,
@@ -2423,65 +2466,21 @@ fn parse_server(
         }
         ParsedKindTag::Hosts => ServerKind::Hosts(parse_hosts_server(v, &ctx)?),
         ParsedKindTag::Udp => {
-            let (host, port) = if let Some(legacy) = &legacy {
-                (legacy.host.clone(), legacy.port)
-            } else {
-                let host = parse_opt_str(v, "server", &ctx)?
-                    .filter(|h| !h.is_empty())
-                    .ok_or_else(|| anyhow!("dns udp server '{tag}' missing server"))?
-                    .to_string();
-                let port = parse_opt_u16(v, "server_port", &ctx)?.unwrap_or(53);
-                (host, port)
-            };
+            let (host, port) = parse_remote_server(v, &ctx, "udp", &tag, legacy.as_ref(), 53)?;
             ServerKind::Udp { host, port }
         }
         ParsedKindTag::Tcp => {
-            let (host, port) = if let Some(legacy) = &legacy {
-                (legacy.host.clone(), legacy.port)
-            } else {
-                let host = parse_opt_str(v, "server", &ctx)?
-                    .filter(|h| !h.is_empty())
-                    .ok_or_else(|| anyhow!("dns tcp server '{tag}' missing server"))?
-                    .to_string();
-                let port = parse_opt_u16(v, "server_port", &ctx)?.unwrap_or(53);
-                (host, port)
-            };
+            let (host, port) = parse_remote_server(v, &ctx, "tcp", &tag, legacy.as_ref(), 53)?;
             ServerKind::Tcp { host, port }
         }
         ParsedKindTag::Tls => {
-            let (host, port) = if let Some(legacy) = &legacy {
-                (legacy.host.clone(), legacy.port)
-            } else {
-                let host = parse_opt_str(v, "server", &ctx)?
-                    .filter(|h| !h.is_empty())
-                    .ok_or_else(|| anyhow!("dns tls server '{tag}' missing server"))?
-                    .to_string();
-                let port = parse_opt_u16(v, "server_port", &ctx)?.unwrap_or(853);
-                (host, port)
-            };
+            let (host, port) = parse_remote_server(v, &ctx, "tls", &tag, legacy.as_ref(), 853)?;
             ServerKind::Tls { host, port }
         }
         ParsedKindTag::Https => {
             let headers = parse_https_headers(v, &ctx)?;
-            let (host, port, path) = if let Some(legacy) = &legacy {
-                let path = match &legacy.path {
-                    Some(path) => path.clone(),
-                    None => parse_opt_str(v, "path", &ctx)?
-                        .unwrap_or("/dns-query")
-                        .to_string(),
-                };
-                (legacy.host.clone(), legacy.port, path)
-            } else {
-                let host = parse_opt_str(v, "server", &ctx)?
-                    .filter(|h| !h.is_empty())
-                    .ok_or_else(|| anyhow!("dns https server '{tag}' missing server"))?
-                    .to_string();
-                let port = parse_opt_u16(v, "server_port", &ctx)?.unwrap_or(443);
-                let path = parse_opt_str(v, "path", &ctx)?
-                    .unwrap_or("/dns-query")
-                    .to_string();
-                (host, port, path)
-            };
+            let path = parse_dns_path(v, &ctx, legacy.as_ref())?;
+            let (host, port) = parse_remote_server(v, &ctx, "https", &tag, legacy.as_ref(), 443)?;
             ServerKind::Https {
                 host,
                 port,
@@ -2491,40 +2490,14 @@ fn parse_server(
         }
         ParsedKindTag::Quic => {
             let tls = parse_dns_tls(v, &tag)?;
-            let (host, port) = if let Some(legacy) = &legacy {
-                (legacy.host.clone(), legacy.port)
-            } else {
-                let host = parse_opt_str(v, "server", &ctx)?
-                    .filter(|h| !h.is_empty())
-                    .ok_or_else(|| anyhow!("dns quic server '{tag}' missing server"))?
-                    .to_string();
-                let port = parse_opt_u16(v, "server_port", &ctx)?.unwrap_or(853);
-                (host, port)
-            };
+            let (host, port) = parse_remote_server(v, &ctx, "quic", &tag, legacy.as_ref(), 853)?;
             ServerKind::Quic { host, port, tls }
         }
         ParsedKindTag::H3 => {
             let headers = parse_https_headers(v, &ctx)?;
             let tls = parse_dns_tls(v, &tag)?;
-            let (host, port, path) = if let Some(legacy) = &legacy {
-                let path = match &legacy.path {
-                    Some(path) => path.clone(),
-                    None => parse_opt_str(v, "path", &ctx)?
-                        .unwrap_or("/dns-query")
-                        .to_string(),
-                };
-                (legacy.host.clone(), legacy.port, path)
-            } else {
-                let host = parse_opt_str(v, "server", &ctx)?
-                    .filter(|h| !h.is_empty())
-                    .ok_or_else(|| anyhow!("dns h3 server '{tag}' missing server"))?
-                    .to_string();
-                let port = parse_opt_u16(v, "server_port", &ctx)?.unwrap_or(443);
-                let path = parse_opt_str(v, "path", &ctx)?
-                    .unwrap_or("/dns-query")
-                    .to_string();
-                (host, port, path)
-            };
+            let path = parse_dns_path(v, &ctx, legacy.as_ref())?;
+            let (host, port) = parse_remote_server(v, &ctx, "h3", &tag, legacy.as_ref(), 443)?;
             ServerKind::H3 {
                 host,
                 port,
@@ -2562,75 +2535,23 @@ fn parse_server(
     })
 }
 
-/// `validate_config` entry point: DNS server shape/host format
-/// (the rest of the dns section stays with `DnsClient::new` on
-/// the Engine/check path), mirroring `parse_server` so a
-/// non-object entry, unknown type/scheme, or garbage host
-/// rejects on all three paths (DNS-SERVER-SHAPE-01,
-/// DNS-URL-USERINFO-01). Absent/null `server`/`address` is
-/// completeness, left to the builder; an explicit empty
-/// `server`/`address` rejects like the builder.
-pub(crate) fn validate_server_hosts(cfg: &Value) -> Result<()> {
-    let Some(dns) = cfg.get("dns").filter(|d| !d.is_null()) else {
-        return Ok(());
-    };
-    let dns_obj = dns
-        .as_object()
-        .ok_or_else(|| anyhow!("dns config must be an object"))?;
-    let Some(servers_val) = dns_obj.get("servers").filter(|s| !s.is_null()) else {
-        return Ok(());
-    };
-    let servers = servers_val
-        .as_array()
-        .ok_or_else(|| anyhow!("dns.servers must be an array"))?;
-    for sv in servers {
-        sv.as_object()
-            .ok_or_else(|| anyhow!("dns server entry must be an object"))?;
-        let tag = crate::core::s_strict(sv, "tag", "dns server")?.unwrap_or("");
-        let ctx = if tag.is_empty() {
-            "dns server".to_string()
-        } else {
-            format!("dns server '{tag}'")
-        };
-        // Wrong-typed shape fields reject like the builder's
-        // parse_opt_str, never silently skip the entry.
-        let ty = crate::core::s_strict(sv, "type", &ctx)?;
-        let address = crate::core::s_strict(sv, "address", &ctx)?;
-        let server = crate::core::s_strict(sv, "server", &ctx)?;
-        let check_tls_sni = |sv: &Value| -> Result<()> {
-            if let Some(tls) = sv.get("tls").filter(|t| !t.is_null()) {
-                crate::core::check_tls_server_name(tls, &format!("{ctx} tls"))?;
-            }
-            Ok(())
-        };
-        match ty {
-            Some(t) => match t {
-                "local" | "fakeip" | "hosts" => {}
-                "udp" | "tcp" | "tls" | "https" | "quic" | "h3" => {
-                    if let Some(host) = server {
-                        if !crate::core::is_valid_bare_host(host) {
-                            return Err(anyhow!("{ctx}: server '{host}' is not a valid host"));
-                        }
-                    }
-                    if matches!(t, "quic" | "h3") {
-                        check_tls_sni(sv)?;
-                    }
-                }
-                other => return Err(anyhow!("unsupported dns server type '{other}'")),
-            },
-            None => {
-                // Legacy `address` form (type absent/null), via
-                // the builder's shared parser.
-                if let Some(addr) = address {
-                    let legacy = parse_legacy_address(addr, &ctx)?;
-                    if matches!(legacy.kind, LegacyKind::Quic | LegacyKind::H3) {
-                        check_tls_sni(sv)?;
-                    }
-                }
-            }
-        }
-    }
-    Ok(())
+/// `validate_config` entry point for the whole `dns` section:
+/// run the builder's own shared parse (`DnsClient::new`) and
+/// discard the client, so validate, Engine::new and check
+/// cannot drift on completeness or value checks
+/// (DNS-SERVER-SHAPE-02). That covers, per server type, the
+/// required fields (`servers: [{}]`, a modern remote server
+/// without `server`, a legacy entry without `address`, a
+/// fakeip server without any range), `server_port`
+/// type/range, type-specific fields (unknown/inert fields,
+/// headers, path, tls, predefined/hosts_path), and the rest
+/// of the section (top-level unknown fields, `fakeip` block,
+/// `final` existence, `strategy`, duplicate tags, `rules`
+/// required fields and server references). Constructing the
+/// client also reads a hosts server's `hosts_path` exactly
+/// like the Engine/check path already does.
+pub(crate) fn validate_dns_section(cfg: &Value) -> Result<()> {
+    DnsClient::new(cfg).map(|_| ())
 }
 
 fn parse_https_headers(v: &Value, ctx: &str) -> Result<Vec<(String, String)>> {
@@ -3493,7 +3414,10 @@ fn split_host_port(input: &str, default_port: u16) -> Result<(String, u16)> {
             .map_err(|_| anyhow!("invalid ipv6 address: {input}"))?;
         let tail = &after_open[close + 1..];
         let port = if let Some(p) = tail.strip_prefix(':') {
-            p.parse::<u16>()?
+            match p.parse::<u16>()? {
+                0 => default_port,
+                p => p,
+            }
         } else if tail.is_empty() {
             default_port
         } else {
@@ -3506,7 +3430,12 @@ fn split_host_port(input: &str, default_port: u16) -> Result<(String, u16)> {
         return Ok((s.to_string(), default_port));
     }
     if let Some((h, p)) = s.rsplit_once(':') {
-        return Ok((h.to_string(), p.parse::<u16>()?));
+        let port = match p.parse::<u16>()? {
+            // Explicit :0 is the upstream zero value: default.
+            0 => default_port,
+            p => p,
+        };
+        return Ok((h.to_string(), port));
     }
     Ok((s.to_string(), default_port))
 }
@@ -4577,6 +4506,44 @@ mod tests {
             ips,
             vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)), IpAddr::V6(v6),]
         );
+    }
+
+    #[test]
+    fn test_server_port_zero_means_type_default() {
+        // DNS-SERVER-SHAPE-02: explicit 0 (modern server_port
+        // or legacy address :0) is the upstream zero value and
+        // resolves to the type default, never dials port 0.
+        for (server, want) in [
+            (
+                json!({"type": "udp", "tag": "u", "server": "8.8.8.8",
+                    "server_port": 0}),
+                53,
+            ),
+            (
+                json!({"type": "tls", "tag": "u", "server": "8.8.8.8",
+                    "server_port": 0}),
+                853,
+            ),
+            (
+                json!({"type": "https", "tag": "u", "server": "8.8.8.8",
+                    "server_port": 0}),
+                443,
+            ),
+            (json!({"tag": "u", "address": "8.8.8.8:0"}), 53),
+            (json!({"tag": "u", "address": "quic://dns.example:0"}), 853),
+        ] {
+            let client = DnsClient::new(&json!({"dns": {"servers": [server]}})).unwrap();
+            let port = match &client.servers[0].kind {
+                ServerKind::Udp { port, .. }
+                | ServerKind::Tcp { port, .. }
+                | ServerKind::Tls { port, .. }
+                | ServerKind::Https { port, .. }
+                | ServerKind::Quic { port, .. }
+                | ServerKind::H3 { port, .. } => *port,
+                _ => panic!("remote server kind expected"),
+            };
+            assert_eq!(port, want);
+        }
     }
 
     #[test]
