@@ -2031,12 +2031,19 @@ impl quinn::AsyncUdpSocket for FallbackUdpSocket {
 }
 
 fn obfs_password(v: &Value, ctx: &str) -> Result<Option<Vec<u8>>> {
-    let obfs = match v.get("obfs") {
+    let (obfs, obj) = match v.get("obfs") {
         None | Some(Value::Null) => return Ok(None),
-        Some(o) if o.is_object() => o,
-        Some(other) => return Err(anyhow!("{ctx} obfs must be an object, got {other}")),
+        Some(o) => match o.as_object() {
+            Some(obj) => (o, obj),
+            None => return Err(anyhow!("{ctx} obfs must be an object, got {o}")),
+        },
     };
     let octx = format!("{ctx} obfs");
+    for k in obj.keys() {
+        if !matches!(k.as_str(), "type" | "password") {
+            return Err(anyhow!("{octx}: unknown field '{k}'"));
+        }
+    }
     let ty = core::s_strict(obfs, "type", &octx)?;
     let pw = core::s_strict(obfs, "password", &octx)?;
     match ty {
@@ -6957,5 +6964,70 @@ mod tests {
                 "parse_hy2_inbound_cfg obfs={obfs}"
             );
         }
+    }
+
+    #[test]
+    fn hy2_obfs_unknown_fields_rejected() {
+        // Unknown fields (both non-null and null) must be rejected, mirroring validate_obfs.
+        let bad_cases = [
+            serde_json::json!({"type": "salamander", "password": "secret", "extra": 1}),
+            serde_json::json!({"type": "salamander", "password": "secret", "extra": null}),
+            serde_json::json!({"type": "salamander", "extra": "foo"}),
+            serde_json::json!({"extra": 1}),
+            serde_json::json!({"extra": null}),
+        ];
+        for bad_obfs in &bad_cases {
+            let err = obfs_password(&serde_json::json!({"obfs": bad_obfs}), "hysteria2")
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("unknown field") && err.contains("extra"),
+                "unexpected error for {bad_obfs}: {err}"
+            );
+        }
+
+        // Direct builder paths (build_outbound & parse_hy2_inbound_cfg) must also reject.
+        let hy2_out = serde_json::json!({
+            "type": "hysteria2", "tag": "h",
+            "server": "127.0.0.1", "server_port": 443,
+            "password": "pw", "tls": {"enabled": true}
+        });
+        let hy2_in = serde_json::json!({
+            "type": "hysteria2", "tag": "hi",
+            "listen": "127.0.0.1", "listen_port": 443,
+            "users": [{"password": "pw"}]
+        });
+        for bad_obfs in &bad_cases {
+            let mut out_v = hy2_out.clone();
+            out_v["obfs"] = bad_obfs.clone();
+            let err = build_outbound(&out_v)
+                .err()
+                .unwrap_or_else(|| panic!("build_outbound must reject obfs={bad_obfs}"))
+                .to_string();
+            assert!(
+                err.contains("unknown field") && err.contains("extra"),
+                "build_outbound obfs={bad_obfs}: {err}"
+            );
+
+            let mut in_v = hy2_in.clone();
+            in_v["obfs"] = bad_obfs.clone();
+            let err = parse_hy2_inbound_cfg(&in_v)
+                .err()
+                .unwrap_or_else(|| panic!("parse_hy2_inbound_cfg must reject obfs={bad_obfs}"))
+                .to_string();
+            assert!(
+                err.contains("unknown field") && err.contains("extra"),
+                "parse_hy2_inbound_cfg obfs={bad_obfs}: {err}"
+            );
+        }
+
+        // Valid salamander obfs without extra fields remains accepted.
+        let ok_obfs = serde_json::json!({"type": "salamander", "password": "secret"});
+        let mut out_v = hy2_out;
+        out_v["obfs"] = ok_obfs.clone();
+        assert!(build_outbound(&out_v).is_ok());
+        let mut in_v = hy2_in;
+        in_v["obfs"] = ok_obfs;
+        assert!(parse_hy2_inbound_cfg(&in_v).is_ok());
     }
 }

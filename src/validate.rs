@@ -1643,13 +1643,15 @@ fn validate_rule_set_entry(v: &Value, idx: usize, seen_tags: &mut HashSet<String
     let obj = v
         .as_object()
         .ok_or_else(|| anyhow!("route.rule_set[{idx}] must be a JSON object"))?;
-    if let Some(tag_val) = obj.get("tag").filter(|x| !x.is_null()) {
-        let tag = tag_val
-            .as_str()
-            .ok_or_else(|| anyhow!("route.rule_set[{idx}].tag must be a string"))?;
-        if !tag.is_empty() && !seen_tags.insert(tag.to_string()) {
-            return Err(anyhow!("duplicate rule_set tag '{tag}'"));
+    let tag = match obj.get("tag") {
+        Some(Value::String(s)) if !s.is_empty() => s.as_str(),
+        None | Some(Value::Null) | Some(Value::String(_)) => {
+            return Err(anyhow!("route.rule_set[{idx}]: missing tag"));
         }
+        Some(_) => return Err(anyhow!("route.rule_set[{idx}].tag must be a string")),
+    };
+    if !seen_tags.insert(tag.to_string()) {
+        return Err(anyhow!("duplicate rule_set tag '{tag}'"));
     }
     let rs_type = match obj.get("type") {
         Some(Value::String(t)) if !t.is_empty() => t.as_str(),
@@ -1693,13 +1695,58 @@ fn validate_rule_set_entry(v: &Value, idx: usize, seen_tags: &mut HashSet<String
             return Err(anyhow!("route.rule_set[{idx}].{k} must be a string"));
         }
     }
+    if matches!(rs_type, "local" | "remote") {
+        if let Some(fmt) = obj
+            .get("format")
+            .and_then(|x| x.as_str())
+            .filter(|s| !s.is_empty())
+        {
+            let lower = fmt.to_ascii_lowercase();
+            if lower != "binary" && lower != "source" {
+                return Err(anyhow!(
+                    "route.rule_set[{idx}].format: unsupported format '{fmt}'"
+                ));
+            }
+        }
+    }
     if let Some(tls) = obj.get("tls").filter(|x| !x.is_null()) {
         validate_tls(tls, &format!("route.rule_set[{idx}].tls"))?;
     }
+    if rs_type == "local"
+        && obj
+            .get("path")
+            .and_then(|x| x.as_str())
+            .filter(|s| !s.is_empty())
+            .is_none()
+    {
+        return Err(anyhow!(
+            "route.rule_set[{idx}]: local rule_set missing path"
+        ));
+    }
     if rs_type == "remote" {
-        if let Some(url) = obj.get("url").and_then(|x| x.as_str()) {
-            crate::route::validate_http_url(url)
-                .map_err(|e| anyhow!("route.rule_set[{idx}].url: {e}"))?;
+        if let Some(detour) = obj
+            .get("download_detour")
+            .and_then(|x| x.as_str())
+            .filter(|d| !d.is_empty())
+        {
+            return Err(anyhow!(
+                "route.rule_set[{idx}].download_detour: '{detour}' is not supported"
+            ));
+        }
+        let url = obj
+            .get("url")
+            .and_then(|x| x.as_str())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| anyhow!("route.rule_set[{idx}]: remote rule_set missing url"))?;
+        crate::route::validate_http_url(url)
+            .map_err(|e| anyhow!("route.rule_set[{idx}].url: {e}"))?;
+        if let Some(dur_s) = obj
+            .get("update_interval")
+            .and_then(|x| x.as_str())
+            .filter(|s| !s.is_empty())
+        {
+            crate::route::parse_duration(dur_s)
+                .map_err(|e| anyhow!("route.rule_set[{idx}].update_interval: {e}"))?;
         }
     }
     if rs_type == "inline" {
@@ -6028,5 +6075,213 @@ mod tests {
             cfg["inbounds"][0]["obfs"] = obfs;
             assert_all_paths_agree(&cfg, expect_ok, &format!("hy2 inbound obfs: {label}"));
         }
+    }
+
+    #[test]
+    fn hy2_obfs_unknown_fields_agree_all_paths() {
+        let hy2_out = json!({"outbounds": [{"type": "hysteria2", "tag": "hy2-out",
+            "server": "127.0.0.1", "server_port": 443, "password": "pw",
+            "tls": {"enabled": true, "server_name": "example.com", "insecure": true}}]});
+        let hy2_in = json!({"inbounds": [{"type": "hysteria2", "tag": "hy2-in",
+                "listen": "127.0.0.1", "listen_port": 8443,
+                "users": [{"password": "pw"}],
+                "tls": {"enabled": true, "server_name": "example.com"}}],
+            "outbounds": [{"type": "direct", "tag": "d"}]});
+
+        for (obfs, label) in [
+            (
+                json!({"type": "salamander", "password": "secret", "extra": 1}),
+                "non-null extra with salamander",
+            ),
+            (
+                json!({"type": "salamander", "password": "secret", "extra": null}),
+                "null extra with salamander",
+            ),
+            (json!({"extra": "x"}), "only non-null extra"),
+            (json!({"extra": null}), "only null extra"),
+        ] {
+            let err = validate_obfs(&obfs, "outbounds[0](hysteria2).obfs")
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("unknown field") && err.contains("extra"),
+                "validate_obfs {label}: {err}"
+            );
+
+            let mut cfg = hy2_out.clone();
+            cfg["outbounds"][0]["obfs"] = obfs.clone();
+            assert_all_paths_agree(&cfg, false, &format!("hy2 outbound obfs: {label}"));
+
+            let mut cfg = hy2_in.clone();
+            cfg["inbounds"][0]["obfs"] = obfs;
+            assert_all_paths_agree(&cfg, false, &format!("hy2 inbound obfs: {label}"));
+        }
+    }
+
+    #[test]
+    fn route_rule_set_required_fields_and_duration_agree_all_paths() {
+        let wrap = |rs: Value| {
+            json!({
+                "outbounds": [{"type": "direct", "tag": "d"}],
+                "route": {"rule_set": [rs]}
+            })
+        };
+
+        // Invalid rule_set configs must fail validate_config, Engine::new, and check.
+        for (rs, label) in [
+            (json!({"tag": "r", "type": "remote"}), "remote missing url"),
+            (
+                json!({"tag": "r", "type": "remote", "url": null}),
+                "remote null url",
+            ),
+            (
+                json!({"tag": "r", "type": "remote", "url": ""}),
+                "remote empty url",
+            ),
+            (json!({"tag": "l", "type": "local"}), "local missing path"),
+            (
+                json!({"tag": "l", "type": "local", "path": null}),
+                "local null path",
+            ),
+            (
+                json!({"tag": "l", "type": "local", "path": ""}),
+                "local empty path",
+            ),
+            (
+                json!({"tag": "r", "type": "remote", "url": "https://example.com/r.json", "update_interval": "bad"}),
+                "remote bad update_interval",
+            ),
+            (
+                json!({"tag": "r", "type": "remote", "url": "https://example.com/r.json", "update_interval": "-5m"}),
+                "remote negative update_interval",
+            ),
+            (
+                json!({"tag": "r", "type": "remote", "url": "https://example.com/r.json", "update_interval": "10"}),
+                "remote unitless update_interval",
+            ),
+            (
+                json!({"tag": "r", "type": "remote", "url": "https://example.com/r.json", "update_interval": "10w"}),
+                "remote unknown unit update_interval",
+            ),
+            (
+                json!({"tag": "r", "type": "remote", "url": "https://example.com/r.json", "update_interval": "   "}),
+                "remote whitespace update_interval",
+            ),
+            (
+                json!({"tag": "r", "type": "remote", "url": "https://example.com/r.json", "update_interval": "999999999999999999d"}),
+                "remote overflow update_interval",
+            ),
+            (json!({"type": "inline", "rules": []}), "inline missing tag"),
+            (
+                json!({"tag": "", "type": "inline", "rules": []}),
+                "inline empty tag",
+            ),
+            (
+                json!({"tag": "l", "type": "local", "path": "/nonexistent.json", "format": "yaml"}),
+                "local unsupported format",
+            ),
+            (
+                json!({"tag": "r", "type": "remote", "url": "https://example.com/r.json", "format": "yaml"}),
+                "remote unsupported format",
+            ),
+            (
+                json!({"tag": "r", "type": "remote", "url": "https://example.com/r.json", "download_detour": "d"}),
+                "remote unsupported download_detour",
+            ),
+        ] {
+            assert_all_paths_agree(&wrap(rs), false, label);
+        }
+
+        // Valid local rule_set (real temp file) passes validate_config, Engine::new, and check.
+        let tmp_path = std::env::temp_dir().join(format!(
+            "singbox_validate_local_rs_{}.json",
+            std::process::id()
+        ));
+        std::fs::write(
+            &tmp_path,
+            r#"{"version": 2, "rules": [{"domain": ["example.com"]}]}"#,
+        )
+        .unwrap();
+        let tmp_str = tmp_path.to_str().unwrap().to_string();
+        for (rs, label) in [
+            (
+                json!({"tag": "loc", "type": "local", "path": &tmp_str}),
+                "valid local inferred format",
+            ),
+            (
+                json!({"tag": "loc", "type": "local", "path": &tmp_str, "format": "source"}),
+                "valid local explicit source format",
+            ),
+            (
+                json!({"tag": "loc", "type": "local", "path": &tmp_str, "format": "SOURCE"}),
+                "valid local uppercase source format",
+            ),
+        ] {
+            assert_all_paths_agree(&wrap(rs), true, label);
+        }
+        let _ = std::fs::remove_file(&tmp_path);
+
+        // Valid remote rule_set (local loopback HTTP server) passes validate_config, Engine::new, and check.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let body = br#"{"version": 2, "rules": [{"domain": ["remote.example"]}]}"#;
+        let remote_cases: Vec<(Value, &str)> = vec![
+            (
+                json!({
+                    "tag": "rem", "type": "remote",
+                    "url": format!("http://127.0.0.1:{port}/rules.json"),
+                    "update_interval": "0"
+                }),
+                "valid remote update_interval 0",
+            ),
+            (
+                json!({
+                    "tag": "rem", "type": "remote",
+                    "format": "SOURCE",
+                    "url": format!("http://127.0.0.1:{port}/rules.json"),
+                    "update_interval": "1h30m",
+                    "download_detour": ""
+                }),
+                "valid remote update_interval 1h30m",
+            ),
+            (
+                json!({
+                    "tag": "rem", "type": "remote",
+                    "url": format!("http://127.0.0.1:{port}/rules.json"),
+                    "update_interval": ""
+                }),
+                "valid remote empty update_interval",
+            ),
+            (
+                json!({
+                    "tag": "rem", "type": "remote",
+                    "url": format!("http://127.0.0.1:{port}/rules.json")
+                }),
+                "valid remote omitted update_interval",
+            ),
+        ];
+        // Each case triggers 2 fetches: Engine::new + check.
+        let expected_hits = remote_cases.len() * 2;
+        let srv = std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            for _ in 0..expected_hits {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut req = [0u8; 1024];
+                let _ = stream.read(&mut req);
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(hdr.as_bytes());
+                let _ = stream.write_all(body);
+                let _ = stream.flush();
+            }
+        });
+        for (rs, label) in remote_cases {
+            assert_all_paths_agree(&wrap(rs), true, label);
+        }
+        let _ = srv.join();
     }
 }

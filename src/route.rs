@@ -2077,6 +2077,7 @@ fn load_rule_set(
         }
         "local" => {
             let path = s_strict(v, "path", "rule_set")?
+                .filter(|p| !p.is_empty())
                 .ok_or_else(|| anyhow!("rule_set '{tag}': missing path"))?;
             let fmt = infer_format(v, path)?;
             match fmt.as_str() {
@@ -2102,11 +2103,18 @@ fn load_rule_set(
                 ));
             }
             let url = s_strict(v, "url", "rule_set")?
+                .filter(|u| !u.is_empty())
                 .ok_or_else(|| anyhow!("rule_set '{tag}': missing url"))?;
             let fmt = infer_format(v, url)?;
             if fmt != "binary" && fmt != "source" {
                 return Err(anyhow!("rule_set '{tag}': unsupported format '{fmt}'"));
             }
+            let interval = match s_strict(v, "update_interval", "rule_set")? {
+                None | Some("") => Duration::from_secs(24 * 3600),
+                Some(dur_s) => parse_duration(dur_s).map_err(|e| {
+                    anyhow!("rule_set '{tag}': invalid update_interval '{dur_s}': {e}")
+                })?,
+            };
             // Non-official extension: `tls.insecure: true` for self-signed HTTPS tests.
             let tls_insecure = match v.get("tls").filter(|t| !t.is_null()) {
                 Some(t) => b_strict(t, "insecure", "rule_set tls")?,
@@ -2116,13 +2124,6 @@ fn load_rule_set(
             let body = fetch_url_blocking(url, tls_insecure)
                 .map_err(|e| anyhow!("rule_set '{tag}': failed to fetch '{url}': {e}"))?;
             let rules = parse_rule_set_bytes(tag, &fmt, &body)?;
-
-            let interval = match s_strict(v, "update_interval", "rule_set")? {
-                None | Some("") => Duration::from_secs(24 * 3600),
-                Some(dur_s) => parse_duration(dur_s).map_err(|e| {
-                    anyhow!("rule_set '{tag}': invalid update_interval '{dur_s}': {e}")
-                })?,
-            };
             let refresh = if interval > Duration::ZERO {
                 Some(RemoteRefreshJob {
                     tag: tag.to_string(),
@@ -2694,7 +2695,9 @@ fn parse_port_range(s: &str) -> Result<(u16, u16)> {
     Ok((lo, hi))
 }
 
-fn parse_duration(input: &str) -> Result<Duration> {
+/// Parse rule_set `update_interval` duration strings (`"0"`, `"3m"`, `"1h30m"`, `"1d"`, `"500ms"`).
+/// Shared with `validate::validate_rule_set_entry` so validate and build agree.
+pub(crate) fn parse_duration(input: &str) -> Result<Duration> {
     let s = input.trim();
     if s.is_empty() {
         return Err(anyhow!("empty duration"));
@@ -2727,8 +2730,11 @@ fn parse_duration(input: &str) -> Result<Duration> {
             "d" => 86_400_000,
             _ => return Err(anyhow!("unknown duration unit '{unit}' in '{input}'")),
         };
+        let part = val
+            .checked_mul(mult_ms)
+            .ok_or_else(|| anyhow!("duration overflow '{input}'"))?;
         total_ms = total_ms
-            .checked_add(val.saturating_mul(mult_ms))
+            .checked_add(part)
             .ok_or_else(|| anyhow!("duration overflow '{input}'"))?;
     }
     Ok(Duration::from_millis(total_ms))
