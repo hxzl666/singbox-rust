@@ -946,13 +946,16 @@ impl Hy2CcState {
         self.rate_bps.load(Ordering::Relaxed)
     }
     fn set(&self, rate_bps: u64) {
-        self.rate_bps.store(rate_bps, Ordering::Relaxed);
+        let prev = self.rate_bps.swap(rate_bps, Ordering::Relaxed);
+        if prev != rate_bps {
+            self.reset_estimator();
+        }
     }
-    fn record(&self, now: std::time::Instant, acked: u64, lost: u64) {
+    fn record(&self, now: std::time::Instant, acked_pkts: u64, lost_pkts: u64) {
         self.estimator
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .record(now, acked, lost);
+            .record(now, acked_pkts, lost_pkts);
     }
     fn reset_estimator(&self) {
         self.estimator
@@ -979,21 +982,31 @@ impl std::fmt::Debug for Hy2CcState {
     }
 }
 
-/// Sliding-window ACK-rate estimator: 5 slots x 1s, byte-counted
-/// (quinn's Controller API reports acked/lost bytes, not packet
-/// counts, so this differs from upstream's packet counting).
-/// Samples older than 5s expire, so a loss burst stops inflating the
-/// compensation once it leaves the window; an idle gap > 5s resets
-/// the estimate naturally. Below the minimum sample the estimate is
-/// 1.0 (no compensation) to avoid acting on noise.
+/// Sliding-window ACK-rate estimator: 5 slots x 1s, packet-count
+/// approximation. quinn's `Controller` API reports acked/lost bytes
+/// rather than packet counts, so callers approximate packet counts as
+/// `ceil(bytes / mtu)` (min 1 when `bytes > 0`); small packets are
+/// therefore under-weighted compared to upstream Brutal's exact packet
+/// counting. Samples older than 5s expire, so a loss burst stops
+/// inflating compensation once it leaves the window; an idle gap > 5s
+/// resets the estimate naturally. Below the minimum sample (50 packets)
+/// the estimate is 1.0 (no compensation) to avoid acting on noise.
 #[derive(Clone)]
 struct AckRateEstimator {
     epoch: std::time::Instant,
-    // (second index, acked bytes, lost bytes) per slot
+    // (second index, acked packets, lost packets) per slot
     slots: [(u64, u64, u64); 5],
 }
-const ACK_RATE_MIN_SAMPLE_BYTES: u64 = 50 * 1200;
+const ACK_RATE_MIN_SAMPLE_PACKETS: u64 = 50;
 const ACK_RATE_FLOOR: f64 = 0.8;
+
+fn bytes_to_packets(bytes: u64, mtu: u64) -> u64 {
+    if bytes == 0 {
+        return 0;
+    }
+    bytes.div_ceil(mtu.max(1)).max(1)
+}
+
 impl AckRateEstimator {
     fn new(now: std::time::Instant) -> Self {
         Self {
@@ -1004,8 +1017,8 @@ impl AckRateEstimator {
     fn second(&self, now: std::time::Instant) -> u64 {
         now.saturating_duration_since(self.epoch).as_secs()
     }
-    fn record(&mut self, now: std::time::Instant, acked: u64, lost: u64) {
-        if acked == 0 && lost == 0 {
+    fn record(&mut self, now: std::time::Instant, acked_pkts: u64, lost_pkts: u64) {
+        if acked_pkts == 0 && lost_pkts == 0 {
             return;
         }
         let sec = self.second(now);
@@ -1013,8 +1026,8 @@ impl AckRateEstimator {
         if slot.0 != sec {
             *slot = (sec, 0, 0);
         }
-        slot.1 = slot.1.saturating_add(acked);
-        slot.2 = slot.2.saturating_add(lost);
+        slot.1 = slot.1.saturating_add(acked_pkts);
+        slot.2 = slot.2.saturating_add(lost_pkts);
     }
     fn ack_rate(&self, now: std::time::Instant) -> f64 {
         let sec = self.second(now);
@@ -1025,8 +1038,8 @@ impl AckRateEstimator {
                 lost = lost.saturating_add(l);
             }
         }
-        let total = acked + lost;
-        if total < ACK_RATE_MIN_SAMPLE_BYTES {
+        let total = acked.saturating_add(lost);
+        if total < ACK_RATE_MIN_SAMPLE_PACKETS {
             return 1.0;
         }
         (acked as f64 / total as f64).clamp(ACK_RATE_FLOOR, 1.0)
@@ -1084,6 +1097,9 @@ impl Brutal {
     fn loss_comp(&self) -> f64 {
         self.cc.loss_comp()
     }
+    fn record_ack_bytes(&self, now: std::time::Instant, bytes: u64) {
+        self.cc.record(now, bytes_to_packets(bytes, self.mtu), 0);
+    }
     fn cwnd(&self) -> u64 {
         let rate = self.cc.rate() as f64; // bits/s, >0 in Brutal mode
                                           // Before the first RTT sample use 100ms; initial_window()
@@ -1110,7 +1126,7 @@ impl quinn::congestion::Controller for Brutal {
         rtt: &quinn_proto::RttEstimator,
     ) {
         self.bbr.on_ack(now, sent, bytes, app_limited, rtt);
-        self.cc.record(now, bytes, 0);
+        self.record_ack_bytes(now, bytes);
         let r = rtt.get();
         if !r.is_zero() {
             // rtt.get() is already quinn's smoothed estimate; taking
@@ -1141,10 +1157,12 @@ impl quinn::congestion::Controller for Brutal {
         if is_persistent_congestion {
             // Persistent congestion: forget the loss history rather
             // than keep compensating into a dead path. The sliding
-            // window re-estimates from fresh samples.
+            // window re-estimates from fresh samples. (Intentional
+            // divergence from upstream Brutal where RTO is a no-op.)
             self.cc.reset_estimator();
         } else {
-            self.cc.record(now, 0, lost_bytes);
+            self.cc
+                .record(now, 0, bytes_to_packets(lost_bytes, self.mtu));
         }
     }
     fn on_mtu_update(&mut self, new_mtu: u16) {
@@ -1182,7 +1200,11 @@ impl quinn::congestion::Controller for Brutal {
         if self.cc.rate() == 0 {
             self.bbr.initial_window()
         } else {
-            self.cwnd().min(64 * 1024).max(4 * self.mtu)
+            // Upstream Brutal has no slow start. The old 64KiB cap was
+            // only ~5% of BDP at 100Mbps/100ms, under-utilising the
+            // first RTT; 256KiB stays well below BDP while
+            // Hy2RateLimiter's burst still gates application writes.
+            self.cwnd().clamp(4 * self.mtu, 256 * 1024)
         }
     }
     fn into_any(self: Box<Self>) -> Box<dyn std::any::Any> {
@@ -1649,6 +1671,388 @@ fn salamander_xform(password: &[u8], salt: &[u8; 8], data: &mut [u8]) {
     }
 }
 
+// ---------- Hysteria2 端口跳跃（outbound-only）----------
+
+const HY2_HOP_INTERVAL_DEFAULT: Duration = Duration::from_secs(30);
+/// Minimum hop interval clamp (matching mihomo's 5s floor; approximation
+/// relative to upstream sing-box which has no 5s floor — documented in
+/// docs/hysteria2-brutal.md and docs/FEATURE-GAP.md).
+const HY2_HOP_INTERVAL_MIN: Duration = Duration::from_secs(5);
+/// Connected-peer fallback socket cap for hopping clients so EPERM
+/// fallback does not accumulate an unbounded number of fds across hops.
+const HY2_HOP_FALLBACK_MAX_PEERS: usize = 8;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Hy2HopConfig {
+    /// Sorted, merged inclusive port ranges (`1 <= start <= end <= 65535`).
+    /// Always non-empty.
+    ranges: Vec<(u16, u16)>,
+    /// Total distinct ports across `ranges` (`>= 1`).
+    total_ports: u32,
+    /// Minimum hop interval (clamped to >= 5s when parsed from config).
+    interval: Duration,
+    /// Optional maximum hop interval (`>= interval`). When `Some(max)`,
+    /// each hop delay is sampled uniformly from `[interval, max]`.
+    interval_max: Option<Duration>,
+}
+
+impl Hy2HopConfig {
+    fn from_ranges(
+        mut raw: Vec<(u16, u16)>,
+        interval: Duration,
+        interval_max: Option<Duration>,
+    ) -> Self {
+        raw.sort_unstable();
+        let mut merged: Vec<(u16, u16)> = Vec::with_capacity(raw.len());
+        for (s, e) in raw {
+            if let Some(last) = merged.last_mut() {
+                if s <= last.1.saturating_add(1) {
+                    if e > last.1 {
+                        last.1 = e;
+                    }
+                    continue;
+                }
+            }
+            merged.push((s, e));
+        }
+        let total_ports: u32 = merged
+            .iter()
+            .map(|&(s, e)| u32::from(e) - u32::from(s) + 1)
+            .sum();
+        Self {
+            ranges: merged,
+            total_ports,
+            interval,
+            interval_max,
+        }
+    }
+
+    fn contains(&self, port: u16) -> bool {
+        self.ranges.iter().any(|&(s, e)| port >= s && port <= e)
+    }
+
+    /// Pick a port uniformly across all merged ranges. When `current` is
+    /// `Some(c)` and there is more than one port in the set, picks
+    /// uniformly among the remaining ports so every hop changes port.
+    fn pick_port(&self, current: Option<u16>) -> u16 {
+        use rand::Rng;
+        let mut rng = rand::thread_rng();
+        let exclude = current.filter(|&c| self.total_ports > 1 && self.contains(c));
+        let count = if exclude.is_some() {
+            self.total_ports - 1
+        } else {
+            self.total_ports
+        };
+        let mut idx = rng.gen_range(0..count);
+        for &(s, e) in &self.ranges {
+            let len = u32::from(e) - u32::from(s) + 1;
+            if let Some(ex) = exclude {
+                if ex >= s && ex <= e {
+                    let before = u32::from(ex - s);
+                    if idx < before {
+                        return s + idx as u16;
+                    }
+                    let after = len - before - 1;
+                    if idx - before < after {
+                        return ex + 1 + (idx - before) as u16;
+                    }
+                    idx -= len - 1;
+                    continue;
+                }
+            }
+            if idx < len {
+                return s + idx as u16;
+            }
+            idx -= len;
+        }
+        unreachable!("Hy2HopConfig ranges must be non-empty")
+    }
+
+    fn next_delay(&self) -> Duration {
+        match self.interval_max {
+            Some(max) if max > self.interval => {
+                use rand::Rng;
+                let span = max.as_nanos() - self.interval.as_nanos();
+                if span <= u64::MAX as u128 {
+                    let offset = rand::thread_rng().gen_range(0..=(span as u64));
+                    self.interval + Duration::from_nanos(offset)
+                } else {
+                    let secs =
+                        rand::thread_rng().gen_range(self.interval.as_secs()..=max.as_secs());
+                    Duration::from_secs(secs)
+                }
+            }
+            _ => self.interval,
+        }
+    }
+}
+
+fn parse_hy2_port_num(s: &str, entry: &str) -> Result<u16> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        bail!("hysteria2 server_ports: invalid port '{entry}'");
+    }
+    let port: u16 = s
+        .parse()
+        .map_err(|_| anyhow!("hysteria2 server_ports: port out of range in '{entry}'"))?;
+    if port == 0 {
+        bail!("hysteria2 server_ports: port must be in 1..=65535, got '{entry}'");
+    }
+    Ok(port)
+}
+
+fn parse_hy2_port_entry(entry: &str) -> Result<(u16, u16)> {
+    if entry.is_empty() {
+        bail!("hysteria2 server_ports: empty port entry");
+    }
+    let has_colon = entry.contains(':');
+    let has_dash = entry.contains('-');
+    if has_colon && has_dash {
+        bail!("hysteria2 server_ports: invalid port range '{entry}'");
+    }
+    if has_colon || has_dash {
+        let sep = if has_colon { ':' } else { '-' };
+        let mut parts = entry.split(sep);
+        let a = parts.next().unwrap_or("");
+        let b = parts.next().unwrap_or("");
+        if parts.next().is_some() || a.is_empty() || b.is_empty() {
+            bail!("hysteria2 server_ports: invalid port range '{entry}'");
+        }
+        let start = parse_hy2_port_num(a, entry)?;
+        let end = parse_hy2_port_num(b, entry)?;
+        if start > end {
+            bail!("hysteria2 server_ports: reversed port range '{entry}' ({start} > {end})");
+        }
+        Ok((start, end))
+    } else {
+        let p = parse_hy2_port_num(entry, entry)?;
+        Ok((p, p))
+    }
+}
+
+/// Shared parser for hysteria2 outbound `server_ports`, `hop_interval`,
+/// and `hop_interval_max`. Used by both `validate_hy2_fields` /
+/// `validate_outbound_semantics` and `build_outbound` so validation and
+/// runtime construction never drift.
+fn parse_hy2_hop_config(v: &Value) -> Result<Option<Hy2HopConfig>> {
+    let mut raw_ranges = Vec::new();
+    match v.get("server_ports") {
+        None | Some(Value::Null) => {}
+        Some(Value::String(s)) => {
+            if !s.is_empty() {
+                raw_ranges.push(parse_hy2_port_entry(s)?);
+            }
+        }
+        Some(Value::Array(arr)) => {
+            for item in arr {
+                let Some(s) = item.as_str() else {
+                    bail!(
+                        "hysteria2 server_ports must be a string or array of strings, got {item}"
+                    );
+                };
+                raw_ranges.push(parse_hy2_port_entry(s)?);
+            }
+        }
+        Some(other) => {
+            bail!("hysteria2 server_ports must be a string or array of strings, got {other}");
+        }
+    }
+
+    let raw_interval = match core::s_strict(v, "hop_interval", "hysteria2")? {
+        None | Some("") => None,
+        Some(s) => {
+            let d =
+                core::parse_go_duration(s).map_err(|e| anyhow!("hysteria2 hop_interval: {e}"))?;
+            if d.is_zero() {
+                bail!("hysteria2 hop_interval must be > 0");
+            }
+            Some(d)
+        }
+    };
+    let raw_interval_max = match core::s_strict(v, "hop_interval_max", "hysteria2")? {
+        None | Some("") => None,
+        Some(s) => {
+            let d = core::parse_go_duration(s)
+                .map_err(|e| anyhow!("hysteria2 hop_interval_max: {e}"))?;
+            if d.is_zero() {
+                bail!("hysteria2 hop_interval_max must be > 0");
+            }
+            Some(d)
+        }
+    };
+
+    let eff_raw_interval = raw_interval.unwrap_or(HY2_HOP_INTERVAL_DEFAULT);
+    if let Some(max) = raw_interval_max {
+        if max < eff_raw_interval {
+            bail!(
+                "hysteria2 hop_interval_max ({max:?}) must be >= hop_interval ({eff_raw_interval:?})"
+            );
+        }
+    }
+
+    if raw_ranges.is_empty() {
+        return Ok(None);
+    }
+
+    let interval = eff_raw_interval.max(HY2_HOP_INTERVAL_MIN);
+    let interval_max = raw_interval_max.map(|m| m.max(interval));
+    Ok(Some(Hy2HopConfig::from_ranges(
+        raw_ranges,
+        interval,
+        interval_max,
+    )))
+}
+
+/// Shared hysteria2 outbound target address parser: when `server_ports`
+/// (`hop`) is set, `server_port` may be omitted or 0 (and is ignored,
+/// while wrong JSON types or >65535 still loud-fail). When `hop` is
+/// absent, `server_port` in `1..=65535` is required.
+fn parse_hy2_outbound_target(v: &Value, hop: Option<&Hy2HopConfig>) -> Result<Addr> {
+    let host = core::s_strict(v, "server", "hysteria2")?
+        .ok_or_else(|| anyhow!("hysteria2 missing server"))?;
+    if !core::is_valid_bare_host(host) {
+        bail!("hysteria2 server '{host}' is not a valid host");
+    }
+    let port_opt = core::u16_strict(v, "server_port", "hysteria2")?;
+    let port = if let Some(h) = hop {
+        // Placeholder port; Hy2Outbound::connection picks a fresh random
+        // port from `h` for each QUIC connection.
+        h.ranges[0].0
+    } else {
+        let p = port_opt.ok_or_else(|| anyhow!("hysteria2 missing server_port"))?;
+        if p == 0 {
+            bail!("hysteria2 server_port must be in 1..=65535, got 0");
+        }
+        p
+    };
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        Ok(Addr::Socket(SocketAddr::new(ip, port)))
+    } else {
+        Ok(Addr::Domain(host.to_string(), port))
+    }
+}
+
+fn same_ip(a: std::net::IpAddr, b: std::net::IpAddr) -> bool {
+    if a == b {
+        return true;
+    }
+    match (a, b) {
+        (std::net::IpAddr::V6(v6), std::net::IpAddr::V4(v4))
+        | (std::net::IpAddr::V4(v4), std::net::IpAddr::V6(v6)) => v6.to_ipv4_mapped() == Some(v4),
+        _ => false,
+    }
+}
+
+#[derive(Debug)]
+struct HopState {
+    current_port: u16,
+    next_hop: std::time::Instant,
+}
+
+/// Outbound-only UDP socket wrapper implementing Hysteria2 port hopping.
+///
+/// Layered above `FallbackUdpSocket` and below `ObfsSocket`:
+/// - `ObfsSocket` operates on payload bytes and sees a stable logical
+///   peer address, while `HopSocket` rewrites the wire destination port
+///   right before `FallbackUdpSocket` transmits and rewrites the source
+///   port back to `initial_peer.port()` right after `FallbackUdpSocket`
+///   receives.
+/// - Rewriting incoming `meta[i].addr` back to `initial_peer.port()`
+///   (matching upstream udphop's `ReadFrom` semantics) hides port hops
+///   from quinn so it does not treat every hop as a peer path migration.
+#[derive(Debug)]
+struct HopSocket {
+    inner: Arc<dyn quinn::AsyncUdpSocket>,
+    config: Hy2HopConfig,
+    initial_peer: SocketAddr,
+    state: std::sync::Mutex<HopState>,
+}
+
+impl HopSocket {
+    fn new(
+        inner: Arc<dyn quinn::AsyncUdpSocket>,
+        config: Hy2HopConfig,
+        initial_peer: SocketAddr,
+    ) -> Self {
+        let now = std::time::Instant::now();
+        let next_hop = now + config.next_delay();
+        Self {
+            inner,
+            config,
+            initial_peer,
+            state: std::sync::Mutex::new(HopState {
+                current_port: initial_peer.port(),
+                next_hop,
+            }),
+        }
+    }
+}
+
+impl quinn::AsyncUdpSocket for HopSocket {
+    fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn quinn::UdpPoller>> {
+        self.inner.clone().create_io_poller()
+    }
+    fn try_send(&self, transmit: &quinn::udp::Transmit) -> io::Result<()> {
+        let port = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let now = std::time::Instant::now();
+            if now >= st.next_hop {
+                let new_port = self.config.pick_port(Some(st.current_port));
+                if new_port != st.current_port {
+                    tracing::debug!(
+                        "hy2 port hop: {} -> {} (peer {})",
+                        st.current_port,
+                        new_port,
+                        self.initial_peer.ip()
+                    );
+                    st.current_port = new_port;
+                }
+                st.next_hop = now + self.config.next_delay();
+            }
+            st.current_port
+        };
+        let mut dest = transmit.destination;
+        dest.set_port(port);
+        let t = quinn::udp::Transmit {
+            destination: dest,
+            ecn: transmit.ecn,
+            contents: transmit.contents,
+            segment_size: transmit.segment_size,
+            src_ip: transmit.src_ip,
+        };
+        self.inner.try_send(&t)
+    }
+    fn poll_recv(
+        &self,
+        cx: &mut Context,
+        bufs: &mut [IoSliceMut<'_>],
+        meta: &mut [quinn::udp::RecvMeta],
+    ) -> Poll<io::Result<usize>> {
+        match self.inner.poll_recv(cx, bufs, meta) {
+            Poll::Ready(Ok(n)) => {
+                for m in &mut meta[..n] {
+                    if same_ip(m.addr.ip(), self.initial_peer.ip()) {
+                        m.addr.set_port(self.initial_peer.port());
+                    }
+                }
+                Poll::Ready(Ok(n))
+            }
+            other => other,
+        }
+    }
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.inner.local_addr()
+    }
+    fn may_fragment(&self) -> bool {
+        self.inner.may_fragment()
+    }
+    fn max_transmit_segments(&self) -> usize {
+        self.inner.max_transmit_segments()
+    }
+    fn max_receive_segments(&self) -> usize {
+        self.inner.max_receive_segments()
+    }
+}
+
 #[derive(Debug)]
 struct ObfsSocket {
     inner: Arc<dyn quinn::AsyncUdpSocket>,
@@ -1859,7 +2263,13 @@ struct FallbackUdpSocket {
     udp_state: quinn::udp::UdpSocketState,
     local_addr: SocketAddr,
     handle: tokio::runtime::Handle,
-    peers: std::sync::Mutex<HashMap<SocketAddr, Arc<tokio::net::UdpSocket>>>,
+    /// Map of destination -> (connected peer socket, last-used seq).
+    peers: std::sync::Mutex<HashMap<SocketAddr, (Arc<tokio::net::UdpSocket>, u64)>>,
+    peer_seq: std::sync::atomic::AtomicU64,
+    /// Optional cap on connected peer sockets (set for hopping clients
+    /// to avoid fd leaks across port hops; `None` = unlimited for
+    /// multi-client servers and normal clients).
+    max_peers: Option<usize>,
     fallback_active: std::sync::atomic::AtomicBool,
     blocked_peer: std::sync::Mutex<Option<Arc<tokio::net::UdpSocket>>>,
     rx_waker: std::sync::Mutex<Option<std::task::Waker>>,
@@ -1932,15 +2342,43 @@ impl FallbackUdpSocket {
         Ok(())
     }
     fn get_or_create_peer(&self, dest: SocketAddr) -> io::Result<Arc<tokio::net::UdpSocket>> {
-        if let Some(s) = self.peers.lock().unwrap().get(&dest).cloned() {
-            return Ok(s);
+        let seq = self.peer_seq.fetch_add(1, Ordering::Relaxed);
+        if let Some((s, ts)) = self.peers.lock().unwrap().get_mut(&dest) {
+            *ts = seq;
+            return Ok(s.clone());
         }
         let std_sock = bind_reuse_udp(self.local_addr, Some(dest))?;
         let _guard = self.handle.enter();
         let sock = Arc::new(tokio::net::UdpSocket::from_std(std_sock)?);
-        let mut map = self.peers.lock().unwrap();
-        let entry = map.entry(dest).or_insert_with(|| sock.clone()).clone();
-        drop(map);
+        let mut evicted = Vec::new();
+        let entry = {
+            let mut map = self.peers.lock().unwrap();
+            if let Some(max) = self.max_peers {
+                while map.len() >= max && max > 0 && !map.contains_key(&dest) {
+                    let Some(oldest) = map
+                        .iter()
+                        .min_by_key(|(_, (_, ts))| *ts)
+                        .map(|(&addr, _)| addr)
+                    else {
+                        break;
+                    };
+                    if let Some((old_sock, _)) = map.remove(&oldest) {
+                        evicted.push(old_sock);
+                    }
+                }
+            }
+            let e = map.entry(dest).or_insert_with(|| (sock.clone(), seq));
+            e.1 = seq;
+            e.0.clone()
+        };
+        if !evicted.is_empty() {
+            let mut blocked = self.blocked_peer.lock().unwrap();
+            if let Some(b) = blocked.as_ref() {
+                if evicted.iter().any(|s| Arc::ptr_eq(s, b)) {
+                    *blocked = None;
+                }
+            }
+        }
         if let Some(w) = self.rx_waker.lock().unwrap().take() {
             w.wake();
         }
@@ -1973,13 +2411,14 @@ impl quinn::AsyncUdpSocket for FallbackUdpSocket {
         Box::pin(FallbackUdpPoller { sock: self })
     }
     fn try_send(&self, transmit: &quinn::udp::Transmit) -> io::Result<()> {
-        if let Some(peer_sock) = self
-            .peers
-            .lock()
-            .unwrap()
-            .get(&transmit.destination)
-            .cloned()
-        {
+        let existing = {
+            let mut map = self.peers.lock().unwrap();
+            map.get_mut(&transmit.destination).map(|(s, ts)| {
+                *ts = self.peer_seq.fetch_add(1, Ordering::Relaxed);
+                s.clone()
+            })
+        };
+        if let Some(peer_sock) = existing {
             return self.send_on_peer(&peer_sock, transmit);
         }
         if self.fallback_active.load(Ordering::Relaxed) {
@@ -2020,7 +2459,7 @@ impl quinn::AsyncUdpSocket for FallbackUdpSocket {
             if map.is_empty() {
                 return Poll::Pending;
             }
-            map.iter().map(|(&a, s)| (a, s.clone())).collect()
+            map.iter().map(|(&a, (s, _))| (a, s.clone())).collect()
         };
         let mut filled = 0usize;
         for (peer_addr, sock) in peers {
@@ -2123,13 +2562,14 @@ fn make_endpoint(
     bind: SocketAddr,
     server_cfg: Option<quinn::ServerConfig>,
     obfs: Option<Vec<u8>>,
+    hop: Option<(Hy2HopConfig, SocketAddr)>,
 ) -> Result<quinn::Endpoint> {
     // 无 obfs 的服务端走 quinn 标准 socket：自定义 FallbackUdpSocket 与
     // quic-go 客户端握手不兼容（ServerHello 后无 Handshake flight）。
     // 例外：受限环境（seccomp 仅放行 connect+send，未连接 sendto 返回
     // EPERM）下标准 socket 的回复会被 quinn 静默吞掉、握手永远完不成；
     // 探测到 EPERM 时改走 FallbackUdpSocket 的已连接 peer socket 回退。
-    if obfs.is_none() {
+    if obfs.is_none() && hop.is_none() {
         if let Some(cfg) = server_cfg {
             if !udp_sendto_permitted(bind.is_ipv6()) {
                 tracing::warn!(
@@ -2150,6 +2590,8 @@ fn make_endpoint(
                 local_addr,
                 handle: tokio::runtime::Handle::current(),
                 peers: std::sync::Mutex::new(HashMap::new()),
+                peer_seq: std::sync::atomic::AtomicU64::new(0),
+                max_peers: None,
                 fallback_active: std::sync::atomic::AtomicBool::new(true),
                 blocked_peer: std::sync::Mutex::new(None),
                 rx_waker: std::sync::Mutex::new(None),
@@ -2167,20 +2609,27 @@ fn make_endpoint(
     let local_addr = std_sock.local_addr()?;
     let udp_state = quinn::udp::UdpSocketState::new((&std_sock).into())?;
     let io = Arc::new(tokio::net::UdpSocket::from_std(std_sock)?);
+    let max_peers = hop.as_ref().map(|_| HY2_HOP_FALLBACK_MAX_PEERS);
     let base: Arc<dyn quinn::AsyncUdpSocket> = Arc::new(FallbackUdpSocket {
         io,
         udp_state,
         local_addr,
         handle: tokio::runtime::Handle::current(),
         peers: std::sync::Mutex::new(HashMap::new()),
+        peer_seq: std::sync::atomic::AtomicU64::new(0),
+        max_peers,
         fallback_active: std::sync::atomic::AtomicBool::new(false),
         blocked_peer: std::sync::Mutex::new(None),
         rx_waker: std::sync::Mutex::new(None),
     });
-    let socket: Arc<dyn quinn::AsyncUdpSocket> = match obfs {
+    let hopped: Arc<dyn quinn::AsyncUdpSocket> = match hop {
         None => base,
+        Some((cfg, initial_peer)) => Arc::new(HopSocket::new(base, cfg, initial_peer)),
+    };
+    let socket: Arc<dyn quinn::AsyncUdpSocket> = match obfs {
+        None => hopped,
         Some(password) => Arc::new(ObfsSocket {
-            inner: base,
+            inner: hopped,
             password,
         }),
     };
@@ -2433,6 +2882,7 @@ const HY2_TCP_REQUEST: u64 = 0x401;
 struct Hy2Outbound {
     tag: String,
     server: Addr,
+    hop: Option<Hy2HopConfig>,
     password: String,
     sni: String,
     client_cfg: quinn::ClientConfig,
@@ -2695,14 +3145,23 @@ impl Hy2Outbound {
         }
         if let Some(cc) = &self.cc {
             cc.set(self.up_mbps.saturating_mul(1_000_000));
+            cc.reset_estimator();
         }
-        let bind: SocketAddr = if self.server.resolve().await?.is_ipv6() {
+        let resolved = self.server.resolve().await?;
+        let bind: SocketAddr = if resolved.is_ipv6() {
             "[::]:0".parse().unwrap()
         } else {
             "0.0.0.0:0".parse().unwrap()
         };
-        let endpoint = make_endpoint(bind, None, self.obfs.clone())?;
-        let addr = self.server.resolve().await?;
+        let (addr, hop_arg) = match &self.hop {
+            Some(cfg) => {
+                let initial_port = cfg.pick_port(None);
+                let initial_peer = SocketAddr::new(resolved.ip(), initial_port);
+                (initial_peer, Some((cfg.clone(), initial_peer)))
+            }
+            None => (resolved, None),
+        };
+        let endpoint = make_endpoint(bind, None, self.obfs.clone(), hop_arg)?;
         let conn = tokio::time::timeout(
             Duration::from_secs(10),
             endpoint
@@ -4608,7 +5067,7 @@ impl TuicOutbound {
         } else {
             "0.0.0.0:0".parse().unwrap()
         };
-        let endpoint = make_endpoint(bind, None, None)?;
+        let endpoint = make_endpoint(bind, None, None, None)?;
         let conn = tokio::time::timeout(
             Duration::from_secs(10),
             endpoint
@@ -5255,7 +5714,7 @@ async fn masque_open_connect(
     } else {
         "0.0.0.0:0".parse().unwrap()
     };
-    let endpoint = make_endpoint(bind, None, None)?;
+    let endpoint = make_endpoint(bind, None, None, None)?;
     let conn = tokio::time::timeout(
         Duration::from_secs(10),
         endpoint
@@ -5976,10 +6435,12 @@ impl UdpSession for MasqueUdpSession {
 // ---------- 构建 / 入站入口 ----------
 
 /// 未实现 hy2 字段 loud fail，不吞参（Clara 原则定版 2026-12-28）：
-/// 端口跳跃（server_ports+hop_interval）/ brutal_debug 尚未实现，
-/// 配置了就报错，不静默忽略。inbound `masquerade`（file/proxy/string）与
-/// `ignore_client_bandwidth` 已按官方语义接线（见 parse_hy2_masquerade、
-/// hy2_server_negotiate 与 docs/hysteria2-brutal.md），CC 本身为自研非官方等价。
+/// `brutal_debug` / `network` / `bbr_profile` 尚未实现，配置了就报错。
+/// 出站端口跳跃（`server_ports` / `hop_interval` / `hop_interval_max`）
+/// 已接线（outbound-only，入站非零值 loud fail）；inbound `masquerade`
+/// （file/proxy/string）与 `ignore_client_bandwidth` 已按官方语义接线
+/// （见 parse_hy2_masquerade、hy2_server_negotiate 与 docs/hysteria2-brutal.md），
+/// CC 本身为自研非官方等价。
 fn validate_hy2_fields(v: &Value, inbound: bool) -> Result<()> {
     if !v.is_object() {
         bail!("hysteria2 must be an object, got {v}");
@@ -5997,24 +6458,30 @@ fn validate_hy2_fields(v: &Value, inbound: bool) -> Result<()> {
     }
     if inbound {
         let _ = parse_hy2_masquerade(v)?;
-    }
-    let server_ports_set = match v.get("server_ports") {
-        None | Some(Value::Null) => false,
-        Some(Value::String(s)) => !s.is_empty(),
-        Some(Value::Array(a)) => {
-            if a.iter().any(|x| !x.is_string()) {
-                bail!("hysteria2 server_ports must be a string or array of strings");
+        let server_ports_set = match v.get("server_ports") {
+            None | Some(Value::Null) => false,
+            Some(Value::String(s)) => !s.is_empty(),
+            Some(Value::Array(a)) => {
+                if a.iter().any(|x| !x.is_string()) {
+                    bail!("hysteria2 server_ports must be a string or array of strings");
+                }
+                !a.is_empty()
             }
-            !a.is_empty()
+            Some(other) => {
+                bail!("hysteria2 server_ports must be a string or array of strings, got {other}");
+            }
+        };
+        let hop_interval_set =
+            core::s_strict(v, "hop_interval", "hysteria2")?.is_some_and(|s| !s.is_empty());
+        let hop_interval_max_set =
+            core::s_strict(v, "hop_interval_max", "hysteria2")?.is_some_and(|s| !s.is_empty());
+        if server_ports_set || hop_interval_set || hop_interval_max_set {
+            bail!(
+                "hysteria2 port hopping (server_ports/hop_interval/hop_interval_max) is outbound-only"
+            );
         }
-        Some(other) => {
-            bail!("hysteria2 server_ports must be a string or array of strings, got {other}");
-        }
-    };
-    let hop_interval_set =
-        core::s_strict(v, "hop_interval", "hysteria2")?.is_some_and(|s| !s.is_empty());
-    if server_ports_set || hop_interval_set {
-        bail!("hysteria2 port hopping (server_ports/hop_interval) unsupported in this kernel");
+    } else {
+        let _ = parse_hy2_hop_config(v)?;
     }
     if core::b_strict(v, "brutal_debug", "hysteria2")? {
         bail!("hysteria2 brutal_debug unsupported in this kernel");
@@ -6096,10 +6563,8 @@ pub(crate) fn validate_outbound_semantics(kind: &str, v: &Value) -> Result<()> {
     match kind {
         "hysteria2" => {
             validate_hy2_fields(v, false)?;
-            let server = core::server_addr(v)?;
-            if server.port() == 0 {
-                bail!("hysteria2 server_port must be in 1..=65535, got 0");
-            }
+            let hop = parse_hy2_hop_config(v)?;
+            let _ = parse_hy2_outbound_target(v, hop.as_ref())?;
             obfs_password(v, "hysteria2")?;
             build_client_config(v, "h3", "hysteria2", false)?;
             Ok(())
@@ -6130,6 +6595,41 @@ pub(crate) fn validate_outbound_semantics(kind: &str, v: &Value) -> Result<()> {
     }
 }
 
+fn build_hy2_outbound(v: &Value, tag: String) -> Result<Hy2Outbound> {
+    crate::validate::validate_outbound_schema_for("hysteria2", v, "hysteria2")?;
+    validate_hy2_fields(v, false)?;
+    let hop = parse_hy2_hop_config(v)?;
+    let server = parse_hy2_outbound_target(v, hop.as_ref())?;
+    let sni = tls_str(v, "server_name", "hysteria2")?
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| server.host());
+    let password = core::s_strict(v, "password", "hysteria2")?
+        .unwrap_or("")
+        .to_string();
+    let obfs = obfs_password(v, "hysteria2")?;
+    let up_mbps = core::u_strict_range(v, "up_mbps", "hysteria2", 0, HY2_MAX_MBPS)?.unwrap_or(0);
+    let down_mbps =
+        core::u_strict_range(v, "down_mbps", "hysteria2", 0, HY2_MAX_MBPS)?.unwrap_or(0);
+    let _ = core::s_strict(v, "network", "hysteria2")?;
+    let (client_cfg, cc) = client_config(v, "h3", "hysteria2")?;
+    Ok(Hy2Outbound {
+        tag,
+        server,
+        hop,
+        password,
+        sni,
+        client_cfg,
+        obfs,
+        up_mbps,
+        down_mbps,
+        cc,
+        conn: Arc::new(Mutex::new(None)),
+        connecting: Mutex::new(()),
+        next_session: AtomicU32::new(1),
+    })
+}
+
 pub fn build_outbound(v: &Value) -> Result<Option<OutboundRef>> {
     if !v.is_object() {
         return Err(anyhow!("outbound must be an object, got {v}"));
@@ -6139,42 +6639,7 @@ pub fn build_outbound(v: &Value) -> Result<Option<OutboundRef>> {
         .unwrap_or("")
         .to_string();
     match kind {
-        "hysteria2" => {
-            crate::validate::validate_outbound_schema_for("hysteria2", v, "hysteria2")?;
-            validate_hy2_fields(v, false)?;
-            let server = core::server_addr(v)?;
-            if server.port() == 0 {
-                bail!("hysteria2 server_port must be in 1..=65535, got 0");
-            }
-            let sni = tls_str(v, "server_name", "hysteria2")?
-                .filter(|s| !s.is_empty())
-                .map(|s| s.to_string())
-                .unwrap_or_else(|| server.host());
-            let password = core::s_strict(v, "password", "hysteria2")?
-                .unwrap_or("")
-                .to_string();
-            let obfs = obfs_password(v, "hysteria2")?;
-            let up_mbps =
-                core::u_strict_range(v, "up_mbps", "hysteria2", 0, HY2_MAX_MBPS)?.unwrap_or(0);
-            let down_mbps =
-                core::u_strict_range(v, "down_mbps", "hysteria2", 0, HY2_MAX_MBPS)?.unwrap_or(0);
-            let _ = core::s_strict(v, "network", "hysteria2")?;
-            let (client_cfg, cc) = client_config(v, "h3", "hysteria2")?;
-            Ok(Some(Arc::new(Hy2Outbound {
-                tag,
-                server,
-                password,
-                sni,
-                client_cfg,
-                obfs,
-                up_mbps,
-                down_mbps,
-                cc,
-                conn: Arc::new(Mutex::new(None)),
-                connecting: Mutex::new(()),
-                next_session: AtomicU32::new(1),
-            })))
-        }
+        "hysteria2" => Ok(Some(Arc::new(build_hy2_outbound(v, tag)?))),
         "tuic" => {
             crate::validate::validate_outbound_schema_for("tuic", v, "tuic")?;
             let server = core::server_addr(v)?;
@@ -6401,7 +6866,8 @@ pub async fn serve_inbound(v: Value, router: Arc<crate::route::Router>) -> Resul
                 })?;
             }
             let base_server_cfg = server_config(&v, "h3", "hysteria2 inbound")?;
-            let endpoint = make_endpoint(cfg.listen, Some(base_server_cfg.clone()), cfg.obfs)?;
+            let endpoint =
+                make_endpoint(cfg.listen, Some(base_server_cfg.clone()), cfg.obfs, None)?;
             // Server point of view: up_mbps = server send rate,
             // down_mbps = server receive rate advertised as
             // Hysteria-CC-RX. Each incoming connection gets its own
@@ -6469,6 +6935,7 @@ pub async fn serve_inbound(v: Value, router: Arc<crate::route::Router>) -> Resul
             let endpoint = make_endpoint(
                 cfg.listen,
                 Some(server_config(&v, "h3", "tuic inbound")?),
+                None,
                 None,
             )?;
             let (tcp_dial, udp_dial) = router_dialers(router, tag);
@@ -6680,11 +7147,11 @@ mod tests {
         assert_eq!(cc.unwrap().rate(), 0); // BBR
     }
 
-    fn brutal_at(rate_bps: u64, rtt_ms: u64, acked: u64, lost: u64) -> Brutal {
+    fn brutal_at(rate_bps: u64, rtt_ms: u64, acked_pkts: u64, lost_pkts: u64) -> Brutal {
         let now = std::time::Instant::now();
         let mut b = Brutal::new(Hy2CcState::new(rate_bps), now, 1200);
         b.rtt = Some(Duration::from_millis(rtt_ms));
-        b.cc.record(now, acked, lost);
+        b.cc.record(now, acked_pkts, lost_pkts);
         b
     }
 
@@ -6697,7 +7164,7 @@ mod tests {
         for mbps in [10u64, 50, 100] {
             for rtt_ms in [10u64, 100, 200] {
                 for loss_pct in [0u64, 1, 3, 5, 10, 20, 50] {
-                    let total = 10_000_000u64;
+                    let total = 10_000u64;
                     let lost = total * loss_pct / 100;
                     let b = brutal_at(mbps * 1_000_000, rtt_ms, total - lost, lost);
                     let ack_rate = (1.0 - loss_pct as f64 / 100.0).clamp(0.8, 1.0);
@@ -6724,11 +7191,11 @@ mod tests {
         let b = brutal_at(100_000_000, 100, 0, 0);
         assert_eq!(b.window(), 1_000_000);
         assert_eq!(b.metrics().pacing_rate, Some(100_000_000));
-        // 10% loss -> comp 1/0.9, pacing = rate/0.9.
-        let b = brutal_at(100_000_000, 100, 9_000_000, 1_000_000);
+        // 10% loss (9000 acked / 1000 lost packets) -> comp 1/0.9, pacing = rate/0.9.
+        let b = brutal_at(100_000_000, 100, 9_000, 1_000);
         assert!((b.window() as f64 - 1_000_000.0 / 0.9).abs() < 2.0);
-        // 90% loss -> ack_rate floored at 0.8, comp capped 1.25 (not 2x).
-        let b = brutal_at(100_000_000, 100, 1_000_000, 9_000_000);
+        // 90% loss (1000 acked / 9000 lost packets) -> ack_rate floored at 0.8, comp capped 1.25 (not 2x).
+        let b = brutal_at(100_000_000, 100, 1_000, 9_000);
         assert_eq!(b.window(), 1_250_000);
         assert_eq!(b.metrics().pacing_rate, Some(125_000_000));
         // Low rate*RTT: 4*mtu floor bounds the burst (documented
@@ -6742,29 +7209,96 @@ mod tests {
         use quinn::congestion::Controller as _;
         let t0 = std::time::Instant::now();
         let mut est = AckRateEstimator::new(t0);
-        // Below minimum sample: no compensation.
-        est.record(t0, 1_000, 1_000);
+        // Below minimum sample (49 < 50 packets): no compensation.
+        est.record(t0, 25, 24);
         assert_eq!(est.ack_rate(t0), 1.0);
-        // 10% loss over a full sample.
-        est.record(t0, 899_000, 99_000);
+        // Crossing 50 packets with 10% loss over a full sample.
+        let mut est = AckRateEstimator::new(t0);
+        est.record(t0, 900, 100);
         assert!((est.ack_rate(t0) - 0.9).abs() < 1e-9);
         // Still counted 4s later, expired after the 5s window: old
         // loss no longer inflates compensation (lifetime stats did).
         assert!((est.ack_rate(t0 + Duration::from_secs(4)) - 0.9).abs() < 1e-9);
         assert_eq!(est.ack_rate(t0 + Duration::from_secs(6)), 1.0);
         // Fresh clean traffic after expiry: ack_rate back to 1.
-        est.record(t0 + Duration::from_secs(6), 1_000_000, 0);
+        est.record(t0 + Duration::from_secs(6), 100, 0);
         assert_eq!(est.ack_rate(t0 + Duration::from_secs(6)), 1.0);
         // Ack-rate floor 0.8 at extreme loss.
         let mut est = AckRateEstimator::new(t0);
-        est.record(t0, 100_000, 900_000);
+        est.record(t0, 10, 90);
         assert_eq!(est.ack_rate(t0), 0.8);
         // Persistent congestion resets the estimator via the controller.
-        let mut b = brutal_at(100_000_000, 100, 1_000_000, 9_000_000);
+        let mut b = brutal_at(100_000_000, 100, 100, 900);
         assert_eq!(b.metrics().pacing_rate, Some(125_000_000));
         b.on_congestion_event(t0, t0, true, 1200);
         assert_eq!(b.metrics().pacing_rate, Some(100_000_000));
         assert_eq!(b.window(), 1_000_000);
+    }
+
+    #[test]
+    fn brutal_initial_window_packet_conversion_and_rate_change_reset() {
+        use quinn::congestion::Controller as _;
+        let now = std::time::Instant::now();
+        // initial_window: cwnd().clamp(4*mtu, 256KiB) under 100ms pre-sample RTT.
+        let b_high = Brutal::new(Hy2CcState::new(100_000_000), now, 1200);
+        assert_eq!(b_high.initial_window(), 256 * 1024);
+        let b_mid = Brutal::new(Hy2CcState::new(10_000_000), now, 1200);
+        // 10Mbps * 0.1s / 8 / 1.25 = 100_000 (between 4*1200 and 256KiB)
+        assert_eq!(b_mid.initial_window(), 100_000);
+        let b_low = Brutal::new(Hy2CcState::new(100_000), now, 1200);
+        assert_eq!(b_low.initial_window(), 4 * 1200);
+        // BBR mode (rate 0) delegates to quinn BBR initial_window.
+        let b_bbr = Brutal::new(Hy2CcState::new(0), now, 1200);
+        assert_eq!(b_bbr.initial_window(), b_bbr.bbr.initial_window());
+
+        // bytes_to_packets: ceil(bytes / mtu), 0 -> 0, small packet -> 1.
+        assert_eq!(bytes_to_packets(0, 1200), 0);
+        assert_eq!(bytes_to_packets(1, 1200), 1);
+        assert_eq!(bytes_to_packets(1200, 1200), 1);
+        assert_eq!(bytes_to_packets(1201, 1200), 2);
+        assert_eq!(bytes_to_packets(2500, 1200), 3);
+
+        // Controller converts bytes to packets via current mtu: 45 acks of 100B
+        // + 5 losses of 100B = 50 packets -> 10% loss (ack_rate 0.9, comp 1/0.9).
+        let cc = Hy2CcState::new(100_000_000);
+        let mut b = Brutal::new(cc.clone(), now, 1200);
+        for _ in 0..45 {
+            b.record_ack_bytes(now, 100);
+        }
+        for _ in 0..4 {
+            b.on_congestion_event(now, now, false, 100);
+        }
+        // 49 packets total: still below 50-packet minimum sample.
+        assert!((cc.loss_comp() - 1.0).abs() < 1e-9);
+        // 50th packet tips over threshold -> 45/50 = 0.9 -> comp = 1/0.9.
+        b.on_congestion_event(now, now, false, 100);
+        assert!((cc.loss_comp() - 1.0 / 0.9).abs() < 1e-9);
+
+        // MTU update affects byte-to-packet conversion: 2400B @ mtu=600 -> 4 pkts.
+        b.on_mtu_update(600);
+        cc.reset_estimator();
+        // 20 * 2400B @ mtu=600 = 80 acked packets; 5 * 2400B @ mtu=600 = 20 lost packets
+        // -> 80/100 = 0.8 -> comp = 1.25.
+        for _ in 0..20 {
+            b.record_ack_bytes(now, 2400);
+        }
+        for _ in 0..5 {
+            b.on_congestion_event(now, now, false, 2400);
+        }
+        assert!((cc.loss_comp() - 1.25).abs() < 1e-9);
+
+        // Hy2CcState::set: same value keeps estimator; changed rate resets it.
+        cc.set(100_000_000);
+        assert!(
+            (cc.loss_comp() - 1.25).abs() < 1e-9,
+            "same-rate set must not reset estimator"
+        );
+        cc.set(50_000_000);
+        assert_eq!(cc.rate(), 50_000_000);
+        assert!(
+            (cc.loss_comp() - 1.0).abs() < 1e-9,
+            "rate change must reset estimator"
+        );
     }
 
     #[test]
@@ -7248,6 +7782,7 @@ mod tests {
         let endpoint = make_endpoint(
             SocketAddr::from(([127, 0, 0, 1], port)),
             Some(server_config(&serde_json::json!({}), "h3", "test").unwrap()),
+            None,
             None,
         )
         .unwrap();
@@ -9318,6 +9853,7 @@ mod tests {
             "127.0.0.1:0".parse().unwrap(),
             None,
             Some(b"obfs-pw".to_vec()),
+            None,
         ) {
             Ok(ep) => ep,
             Err(e) => {
@@ -9459,6 +9995,505 @@ mod tests {
             .unwrap();
         assert_eq!(&got, b"masquerade-auth-ok");
 
+        server_task.abort();
+    }
+
+    #[test]
+    fn hy2_port_hopping_parse_and_validation() {
+        // String form + colon + dash + single port + overlap/adjacent merge.
+        let cfg = parse_hy2_hop_config(&serde_json::json!({
+            "server_ports": "2080:3000"
+        }))
+        .unwrap()
+        .unwrap();
+        assert_eq!(cfg.ranges, vec![(2080, 3000)]);
+        assert_eq!(cfg.total_ports, 921);
+        assert_eq!(cfg.interval, Duration::from_secs(30));
+        assert_eq!(cfg.interval_max, None);
+
+        let cfg = parse_hy2_hop_config(&serde_json::json!({
+            "server_ports": ["2085-2100", "443", "2080:2090", "2101:2105"],
+            "hop_interval": "1s",
+            "hop_interval_max": "10s"
+        }))
+        .unwrap()
+        .unwrap();
+        assert_eq!(cfg.ranges, vec![(443, 443), (2080, 2105)]);
+        assert_eq!(cfg.total_ports, 27);
+        // <5s clamped to 5s.
+        assert_eq!(cfg.interval, Duration::from_secs(5));
+        assert_eq!(cfg.interval_max, Some(Duration::from_secs(10)));
+        for _ in 0..100 {
+            let p = cfg.pick_port(Some(443));
+            assert!(cfg.contains(p));
+            assert_ne!(p, 443);
+            let d = cfg.next_delay();
+            assert!(d >= Duration::from_secs(5) && d <= Duration::from_secs(10));
+        }
+
+        // Single port set does not loop or panic when current == only port.
+        let single = parse_hy2_hop_config(&serde_json::json!({
+            "server_ports": ["443"]
+        }))
+        .unwrap()
+        .unwrap();
+        assert_eq!(single.total_ports, 1);
+        assert_eq!(single.pick_port(Some(443)), 443);
+
+        // Both interval and max below 5s (with interval <= max) clamp to [5s, 5s].
+        let both_small = parse_hy2_hop_config(&serde_json::json!({
+            "server_ports": ["443"],
+            "hop_interval": "2s",
+            "hop_interval_max": "4s"
+        }))
+        .unwrap()
+        .unwrap();
+        assert_eq!(both_small.interval, Duration::from_secs(5));
+        assert_eq!(both_small.interval_max, Some(Duration::from_secs(5)));
+
+        // Only hop_interval_max set -> interval defaults to 30s.
+        let max_only = parse_hy2_hop_config(&serde_json::json!({
+            "server_ports": ["443"],
+            "hop_interval_max": "45s"
+        }))
+        .unwrap()
+        .unwrap();
+        assert_eq!(max_only.interval, Duration::from_secs(30));
+        assert_eq!(max_only.interval_max, Some(Duration::from_secs(45)));
+
+        // Without server_ports: valid hop_interval / hop_interval_max parse to None.
+        assert_eq!(
+            parse_hy2_hop_config(&serde_json::json!({
+                "hop_interval": "15s",
+                "hop_interval_max": "30s"
+            }))
+            .unwrap(),
+            None
+        );
+        assert_eq!(
+            parse_hy2_hop_config(&serde_json::json!({
+                "server_ports": "",
+                "hop_interval": "",
+                "hop_interval_max": ""
+            }))
+            .unwrap(),
+            None
+        );
+        assert_eq!(
+            parse_hy2_hop_config(&serde_json::json!({"server_ports": []})).unwrap(),
+            None
+        );
+
+        // Invalid server_ports: all must fail loudly with field name.
+        for bad in [
+            serde_json::json!({"server_ports": "0"}),
+            serde_json::json!({"server_ports": "65536"}),
+            serde_json::json!({"server_ports": "0:100"}),
+            serde_json::json!({"server_ports": "100:65536"}),
+            serde_json::json!({"server_ports": "3000:2080"}),
+            serde_json::json!({"server_ports": "444-443"}),
+            serde_json::json!({"server_ports": ["443", ""]}),
+            serde_json::json!({"server_ports": [""]}),
+            serde_json::json!({"server_ports": "100:"}),
+            serde_json::json!({"server_ports": ":100"}),
+            serde_json::json!({"server_ports": "100:200:300"}),
+            serde_json::json!({"server_ports": "100:200-300"}),
+            serde_json::json!({"server_ports": "abc"}),
+            serde_json::json!({"server_ports": " 443 "}),
+            serde_json::json!({"server_ports": 443}),
+            serde_json::json!({"server_ports": [443]}),
+            serde_json::json!({"server_ports": true}),
+            serde_json::json!({"server_ports": {}}),
+        ] {
+            let err = parse_hy2_hop_config(&bad).unwrap_err().to_string();
+            assert!(
+                err.contains("server_ports"),
+                "expected field name in error for {bad}, got: {err}"
+            );
+        }
+
+        // Invalid hop_interval / hop_interval_max.
+        for (bad, expect_field) in [
+            (serde_json::json!({"hop_interval": "0s"}), "hop_interval"),
+            (serde_json::json!({"hop_interval": "-5s"}), "hop_interval"),
+            (serde_json::json!({"hop_interval": "bogus"}), "hop_interval"),
+            (serde_json::json!({"hop_interval": 30}), "hop_interval"),
+            (
+                serde_json::json!({"hop_interval_max": "0s"}),
+                "hop_interval_max",
+            ),
+            (
+                serde_json::json!({"hop_interval_max": "bogus"}),
+                "hop_interval_max",
+            ),
+            // max < default 30s when interval omitted
+            (
+                serde_json::json!({"hop_interval_max": "29s"}),
+                "hop_interval_max",
+            ),
+            // raw max < raw interval even when both < 5s clamp
+            (
+                serde_json::json!({"hop_interval": "3s", "hop_interval_max": "2s"}),
+                "hop_interval_max",
+            ),
+            // max < interval with server_ports
+            (
+                serde_json::json!({"server_ports": ["443"], "hop_interval": "20s", "hop_interval_max": "10s"}),
+                "hop_interval_max",
+            ),
+        ] {
+            let err = parse_hy2_hop_config(&bad).unwrap_err().to_string();
+            assert!(
+                err.contains(expect_field),
+                "expected '{expect_field}' in error for {bad}, got: {err}"
+            );
+        }
+
+        // Outbound target resolution with vs without server_ports.
+        let with_ports = serde_json::json!({
+            "type": "hysteria2", "tag": "hy2", "server": "127.0.0.1",
+            "server_ports": ["2080:3000"], "password": "pw",
+            "tls": {"enabled": true, "server_name": "example.com", "insecure": true}
+        });
+        assert!(validate_outbound_semantics("hysteria2", &with_ports).is_ok());
+        assert!(build_outbound(&with_ports).is_ok());
+
+        let mut with_zero_port = with_ports.clone();
+        with_zero_port["server_port"] = serde_json::json!(0);
+        assert!(validate_outbound_semantics("hysteria2", &with_zero_port).is_ok());
+        assert!(build_outbound(&with_zero_port).is_ok());
+
+        let mut with_bad_port_type = with_ports.clone();
+        with_bad_port_type["server_port"] = serde_json::json!("443");
+        assert!(validate_outbound_semantics("hysteria2", &with_bad_port_type).is_err());
+        assert!(build_outbound(&with_bad_port_type).is_err());
+
+        let no_ports = serde_json::json!({
+            "type": "hysteria2", "tag": "hy2", "server": "127.0.0.1",
+            "password": "pw",
+            "tls": {"enabled": true, "server_name": "example.com", "insecure": true}
+        });
+        assert!(validate_outbound_semantics("hysteria2", &no_ports).is_err());
+        assert!(build_outbound(&no_ports).is_err());
+
+        // Inbound: zero values ok, non-empty rejected.
+        assert!(validate_hy2_fields(
+            &serde_json::json!({"server_ports": "", "hop_interval": "", "hop_interval_max": ""}),
+            true
+        )
+        .is_ok());
+        assert!(validate_hy2_fields(&serde_json::json!({"server_ports": []}), true).is_ok());
+        for bad_in in [
+            serde_json::json!({"server_ports": ["443"]}),
+            serde_json::json!({"hop_interval": "30s"}),
+            serde_json::json!({"hop_interval_max": "60s"}),
+        ] {
+            assert!(validate_hy2_fields(&bad_in, true).is_err(), "{bad_in}");
+        }
+    }
+
+    #[test]
+    fn hy2_hop_socket_rewrites_send_and_recv_ports() {
+        use quinn::AsyncUdpSocket as _;
+
+        #[derive(Debug)]
+        struct DummyPoller;
+        impl quinn::UdpPoller for DummyPoller {
+            fn poll_writable(self: Pin<&mut Self>, _cx: &mut Context) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        #[derive(Debug)]
+        struct FakeInner {
+            sent: std::sync::Mutex<Vec<SocketAddr>>,
+            recv_queue: std::sync::Mutex<std::collections::VecDeque<(SocketAddr, Vec<u8>)>>,
+            local: SocketAddr,
+        }
+        impl quinn::AsyncUdpSocket for FakeInner {
+            fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn quinn::UdpPoller>> {
+                Box::pin(DummyPoller)
+            }
+            fn try_send(&self, transmit: &quinn::udp::Transmit) -> io::Result<()> {
+                self.sent.lock().unwrap().push(transmit.destination);
+                Ok(())
+            }
+            fn poll_recv(
+                &self,
+                _cx: &mut Context,
+                bufs: &mut [IoSliceMut<'_>],
+                meta: &mut [quinn::udp::RecvMeta],
+            ) -> Poll<io::Result<usize>> {
+                let mut q = self.recv_queue.lock().unwrap();
+                let mut n = 0;
+                while n < bufs.len() {
+                    let Some((addr, payload)) = q.pop_front() else {
+                        break;
+                    };
+                    let len = payload.len().min(bufs[n].len());
+                    bufs[n][..len].copy_from_slice(&payload[..len]);
+                    meta[n] = quinn::udp::RecvMeta {
+                        addr,
+                        len,
+                        stride: len,
+                        ecn: None,
+                        dst_ip: None,
+                    };
+                    n += 1;
+                }
+                if n > 0 {
+                    Poll::Ready(Ok(n))
+                } else {
+                    Poll::Pending
+                }
+            }
+            fn local_addr(&self) -> io::Result<SocketAddr> {
+                Ok(self.local)
+            }
+            fn may_fragment(&self) -> bool {
+                false
+            }
+            fn max_transmit_segments(&self) -> usize {
+                7
+            }
+            fn max_receive_segments(&self) -> usize {
+                11
+            }
+        }
+
+        let local: SocketAddr = "127.0.0.1:40000".parse().unwrap();
+        let initial_peer: SocketAddr = "127.0.0.1:20001".parse().unwrap();
+        let inner = Arc::new(FakeInner {
+            sent: std::sync::Mutex::new(Vec::new()),
+            recv_queue: std::sync::Mutex::new(std::collections::VecDeque::from([
+                ("127.0.0.1:20003".parse().unwrap(), b"from-hopped".to_vec()),
+                ("127.0.0.2:20003".parse().unwrap(), b"other-ip".to_vec()),
+            ])),
+            local,
+        });
+        // Direct construction with short 25ms interval (bypasses 5s config clamp).
+        let cfg = Hy2HopConfig::from_ranges(
+            vec![(20001, 20001), (20002, 20004)],
+            Duration::from_millis(25),
+            None,
+        );
+        let hop = Arc::new(HopSocket::new(inner.clone(), cfg.clone(), initial_peer));
+
+        // Forwarding checks.
+        assert_eq!(hop.local_addr().unwrap(), local);
+        assert!(!hop.may_fragment());
+        assert_eq!(hop.max_transmit_segments(), 7);
+        assert_eq!(hop.max_receive_segments(), 11);
+        let _poller = hop.clone().create_io_poller();
+
+        let tx = quinn::udp::Transmit {
+            destination: initial_peer,
+            ecn: None,
+            contents: b"hello",
+            segment_size: None,
+            src_ip: None,
+        };
+        // Initial send before hop interval stays on initial_peer port.
+        hop.try_send(&tx).unwrap();
+        assert_eq!(inner.sent.lock().unwrap()[0], initial_peer);
+
+        // Sleep past hop interval multiple times; each hop must change port and stay in set.
+        let mut prev_port = initial_peer.port();
+        for _ in 0..4 {
+            std::thread::sleep(Duration::from_millis(35));
+            hop.try_send(&tx).unwrap();
+            let dst = *inner.sent.lock().unwrap().last().unwrap();
+            assert_eq!(dst.ip(), initial_peer.ip());
+            assert!(cfg.contains(dst.port()), "port {} out of range", dst.port());
+            assert_ne!(
+                dst.port(),
+                prev_port,
+                "hop should switch away from current port {prev_port}"
+            );
+            prev_port = dst.port();
+        }
+
+        // poll_recv rewrites same-IP hopped source port back to initial_peer.port(),
+        // and leaves a different IP untouched.
+        let waker = std::task::Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        let mut b0 = [0u8; 64];
+        let mut b1 = [0u8; 64];
+        let mut bufs = [IoSliceMut::new(&mut b0), IoSliceMut::new(&mut b1)];
+        let mut meta = [quinn::udp::RecvMeta::default(); 2];
+        match hop.poll_recv(&mut cx, &mut bufs, &mut meta) {
+            Poll::Ready(Ok(2)) => {
+                assert_eq!(meta[0].addr, initial_peer);
+                assert_eq!(&b0[..meta[0].len], b"from-hopped");
+                assert_eq!(
+                    meta[1].addr,
+                    "127.0.0.2:20003".parse::<SocketAddr>().unwrap()
+                );
+                assert_eq!(&b1[..meta[1].len], b"other-ip");
+            }
+            other => panic!("unexpected poll_recv result: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn hy2_port_hopping_loopback_integration() {
+        use std::sync::atomic::AtomicUsize;
+
+        let (tcp_echo, _udp_echo) = echo_servers().await;
+        let server_port = free_udp_port();
+        let server_addr = SocketAddr::from(([127, 0, 0, 1], server_port));
+
+        let server_task = tokio::spawn(serve_inbound(
+            serde_json::json!({
+                "type": "hysteria2",
+                "tag": "hy2-hop-in",
+                "listen": "127.0.0.1",
+                "listen_port": server_port,
+                "password": "secret",
+                "obfs": {"type": "salamander", "password": "obfs-pw"}
+            }),
+            test_router(),
+        ));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        // Userspace UDP forwarder simulating DNAT/REDIRECT on a second port:
+        // forwards client <-> server_addr and counts forwarded packets.
+        // Uses bind_reuse_udp + connected peer fallback when send_to gets EPERM.
+        let fwd_std = bind_reuse_udp("127.0.0.1:0".parse().unwrap(), None).unwrap();
+        let fwd_addr = fwd_std.local_addr().unwrap();
+        let fwd_port = fwd_addr.port();
+        let fwd_in = Arc::new(tokio::net::UdpSocket::from_std(fwd_std).unwrap());
+        let fwd_up_std = bind_reuse_udp("127.0.0.1:0".parse().unwrap(), Some(server_addr)).unwrap();
+        let fwd_up = Arc::new(tokio::net::UdpSocket::from_std(fwd_up_std).unwrap());
+        let fwd_count = Arc::new(AtomicUsize::new(0));
+        let last_client: Arc<std::sync::Mutex<Option<SocketAddr>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let reply_sock: Arc<std::sync::Mutex<Option<(SocketAddr, Arc<tokio::net::UdpSocket>)>>> =
+            Arc::new(std::sync::Mutex::new(None));
+
+        let fwd_c2s = {
+            let fwd_in = fwd_in.clone();
+            let fwd_up = fwd_up.clone();
+            let fwd_count = fwd_count.clone();
+            let last_client = last_client.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 65536];
+                while let Ok((n, src)) = fwd_in.recv_from(&mut buf).await {
+                    *last_client.lock().unwrap() = Some(src);
+                    fwd_count.fetch_add(1, Ordering::Relaxed);
+                    let _ = fwd_up.send(&buf[..n]).await;
+                }
+            })
+        };
+        let fwd_s2c = {
+            let fwd_in = fwd_in.clone();
+            let fwd_up = fwd_up.clone();
+            let last_client = last_client.clone();
+            let reply_sock = reply_sock.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 65536];
+                while let Ok(n) = fwd_up.recv(&mut buf).await {
+                    let Some(client_addr) = *last_client.lock().unwrap() else {
+                        continue;
+                    };
+                    if let Err(e) = fwd_in.send_to(&buf[..n], client_addr).await {
+                        if e.kind() == io::ErrorKind::PermissionDenied {
+                            let sock = {
+                                let mut guard = reply_sock.lock().unwrap();
+                                match guard.as_ref() {
+                                    Some((addr, s)) if *addr == client_addr => s.clone(),
+                                    _ => {
+                                        let Ok(st) = bind_reuse_udp(fwd_addr, Some(client_addr))
+                                        else {
+                                            continue;
+                                        };
+                                        let Ok(s) = tokio::net::UdpSocket::from_std(st) else {
+                                            continue;
+                                        };
+                                        let s = Arc::new(s);
+                                        *guard = Some((client_addr, s.clone()));
+                                        s
+                                    }
+                                }
+                            };
+                            let _ = sock.send(&buf[..n]).await;
+                        }
+                    }
+                }
+            })
+        };
+
+        // Build hy2 outbound via normal parser (omitting server_port), then
+        // shorten hop interval in test to observe hops quickly.
+        let mut hy2 = build_hy2_outbound(
+            &serde_json::json!({
+                "type": "hysteria2",
+                "tag": "hy2-hop-out",
+                "server": "127.0.0.1",
+                "server_ports": [server_port.to_string(), fwd_port.to_string()],
+                "hop_interval": "5s",
+                "password": "secret",
+                "tls": {"insecure": true, "server_name": "localhost"},
+                "obfs": {"type": "salamander", "password": "obfs-pw"}
+            }),
+            "hy2-hop-out".into(),
+        )
+        .unwrap();
+        hy2.hop.as_mut().unwrap().interval = Duration::from_millis(120);
+        let client: OutboundRef = Arc::new(hy2);
+
+        // Stream 1: echo before hop.
+        let mut s1 = tokio::time::timeout(
+            Duration::from_secs(10),
+            client.dial_tcp(&Addr::Socket(tcp_echo)),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        s1.write_all(b"before-hop").await.unwrap();
+        let mut buf = [0u8; 10];
+        tokio::time::timeout(Duration::from_secs(5), s1.read_exact(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf, b"before-hop");
+
+        // Trigger multiple hops over time and verify echo stays alive across hops.
+        for round in 0..4u8 {
+            tokio::time::sleep(Duration::from_millis(160)).await;
+            let msg = format!("hop-round-{round}");
+            s1.write_all(msg.as_bytes()).await.unwrap();
+            let mut resp = vec![0u8; msg.len()];
+            tokio::time::timeout(Duration::from_secs(5), s1.read_exact(&mut resp))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(resp, msg.as_bytes());
+        }
+
+        // Fresh stream 2 after hops on the same connection also works.
+        let mut s2 = tokio::time::timeout(
+            Duration::from_secs(10),
+            client.dial_tcp(&Addr::Socket(tcp_echo)),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        s2.write_all(b"after-hop-s2").await.unwrap();
+        let mut buf2 = [0u8; 12];
+        tokio::time::timeout(Duration::from_secs(5), s2.read_exact(&mut buf2))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf2, b"after-hop-s2");
+
+        assert!(
+            fwd_count.load(Ordering::Relaxed) > 0,
+            "expected UDP forwarder on second port to receive hopped packets"
+        );
+
+        fwd_c2s.abort();
+        fwd_s2c.abort();
         server_task.abort();
     }
 }

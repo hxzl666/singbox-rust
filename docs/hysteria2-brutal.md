@@ -58,7 +58,9 @@ rate (before compensation). `metrics().pacing_rate` now reports
 
 Trade-off of the single knob: the in-flight cap is `0.8 * BDP * comp`, so
 under ideal ACK clocking throughput can undershoot the target by up to
-~20%. That is the price of never pacing above `rate * comp` with quinn.
+~20%. That is the price of never pacing above `rate * comp` with quinn
+(switching to upstream's `2 * BDP` cwnd would drive quinn's pacer at
+`2.5x` the negotiated rate).
 A floor of `4 * mtu` prevents starvation at very low rate×RTT; there
 the floor, not the formula, bounds the burst. On near-zero-RTT paths
 (loopback) that floor plus quinn's 10*MTU minimum pacer burst made
@@ -67,11 +69,18 @@ cfg 1/5/10Mbps), because expressing 1Mbps at 0.15ms RTT would need a
 window of a few dozen bytes. Writes into QUIC streams/datagrams are
 therefore also metered by a per-connection application-layer token
 bucket at `rate * comp` (shared across streams/sessions, same loss
-compensation as the controller; disabled at rate 0/BBR). At higher
+compensation as the controller; burst `10ms` of rate clamped to
+`[8KiB, 256KiB]`; disabled at rate 0/BBR). At higher
 RTT the in-flight cap binds first and the bucket stays full, so the
 50ms-RTT behaviour is unchanged (cfg 10Mbps @25ms one-way delay:
 7.29Mbps goodput, inside the previous 65-75% band; cfg 1/5Mbps at
 zero delay: 1.01/5.03Mbps).
+
+Initial window (pre-RTT-sample, using a 100ms initial RTT assumption):
+`cwnd().clamp(4 * mtu, 256KiB)` (previously capped at `64KiB`, which was
+only ~5% of BDP at 100Mbps/100ms and under-utilised the first RTT;
+`256KiB` remains well below BDP and `Hy2RateLimiter`'s burst still gates
+application writes).
 
 RTT for the window is quinn's smoothed estimate taken directly per ACK
 (no slow EWMA from a 100ms initial guess inflating low-RTT paths),
@@ -79,22 +88,55 @@ clamped to [1ms, 2s].
 
 ## ACK-rate estimator
 
-5 slots × 1s sliding window, byte-counted (quinn reports acked/lost
-bytes, not packet counts — upstream counts packets). Samples older than
-5s expire; an idle gap > 5s resets the estimate naturally. Below a
-minimum sample (50×1200 bytes) compensation is 1.0. Persistent
-congestion resets the estimator. This replaces lifetime-cumulative
-acked/lost counters, under which early loss inflated compensation
-forever.
+5 slots × 1s sliding window, **packet-count approximation**: quinn's
+`Controller` interface only reports acked/lost bytes (not packet counts),
+so `on_ack` and `on_congestion_event` convert each byte count into
+`ceil(bytes / mtu)` packets (at least 1 packet for non-zero bytes, using
+the controller's current `mtu`). Because multiple small packets coalesced
+into one byte count produce fewer estimated packets than actual packets,
+small packets can be under-weighted compared to upstream Brutal's pure
+packet counting.
+
+Samples older than 5s expire; an idle gap > 5s resets the estimate
+naturally. Below the minimum sample (**50 packets**) compensation is 1.0.
+`ack_rate` is floored at `0.8` (`comp <= 1.25`). Changing the negotiated
+rate via `Hy2CcState::set` resets the estimator (same-rate `set` keeps
+it), and client reconnects reset the estimator before handshake so prior
+connections cannot leak loss history. Persistent congestion also resets
+the estimator (intentional divergence from upstream Brutal, where RTO is
+a no-op, to avoid compensating into a stalled/dead path).
+
+## Parameter comparison vs upstream Brutal (`apernet/hysteria`)
+
+| 参数 | 上游 Brutal | 本实现（自研近似） | 差异原因 |
+|---|---|---|---|
+| 初始速率 / 初始窗口 | 无慢启动，首包满速（独立 pacer 直接按目标速率发包） | `initial_window = cwnd().clamp(4*mtu, 256KiB)`（预采样 RTT 按 100ms 估算）；应用层 limiter 桶初值为 0 按目标速率填充 | quinn 需通过 `initial_window` 放行首 RTT；64KiB 在 100Mbps 下仅约 5% BDP，提高到 256KiB 仍远低于 BDP 且受 limiter burst 约束 |
+| ACK 采样 | 5 槽 × 1s 滑动窗，按精确包计数 | 5 槽 × 1s 滑动窗，按包数近似：`ceil(bytes / mtu)`（非零至少 1 包） | quinn `Controller` 回调仅提供字节数而非包数；近似导致小包权重偏低 |
+| `cwnd` 系数 | `bps * RTT * 2 / ackRate`（即 `2 * BDP * comp`） | `0.8 * BDP * comp`（底线 `4 * mtu`） | quinn pacer 固定以 `1.25 * cwnd / RTT` 补桶，与 `cwnd` 耦合；若照搬 `2 * BDP` 会导致 pacing 超速 2.5 倍 |
+| pacing burst | 独立 token-bucket pacer，burst 约 10 包或 delay-based burst | quinn 内置 pacer + 连接级应用层 token bucket，burst = `10ms * rate` 钳制在 `[8KiB, 256KiB]` | 弥补低 RTT 下 quinn `4*MTU` 窗口下限与 `10*MTU` pacer 最小 burst 造成的低速配置超速 |
+| 最小样本 | 50 包（不足时不补偿，ackRate=1） | 50 近似包（不足时不补偿，ackRate=1） | 与上游阈值对齐，单位随采样改为近似包数 |
+| `ackRate` 下限 (`floor`) | `0.8`（最大补偿 `1.25x`） | `0.8`（最大补偿 `1.25x`） | 与上游一致 |
+| 速率变更重置 | 协商后安装新 Brutal 实例（`ackRate = 1`） | `Hy2CcState::set` 在速率实际变化时重置 estimator（同值不重置）；客户端新建连接前重置 | 避免握手/旧连接丢包历史污染新协商速率 |
+| 持久拥塞 / RTO 重置 | RTO 为 no-op（不重置 estimator） | `is_persistent_congestion` 重置 estimator（**有意偏离**） | 避免在断流/死路径上继续维持高补偿，恢复后由滑动窗重新采样 |
 
 ## Boundaries / not claimed
 
 - Not official Brutal equivalence: different pacer structure (quinn
-  coupling above), byte- vs packet-counted estimator, no
-  `brutal_debug` (configuring it is a loud error), BBR fallback is
-  quinn's experimental BBR, not upstream BBR.
-- Port hopping (`server_ports` / `hop_interval`) remains an unimplemented
-  loud error. Inbound `masquerade` (`file`, `proxy`, `string`, and string URL
+  coupling above), byte-to-packet approximation (`ceil(bytes / mtu)`)
+  rather than exact packet counting, intentional persistent-congestion
+  reset, no `brutal_debug` (configuring it is a loud error), BBR
+  fallback is quinn's experimental BBR, not upstream BBR.
+- Outbound port hopping (`server_ports` / `hop_interval` /
+  `hop_interval_max`) is wired in `src/quic_proto.rs` (`HopSocket`,
+  outbound-only; inbound non-zero values loud-fail while explicit zero
+  values `""`/`[]` are accepted). Approximations vs upstream sing-box:
+  `hop_interval` below 5s is clamped to 5s (matching mihomo's 5s floor),
+  incoming packet source ports from the peer IP are rewritten back to
+  the initial peer port so quinn does not treat hops as path migration
+  (matching upstream udphop `ReadFrom`), and the EPERM connected-peer
+  fallback socket cache is capped at 8 peers on hopping clients to bound
+  fd usage.
+- Inbound `masquerade` (`file`, `proxy`, `string`, and string URL
   shorthands) is implemented for HTTP/3 responses on unauthenticated/failed-auth
   requests (approximations: `file` mode does not generate directory listings and
   buffers files up to 64 MiB; `proxy` mode uses HTTP/1.1 upstream with a 64 MiB
