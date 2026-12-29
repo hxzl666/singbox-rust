@@ -2867,19 +2867,7 @@ fn parse_inbound_config(v: &Value) -> Result<NaiveInboundConfig> {
 
     let (enable_tcp, enable_udp) = parse_inbound_network(v)?;
 
-    let quic_cc = match v.get("quic_congestion_control") {
-        None | Some(Value::Null) => CongestionControl::Bbr,
-        Some(Value::String(cc)) => match cc.as_str() {
-            "" | "bbr" => CongestionControl::Bbr,
-            "cubic" => CongestionControl::Cubic,
-            "reno" => CongestionControl::Reno,
-            "bbr2" => bail!(
-                "quic_congestion_control bbr2 unsupported in this kernel (quinn has no BBRv2); use bbr/cubic/reno"
-            ),
-            other => bail!("unknown quic congestion control: {other}"),
-        },
-        Some(other) => bail!("unknown quic congestion control: {other}"),
-    };
+    let quic_cc = parse_quic_cc(v, CongestionControl::Bbr)?;
 
     let (tls_raw, is_tls_enabled) = match v.get("tls") {
         None | Some(Value::Null) => (Value::Null, false),
@@ -3883,50 +3871,41 @@ fn parse_uot_config(v: &Value) -> Result<UotConfig> {
     }
 }
 
-pub fn build_outbound(v: &Value, reg: &Registry) -> Result<Option<OutboundRef>> {
-    if kind_of(v) != "naive" {
-        return Ok(None);
+fn parse_quic_cc(v: &Value, default: CongestionControl) -> Result<CongestionControl> {
+    match v.get("quic_congestion_control") {
+        None | Some(Value::Null) => Ok(default),
+        Some(Value::String(cc)) => match cc.as_str() {
+            "" => Ok(default),
+            "cubic" => Ok(CongestionControl::Cubic),
+            "bbr" => Ok(CongestionControl::Bbr),
+            "reno" => Ok(CongestionControl::Reno),
+            "bbr2" => bail!(
+                "quic_congestion_control bbr2 unsupported in this kernel (quinn has no BBRv2); use bbr/cubic/reno"
+            ),
+            other => bail!("unknown quic congestion control: {other}"),
+        },
+        Some(other) => bail!("unknown quic congestion control: {other}"),
     }
-    let tag = s_strict(v, "tag", "naive outbound")?
-        .unwrap_or("")
-        .to_string();
+}
 
-    let server_port_u64 = match v.get("server_port") {
-        None | Some(Value::Null) => bail!("naive outbound: missing server_port"),
-        Some(val) => val
-            .as_u64()
-            .ok_or_else(|| anyhow!("naive outbound: invalid server_port: {val}"))?,
-    };
-    let server_port = u16::try_from(server_port_u64)
-        .map_err(|_| anyhow!("naive outbound: invalid server_port: {server_port_u64}"))?;
-    if server_port == 0 {
-        bail!("naive outbound: server_port must be > 0");
-    }
-    let server = server_addr(v)?;
-    if server.host().is_empty() {
-        bail!("naive outbound: server must not be empty");
-    }
-    let (tls_sni, trusted_ca_pem) = validate_outbound_tls(v)?;
-    let sni = if !tls_sni.is_empty() {
-        tls_sni
-    } else {
-        server.host()
-    };
+/// Value-domain semantics of the naive outbound fields whose JSON
+/// type alone does not determine validity (pool-size cap, byte-size
+/// window format/overflow, rotation-interval duration format,
+/// congestion-control enum). Shared by `build_outbound` and
+/// `validate::validate_config` so the two paths cannot drift
+/// (VALIDATE-NAIVE-SEMANTICS-01).
+struct NaiveOutboundSemantics {
+    pool_size: usize,
+    quic: bool,
+    quic_cc: CongestionControl,
+    stream_receive_window: Option<u64>,
+    connection_receive_window: Option<u64>,
+    rotation_interval: Duration,
+}
 
-    let username = match v.get("username") {
-        None | Some(Value::Null) => String::new(),
-        Some(Value::String(x)) => x.clone(),
-        Some(_) => bail!("naive outbound: username must be a string"),
-    };
-    let password = match v.get("password") {
-        None | Some(Value::Null) => String::new(),
-        Some(Value::String(x)) => x.clone(),
-        Some(_) => bail!("naive outbound: password must be a string"),
-    };
-
-    let extra_headers = parse_extra_headers(v)?;
-
-    // Non-negative integer pool size (0 -> 1); no arbitrary upper cap.
+fn parse_outbound_semantics(v: &Value) -> Result<NaiveOutboundSemantics> {
+    // Non-negative integer pool size (0 -> 1), capped at the kernel
+    // pool limit.
     let concurrency = match v.get("insecure_concurrency") {
         None | Some(Value::Null) => 0i64,
         Some(val) => {
@@ -3950,19 +3929,7 @@ pub fn build_outbound(v: &Value, reg: &Registry) -> Result<Option<OutboundRef>> 
         Some(_) => bail!("naive outbound: quic must be boolean"),
     };
 
-    let quic_cc = match v.get("quic_congestion_control") {
-        None | Some(Value::Null) => CongestionControl::Cubic,
-        Some(Value::String(cc)) => match cc.as_str() {
-            "" | "cubic" => CongestionControl::Cubic,
-            "bbr" => CongestionControl::Bbr,
-            "reno" => CongestionControl::Reno,
-            "bbr2" => bail!(
-                "quic_congestion_control bbr2 unsupported in this kernel (quinn has no BBRv2); use bbr/cubic/reno"
-            ),
-            other => bail!("unknown quic congestion control: {other}"),
-        },
-        Some(other) => bail!("unknown quic congestion control: {other}"),
-    };
+    let quic_cc = parse_quic_cc(v, CongestionControl::Cubic)?;
 
     // quic_congestion_control / quic_session_receive_window are parsed and
     // validated even when quic=false (upstream accepts them); they take
@@ -4010,6 +3977,95 @@ pub fn build_outbound(v: &Value, reg: &Registry) -> Result<Option<OutboundRef>> 
         }
         Some(other) => bail!("invalid connection_rotation_interval: {other}"),
     };
+
+    Ok(NaiveOutboundSemantics {
+        pool_size,
+        quic,
+        quic_cc,
+        stream_receive_window,
+        connection_receive_window,
+        rotation_interval,
+    })
+}
+
+/// `validate_config` entry point: same value checks as the builder
+/// for the fields above, plus extra_headers format and an explicit
+/// server_port range (absence is a completeness error left to the
+/// builder, not validate).
+pub(crate) fn validate_outbound_semantics(v: &Value) -> Result<()> {
+    parse_outbound_semantics(v)?;
+    parse_extra_headers(v)?;
+    if let Some(sp) = v.get("server_port").filter(|x| !x.is_null()) {
+        let n = sp
+            .as_u64()
+            .ok_or_else(|| anyhow!("naive outbound: invalid server_port: {sp}"))?;
+        if n == 0 || n > u16::MAX as u64 {
+            bail!("naive outbound: server_port must be in 1..=65535, got {n}");
+        }
+    }
+    Ok(())
+}
+
+/// `validate_config` entry point for the naive inbound enum fields
+/// (network list values, quic_congestion_control), reusing the
+/// runtime parsers.
+pub(crate) fn validate_inbound_semantics(v: &Value) -> Result<()> {
+    parse_inbound_network(v)?;
+    parse_quic_cc(v, CongestionControl::Bbr)?;
+    Ok(())
+}
+
+pub fn build_outbound(v: &Value, reg: &Registry) -> Result<Option<OutboundRef>> {
+    if kind_of(v) != "naive" {
+        return Ok(None);
+    }
+    let tag = s_strict(v, "tag", "naive outbound")?
+        .unwrap_or("")
+        .to_string();
+
+    let server_port_u64 = match v.get("server_port") {
+        None | Some(Value::Null) => bail!("naive outbound: missing server_port"),
+        Some(val) => val
+            .as_u64()
+            .ok_or_else(|| anyhow!("naive outbound: invalid server_port: {val}"))?,
+    };
+    let server_port = u16::try_from(server_port_u64)
+        .map_err(|_| anyhow!("naive outbound: invalid server_port: {server_port_u64}"))?;
+    if server_port == 0 {
+        bail!("naive outbound: server_port must be > 0");
+    }
+    let server = server_addr(v)?;
+    if server.host().is_empty() {
+        bail!("naive outbound: server must not be empty");
+    }
+    let (tls_sni, trusted_ca_pem) = validate_outbound_tls(v)?;
+    let sni = if !tls_sni.is_empty() {
+        tls_sni
+    } else {
+        server.host()
+    };
+
+    let username = match v.get("username") {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(x)) => x.clone(),
+        Some(_) => bail!("naive outbound: username must be a string"),
+    };
+    let password = match v.get("password") {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(x)) => x.clone(),
+        Some(_) => bail!("naive outbound: password must be a string"),
+    };
+
+    let extra_headers = parse_extra_headers(v)?;
+
+    let NaiveOutboundSemantics {
+        pool_size,
+        quic,
+        quic_cc,
+        stream_receive_window,
+        connection_receive_window,
+        rotation_interval,
+    } = parse_outbound_semantics(v)?;
 
     let uot = parse_uot_config(v)?;
 

@@ -1451,6 +1451,23 @@ fn validate_wireguard_endpoint(v: &Value, ctx: &str) -> Result<()> {
     crate::core::u16_strict(v, "listen_port", ctx)?;
     crate::core::u16_strict(v, "server_port", ctx)?;
     validate_numeric_ranges("wireguard", v, ctx)?;
+    // udp_timeout duration format/range, mirroring vpn's parser.
+    match obj.get("udp_timeout") {
+        None | Some(Value::Null) => {}
+        Some(Value::Number(n)) => {
+            crate::core::duration_from_secs_f64(
+                n.as_f64()
+                    .ok_or_else(|| anyhow!("{ctx}: udp_timeout bad duration"))?,
+            )
+            .map_err(|e| anyhow!("{ctx}: udp_timeout: {e}"))?;
+        }
+        Some(Value::String(s)) => {
+            crate::core::parse_go_duration(s).map_err(|e| anyhow!("{ctx}: udp_timeout: {e}"))?;
+        }
+        Some(other) => {
+            return Err(anyhow!("{ctx}: udp_timeout must be duration, got {other}"));
+        }
+    }
     if let Some(peers_val) = obj.get("peers").filter(|p| !p.is_null()) {
         let peers = peers_val
             .as_array()
@@ -2057,6 +2074,9 @@ fn validate_transport_obj(v: &Value, ctx: &str) -> Result<()> {
                 _ => FieldType::Str,
             };
             check_field_type(ctx, ks, val, ty)?;
+            if ks == "max_early_data" {
+                crate::core::u_strict_range(v, ks, ctx, 0, u32::MAX as u64)?;
+            }
             if ks == "headers" {
                 if let Some(hobj) = val.as_object() {
                     for (hk, hv) in hobj {
@@ -2744,6 +2764,20 @@ fn validate_inbounds(v: &Value) -> Result<()> {
                     }
                     continue;
                 }
+                // tun listen/listen_port are not upstream TUN fields:
+                // strict upstream decoding rejects them at any value
+                // including zero (parse_tun_config parity), unlike
+                // upstream-but-unimplemented fields whose explicit
+                // zero value is accepted below.
+                if kind == "tun" && matches!(ks, "listen" | "listen_port") {
+                    if let Some(ty) = specific_unwired_field_type(ks) {
+                        check_field_type(&ctx, ks, val, ty)?;
+                    }
+                    if !val.is_null() {
+                        return Err(anyhow!("{ctx}: field '{k}' is not a tun field"));
+                    }
+                    continue;
+                }
                 // tun stack: ""/"system" is the implemented userspace
                 // stack; gvisor/mixed loud-fail (parse_tun_config parity).
                 if kind == "tun" && ks == "stack" {
@@ -2763,6 +2797,20 @@ fn validate_inbounds(v: &Value) -> Result<()> {
                 continue;
             }
             if ks == "detour" || UNWIRED_LISTEN_FIELDS.contains(&ks) {
+                // TUN has no generic listen options upstream (only
+                // netns/udp_timeout, handled above): detour and the
+                // other listen fields are unknown fields there and
+                // rejected at any non-null value, matching
+                // parse_tun_config's known-field list.
+                if kind == "tun" && ks != "netns" {
+                    if let Some(ty) = listen_field_type(ks) {
+                        check_field_type(&ctx, ks, val, ty)?;
+                    }
+                    if !val.is_null() {
+                        return Err(anyhow!("{ctx}: field '{k}' is not a tun field"));
+                    }
+                    continue;
+                }
                 if typed_is_non_default(&ctx, ks, val, listen_field_type(ks))? {
                     return Err(anyhow!("{ctx}: listen field '{k}' is not implemented"));
                 }
@@ -2772,6 +2820,14 @@ fn validate_inbounds(v: &Value) -> Result<()> {
         }
         crate::core::u16_strict(item, "listen_port", &ctx)?;
         validate_numeric_ranges(kind, item, &ctx)?;
+        if kind == "tun" {
+            // Reuse the runtime parser for value semantics
+            // (dns_mode/address CIDRs/dns_address IPs/udp_timeout
+            // format/interface_name/route-requires-auto_route and
+            // unimplemented-field defaults) so validate and
+            // check/serve cannot drift.
+            crate::tun_in::validate_tun_config_fields(item)?;
+        }
 
         if has_tls {
             if let Some(tls) = obj.get("tls").filter(|x| !x.is_null()) {
@@ -2806,6 +2862,11 @@ fn validate_inbounds(v: &Value) -> Result<()> {
             if let Some(uot) = obj.get("udp_over_tcp").filter(|x| !x.is_null()) {
                 validate_udp_over_tcp(uot, &format!("{ctx}.udp_over_tcp"), "shadowsocks-inbound")?;
             }
+            // udp_timeout duration format/range, runtime parser.
+            crate::proto_ss::parse_inbound_udp_timeout(item)?;
+        }
+        if kind == "naive" {
+            crate::proto_naive::validate_inbound_semantics(item)?;
         }
         if kind == "shadowtls" {
             if let Some(hs) = obj.get("handshake").filter(|x| !x.is_null()) {
@@ -2832,6 +2893,7 @@ fn validate_inbounds(v: &Value) -> Result<()> {
                     validate_port_bindings(pb, &format!("{ctx}.{pk}"))?;
                 }
             }
+            crate::proto_mieru::validate_semantics(item, true)?;
         }
     }
     Ok(())
@@ -3299,6 +3361,18 @@ fn validate_outbounds(v: &Value, seen_tags: &mut HashSet<String>) -> Result<()> 
                         }
                     }
                 }
+                // shadowsocks outbound udp_timeout is not an upstream
+                // outbound field (listen-only): rejected at any
+                // non-null value including 0, matching the builder.
+                if kind == "shadowsocks" && ks == "udp_timeout" {
+                    check_field_type(&ctx, ks, val, FieldType::Duration)?;
+                    if !val.is_null() {
+                        return Err(anyhow!(
+                            "{ctx}: field 'udp_timeout' is not a shadowsocks outbound field"
+                        ));
+                    }
+                    continue;
+                }
                 if typed_is_non_default(&ctx, ks, val, specific_unwired_field_type(ks))? {
                     return Err(anyhow!("{ctx}: field '{k}' is not implemented"));
                 }
@@ -3356,6 +3430,25 @@ fn validate_outbounds(v: &Value, seen_tags: &mut HashSet<String>) -> Result<()> 
             for pk in ["port_bindings", "portBindings"] {
                 if let Some(pb) = obj.get(pk).filter(|x| !x.is_null()) {
                     validate_port_bindings(pb, &format!("{ctx}.{pk}"))?;
+                }
+            }
+            crate::proto_mieru::validate_semantics(item, false)?;
+        }
+        if kind == "naive" {
+            // insecure_concurrency cap, receive-window format/
+            // overflow, connection_rotation_interval format,
+            // quic_congestion_control enum, extra_headers format:
+            // runtime parsers, shared with the builder.
+            crate::proto_naive::validate_outbound_semantics(item)?;
+        }
+        if kind == "urltest" {
+            if let Some(iv) = obj.get("interval").filter(|x| !x.is_null()) {
+                let s = iv
+                    .as_str()
+                    .ok_or_else(|| anyhow!("{ctx}: interval must be a duration string"))?;
+                if !s.is_empty() {
+                    crate::outbound_basic::parse_duration(s)
+                        .map_err(|e| anyhow!("{ctx}: interval: {e}"))?;
                 }
             }
         }
@@ -3556,5 +3649,310 @@ mod tests {
                 "validate_config must reject {cfg}"
             );
         }
+    }
+
+    /// validate_config, Engine::new (build) and check must agree:
+    /// a config accepted by one path is accepted by all, and a
+    /// config rejected by the builder is already rejected by
+    /// validate (VALIDATE-TUN-DEFAULT-PARITY-01 /
+    /// VALIDATE-NAIVE-SEMANTICS-01).
+    fn assert_all_paths_agree(cfg: &Value, expect_ok: bool, label: &str) {
+        let v = validate_config(cfg);
+        let e = crate::engine::Engine::new(cfg);
+        let c = crate::engine::check(cfg);
+        assert_eq!(
+            v.is_ok(),
+            expect_ok,
+            "{label}: validate_config ok={} err={:?}",
+            v.is_ok(),
+            v.err()
+        );
+        assert_eq!(
+            e.is_ok(),
+            expect_ok,
+            "{label}: Engine::new ok={} err={:?}",
+            e.is_ok(),
+            e.err()
+        );
+        assert_eq!(
+            c.is_ok(),
+            expect_ok,
+            "{label}: check ok={} err={:?}",
+            c.is_ok(),
+            c.err()
+        );
+    }
+
+    #[test]
+    fn tun_unimplemented_defaults_agree_all_paths() {
+        // Upstream TUN fields at explicit zero values: accepted
+        // everywhere (Go zero value == absent upstream).
+        let mut cfg = tun_full_config();
+        for (field, value) in [
+            ("auto_redirect_input_mark", json!(0)),
+            ("auto_redirect_output_mark", json!(0)),
+            ("auto_redirect_reset_mark", json!(0)),
+            ("auto_redirect_nfqueue", json!(0)),
+            ("auto_redirect_iproute2_fallback_rule_index", json!(0)),
+            ("udp_mapping", json!("")),
+            ("udp_filtering", json!("")),
+            ("iproute2_table_index", json!(0)),
+            ("iproute2_rule_index", json!(0)),
+            ("netns", json!("")),
+            ("platform", json!({})),
+            ("include_uid", json!([])),
+            ("route_address_set", json!([])),
+            ("loopback_address", json!([])),
+        ] {
+            cfg["inbounds"][0][field] = value;
+        }
+        assert_all_paths_agree(&cfg, true, "tun explicit defaults");
+
+        // Non-default values, non-TUN fields at any value (incl.
+        // zero), and wired-field value errors: rejected everywhere.
+        for (field, value) in [
+            ("auto_redirect_input_mark", json!(1)),
+            ("auto_redirect_nfqueue", json!(1)),
+            ("udp_mapping", json!("endpoint-independent")),
+            ("udp_filtering", json!("endpoint-independent")),
+            ("iproute2_table_index", json!(2022)),
+            ("iproute2_rule_index", json!(9000)),
+            ("listen", json!("")),
+            ("listen", json!("127.0.0.1")),
+            ("listen_port", json!(0)),
+            ("listen_port", json!(1080)),
+            ("detour", json!("")),
+            ("sniff", json!(false)),
+            ("dns_mode", json!("bogus")),
+            ("dns_mode", json!("native")),
+            ("dns_address", json!(["999.0.0.1"])),
+            ("address", json!(["bogus"])),
+            ("udp_timeout", json!("nonsense")),
+            ("udp_timeout", json!(-5)),
+            ("interface_name", json!("waytoolonginterfacename")),
+            ("include_uid", json!(0)),
+            ("route_address_set", json!("")),
+        ] {
+            let mut cfg = tun_full_config();
+            cfg["inbounds"][0][field] = value;
+            assert_all_paths_agree(&cfg, false, &format!("tun {field}"));
+        }
+        // route_address without auto_route.
+        let mut cfg = tun_full_config();
+        cfg["inbounds"][0]["auto_route"] = json!(false);
+        assert_all_paths_agree(&cfg, false, "tun route without auto_route");
+    }
+
+    #[test]
+    fn naive_semantics_agree_all_paths() {
+        let base = json!({"outbounds": [{"type": "naive", "tag": "n",
+            "server": "127.0.0.1", "server_port": 443,
+            "username": "u", "password": "p",
+            "tls": {"enabled": true, "server_name": "example.com"}}]});
+        assert_all_paths_agree(&base, true, "naive base");
+        for (field, value) in [
+            ("insecure_concurrency", json!(4096)),
+            ("connection_rotation_interval", json!("10m")),
+            ("connection_rotation_interval", json!("")),
+            ("stream_receive_window", json!("8MB")),
+            ("connection_receive_window", json!(8388608)),
+            ("quic_congestion_control", json!("bbr")),
+        ] {
+            let mut cfg = base.clone();
+            cfg["outbounds"][0][field] = value;
+            assert_all_paths_agree(&cfg, true, &format!("naive ok {field}"));
+        }
+        for (field, value) in [
+            ("insecure_concurrency", json!(5000)),
+            ("insecure_concurrency", json!(4097)),
+            ("connection_rotation_interval", json!("nonsense")),
+            ("connection_rotation_interval", json!("-5m")),
+            ("stream_receive_window", json!("8XB")),
+            ("stream_receive_window", json!("4GB")),
+            ("connection_receive_window", json!("bogus")),
+            (
+                "quic_session_receive_window",
+                json!("999999999999999999999GB"),
+            ),
+            ("quic_congestion_control", json!("bogus")),
+            ("quic_congestion_control", json!("bbr2")),
+            ("extra_headers", json!({"x-test": 123})),
+            ("server_port", json!(0)),
+        ] {
+            let mut cfg = base.clone();
+            cfg["outbounds"][0][field] = value;
+            assert_all_paths_agree(&cfg, false, &format!("naive bad {field}"));
+        }
+        // Naive inbound enum fields.
+        let inbound = json!({"inbounds": [{"type": "naive", "tag": "n",
+                "listen": "127.0.0.1", "listen_port": 8443,
+                "network": ["tcp"],
+                "users": [{"username": "u", "password": "p"}]}],
+            "outbounds": [{"type": "direct", "tag": "d"}]});
+        assert_all_paths_agree(&inbound, true, "naive inbound base");
+        for (field, value) in [
+            ("network", json!(["sctp"])),
+            ("network", json!("sctp")),
+            ("quic_congestion_control", json!("bogus")),
+        ] {
+            let mut cfg = inbound.clone();
+            cfg["inbounds"][0][field] = value;
+            assert_all_paths_agree(&cfg, false, &format!("naive inbound bad {field}"));
+        }
+    }
+
+    #[test]
+    fn same_class_semantics_agree_all_paths() {
+        // shadowsocks inbound udp_timeout format/range.
+        let ss_in = json!({"inbounds": [{"type": "shadowsocks", "tag": "ss",
+                "listen": "127.0.0.1", "listen_port": 8388,
+                "method": "aes-128-gcm", "password": "pw",
+                "udp_timeout": "30s"}],
+            "outbounds": [{"type": "direct", "tag": "d"}]});
+        assert_all_paths_agree(&ss_in, true, "ss inbound udp_timeout ok");
+        for value in [json!(-5), json!("nonsense"), json!("-5s")] {
+            let mut cfg = ss_in.clone();
+            cfg["inbounds"][0]["udp_timeout"] = value;
+            assert_all_paths_agree(&cfg, false, "ss inbound udp_timeout bad");
+        }
+        // shadowsocks outbound udp_timeout: not an outbound field,
+        // rejected at any non-null value including 0.
+        let ss_out = json!({"outbounds": [{"type": "shadowsocks", "tag": "ss",
+            "server": "127.0.0.1", "server_port": 8388,
+            "method": "aes-128-gcm", "password": "pw"}]});
+        assert_all_paths_agree(&ss_out, true, "ss outbound base");
+        for value in [json!(0), json!("0s"), json!(30)] {
+            let mut cfg = ss_out.clone();
+            cfg["outbounds"][0]["udp_timeout"] = value;
+            assert_all_paths_agree(&cfg, false, "ss outbound udp_timeout");
+        }
+
+        // wireguard endpoint unimplemented-field defaults + udp_timeout.
+        let wg = json!({"endpoints": [{"type": "wireguard", "tag": "wg",
+                "address": ["10.0.0.2/32"],
+                "private_key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+                "udp_timeout": 60, "udp_nat_max": 0, "udp_mapping": "",
+                "udp_filtering": "", "gso": false,
+                "peers": [{"public_key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+                    "address": "127.0.0.1", "port": 51820,
+                    "allowed_ips": ["0.0.0.0/0"], "reserved": [0, 0, 0]}]}],
+            "outbounds": [{"type": "direct", "tag": "d"}]});
+        assert_all_paths_agree(&wg, true, "wg defaults");
+        for (field, value) in [
+            ("udp_timeout", json!("nonsense")),
+            ("udp_timeout", json!(-1)),
+            ("udp_mapping", json!("endpoint-independent")),
+            ("gso", json!(true)),
+            ("interface_name", json!("wg0")),
+            ("network", json!("tcp")),
+        ] {
+            let mut cfg = wg.clone();
+            cfg["endpoints"][0][field] = value;
+            assert_all_paths_agree(&cfg, false, &format!("wg bad {field}"));
+        }
+
+        // hysteria2 unimplemented-field defaults.
+        let hy2 = json!({"outbounds": [{"type": "hysteria2", "tag": "hy2",
+            "server": "127.0.0.1", "server_port": 24443,
+            "password": "secret", "server_ports": "",
+            "hop_interval": "", "bbr_profile": "", "network": "",
+            "tls": {"enabled": true, "server_name": "example.com",
+                    "insecure": true}}]});
+        assert_all_paths_agree(&hy2, true, "hy2 outbound defaults");
+        let mut cfg = hy2.clone();
+        cfg["outbounds"][0]["server_ports"] = json!([]);
+        assert_all_paths_agree(&cfg, true, "hy2 empty-list defaults");
+        for (field, value) in [
+            // masquerade is inbound-only: any value rejects outbound.
+            ("masquerade", json!("")),
+            ("masquerade", json!("https://example.com")),
+            ("ignore_client_bandwidth", json!(false)),
+            ("server_ports", json!(["443-444"])),
+            ("hop_interval", json!("30s")),
+            ("bbr_profile", json!("standard")),
+            ("network", json!("tcp")),
+        ] {
+            let mut cfg = hy2.clone();
+            cfg["outbounds"][0][field] = value;
+            assert_all_paths_agree(&cfg, false, &format!("hy2 outbound bad {field}"));
+        }
+        // Inbound defaults incl. masquerade "" / {}.
+        let hy2_in = json!({"inbounds": [{"type": "hysteria2", "tag": "hy2-in",
+                "listen": "127.0.0.1", "listen_port": 24443,
+                "users": [{"password": "secret"}],
+                "masquerade": "", "server_ports": "", "hop_interval": "",
+                "bbr_profile": "",
+                "tls": {"enabled": true, "server_name": "example.com"}}],
+            "outbounds": [{"type": "direct", "tag": "d"}]});
+        assert_all_paths_agree(&hy2_in, true, "hy2 inbound defaults");
+        let mut cfg = hy2_in.clone();
+        cfg["inbounds"][0]["masquerade"] = json!({});
+        cfg["inbounds"][0]["server_ports"] = json!([]);
+        assert_all_paths_agree(&cfg, true, "hy2 inbound empty defaults");
+        for (field, value) in [
+            ("masquerade", json!("https://example.com")),
+            ("server_ports", json!(["443-444"])),
+            ("hop_interval", json!("30s")),
+            ("network", json!("")),
+        ] {
+            let mut cfg = hy2_in.clone();
+            cfg["inbounds"][0][field] = value;
+            assert_all_paths_agree(&cfg, false, &format!("hy2 inbound bad {field}"));
+        }
+
+        // mieru port-list format/range + enum fields.
+        let mieru_in = json!({"inbounds": [{"type": "mieru", "tag": "m",
+                "listen": "127.0.0.1", "listen_ports": [8000, "8001-8002"],
+                "users": [{"name": "u", "password": "p"}]}],
+            "outbounds": [{"type": "direct", "tag": "d"}]});
+        assert_all_paths_agree(&mieru_in, true, "mieru inbound base");
+        for (field, value) in [
+            ("listen_ports", json!(["abc"])),
+            ("listen_ports", json!(["9000-8000"])),
+            ("listen_ports", json!([0])),
+            ("listen_port", json!(0)),
+            ("transport", json!("sctp")),
+            ("port_bindings", json!([{"protocol": "TCP", "port": "abc"}])),
+        ] {
+            let mut cfg = mieru_in.clone();
+            cfg["inbounds"][0][field] = value;
+            assert_all_paths_agree(&cfg, false, &format!("mieru inbound bad {field}"));
+        }
+        let mieru_out = json!({"outbounds": [{"type": "mieru", "tag": "mo",
+            "server": "127.0.0.1", "server_ports": 8000,
+            "username": "u", "password": "p"}]});
+        assert_all_paths_agree(&mieru_out, true, "mieru outbound base");
+        for (field, value) in [
+            ("server_ports", json!("abc")),
+            ("server_port", json!(0)),
+            ("multiplexing", json!("bogus")),
+            ("handshake_mode", json!("bogus")),
+            ("network", json!("bogus")),
+        ] {
+            let mut cfg = mieru_out.clone();
+            cfg["outbounds"][0][field] = value;
+            assert_all_paths_agree(&cfg, false, &format!("mieru outbound bad {field}"));
+        }
+
+        // urltest interval format.
+        let urltest = json!({"outbounds": [
+            {"type": "direct", "tag": "d"},
+            {"type": "urltest", "tag": "ut", "outbounds": ["d"],
+             "interval": "3m"}]});
+        assert_all_paths_agree(&urltest, true, "urltest base");
+        let mut cfg = urltest.clone();
+        cfg["outbounds"][1]["interval"] = json!("nonsense");
+        assert_all_paths_agree(&cfg, false, "urltest interval bad");
+
+        // ws transport max_early_data u32 range.
+        let vmess = json!({"outbounds": [{"type": "vmess", "tag": "v",
+            "server": "127.0.0.1", "server_port": 443,
+            "uuid": "00000000-0000-0000-0000-000000000001",
+            "transport": {"type": "ws", "path": "/",
+                          "max_early_data": 2048}}]});
+        assert_all_paths_agree(&vmess, true, "vmess ws base");
+        let mut cfg = vmess.clone();
+        cfg["outbounds"][0]["transport"]["max_early_data"] = json!(4294967296u64);
+        assert_all_paths_agree(&cfg, false, "max_early_data wrap");
     }
 }

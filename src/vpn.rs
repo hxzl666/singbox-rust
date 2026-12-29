@@ -1376,10 +1376,17 @@ fn parse_wireguard(v: &Value) -> Result<OutboundRef> {
             "wireguard workers unsupported in this kernel (single worker)"
         ));
     }
-    for key in ["udp_mapping", "udp_filtering"] {
-        if v.get(key).is_some_and(|x| !x.is_null()) {
+    // Upstream endpoint fields not implemented here: explicit zero
+    // value ("" / false) is indistinguishable from absent in Go and
+    // accepted, matching validate; non-default loud-fails. (Same
+    // default-parity rule as TUN, VALIDATE-TUN-DEFAULT-PARITY-01.)
+    for key in ["udp_mapping", "udp_filtering", "interface_name", "network"] {
+        if core::s_strict(v, key, "wireguard")?.is_some_and(|s| !s.is_empty()) {
             return Err(anyhow!("wireguard {key} unsupported in this kernel"));
         }
+    }
+    if core::b_strict(v, "gso", "wireguard")? {
+        return Err(anyhow!("wireguard gso unsupported in this kernel"));
     }
     if core::u_strict(v, "udp_nat_max", "wireguard")?.unwrap_or(0) != 0 {
         return Err(anyhow!("wireguard udp_nat_max unsupported in this kernel"));

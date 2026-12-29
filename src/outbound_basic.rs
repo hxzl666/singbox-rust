@@ -817,7 +817,9 @@ fn parse_url_addr(url: &str) -> Result<Addr> {
 }
 
 /// Parse Go/sing-box style duration strings like `"3m"`, `"10s"`, `"1h30m"`, `"500ms"`.
-fn parse_duration(input: &str) -> Result<Duration> {
+/// Shared with `validate::validate_config` (urltest interval
+/// format) so validate and build agree.
+pub(crate) fn parse_duration(input: &str) -> Result<Duration> {
     let s = input.trim();
     if s.is_empty() {
         return Err(anyhow!("empty duration"));

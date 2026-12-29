@@ -494,6 +494,37 @@ fn parse_outbound_config(v: &Value, reg: &Registry) -> Result<OutboundConfig> {
     })
 }
 
+/// `validate_config` entry point: value semantics of the mieru
+/// port-list fields (range format, 1..=65535) and enum fields,
+/// reusing the runtime parsers so validate and build/check agree
+/// (VALIDATE-NAIVE-SEMANTICS-01 same-class). Completeness
+/// (required users/server) stays with the builder.
+pub(crate) fn validate_semantics(v: &Value, inbound: bool) -> Result<()> {
+    let transport = parse_transport(v)?;
+    if inbound {
+        if v.get("listen_port").is_some_and(|x| !x.is_null()) {
+            u_strict_range(v, "listen_port", "mieru inbound", 1, 65535)?;
+        }
+        if let Some(lps) = v.get("listen_ports").filter(|x| !x.is_null()) {
+            parse_ports_list(lps, "listen_ports")?;
+        }
+    } else {
+        parse_multiplexing(v)?;
+        parse_handshake_mode(v)?;
+        parse_network_filter(v)?;
+        if v.get("server_port").is_some_and(|x| !x.is_null()) {
+            u_strict_range(v, "server_port", "mieru outbound", 1, 65535)?;
+        }
+        if let Some(sps) = v.get("server_ports").filter(|x| !x.is_null()) {
+            parse_ports_list(sps, "server_ports")?;
+        }
+    }
+    // Parses every binding's protocol/port/portRange regardless of
+    // transport match, exactly like the runtime.
+    parse_port_bindings(v, transport, false)?;
+    Ok(())
+}
+
 fn parse_inbound_config(v: &Value, require_ports: bool) -> Result<InboundConfig> {
     check_traffic_pattern(v)?;
     let tag = s_strict(v, "tag", "mieru inbound")?

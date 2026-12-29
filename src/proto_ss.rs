@@ -2005,6 +2005,26 @@ pub fn parse_socks_addr_bytes(cur: &mut std::io::Cursor<Vec<u8>>) -> Result<Addr
     }
 }
 
+/// Inbound `udp_timeout` (listen field) parsing, shared by the
+/// runtime config builder and `validate::validate_config` so a
+/// negative or unparseable duration fails in both paths
+/// (VALIDATE-NAIVE-SEMANTICS-01 same-class).
+pub(crate) fn parse_inbound_udp_timeout(v: &Value) -> Result<Duration> {
+    match v.get("udp_timeout") {
+        None | Some(Value::Null) => Ok(SS_UDP_TIMEOUT_DEFAULT),
+        Some(Value::Number(n)) => crate::core::duration_from_secs_f64(
+            n.as_f64()
+                .ok_or_else(|| anyhow!("shadowsocks udp_timeout bad number"))?,
+        ),
+        Some(Value::String(s)) => {
+            crate::core::parse_go_duration(s).map_err(|e| anyhow!("shadowsocks udp_timeout: {e}"))
+        }
+        Some(other) => Err(anyhow!(
+            "shadowsocks udp_timeout must be duration, got {other}"
+        )),
+    }
+}
+
 fn config_from_value(v: &Value, need_server: bool) -> Result<SsConfig> {
     config_from_value_inner(v, need_server, false)
 }
@@ -2193,20 +2213,7 @@ fn config_from_value_inner(
         }
         SS_UDP_TIMEOUT_DEFAULT
     } else {
-        match v.get("udp_timeout") {
-            None | Some(Value::Null) => SS_UDP_TIMEOUT_DEFAULT,
-            Some(Value::Number(n)) => crate::core::duration_from_secs_f64(
-                n.as_f64()
-                    .ok_or_else(|| anyhow!("shadowsocks udp_timeout bad number"))?,
-            )?,
-            Some(Value::String(s)) => crate::core::parse_go_duration(s)
-                .map_err(|e| anyhow!("shadowsocks udp_timeout: {e}"))?,
-            Some(other) => {
-                return Err(anyhow!(
-                    "shadowsocks udp_timeout must be duration, got {other}"
-                ))
-            }
-        }
+        parse_inbound_udp_timeout(v)?
     };
     let password = s_strict(v, "password", "shadowsocks")?;
     let plugin = parse_plugin(v)?;

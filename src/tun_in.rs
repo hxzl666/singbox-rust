@@ -1454,6 +1454,21 @@ const TUN_KNOWN_FIELDS: &[&str] = &[
 ];
 
 pub(crate) fn parse_tun_config(v: &Value) -> Result<TunConfig> {
+    parse_tun_config_inner(v, true)
+}
+
+/// Field-semantics validation for `validate::validate_config`:
+/// identical to `parse_tun_config` except `address` is not required
+/// (validate_config checks field values, not completeness; the
+/// serve/check path still requires an address). Sharing one parser
+/// keeps validate and build from drifting apart
+/// (VALIDATE-TUN-DEFAULT-PARITY-01).
+pub(crate) fn validate_tun_config_fields(v: &Value) -> Result<()> {
+    parse_tun_config_inner(v, false)?;
+    Ok(())
+}
+
+fn parse_tun_config_inner(v: &Value, require_address: bool) -> Result<TunConfig> {
     let Some(obj) = v.as_object() else {
         return Err(anyhow!("tun inbound must be an object, got {v}"));
     };
@@ -1466,7 +1481,17 @@ pub(crate) fn parse_tun_config(v: &Value) -> Result<TunConfig> {
     }
     let _ = core::s_strict(v, "type", "tun")?;
     let _ = core::s_strict(v, "tag", "tun")?;
+    // `listen`/`listen_port` are not upstream TUN inbound fields
+    // (TunInboundOptions has no listen options): strict upstream
+    // JSON decoding rejects them at any value, including the zero
+    // value, so both validate and parse reject any non-null.
+    // Contrast the upstream-but-unimplemented fields below, where
+    // an explicit zero value is indistinguishable from absent in
+    // Go and is accepted, matching upstream.
     let _ = core::s_strict(v, "listen", "tun")?;
+    if v.get("listen").is_some_and(|x| !x.is_null()) {
+        return Err(anyhow!("tun listen is not a tun field"));
+    }
     // Non-string include/exclude uid entries (e.g. numbers) must
     // fail loud here with the param name, before tun_str_list's
     // generic handling could be bypassed.
@@ -1497,16 +1522,24 @@ pub(crate) fn parse_tun_config(v: &Value) -> Result<TunConfig> {
             ));
         }
     }
+    // Upstream TUN fields not implemented here: an explicit zero
+    // value (0 / "") is the Go zero value, indistinguishable from
+    // absent upstream (which then applies its defaults), so it is
+    // accepted; any non-default value loud-fails. Type is checked
+    // first so a wrong-typed default-like value still errors.
     for key in [
         "auto_redirect_input_mark",
         "auto_redirect_output_mark",
         "auto_redirect_reset_mark",
         "auto_redirect_nfqueue",
         "auto_redirect_iproute2_fallback_rule_index",
-        "udp_mapping",
-        "udp_filtering",
     ] {
-        if v.get(key).is_some_and(|x| !x.is_null()) {
+        if core::u_strict(v, key, "tun")?.unwrap_or(0) != 0 {
+            return Err(anyhow!("tun {key} unsupported in this kernel"));
+        }
+    }
+    for key in ["udp_mapping", "udp_filtering"] {
+        if core::s_strict(v, key, "tun")?.is_some_and(|s| !s.is_empty()) {
             return Err(anyhow!("tun {key} unsupported in this kernel"));
         }
     }
@@ -1565,9 +1598,11 @@ pub(crate) fn parse_tun_config(v: &Value) -> Result<TunConfig> {
         other => return Err(anyhow!("tun stack '{other}' invalid")),
     }
     // iproute2 policy routing is not wired (no fwmark exemption on
-    // outbound sockets): explicit indices loud-fail, never swallowed.
+    // outbound sockets): explicit non-zero indices loud-fail, never
+    // swallowed. 0 is the Go zero value (upstream substitutes its
+    // default table/rule index), so it is accepted like absent.
     for key in ["iproute2_table_index", "iproute2_rule_index"] {
-        if v.get(key).is_some_and(|x| !x.is_null()) {
+        if core::u_strict(v, key, "tun")?.unwrap_or(0) != 0 {
             return Err(anyhow!(
                 "tun {key} unsupported in this kernel (policy routing not implemented)"
             ));
@@ -1585,7 +1620,7 @@ pub(crate) fn parse_tun_config(v: &Value) -> Result<TunConfig> {
     for key in ["address", "inet4_address", "inet6_address"] {
         addresses.extend(tun_str_list(v, key)?);
     }
-    if addresses.is_empty() {
+    if require_address && addresses.is_empty() {
         return Err(anyhow!("tun address is required"));
     }
     for a in &addresses {

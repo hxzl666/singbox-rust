@@ -4704,18 +4704,50 @@ impl UdpSession for MasqueUdpSession {
 /// 尚未实现，配置了就报错，不静默忽略。ignore_client_bandwidth
 /// 已按官方语义逐连接接线（见 hy2_server_negotiate 与
 /// docs/hysteria2-brutal.md），CC 本身为自研非官方等价。
-fn validate_hy2_fields(v: &Value) -> Result<()> {
+fn validate_hy2_fields(v: &Value, inbound: bool) -> Result<()> {
     if !v.is_object() {
         bail!("hysteria2 must be an object, got {v}");
     }
-    if v.get("masquerade").is_some_and(|x| !x.is_null()) {
-        bail!(
-            "hysteria2 masquerade unsupported in this kernel (not implemented, refusing to ignore)"
-        );
+    // Explicit zero values ("" / [] / {}) are indistinguishable
+    // from absent in upstream Go decoding and accepted, matching
+    // validate's typed_is_non_default gate; any non-default value
+    // loud-fails (VALIDATE-TUN-DEFAULT-PARITY-01 same-class).
+    // Wrong-typed values still error. Direction-specific fields
+    // (masquerade/ignore_client_bandwidth inbound-only, network
+    // outbound-only) are unknown fields in the other direction
+    // and rejected at any non-null value, matching validate.
+    if !inbound && v.get("masquerade").is_some_and(|x| !x.is_null()) {
+        bail!("hysteria2 masquerade is not a hysteria2 outbound field");
     }
-    if v.get("server_ports").is_some_and(|x| !x.is_null())
-        || v.get("hop_interval").is_some_and(|x| !x.is_null())
-    {
+    match v.get("masquerade") {
+        None | Some(Value::Null) => {}
+        Some(Value::String(s)) if s.is_empty() => {}
+        Some(Value::Object(o)) if o.is_empty() => {}
+        Some(Value::String(_) | Value::Object(_)) => {
+            bail!(
+                "hysteria2 masquerade unsupported in this kernel (not implemented, refusing to ignore)"
+            );
+        }
+        Some(other) => {
+            bail!("hysteria2 masquerade must be a string or object, got {other}");
+        }
+    }
+    let server_ports_set = match v.get("server_ports") {
+        None | Some(Value::Null) => false,
+        Some(Value::String(s)) => !s.is_empty(),
+        Some(Value::Array(a)) => {
+            if a.iter().any(|x| !x.is_string()) {
+                bail!("hysteria2 server_ports must be a string or array of strings");
+            }
+            !a.is_empty()
+        }
+        Some(other) => {
+            bail!("hysteria2 server_ports must be a string or array of strings, got {other}");
+        }
+    };
+    let hop_interval_set =
+        core::s_strict(v, "hop_interval", "hysteria2")?.is_some_and(|s| !s.is_empty());
+    if server_ports_set || hop_interval_set {
         bail!("hysteria2 port hopping (server_ports/hop_interval) unsupported in this kernel");
     }
     if core::b_strict(v, "brutal_debug", "hysteria2")? {
@@ -4726,7 +4758,21 @@ fn validate_hy2_fields(v: &Value) -> Result<()> {
     core::u_strict_range(v, "up_mbps", "hysteria2", 0, HY2_MAX_MBPS)?;
     core::u_strict_range(v, "down_mbps", "hysteria2", 0, HY2_MAX_MBPS)?;
     core::b_strict(v, "ignore_client_bandwidth", "hysteria2")?;
-    core::s_strict(v, "bbr_profile", "hysteria2")?;
+    if !inbound
+        && v.get("ignore_client_bandwidth")
+            .is_some_and(|x| !x.is_null())
+    {
+        bail!("hysteria2 ignore_client_bandwidth is not a hysteria2 outbound field");
+    }
+    if inbound && v.get("network").is_some_and(|x| !x.is_null()) {
+        bail!("hysteria2 network is not a hysteria2 inbound field");
+    }
+    if core::s_strict(v, "network", "hysteria2")?.is_some_and(|s| !s.is_empty()) {
+        bail!("hysteria2 network unsupported in this kernel");
+    }
+    if core::s_strict(v, "bbr_profile", "hysteria2")?.is_some_and(|s| !s.is_empty()) {
+        bail!("hysteria2 bbr_profile unsupported in this kernel");
+    }
     Ok(())
 }
 
@@ -4740,7 +4786,7 @@ pub fn build_outbound(v: &Value) -> Result<Option<OutboundRef>> {
         .to_string();
     match kind {
         "hysteria2" => {
-            validate_hy2_fields(v)?;
+            validate_hy2_fields(v, false)?;
             let server = core::server_addr(v)?;
             if server.port() == 0 {
                 bail!("hysteria2 server_port must be in 1..=65535, got 0");
@@ -4863,7 +4909,7 @@ struct Hy2InboundCfg {
 }
 
 fn parse_hy2_inbound_cfg(v: &Value) -> Result<Hy2InboundCfg> {
-    validate_hy2_fields(v)?;
+    validate_hy2_fields(v, true)?;
     let mut passwords = Vec::new();
     for (idx, u) in core::arr_strict(v, "users", "hysteria2 inbound")?
         .into_iter()
@@ -5088,14 +5134,17 @@ mod tests {
             serde_json::json!({"down_mbps":"100"}),
             serde_json::json!({"ignore_client_bandwidth":"true"}),
         ] {
-            assert!(validate_hy2_fields(&bad).is_err(), "{bad} must be rejected");
+            assert!(
+                validate_hy2_fields(&bad, true).is_err(),
+                "{bad} must be rejected"
+            );
         }
         for good in [
             serde_json::json!({}),
             serde_json::json!({"brutal_debug":false,"up_mbps":100,"down_mbps":0,
                                 "ignore_client_bandwidth":true}),
         ] {
-            assert!(validate_hy2_fields(&good).is_ok(), "{good} must pass");
+            assert!(validate_hy2_fields(&good, true).is_ok(), "{good} must pass");
         }
     }
 
