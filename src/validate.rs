@@ -787,6 +787,7 @@ fn specific_unwired_field_type(k: &str) -> Option<FieldType> {
         | "idle_timeout"
         | "path"
         | "hop_interval"
+        | "hop_interval_max"
         | "idle_session_check_interval"
         | "idle_session_timeout"
         | "udp_mapping"
@@ -833,6 +834,8 @@ fn wired_field_type(kind: &str, k: &str) -> Option<FieldType> {
         ("openvpn", "transport") => return Some(Str),
         // Naive inbound network accepts "tcp"/"udp" or a list of both.
         ("naive", "network") => return Some(StrOrList),
+        // Hysteria2 server_ports accepts only string or string array (no integers).
+        ("hysteria2", "server_ports") => return Some(StrOrList),
         _ => {}
     }
     Some(match k {
@@ -916,7 +919,9 @@ fn wired_field_type(kind: &str, k: &str) -> Option<FieldType> {
         | "pre_shared_key"
         | "peer_public_key"
         | "public_key"
-        | "connection_rotation_interval" => Str,
+        | "connection_rotation_interval"
+        | "hop_interval"
+        | "hop_interval_max" => Str,
         "address"
         | "inet4_address"
         | "inet6_address"
@@ -2927,6 +2932,7 @@ pub(crate) fn validate_inbound_schema_for_kind(kind: &str, item: &Value, ctx: &s
                 &[
                     "server_ports",
                     "hop_interval",
+                    "hop_interval_max",
                     "brutal_debug",
                     "bbr_profile",
                 ],
@@ -3497,6 +3503,9 @@ pub(crate) fn validate_outbound_schema_for_kind(kind: &str, item: &Value, ctx: &
                 "tag",
                 "server",
                 "server_port",
+                "server_ports",
+                "hop_interval",
+                "hop_interval_max",
                 "password",
                 "obfs",
                 "up_mbps",
@@ -3504,13 +3513,7 @@ pub(crate) fn validate_outbound_schema_for_kind(kind: &str, item: &Value, ctx: &
                 "disable_chrome_parrot",
                 "tls",
             ],
-            &[
-                "server_ports",
-                "hop_interval",
-                "network",
-                "brutal_debug",
-                "bbr_profile",
-            ],
+            &["network", "brutal_debug", "bbr_profile"],
             true,
             true,
             false,
@@ -3723,8 +3726,14 @@ pub(crate) fn validate_outbound_schema_for_kind(kind: &str, item: &Value, ctx: &
             .and_then(|x| x.as_str())
             .is_some_and(|s| !s.is_empty())
         && obj.get("server").is_none_or(|x| x.is_null());
+    let hy2_has_server_ports = kind == "hysteria2"
+        && obj.get("server_ports").is_some_and(|x| match x {
+            Value::String(s) => !s.is_empty(),
+            Value::Array(a) => !a.is_empty(),
+            _ => false,
+        });
     if item.get("server_port").is_some_and(|x| !x.is_null()) {
-        if ss_detour_no_server {
+        if ss_detour_no_server || hy2_has_server_ports {
             crate::core::u16_strict(item, "server_port", ctx)?;
         } else {
             crate::core::u_strict_range(item, "server_port", ctx, 1, u16::MAX as u64)?;
@@ -3977,6 +3986,9 @@ pub(crate) fn validate_outbound_schema_for(kind: &str, item: &Value, ctx: &str) 
                 "tag",
                 "server",
                 "server_port",
+                "server_ports",
+                "hop_interval",
+                "hop_interval_max",
                 "password",
                 "obfs",
                 "up_mbps",
@@ -3984,8 +3996,6 @@ pub(crate) fn validate_outbound_schema_for(kind: &str, item: &Value, ctx: &str) 
                 "tls",
             ],
             &[
-                "server_ports",
-                "hop_interval",
                 "network",
                 "brutal_debug",
                 "bbr_profile",
@@ -4136,6 +4146,7 @@ pub(crate) fn validate_inbound_schema_for(kind: &str, item: &Value, ctx: &str) -
             &[
                 "server_ports",
                 "hop_interval",
+                "hop_interval_max",
                 "brutal_debug",
                 "bbr_profile",
             ],
@@ -4594,11 +4605,11 @@ mod tests {
             assert_all_paths_agree(&cfg, false, &format!("wg bad {field}"));
         }
 
-        // hysteria2 unimplemented-field defaults.
+        // hysteria2 unimplemented-field defaults + outbound port hopping.
         let hy2 = json!({"outbounds": [{"type": "hysteria2", "tag": "hy2",
             "server": "127.0.0.1", "server_port": 24443,
             "password": "secret", "server_ports": "",
-            "hop_interval": "", "bbr_profile": "", "network": "",
+            "hop_interval": "", "hop_interval_max": "", "bbr_profile": "", "network": "",
             "tls": {"enabled": true, "server_name": "example.com",
                     "insecure": true}}]});
         assert_all_paths_agree(&hy2, true, "hy2 outbound defaults");
@@ -4606,12 +4617,52 @@ mod tests {
         cfg["outbounds"][0]["server_ports"] = json!([]);
         assert_all_paths_agree(&cfg, true, "hy2 empty-list defaults");
         for (field, value) in [
+            ("server_ports", json!(["443-444"])),
+            ("server_ports", json!(["2080:3000", "443"])),
+            ("server_ports", json!("2080:3000")),
+            ("hop_interval", json!("30s")),
+            ("hop_interval_max", json!("60s")),
+        ] {
+            let mut cfg = hy2.clone();
+            cfg["outbounds"][0][field] = value;
+            assert_all_paths_agree(&cfg, true, &format!("hy2 outbound valid {field}"));
+        }
+        // Outbound server_ports allows omitting server_port or setting it to 0.
+        let mut cfg = hy2.clone();
+        cfg["outbounds"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("server_port");
+        cfg["outbounds"][0]["server_ports"] = json!(["2080:3000"]);
+        cfg["outbounds"][0]["hop_interval"] = json!("10s");
+        cfg["outbounds"][0]["hop_interval_max"] = json!("20s");
+        assert_all_paths_agree(&cfg, true, "hy2 outbound server_ports without server_port");
+        cfg["outbounds"][0]["server_port"] = json!(0);
+        assert_all_paths_agree(&cfg, true, "hy2 outbound server_ports with server_port 0");
+        cfg["outbounds"][0]["server_port"] = json!("443");
+        assert_all_paths_agree(
+            &cfg,
+            false,
+            "hy2 outbound server_ports bad server_port type",
+        );
+        // Neither server_port nor server_ports must fail.
+        let mut cfg = hy2.clone();
+        cfg["outbounds"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("server_port");
+        assert_all_paths_agree(&cfg, false, "hy2 outbound missing both port fields");
+        for (field, value) in [
             // masquerade is inbound-only: any value rejects outbound.
             ("masquerade", json!("")),
             ("masquerade", json!("https://example.com")),
             ("ignore_client_bandwidth", json!(false)),
-            ("server_ports", json!(["443-444"])),
-            ("hop_interval", json!("30s")),
+            ("server_ports", json!(["0"])),
+            ("server_ports", json!(["3000:2080"])),
+            ("server_ports", json!([443])),
+            ("hop_interval", json!("0s")),
+            ("hop_interval", json!("bogus")),
+            ("hop_interval_max", json!("20s")),
             ("bbr_profile", json!("standard")),
             ("network", json!("tcp")),
         ] {
@@ -4619,12 +4670,12 @@ mod tests {
             cfg["outbounds"][0][field] = value;
             assert_all_paths_agree(&cfg, false, &format!("hy2 outbound bad {field}"));
         }
-        // Inbound defaults incl. masquerade "" / {}.
+        // Inbound defaults incl. masquerade "" / {} and outbound-only hop fields as zero values.
         let hy2_in = json!({"inbounds": [{"type": "hysteria2", "tag": "hy2-in",
                 "listen": "127.0.0.1", "listen_port": 24443,
                 "users": [{"password": "secret"}],
                 "masquerade": "", "server_ports": "", "hop_interval": "",
-                "bbr_profile": "",
+                "hop_interval_max": "", "bbr_profile": "",
                 "tls": {"enabled": true, "server_name": "example.com"}}],
             "outbounds": [{"type": "direct", "tag": "d"}]});
         assert_all_paths_agree(&hy2_in, true, "hy2 inbound defaults");
@@ -4635,6 +4686,7 @@ mod tests {
         for (field, value) in [
             ("server_ports", json!(["443-444"])),
             ("hop_interval", json!("30s")),
+            ("hop_interval_max", json!("60s")),
             ("network", json!("")),
         ] {
             let mut cfg = hy2_in.clone();
