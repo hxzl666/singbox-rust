@@ -454,6 +454,53 @@ fn security_of(v: &Value) -> Result<u8> {
     security_of_str(s_strict(v, "security", "vmess outbound")?.unwrap_or("auto"))
 }
 
+/// Explicit `security` value semantics: AEAD names for
+/// alter_id == 0, the legacy name set for alter_id > 0. Absent /
+/// null is the builder default ("auto"); an explicit "" is not a
+/// valid name in either branch and rejects, like the builder.
+fn check_security(sec: Option<&str>, alter_id: u64) -> Result<()> {
+    match sec {
+        None => Ok(()),
+        Some(s) if alter_id > 0 => {
+            crate::proto_vmess_legacy::security_of_legacy(s)?;
+            Ok(())
+        }
+        Some(s) => {
+            security_of_str(s)?;
+            Ok(())
+        }
+    }
+}
+
+/// `validate_config` entry point (outbound): security enum via
+/// the builder's parsers, incl. the alter_id > 0 legacy branch
+/// (VALIDATE-VMESS-SECURITY-01).
+pub(crate) fn validate_outbound_semantics(v: &Value) -> Result<()> {
+    let alter_id = u_strict_range(v, "alter_id", "vmess outbound", 0, 1024)?.unwrap_or(0);
+    check_security(s_strict(v, "security", "vmess outbound")?, alter_id)
+}
+
+/// `validate_config` entry point (inbound): root and per-user
+/// `security` enums, each against its own alter_id branch. The
+/// serve parser (`parse_vmess_inbound_cfg`) enforces the same.
+pub(crate) fn validate_inbound_semantics(v: &Value) -> Result<()> {
+    let root_alter = u_strict_range(v, "alter_id", "vmess inbound", 0, 1024)?
+        .or(u_strict_range(v, "alterId", "vmess inbound", 0, 1024)?)
+        .unwrap_or(0);
+    check_security(s_strict(v, "security", "vmess inbound")?, root_alter)?;
+    for (idx, user) in arr_strict(v, "users", "vmess inbound")?
+        .into_iter()
+        .enumerate()
+    {
+        let user_ctx = format!("vmess inbound users[{idx}]");
+        let alter = u_strict_range(user, "alter_id", &user_ctx, 0, 1024)?
+            .or(u_strict_range(user, "alterId", &user_ctx, 0, 1024)?)
+            .unwrap_or(0);
+        check_security(s_strict(user, "security", &user_ctx)?, alter)?;
+    }
+    Ok(())
+}
+
 fn validate_vmess_common_cfg(v: &Value) -> Result<()> {
     if !v.is_object() {
         return Err(anyhow!("vmess config must be an object, got {v}"));
@@ -1075,13 +1122,13 @@ type VmessInboundCfg = (Vec<[u8; 16]>, Vec<([u8; 16], u32)>);
 fn parse_vmess_inbound_cfg(v: &Value) -> Result<VmessInboundCfg> {
     validate_vmess_common_cfg(v)?;
     let _ = s_strict(v, "tag", "vmess inbound")?;
-    let _ = s_strict(v, "security", "vmess inbound")?;
     crate::reality::validate_inbound(v)?;
     let mut uuids = Vec::new();
     let mut legacy_users: Vec<([u8; 16], u32)> = Vec::new();
     let root_alter_snake = u_strict_range(v, "alter_id", "vmess inbound", 0, 1024)?;
     let root_alter_camel = u_strict_range(v, "alterId", "vmess inbound", 0, 1024)?;
     let root_alter = root_alter_snake.or(root_alter_camel).unwrap_or(0);
+    check_security(s_strict(v, "security", "vmess inbound")?, root_alter)?;
     if let Some(x) = s_strict(v, "uuid", "vmess inbound")? {
         let uuid = parse_uuid(x)?;
         uuids.push(uuid);
@@ -1100,10 +1147,10 @@ fn parse_vmess_inbound_cfg(v: &Value) -> Result<VmessInboundCfg> {
         }
         let user_ctx = format!("vmess inbound users[{idx}]");
         let _ = s_strict(user, "name", &user_ctx)?;
-        let _ = s_strict(user, "security", &user_ctx)?;
         let alter_snake = u_strict_range(user, "alter_id", &user_ctx, 0, 1024)?;
         let alter_camel = u_strict_range(user, "alterId", &user_ctx, 0, 1024)?;
         let alter = alter_snake.or(alter_camel).unwrap_or(0);
+        check_security(s_strict(user, "security", &user_ctx)?, alter)?;
         let x = s_strict(user, "uuid", &user_ctx)?
             .ok_or_else(|| anyhow!("{user_ctx}: missing uuid"))?;
         let uuid = parse_uuid(x)?;

@@ -2380,6 +2380,48 @@ fn config_from_value_inner(
     })
 }
 
+/// `validate_config` entry point: method/network/plugin enum
+/// semantics via the builder's parsers (an explicit bogus value
+/// rejects; an absent method is completeness, left to the
+/// builder), plus SIP023 destinations' explicit `server_port`
+/// range. Password/PSK completeness stays with the builder.
+pub(crate) fn validate_semantics(v: &Value, inbound: bool) -> Result<()> {
+    if let Some(method) = s_strict(v, "method", "shadowsocks")? {
+        parse_method(method)?;
+    }
+    match s_strict(v, "network", "shadowsocks")? {
+        None | Some("") | Some("tcp") | Some("udp") => {}
+        Some(net) => {
+            return Err(anyhow!(
+                "shadowsocks invalid network '{net}' (expected tcp, udp, or omitted)"
+            ))
+        }
+    }
+    parse_plugin(v)?;
+    if inbound {
+        for (idx, d) in arr_strict(v, "destinations", "shadowsocks")?
+            .into_iter()
+            .enumerate()
+        {
+            if !d.is_object() {
+                return Err(anyhow!(
+                    "shadowsocks destinations[{idx}] must be an object, got {d}"
+                ));
+            }
+            if d.get("server_port").is_some_and(|x| !x.is_null()) {
+                u_strict_range(
+                    d,
+                    "server_port",
+                    &format!("shadowsocks destinations[{idx}]"),
+                    1,
+                    u16::MAX as u64,
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn validate_inbound(v: &Value) -> Result<()> {
     config_from_value(v, false)?;
     let _ = s_strict(v, "listen", "shadowsocks inbound")?;

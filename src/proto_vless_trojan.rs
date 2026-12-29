@@ -306,6 +306,94 @@ fn validate_no_multiplex(v: &Value, proto: &str) -> Result<()> {
     Ok(())
 }
 
+/// Trojan `flow` semantics (outbound, inbound root, inbound
+/// users): only empty / whitespace-only is accepted, exactly like
+/// the builders.
+fn check_trojan_flow(v: &Value, ctx: &str) -> Result<()> {
+    if let Some(fl) = s_strict(v, "flow", ctx)? {
+        if !fl.trim().is_empty() {
+            return Err(anyhow!("{ctx} flow '{fl}' unsupported"));
+        }
+    }
+    Ok(())
+}
+
+/// `validate_config` entry point (outbound): flow enum + Vision
+/// TLS/transport dependency + VLESS encryption string format,
+/// via the builder's own parsers (VALIDATE-VLESS-TROJAN-FLOW-01).
+/// Completeness (uuid/password/server) stays with the builder.
+pub(crate) fn validate_outbound_semantics(kind: &str, v: &Value) -> Result<()> {
+    match kind {
+        "vless" => {
+            let flow = validate_flow(s_strict(v, "flow", "vless outbound")?.unwrap_or(""))?;
+            let encryption = VlessEncClient::from_config(
+                s_strict(v, "encryption", "vless outbound")?.unwrap_or(""),
+            )?;
+            validate_vision_transport(v, flow == FLOW_VISION, encryption.is_some())?;
+            if let Some(ec) = s_strict(v, "encryption_cipher", "vless outbound")? {
+                if !ec.trim().is_empty() {
+                    return Err(anyhow!(
+                        "vless encryption_cipher '{ec}' is not a standard Xray VLESS encryption field"
+                    ));
+                }
+            }
+            if let Some(pe) = s_strict(v, "packet_encoding", "vless outbound")? {
+                if !pe.trim().is_empty() {
+                    return Err(anyhow!(
+                        "vless packet_encoding '{pe}' unsupported (XUDP/PacketAddr not implemented; omit packet_encoding for cmd=2 UDP)"
+                    ));
+                }
+            }
+            Ok(())
+        }
+        "trojan" => check_trojan_flow(v, "trojan outbound"),
+        "anytls" => validate_anytls_outbound(v),
+        _ => Ok(()),
+    }
+}
+
+/// `validate_config` entry point (inbound): root/users flow
+/// enums, Vision TLS/transport dependency, VLESS decryption
+/// string format, AnyTLS padding_scheme format. Mirrors
+/// `validate_vless_inbound` / `validate_trojan_inbound` /
+/// `validate_anytls_inbound` minus completeness (users/password
+/// presence stays with the serve path).
+pub(crate) fn validate_inbound_semantics(kind: &str, v: &Value) -> Result<()> {
+    match kind {
+        "vless" => {
+            let dec = VlessEncServer::from_config(
+                s_strict(v, "decryption", "vless inbound")?.unwrap_or(""),
+            )?;
+            let root_flow = validate_flow(s_strict(v, "flow", "vless inbound")?.unwrap_or(""))?;
+            // Root flow only takes effect with a root uuid, exactly
+            // like `vless_users`.
+            let mut has_vision =
+                s_strict(v, "uuid", "vless inbound")?.is_some() && root_flow == FLOW_VISION;
+            for (idx, user) in arr_strict(v, "users", "vless inbound")?
+                .into_iter()
+                .enumerate()
+            {
+                let user_ctx = format!("vless inbound users[{idx}]");
+                let flow = validate_flow(s_strict(user, "flow", &user_ctx)?.unwrap_or(""))?;
+                has_vision |= flow == FLOW_VISION;
+            }
+            validate_vision_transport(v, has_vision, dec.is_some())
+        }
+        "trojan" => {
+            check_trojan_flow(v, "trojan inbound")?;
+            for (idx, user) in arr_strict(v, "users", "trojan inbound")?
+                .into_iter()
+                .enumerate()
+            {
+                check_trojan_flow(user, &format!("trojan inbound users[{idx}]"))?;
+            }
+            Ok(())
+        }
+        "anytls" => anytls_padding_scheme(v).map(|_| ()),
+        _ => Ok(()),
+    }
+}
+
 // ---------------- VLESS Encryption (Xray mlkem768x25519plus) ----------------
 
 type Aes256Ctr = ctr::Ctr128BE<aes::Aes256>;

@@ -1354,6 +1354,88 @@ fn parse_wg_duration(v: &Value, key: &str) -> Result<Option<Duration>> {
     }
 }
 
+/// Parse a WireGuard peer `endpoint` (`host:port` or
+/// `[v6]:port`, port 1..=65535). Unbracketed IPv6 is ambiguous
+/// (would misparse the last group as the port): reject. Shared
+/// by the builder and `validate_config`
+/// (VALIDATE-WIREGUARD-ENDPOINT-SEMANTICS-01).
+fn parse_wg_endpoint(ep: &str) -> Result<Addr> {
+    let (h, port) = if let Some(rest) = ep.strip_prefix('[') {
+        let (host, tail) = rest
+            .split_once(']')
+            .ok_or_else(|| anyhow!("bad wg endpoint '{ep}'"))?;
+        let port = tail
+            .strip_prefix(':')
+            .ok_or_else(|| anyhow!("bad wg endpoint '{ep}'"))?;
+        (host, port)
+    } else {
+        if ep.matches(':').count() != 1 {
+            return Err(anyhow!(
+                "bad wg endpoint '{ep}' (expected host:port or [v6]:port)"
+            ));
+        }
+        ep.rsplit_once(':').unwrap()
+    };
+    let port: u16 = port
+        .parse()
+        .map_err(|_| anyhow!("bad wg endpoint port in '{ep}'"))?;
+    if port == 0 {
+        return Err(anyhow!("bad wg endpoint port 0 in '{ep}'"));
+    }
+    Ok(match h.parse::<IpAddr>() {
+        Ok(ip) => Addr::Socket(SocketAddr::new(ip, port)),
+        Err(_) => Addr::Domain(h.to_string(), port),
+    })
+}
+
+/// `validate_config` entry point (wireguard endpoint/outbound):
+/// peer endpoint format, peer address/port pairing, legacy
+/// `server_port` range, `reserved` shape, `allowed_ips` and
+/// `address`/`local_address` CIDR formats -- all via the
+/// builder's parsers. Mirrors builder aliasing exactly: with a
+/// non-empty `peers` list the legacy `server`/`server_port` are
+/// not read (explicit `server_port: 0` is inert there); a peer
+/// `endpoint` makes `address`/`port` inert (port 0 accepted);
+/// `address` without `endpoint` requires a non-zero `port`.
+/// Key material / completeness stays with the builder.
+pub(crate) fn validate_wireguard_semantics(v: &Value) -> Result<()> {
+    for key in ["local_address", "address"] {
+        for s in wg_str_list(v, key, "wireguard")? {
+            parse_cidr(s).ok_or_else(|| anyhow!("wireguard {key} '{s}' invalid"))?;
+        }
+    }
+    parse_reserved(v, "reserved")?;
+    parse_allowed_ips(v, "wireguard")?;
+    let peers_arr = core::arr_strict(v, "peers", "wireguard")?;
+    if peers_arr.is_empty() {
+        // Legacy outbound form: explicit server_port must be a
+        // real port (absent is completeness, left to the builder).
+        if v.get("server_port").is_some_and(|x| !x.is_null()) {
+            core::u_strict_range(v, "server_port", "wireguard", 1, u16::MAX as u64)?;
+        }
+    }
+    for (idx, p) in peers_arr.into_iter().enumerate() {
+        let pctx = format!("wireguard peers[{idx}]");
+        if !p.is_object() {
+            return Err(anyhow!("{pctx} must be an object, got {p}"));
+        }
+        let p_endpoint = core::s_strict(p, "endpoint", &pctx)?;
+        let p_address = core::s_strict(p, "address", &pctx)?;
+        let p_port = core::u16_strict(p, "port", &pctx)?;
+        if let Some(ep) = p_endpoint {
+            parse_wg_endpoint(ep)?;
+        } else if p_address.is_some() {
+            let port = p_port.ok_or_else(|| anyhow!("{pctx} address set but port missing"))?;
+            if port == 0 {
+                return Err(anyhow!("{pctx} port must be in 1..=65535, got 0"));
+            }
+        }
+        parse_allowed_ips(p, &pctx)?;
+        parse_reserved(p, "reserved")?;
+    }
+    Ok(())
+}
+
 fn parse_wireguard(v: &Value) -> Result<OutboundRef> {
     if !v.is_object() {
         return Err(anyhow!("wireguard must be an object, got {v}"));
@@ -1430,34 +1512,7 @@ fn parse_wireguard(v: &Value) -> Result<OutboundRef> {
         let p_address = core::s_strict(p, "address", &pctx)?;
         let p_port = core::u16_strict(p, "port", &pctx)?;
         let endpoint = if let Some(ep) = p_endpoint {
-            // host:port, or [v6]:port. Unbracketed IPv6 is ambiguous
-            // (would misparse the last group as the port): reject.
-            let (h, port) = if let Some(rest) = ep.strip_prefix('[') {
-                let (host, tail) = rest
-                    .split_once(']')
-                    .ok_or_else(|| anyhow!("bad wg endpoint '{ep}'"))?;
-                let port = tail
-                    .strip_prefix(':')
-                    .ok_or_else(|| anyhow!("bad wg endpoint '{ep}'"))?;
-                (host, port)
-            } else {
-                if ep.matches(':').count() != 1 {
-                    return Err(anyhow!(
-                        "bad wg endpoint '{ep}' (expected host:port or [v6]:port)"
-                    ));
-                }
-                ep.rsplit_once(':').unwrap()
-            };
-            let port: u16 = port
-                .parse()
-                .map_err(|_| anyhow!("bad wg endpoint port in '{ep}'"))?;
-            if port == 0 {
-                return Err(anyhow!("bad wg endpoint port 0 in '{ep}'"));
-            }
-            Some(match h.parse::<IpAddr>() {
-                Ok(ip) => Addr::Socket(SocketAddr::new(ip, port)),
-                Err(_) => Addr::Domain(h.to_string(), port),
-            })
+            Some(parse_wg_endpoint(ep)?)
         } else if let Some(host) = p_address {
             let port = p_port.ok_or_else(|| anyhow!("{pctx} address set but port missing"))?;
             if port == 0 {
@@ -2906,6 +2961,42 @@ impl Outbound for OvpnOutbound {
     }
 }
 
+/// OpenVPN transport selector: first present of
+/// protocol/proto/network/transport wins (later aliases are
+/// type-checked but inert, exactly like the builder); absent
+/// defaults to UDP. Returns true for TCP.
+fn parse_openvpn_proto(v: &Value) -> Result<bool> {
+    let mut proto_val: Option<&str> = None;
+    for k in ["protocol", "proto", "network", "transport"] {
+        if let Some(val) = core::s_strict(v, k, "openvpn")? {
+            if proto_val.is_none() {
+                proto_val = Some(val);
+            }
+        }
+    }
+    let proto = proto_val.unwrap_or("udp").to_ascii_lowercase();
+    match proto.as_str() {
+        "tcp" | "tcp-client" | "tcp4" | "tcp4-client" | "tcpv4" | "tcpv4-client" => Ok(true),
+        "udp" | "udp4" | "udpv4" => Ok(false),
+        other => bail!("openvpn protocol unsupported: {other}"),
+    }
+}
+
+/// `validate_config` entry point (openvpn): protocol alias enum
+/// via the builder's parser. `cipher`/`auth` are negotiated
+/// strings the builder stores verbatim, so they stay type-only
+/// here exactly like the builder.
+pub(crate) fn validate_openvpn_semantics(v: &Value) -> Result<()> {
+    parse_openvpn_proto(v).map(|_| ())
+}
+
+/// `validate_config` entry point (psiphon): protocols enum and
+/// server-entry decoding via the builder's parser (no file or
+/// network access in that parser).
+pub(crate) fn validate_psiphon_semantics(v: &Value) -> Result<()> {
+    parse_psiphon_outbound(v).map(|_| ())
+}
+
 fn parse_openvpn(v: &Value) -> Result<OutboundRef> {
     if !v.is_object() {
         return Err(anyhow!("openvpn must be an object, got {v}"));
@@ -2973,20 +3064,7 @@ fn parse_openvpn(v: &Value) -> Result<OutboundRef> {
         "private_key_path",
         "client_key_path",
     ])?;
-    let mut proto_val: Option<&str> = None;
-    for k in ["protocol", "proto", "network", "transport"] {
-        if let Some(val) = core::s_strict(v, k, "openvpn")? {
-            if proto_val.is_none() {
-                proto_val = Some(val);
-            }
-        }
-    }
-    let proto = proto_val.unwrap_or("udp").to_ascii_lowercase();
-    let tcp = match proto.as_str() {
-        "tcp" | "tcp-client" | "tcp4" | "tcp4-client" | "tcpv4" | "tcpv4-client" => true,
-        "udp" | "udp4" | "udpv4" => false,
-        other => bail!("openvpn protocol unsupported: {other}"),
-    };
+    let tcp = parse_openvpn_proto(v)?;
     let tag = core::s_strict(v, "tag", "openvpn")?
         .unwrap_or("")
         .to_string();

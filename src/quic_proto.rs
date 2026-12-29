@@ -4776,6 +4776,53 @@ fn validate_hy2_fields(v: &Value, inbound: bool) -> Result<()> {
     Ok(())
 }
 
+fn parse_tuic_udp_relay_mode(v: &Value) -> Result<bool> {
+    match core::s_strict(v, "udp_relay_mode", "tuic")? {
+        None | Some("") | Some("quic") => Ok(false),
+        Some("native") => Ok(true),
+        Some(other) => bail!("tuic invalid udp_relay_mode: {other}"),
+    }
+}
+
+fn parse_masque_protocol(v: &Value) -> Result<MasqueProtocol> {
+    match core::s_strict(v, "protocol", "masque")? {
+        None => Ok(MasqueProtocol::Auto),
+        Some("connect-udp") => Ok(MasqueProtocol::ConnectUdp),
+        Some("connect-tcp") => Ok(MasqueProtocol::ConnectTcp),
+        Some("connect-ip") => Ok(MasqueProtocol::ConnectIp),
+        Some(other) => bail!("masque invalid protocol: {other}"),
+    }
+}
+
+fn parse_masque_static_addrs(v: &Value) -> Result<Vec<(std::net::IpAddr, u8)>> {
+    let mut static_addrs = Vec::new();
+    for key in ["ip", "ipv6"] {
+        if let Some(s) = core::s_strict(v, key, "masque")? {
+            let parsed =
+                crate::vpn::parse_cidr(s).ok_or_else(|| anyhow!("masque invalid {key}: {s}"))?;
+            static_addrs.push(parsed);
+        }
+    }
+    Ok(static_addrs)
+}
+
+/// `validate_config` entry point (outbound): enum/format value
+/// semantics via the builders' parsers (tuic `udp_relay_mode`,
+/// masque `protocol` + `ip`/`ipv6` CIDRs, hysteria2 `obfs`).
+/// Completeness stays with the builders.
+pub(crate) fn validate_outbound_semantics(kind: &str, v: &Value) -> Result<()> {
+    match kind {
+        "tuic" => parse_tuic_udp_relay_mode(v).map(|_| ()),
+        "masque" => {
+            parse_masque_protocol(v)?;
+            parse_masque_static_addrs(v)?;
+            Ok(())
+        }
+        "hysteria2" => obfs_password(v, "hysteria2").map(|_| ()),
+        _ => Ok(()),
+    }
+}
+
 pub fn build_outbound(v: &Value) -> Result<Option<OutboundRef>> {
     if !v.is_object() {
         return Err(anyhow!("outbound must be an object, got {v}"));
@@ -4834,11 +4881,7 @@ pub fn build_outbound(v: &Value) -> Result<Option<OutboundRef>> {
             let password = core::s_strict(v, "password", "tuic")?
                 .unwrap_or("")
                 .to_string();
-            let udp_native = match core::s_strict(v, "udp_relay_mode", "tuic")? {
-                None | Some("") | Some("quic") => false,
-                Some("native") => true,
-                Some(other) => bail!("tuic invalid udp_relay_mode: {other}"),
-            };
+            let udp_native = parse_tuic_udp_relay_mode(v)?;
             let _ = core::s_strict(v, "congestion_control", "tuic")?;
             let _ = core::s_strict(v, "heartbeat", "tuic")?;
             let _ = core::s_strict(v, "network", "tuic")?;
@@ -4865,21 +4908,8 @@ pub fn build_outbound(v: &Value) -> Result<Option<OutboundRef>> {
             let sni = tls_str(v, "server_name", "masque")?
                 .map(|s| s.to_string())
                 .unwrap_or_else(|| server.host());
-            let protocol = match core::s_strict(v, "protocol", "masque")? {
-                None => MasqueProtocol::Auto,
-                Some("connect-udp") => MasqueProtocol::ConnectUdp,
-                Some("connect-tcp") => MasqueProtocol::ConnectTcp,
-                Some("connect-ip") => MasqueProtocol::ConnectIp,
-                Some(other) => bail!("masque invalid protocol: {other}"),
-            };
-            let mut static_addrs = Vec::new();
-            for key in ["ip", "ipv6"] {
-                if let Some(s) = core::s_strict(v, key, "masque")? {
-                    let parsed = crate::vpn::parse_cidr(s)
-                        .ok_or_else(|| anyhow!("masque invalid {key}: {s}"))?;
-                    static_addrs.push(parsed);
-                }
-            }
+            let protocol = parse_masque_protocol(v)?;
+            let static_addrs = parse_masque_static_addrs(v)?;
             let mtu = core::u_strict_range(v, "mtu", "masque", 68, 65535)?.unwrap_or(1280) as usize;
             let path_template = core::s_strict(v, "path", "masque")?.map(|s| s.to_string());
             let _ = core::s_strict(v, "network", "masque")?;

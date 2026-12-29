@@ -68,12 +68,16 @@ impl Engine {
             if kind != "naive" {
                 crate::reality::validate_outbound(v)?;
             }
-            if let Some(tr) = v.get("transport").filter(|x| !x.is_null()) {
-                if !tr.is_object() {
-                    return Err(anyhow!("outbound transport must be an object, got {tr}"));
-                }
-                if crate::xhttp::is_xhttp_transport(tr) {
-                    crate::xhttp::validate(tr, &v.get("tls").cloned().unwrap_or(Value::Null))?;
+            // mieru/openvpn `transport` is a string enum, not a
+            // transport object; their builders parse it.
+            if !matches!(kind, "mieru" | "openvpn") {
+                if let Some(tr) = v.get("transport").filter(|x| !x.is_null()) {
+                    if !tr.is_object() {
+                        return Err(anyhow!("outbound transport must be an object, got {tr}"));
+                    }
+                    if crate::xhttp::is_xhttp_transport(tr) {
+                        crate::xhttp::validate(tr, &v.get("tls").cloned().unwrap_or(Value::Null))?;
+                    }
                 }
             }
         }
@@ -100,12 +104,15 @@ impl Engine {
                 }
             }
             crate::reality::validate_inbound(v)?;
-            if let Some(tr) = v.get("transport").filter(|x| !x.is_null()) {
-                if !tr.is_object() {
-                    return Err(anyhow!("inbound transport must be an object, got {tr}"));
-                }
-                if crate::xhttp::is_xhttp_transport(tr) {
-                    crate::xhttp::validate(tr, &v.get("tls").cloned().unwrap_or(Value::Null))?;
+            // mieru inbound `transport` is a string enum.
+            if kind != "mieru" {
+                if let Some(tr) = v.get("transport").filter(|x| !x.is_null()) {
+                    if !tr.is_object() {
+                        return Err(anyhow!("inbound transport must be an object, got {tr}"));
+                    }
+                    if crate::xhttp::is_xhttp_transport(tr) {
+                        crate::xhttp::validate(tr, &v.get("tls").cloned().unwrap_or(Value::Null))?;
+                    }
                 }
             }
             if matches!(kind, "socks" | "http" | "mixed") {

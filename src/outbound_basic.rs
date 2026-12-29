@@ -15,6 +15,32 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 
+/// `validate_config` entry point: enum/format value semantics of
+/// the basic outbounds via the builders' own rules (socks
+/// `version` must be "5" when present, urltest `url` must parse
+/// when present). Completeness stays with the builders.
+pub(crate) fn validate_semantics(kind: &str, v: &Value) -> Result<()> {
+    match kind {
+        "socks" => {
+            if let Some(ver) = s_strict(v, "version", "socks outbound")? {
+                if ver != "5" {
+                    return Err(anyhow!(
+                        "socks outbound: unsupported socks version '{ver}' (only version 5 is supported)"
+                    ));
+                }
+            }
+            Ok(())
+        }
+        "urltest" => {
+            if let Some(url) = s_strict(v, "url", "urltest outbound")? {
+                parse_url_addr(url)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Build one of the basic outbounds (`direct`, `block`, `dns`, `selector`,
 /// `urltest`, `socks`, `http`). Returns `Ok(None)` for other outbound types.
 pub fn build(v: &Value, reg: &Registry) -> Result<Option<OutboundRef>> {

@@ -174,16 +174,28 @@ fn reject_v6_fields(v: &Value) -> Result<()> {
     if !v.is_object() {
         return Err(anyhow!("snell config must be an object, got {v}"));
     }
-    if v.get("userkey").filter(|x| !x.is_null()).is_some() {
-        return Err(anyhow!(
-            "snell field 'userkey' (v6) unsupported in this kernel"
-        ));
+    // Explicit "" is the Go zero value (absent upstream) and is
+    // accepted, matching validate's unimplemented-field defaults.
+    for field in ["userkey", "mode"] {
+        if s_strict(v, field, "snell")?.is_some_and(|s| !s.is_empty()) {
+            return Err(anyhow!(
+                "snell field '{field}' (v6) unsupported in this kernel"
+            ));
+        }
     }
-    if v.get("mode").filter(|x| !x.is_null()).is_some() {
-        return Err(anyhow!(
-            "snell field 'mode' (v6) unsupported in this kernel"
-        ));
-    }
+    Ok(())
+}
+
+/// `validate_config` entry point: version/obfs/network value
+/// semantics via the same parsers the inbound/outbound builders
+/// use, so validate and build/check cannot drift
+/// (VALIDATE-SNELL-SEMANTICS-01). Completeness (psk/server) stays
+/// with the builders.
+pub(crate) fn validate_semantics(v: &Value) -> Result<()> {
+    reject_v6_fields(v)?;
+    let version = parse_version(v)?;
+    parse_obfs(v, version)?;
+    parse_network(v)?;
     Ok(())
 }
 

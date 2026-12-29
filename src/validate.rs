@@ -1502,15 +1502,13 @@ fn validate_wireguard_endpoint(v: &Value, ctx: &str) -> Result<()> {
                     check_field_type(&format!("{ctx}.peers[{pi}]"), pk, pv, ty)?;
                 }
             }
-            crate::core::u_strict_range(
-                peer,
-                "port",
-                &format!("{ctx}.peers[{pi}]"),
-                1,
-                u16::MAX as u64,
-            )?;
+            crate::core::u16_strict(peer, "port", &format!("{ctx}.peers[{pi}]"))?;
         }
     }
+    // Endpoint host:port format, address/port pairing, legacy
+    // server_port range, reserved/allowed_ips/address formats:
+    // the builder's parsers (VALIDATE-WIREGUARD-ENDPOINT-SEMANTICS-01).
+    crate::vpn::validate_wireguard_semantics(v)?;
     Ok(())
 }
 
@@ -2029,7 +2027,9 @@ fn validate_handshake_obj(v: &Value, ctx: &str) -> Result<()> {
         }
         return Err(anyhow!("{ctx}: unknown field '{k}'"));
     }
-    crate::core::u16_strict(v, "server_port", ctx)?;
+    if v.get("server_port").is_some_and(|x| !x.is_null()) {
+        crate::core::u_strict_range(v, "server_port", ctx, 1, u16::MAX as u64)?;
+    }
     Ok(())
 }
 
@@ -2045,16 +2045,25 @@ fn validate_transport_obj(v: &Value, ctx: &str) -> Result<()> {
         .and_then(|x| x.as_str())
         .unwrap_or("")
         .to_ascii_lowercase();
-    if ttype.is_empty() {
-        if obj.is_empty() {
-            return Ok(());
-        }
-        return Err(anyhow!("{ctx}: missing transport type"));
-    }
     let (wired, unwired): (&[&str], &[&str]) = match ttype.as_str() {
+        // Absent/empty type and tcp/raw are the raw transport the
+        // runtime wraps as a no-op.
+        "" | "tcp" | "raw" => (&["type"], &[]),
         "ws" | "websocket" => (
             &["type", "path", "headers", "host", "max_early_data"],
             &["early_data_header_name"],
+        ),
+        "http" => (
+            &[
+                "type",
+                "host",
+                "path",
+                "method",
+                "headers",
+                "idle_timeout",
+                "ping_timeout",
+            ],
+            &[],
         ),
         "httpupgrade" => (&["type", "host", "path", "headers"], &[]),
         "xhttp" | "splithttp" => (&["type", "host", "path", "headers", "mode"], &[]),
@@ -2093,6 +2102,17 @@ fn validate_transport_obj(v: &Value, ctx: &str) -> Result<()> {
             continue;
         }
         return Err(anyhow!("{ctx} ({ttype}): unknown field '{k}'"));
+    }
+    // Value semantics (xhttp mode enum / headers, http transport
+    // durations) via the runtime parsers.
+    match ttype.as_str() {
+        "xhttp" | "splithttp" => {
+            crate::xhttp::parse_config(v)?;
+        }
+        "http" => {
+            crate::transport_http::parse_config(v)?;
+        }
+        _ => {}
     }
     Ok(())
 }
@@ -2295,6 +2315,12 @@ fn validate_port_bindings(v: &Value, ctx: &str) -> Result<()> {
             if !matches!(k.as_str(), "port" | "port_range" | "portRange" | "protocol") {
                 return Err(anyhow!("{ctx}[{i}]: unknown field '{k}'"));
             }
+            // Runtime alias priority: a present non-null
+            // `portRange` makes `port_range` inert, so its value
+            // is not checked either.
+            if k == "port_range" && item.get("portRange").is_some_and(|x| !x.is_null()) {
+                continue;
+            }
             let ty = if k == "port" {
                 FieldType::UintOrStr
             } else {
@@ -2333,6 +2359,52 @@ fn validate_numeric_ranges(kind: &str, v: &Value, ctx: &str) -> Result<()> {
         crate::core::u_strict_range(v, "key_direction", ctx, 0, 1)?;
     }
     Ok(())
+}
+
+/// Unwired-specific fields whose runtime parser trims before
+/// deciding "set" (mieru `traffic_pattern`, vmess/vless
+/// `packet_encoding`, vless `encryption_cipher`, trojan `flow`):
+/// a whitespace-only string is the builder's empty default and
+/// must not be rejected by the generic non-default gate, while a
+/// non-empty value loud-fails exactly like the builder. Returns
+/// true when the field was handled here.
+fn check_unwired_trim_semantics(
+    kind: &str,
+    ks: &str,
+    val: &Value,
+    item: &Value,
+    ctx: &str,
+) -> Result<bool> {
+    if kind == "mieru" && ks == "traffic_pattern" {
+        crate::proto_mieru::check_traffic_pattern(item)?;
+        return Ok(true);
+    }
+    if matches!(ks, "packet_encoding" | "encryption_cipher" | "flow") {
+        check_field_type(ctx, ks, val, FieldType::Str)?;
+        match val {
+            Value::Null => return Ok(true),
+            Value::String(s) if s.trim().is_empty() => return Ok(true),
+            _ => {
+                return Err(anyhow!("{ctx}: field '{ks}' is not implemented"));
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Effective mieru port-bindings alias: runtime
+/// `parse_port_bindings` prefers `portBindings` and ignores
+/// `port_bindings` when both are present non-null, so validate
+/// checks only the effective one
+/// (VALIDATE-MIERU-PORT-BINDINGS-ALIAS-01).
+fn effective_port_bindings(obj: &serde_json::Map<String, Value>) -> Option<(&'static str, &Value)> {
+    if let Some(pb) = obj.get("portBindings").filter(|x| !x.is_null()) {
+        Some(("portBindings", pb))
+    } else if let Some(pb) = obj.get("port_bindings").filter(|x| !x.is_null()) {
+        Some(("port_bindings", pb))
+    } else {
+        None
+    }
 }
 
 fn validate_inbounds(v: &Value) -> Result<()> {
@@ -2791,6 +2863,9 @@ fn validate_inbounds(v: &Value) -> Result<()> {
                         }
                     }
                 }
+                if check_unwired_trim_semantics(kind, ks, val, item, &ctx)? {
+                    continue;
+                }
                 if typed_is_non_default(&ctx, ks, val, specific_unwired_field_type(ks))? {
                     return Err(anyhow!("{ctx}: field '{k}' is not implemented"));
                 }
@@ -2888,12 +2963,31 @@ fn validate_inbounds(v: &Value) -> Result<()> {
             }
         }
         if kind == "mieru" {
-            for pk in ["port_bindings", "portBindings"] {
-                if let Some(pb) = obj.get(pk).filter(|x| !x.is_null()) {
-                    validate_port_bindings(pb, &format!("{ctx}.{pk}"))?;
-                }
+            if let Some((pk, pb)) = effective_port_bindings(obj) {
+                validate_port_bindings(pb, &format!("{ctx}.{pk}"))?;
             }
             crate::proto_mieru::validate_semantics(item, true)?;
+        }
+        // Enum/format value semantics via the builders' parsers
+        // (method/network/plugin, snell obfs/network, vmess
+        // security, vless/trojan flow + vision dependency, anytls
+        // padding_scheme, shadowtls strict_mode/version pairing).
+        match kind {
+            "shadowsocks" => crate::proto_ss::validate_semantics(item, true)?,
+            "snell" => crate::proto_snell::validate_semantics(item)?,
+            "vmess" => crate::proto_vmess::validate_inbound_semantics(item)?,
+            "vless" | "trojan" | "anytls" => {
+                crate::proto_vless_trojan::validate_inbound_semantics(kind, item)?
+            }
+            "shadowtls" if obj.get("strict_mode") == Some(&Value::Bool(true)) => {
+                let version = obj.get("version").and_then(|x| x.as_u64()).unwrap_or(3);
+                if version != 3 {
+                    return Err(anyhow!(
+                        "{ctx}: strict_mode is only supported for version 3 (got version {version})"
+                    ));
+                }
+            }
+            _ => {}
         }
     }
     Ok(())
@@ -3373,6 +3467,9 @@ fn validate_outbounds(v: &Value, seen_tags: &mut HashSet<String>) -> Result<()> 
                     }
                     continue;
                 }
+                if check_unwired_trim_semantics(kind, ks, val, item, &ctx)? {
+                    continue;
+                }
                 if typed_is_non_default(&ctx, ks, val, specific_unwired_field_type(ks))? {
                     return Err(anyhow!("{ctx}: field '{k}' is not implemented"));
                 }
@@ -3397,7 +3494,24 @@ fn validate_outbounds(v: &Value, seen_tags: &mut HashSet<String>) -> Result<()> 
             }
             return Err(anyhow!("{ctx}: unknown field '{k}'"));
         }
-        crate::core::u16_strict(item, "server_port", &ctx)?;
+        // Explicit server_port must be a real port for every
+        // outbound builder (VALIDATE-PORT-ZERO-PARITY-01), except
+        // shadowsocks with detour and no server, where the
+        // builder leaves server/server_port inert. Absent/null
+        // is completeness, left to the builders.
+        let ss_detour_no_server = kind == "shadowsocks"
+            && obj
+                .get("detour")
+                .and_then(|x| x.as_str())
+                .is_some_and(|s| !s.is_empty())
+            && obj.get("server").is_none_or(|x| x.is_null());
+        if item.get("server_port").is_some_and(|x| !x.is_null()) {
+            if ss_detour_no_server {
+                crate::core::u16_strict(item, "server_port", &ctx)?;
+            } else {
+                crate::core::u_strict_range(item, "server_port", &ctx, 1, u16::MAX as u64)?;
+            }
+        }
         validate_numeric_ranges(kind, item, &ctx)?;
 
         if has_tls {
@@ -3427,10 +3541,8 @@ fn validate_outbounds(v: &Value, seen_tags: &mut HashSet<String>) -> Result<()> 
             }
         }
         if kind == "mieru" {
-            for pk in ["port_bindings", "portBindings"] {
-                if let Some(pb) = obj.get(pk).filter(|x| !x.is_null()) {
-                    validate_port_bindings(pb, &format!("{ctx}.{pk}"))?;
-                }
+            if let Some((pk, pb)) = effective_port_bindings(obj) {
+                validate_port_bindings(pb, &format!("{ctx}.{pk}"))?;
             }
             crate::proto_mieru::validate_semantics(item, false)?;
         }
@@ -3451,6 +3563,29 @@ fn validate_outbounds(v: &Value, seen_tags: &mut HashSet<String>) -> Result<()> 
                         .map_err(|e| anyhow!("{ctx}: interval: {e}"))?;
                 }
             }
+        }
+        // Enum/format value semantics via the builders' parsers:
+        // socks version, urltest url, shadowsocks
+        // method/network/plugin, snell obfs/network, vmess
+        // security (incl. legacy branch), vless/trojan flow +
+        // vision dependency + encryption format, anytls session
+        // defaults, tuic udp_relay_mode, masque protocol/ip,
+        // hysteria2 obfs, openvpn protocol alias, psiphon
+        // protocols. No protocol enum field is type-checked only.
+        match kind {
+            "socks" | "urltest" => crate::outbound_basic::validate_semantics(kind, item)?,
+            "shadowsocks" => crate::proto_ss::validate_semantics(item, false)?,
+            "snell" => crate::proto_snell::validate_semantics(item)?,
+            "vmess" => crate::proto_vmess::validate_outbound_semantics(item)?,
+            "vless" | "trojan" | "anytls" => {
+                crate::proto_vless_trojan::validate_outbound_semantics(kind, item)?
+            }
+            "hysteria2" | "tuic" | "masque" => {
+                crate::quic_proto::validate_outbound_semantics(kind, item)?
+            }
+            "openvpn" => crate::vpn::validate_openvpn_semantics(item)?,
+            "psiphon" => crate::vpn::validate_psiphon_semantics(item)?,
+            _ => {}
         }
     }
     Ok(())
@@ -3954,5 +4089,530 @@ mod tests {
         let mut cfg = vmess.clone();
         cfg["outbounds"][0]["transport"]["max_early_data"] = json!(4294967296u64);
         assert_all_paths_agree(&cfg, false, "max_early_data wrap");
+    }
+
+    /// Seven-round rereview P2x5/P3x2 + enum sweep: validate_config,
+    /// Engine::new (build) and check must agree on every case.
+    #[test]
+    fn rereview7_semantics_agree_all_paths() {
+        let uuid = "00000000-0000-0000-0000-000000000001";
+        // ---- #1 generic server_port 0, every outbound kind ----
+        let outbound_bases = [
+            json!({"type": "socks", "tag": "o", "server": "127.0.0.1", "server_port": 443}),
+            json!({"type": "http", "tag": "o", "server": "127.0.0.1", "server_port": 443}),
+            json!({"type": "shadowsocks", "tag": "o", "server": "127.0.0.1",
+                "server_port": 443, "method": "aes-128-gcm", "password": "pw"}),
+            json!({"type": "shadowtls", "tag": "o", "server": "127.0.0.1",
+                "server_port": 443, "version": 3, "password": "pw"}),
+            json!({"type": "snell", "tag": "o", "server": "127.0.0.1",
+                "server_port": 443, "psk": "k"}),
+            json!({"type": "mieru", "tag": "o", "server": "127.0.0.1",
+                "server_port": 443, "username": "u", "password": "p"}),
+            json!({"type": "vless", "tag": "o", "server": "127.0.0.1",
+                "server_port": 443, "uuid": uuid}),
+            json!({"type": "trojan", "tag": "o", "server": "127.0.0.1",
+                "server_port": 443, "password": "pw"}),
+            json!({"type": "anytls", "tag": "o", "server": "127.0.0.1",
+                "server_port": 443, "password": "pw"}),
+            json!({"type": "naive", "tag": "o", "server": "127.0.0.1",
+                "server_port": 443, "username": "u", "password": "p",
+                "tls": {"enabled": true, "server_name": "example.com"}}),
+            json!({"type": "vmess", "tag": "o", "server": "127.0.0.1",
+                "server_port": 443, "uuid": uuid}),
+            json!({"type": "hysteria2", "tag": "o", "server": "127.0.0.1",
+                "server_port": 443, "password": "pw",
+                "tls": {"enabled": true, "server_name": "example.com", "insecure": true}}),
+            json!({"type": "tuic", "tag": "o", "server": "127.0.0.1",
+                "server_port": 443, "uuid": uuid, "password": "pw"}),
+            json!({"type": "masque", "tag": "o", "server": "127.0.0.1",
+                "server_port": 443}),
+            json!({"type": "openvpn", "tag": "o", "server": "127.0.0.1",
+                "server_port": 443}),
+        ];
+        for base in &outbound_bases {
+            let kind = base["type"].as_str().unwrap();
+            assert_all_paths_agree(&json!({"outbounds": [base]}), true, &format!("{kind} base"));
+            let mut bad = base.clone();
+            bad["server_port"] = json!(0);
+            assert_all_paths_agree(
+                &json!({"outbounds": [bad]}),
+                false,
+                &format!("{kind} server_port 0"),
+            );
+        }
+        // Detour exception: shadowsocks detour + no server leaves
+        // server_port inert in the builder, incl. explicit 0.
+        assert_all_paths_agree(
+            &json!({"outbounds": [
+                {"type": "direct", "tag": "d"},
+                {"type": "shadowsocks", "tag": "ss", "detour": "d",
+                 "server_port": 0, "method": "aes-128-gcm", "password": "pw"}]}),
+            true,
+            "ss detour no-server server_port 0 inert",
+        );
+        // ...but with a server present, port 0 rejects again.
+        assert_all_paths_agree(
+            &json!({"outbounds": [
+                {"type": "direct", "tag": "d"},
+                {"type": "shadowsocks", "tag": "ss", "detour": "d",
+                 "server": "127.0.0.1", "server_port": 0,
+                 "method": "aes-128-gcm", "password": "pw"}]}),
+            false,
+            "ss detour with server server_port 0",
+        );
+        // Handshake server_port 0 (shadowtls inbound + reality).
+        assert_all_paths_agree(
+            &json!({"inbounds": [
+                {"type": "socks", "tag": "in", "listen": "127.0.0.1", "listen_port": 1080},
+                {"type": "shadowtls", "tag": "st", "listen": "127.0.0.1",
+                 "listen_port": 8443, "version": 3, "password": "pw",
+                 "handshake": {"server": "127.0.0.1", "server_port": 0},
+                 "detour": "in"}],
+                "outbounds": [{"type": "direct", "tag": "d"}]}),
+            false,
+            "shadowtls handshake server_port 0",
+        );
+
+        // ---- #2 wireguard endpoint semantics ----
+        let wg_key = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+        let wg = json!({"endpoints": [{"type": "wireguard", "tag": "wg",
+                "address": ["10.0.0.2/32"], "private_key": wg_key,
+                "peers": [{"public_key": wg_key, "endpoint": "127.0.0.1:51820",
+                    "allowed_ips": ["0.0.0.0/0"], "reserved": [0, 0, 0]}]}],
+            "outbounds": [{"type": "direct", "tag": "d"}]});
+        assert_all_paths_agree(&wg, true, "wg endpoint ok");
+        for ep in [
+            "127.0.0.1:0",
+            "127.0.0.1",
+            "127.0.0.1:abc",
+            "127.0.0.1:65536",
+            "::1:51820",
+            "[::1]51820",
+            "[::1]:0",
+            "",
+            ":51820x",
+        ] {
+            let mut cfg = wg.clone();
+            cfg["endpoints"][0]["peers"][0]["endpoint"] = json!(ep);
+            assert_all_paths_agree(&cfg, false, &format!("wg endpoint {ep:?}"));
+        }
+        let mut cfg = wg.clone();
+        cfg["endpoints"][0]["peers"][0]["endpoint"] = json!("[::1]:51820");
+        assert_all_paths_agree(&cfg, true, "wg endpoint v6 ok");
+        // Endpoint present: address/port inert, port 0 accepted.
+        let mut cfg = wg.clone();
+        cfg["endpoints"][0]["peers"][0]["address"] = json!("10.0.0.1");
+        cfg["endpoints"][0]["peers"][0]["port"] = json!(0);
+        assert_all_paths_agree(&cfg, true, "wg endpoint wins over port 0");
+        // Address without endpoint: port required and non-zero.
+        for port in [json!(0), json!(null)] {
+            let mut cfg = wg.clone();
+            cfg["endpoints"][0]["peers"][0] = json!({"public_key": wg_key,
+                "address": "127.0.0.1", "port": port,
+                "allowed_ips": ["0.0.0.0/0"]});
+            assert_all_paths_agree(&cfg, false, "wg address port missing/0");
+        }
+        // Legacy form server_port 0; endpoint form server_port inert.
+        assert_all_paths_agree(
+            &json!({"outbounds": [{"type": "wireguard", "tag": "wg",
+                "private_key": wg_key, "peer_public_key": wg_key,
+                "server": "127.0.0.1", "server_port": 0}]}),
+            false,
+            "wg legacy server_port 0",
+        );
+        let mut cfg = wg.clone();
+        cfg["endpoints"][0]["server_port"] = json!(0);
+        assert_all_paths_agree(&cfg, true, "wg endpoint-form server_port inert");
+        // reserved / allowed_ips / address formats.
+        for (path, value) in [
+            ("reserved", json!([0, 0])),
+            ("reserved", json!([0, 0, 256])),
+            ("allowed_ips", json!(["bogus"])),
+            ("address", json!(["bogus"])),
+        ] {
+            let mut cfg = wg.clone();
+            if path == "address" {
+                cfg["endpoints"][0][path] = value;
+            } else {
+                cfg["endpoints"][0]["peers"][0][path] = value;
+            }
+            assert_all_paths_agree(&cfg, false, &format!("wg bad {path}"));
+        }
+
+        // ---- #3 snell semantics, both directions ----
+        let snell_out = json!({"outbounds": [{"type": "snell", "tag": "s",
+            "server": "127.0.0.1", "server_port": 443, "psk": "k"}]});
+        let snell_in = json!({"inbounds": [{"type": "snell", "tag": "s",
+                "listen": "127.0.0.1", "listen_port": 8443, "psk": "k"}],
+            "outbounds": [{"type": "direct", "tag": "d"}]});
+        for (base, section) in [(&snell_out, "outbounds"), (&snell_in, "inbounds")] {
+            assert_all_paths_agree(base, true, "snell base");
+            for (field, value) in [
+                ("network", json!("bogus")),
+                ("obfs_mode", json!("bogus")),
+                ("obfs_mode", json!("tls")), // default version 4
+                ("obfs_host", json!("a".repeat(256))),
+                ("userkey", json!("x")),
+                ("mode", json!("x")),
+            ] {
+                let mut cfg = base.clone();
+                cfg[section][0][field] = value;
+                assert_all_paths_agree(&cfg, false, &format!("snell bad {field}"));
+            }
+            for (field, value) in [
+                ("network", json!("tcp")),
+                ("obfs_mode", json!("http")),
+                ("obfs_host", json!("a".repeat(255))),
+                ("userkey", json!("")),
+                ("mode", json!("")),
+            ] {
+                let mut cfg = base.clone();
+                cfg[section][0][field] = value;
+                assert_all_paths_agree(&cfg, true, &format!("snell ok {field}"));
+            }
+            let mut cfg = base.clone();
+            cfg[section][0]["version"] = json!(3);
+            cfg[section][0]["obfs_mode"] = json!("tls");
+            assert_all_paths_agree(&cfg, true, "snell v3 obfs tls ok");
+        }
+
+        // ---- #4 vmess security, incl. legacy branch + inbound ----
+        let vmess_out = json!({"outbounds": [{"type": "vmess", "tag": "v",
+            "server": "127.0.0.1", "server_port": 443, "uuid": uuid}]});
+        assert_all_paths_agree(&vmess_out, true, "vmess base");
+        for (alter, security, ok) in [
+            (0, "auto", true),
+            (0, "aes-128-gcm", true),
+            (0, "chacha20-poly1305", true),
+            (0, "bogus", false),
+            (0, "", false),
+            (0, "aes-128-cfb", false),
+            (0, "none", false),
+            (4, "auto", true),
+            (4, "aes-128-cfb", true),
+            (4, "none", true),
+            (4, "zero", true),
+            (4, "bogus", false),
+            (4, "", false),
+        ] {
+            let mut cfg = vmess_out.clone();
+            cfg["outbounds"][0]["alter_id"] = json!(alter);
+            cfg["outbounds"][0]["security"] = json!(security);
+            assert_all_paths_agree(
+                &cfg,
+                ok,
+                &format!("vmess alter={alter} security={security}"),
+            );
+        }
+        let vmess_in = json!({"inbounds": [{"type": "vmess", "tag": "v",
+                "listen": "127.0.0.1", "listen_port": 8443,
+                "users": [{"uuid": uuid}]}],
+            "outbounds": [{"type": "direct", "tag": "d"}]});
+        assert_all_paths_agree(&vmess_in, true, "vmess inbound base");
+        let mut cfg = vmess_in.clone();
+        cfg["inbounds"][0]["security"] = json!("bogus");
+        assert_all_paths_agree(&cfg, false, "vmess inbound root security bogus");
+        let mut cfg = vmess_in.clone();
+        cfg["inbounds"][0]["users"][0]["security"] = json!("bogus");
+        assert_all_paths_agree(&cfg, false, "vmess inbound user security bogus");
+        let mut cfg = vmess_in.clone();
+        cfg["inbounds"][0]["users"][0]["alter_id"] = json!(4);
+        cfg["inbounds"][0]["users"][0]["security"] = json!("none");
+        assert_all_paths_agree(&cfg, true, "vmess inbound user legacy security ok");
+        // packet_encoding whitespace is the builder's empty default.
+        let mut cfg = vmess_out.clone();
+        cfg["outbounds"][0]["packet_encoding"] = json!("  ");
+        assert_all_paths_agree(&cfg, true, "vmess packet_encoding whitespace");
+
+        // ---- #5 vless/trojan flow + vision dependency ----
+        let vless_out = json!({"outbounds": [{"type": "vless", "tag": "v",
+            "server": "127.0.0.1", "server_port": 443, "uuid": uuid}]});
+        assert_all_paths_agree(&vless_out, true, "vless base");
+        for (mutate, ok, label) in [
+            (json!({"flow": "bogus"}), false, "vless flow bogus"),
+            (
+                json!({"flow": "xtls-rprx-vision"}),
+                false,
+                "vision without tls",
+            ),
+            (
+                json!({"flow": "xtls-rprx-vision",
+                       "tls": {"enabled": true, "server_name": "example.com"}}),
+                true,
+                "vision with tls",
+            ),
+            (
+                json!({"flow": "xtls-rprx-vision",
+                       "tls": {"enabled": true, "server_name": "example.com"},
+                       "transport": {"type": "tcp"}}),
+                true,
+                "vision with tcp transport",
+            ),
+            (
+                json!({"flow": "xtls-rprx-vision",
+                       "tls": {"enabled": true, "server_name": "example.com"},
+                       "transport": {"type": "ws", "path": "/"}}),
+                false,
+                "vision with ws transport",
+            ),
+            (
+                json!({"encryption": "bogus"}),
+                false,
+                "vless encryption bogus",
+            ),
+            (
+                json!({"encryption_cipher": "  "}),
+                true,
+                "encryption_cipher ws",
+            ),
+            (
+                json!({"packet_encoding": "xudp"}),
+                false,
+                "packet_encoding xudp",
+            ),
+        ] {
+            let mut cfg = vless_out.clone();
+            for (k, v) in mutate.as_object().unwrap() {
+                cfg["outbounds"][0][k] = v.clone();
+            }
+            assert_all_paths_agree(&cfg, ok, label);
+        }
+        let trojan_out = json!({"outbounds": [{"type": "trojan", "tag": "t",
+            "server": "127.0.0.1", "server_port": 443, "password": "pw"}]});
+        for (flow, ok) in [("", true), ("  ", true), ("xtls-rprx-vision", false)] {
+            let mut cfg = trojan_out.clone();
+            cfg["outbounds"][0]["flow"] = json!(flow);
+            assert_all_paths_agree(&cfg, ok, &format!("trojan flow {flow:?}"));
+        }
+        let vless_in = json!({"inbounds": [{"type": "vless", "tag": "v",
+                "listen": "127.0.0.1", "listen_port": 8443,
+                "users": [{"uuid": uuid}]}],
+            "outbounds": [{"type": "direct", "tag": "d"}]});
+        assert_all_paths_agree(&vless_in, true, "vless inbound base");
+        let mut cfg = vless_in.clone();
+        cfg["inbounds"][0]["flow"] = json!("bogus");
+        assert_all_paths_agree(&cfg, false, "vless inbound root flow bogus");
+        let mut cfg = vless_in.clone();
+        cfg["inbounds"][0]["users"][0]["flow"] = json!("bogus");
+        assert_all_paths_agree(&cfg, false, "vless inbound user flow bogus");
+        let mut cfg = vless_in.clone();
+        cfg["inbounds"][0]["users"][0]["flow"] = json!("xtls-rprx-vision");
+        assert_all_paths_agree(&cfg, false, "vless inbound vision without tls");
+        cfg["inbounds"][0]["tls"] = json!({"enabled": true, "server_name": "example.com"});
+        assert_all_paths_agree(&cfg, true, "vless inbound vision with tls");
+        let mut cfg = vless_in.clone();
+        cfg["inbounds"][0]["decryption"] = json!("bogus");
+        assert_all_paths_agree(&cfg, false, "vless inbound decryption bogus");
+        let trojan_in = json!({"inbounds": [{"type": "trojan", "tag": "t",
+                "listen": "127.0.0.1", "listen_port": 8443,
+                "users": [{"password": "pw"}]}],
+            "outbounds": [{"type": "direct", "tag": "d"}]});
+        let mut cfg = trojan_in.clone();
+        cfg["inbounds"][0]["flow"] = json!("  ");
+        assert_all_paths_agree(&cfg, true, "trojan inbound flow whitespace");
+        let mut cfg = trojan_in.clone();
+        cfg["inbounds"][0]["users"][0]["flow"] = json!("xtls-rprx-vision");
+        assert_all_paths_agree(&cfg, false, "trojan inbound user flow");
+
+        // ---- #6/#7 mieru traffic_pattern + port_bindings alias ----
+        let mieru_out = json!({"outbounds": [{"type": "mieru", "tag": "m",
+            "server": "127.0.0.1", "server_port": 8000,
+            "username": "u", "password": "p"}]});
+        let mieru_in = json!({"inbounds": [{"type": "mieru", "tag": "m",
+                "listen": "127.0.0.1", "listen_port": 8000,
+                "users": [{"name": "u", "password": "p"}]}],
+            "outbounds": [{"type": "direct", "tag": "d"}]});
+        for (base, section) in [(&mieru_out, "outbounds"), (&mieru_in, "inbounds")] {
+            for (tp, ok) in [
+                (json!(""), true),
+                (json!("  \t "), true),
+                (json!({}), true),
+                (json!("x"), false),
+                (json!({"a": 1}), false),
+            ] {
+                let mut cfg = base.clone();
+                cfg[section][0]["traffic_pattern"] = tp;
+                assert_all_paths_agree(&cfg, ok, "mieru traffic_pattern");
+            }
+            // camelCase wins: invalid snake_case is inert.
+            let mut cfg = base.clone();
+            cfg[section][0]["portBindings"] = json!([{"protocol": "TCP", "port": 8001}]);
+            cfg[section][0]["port_bindings"] = json!([{"protocol": "TCP", "port": "abc"}]);
+            assert_all_paths_agree(&cfg, true, "mieru camel wins over snake");
+            // Inner alias: portRange wins over port_range.
+            let mut cfg = base.clone();
+            cfg[section][0]["portBindings"] =
+                json!([{"protocol": "TCP", "portRange": "8001-8002", "port_range": 123}]);
+            assert_all_paths_agree(&cfg, true, "mieru portRange wins");
+            // Effective alias invalid still rejects.
+            let mut cfg = base.clone();
+            cfg[section][0]["portBindings"] = json!([{"protocol": "TCP", "port": "abc"}]);
+            cfg[section][0]["port_bindings"] = json!([{"protocol": "TCP", "port": 8001}]);
+            assert_all_paths_agree(&cfg, false, "mieru effective alias invalid");
+            let mut cfg = base.clone();
+            cfg[section][0]["port_bindings"] = json!([{"protocol": "bogus", "port": 8001}]);
+            assert_all_paths_agree(&cfg, false, "mieru snake-only invalid");
+        }
+
+        // ---- enum sweep: no protocol enum is type-checked only ----
+        // shadowsocks method/network/plugin, both directions.
+        let ss_out = json!({"outbounds": [{"type": "shadowsocks", "tag": "ss",
+            "server": "127.0.0.1", "server_port": 8388,
+            "method": "aes-128-gcm", "password": "pw"}]});
+        let ss_in = json!({"inbounds": [{"type": "shadowsocks", "tag": "ss",
+                "listen": "127.0.0.1", "listen_port": 8388,
+                "method": "aes-128-gcm", "password": "pw"}],
+            "outbounds": [{"type": "direct", "tag": "d"}]});
+        for (base, section) in [(&ss_out, "outbounds"), (&ss_in, "inbounds")] {
+            for (field, value, ok) in [
+                ("method", json!("bogus"), false),
+                ("method", json!(""), false),
+                ("network", json!("bogus"), false),
+                ("network", json!("tcp"), true),
+                ("plugin", json!("bogus"), false),
+                ("plugin", json!(""), true),
+                ("plugin", json!("  "), true),
+            ] {
+                let mut cfg = base.clone();
+                cfg[section][0][field] = value;
+                assert_all_paths_agree(&cfg, ok, &format!("ss {field}"));
+            }
+            let mut cfg = base.clone();
+            cfg[section][0]["plugin"] = json!("simple-obfs");
+            cfg[section][0]["plugin_opts"] = json!("obfs=bogus");
+            assert_all_paths_agree(&cfg, false, "ss simple-obfs mode bogus");
+            let mut cfg = base.clone();
+            cfg[section][0]["plugin"] = json!("v2ray-plugin");
+            cfg[section][0]["plugin_opts"] = json!("mode=quic");
+            assert_all_paths_agree(&cfg, false, "ss v2ray-plugin mode bogus");
+        }
+        // mieru string transport enum (not a transport object).
+        let mut cfg = mieru_out.clone();
+        cfg["outbounds"][0]["transport"] = json!("UDP");
+        assert_all_paths_agree(&cfg, true, "mieru outbound transport UDP");
+        let mut cfg = mieru_in.clone();
+        cfg["inbounds"][0]["transport"] = json!("UDP");
+        assert_all_paths_agree(&cfg, true, "mieru inbound transport UDP");
+        // socks version, tuic udp_relay_mode, masque protocol/ip,
+        // openvpn protocol alias, psiphon protocols, urltest url.
+        let mut cfg = json!({"outbounds": [{"type": "socks", "tag": "s",
+            "server": "127.0.0.1", "server_port": 1080, "version": "5"}]});
+        assert_all_paths_agree(&cfg, true, "socks version 5");
+        cfg["outbounds"][0]["version"] = json!("4");
+        assert_all_paths_agree(&cfg, false, "socks version 4");
+        cfg["outbounds"][0]["version"] = json!("");
+        assert_all_paths_agree(&cfg, false, "socks version empty");
+        let tuic = json!({"outbounds": [{"type": "tuic", "tag": "t",
+            "server": "127.0.0.1", "server_port": 443, "uuid": uuid,
+            "password": "pw"}]});
+        for (mode, ok) in [
+            ("", true),
+            ("quic", true),
+            ("native", true),
+            ("bogus", false),
+        ] {
+            let mut cfg = tuic.clone();
+            cfg["outbounds"][0]["udp_relay_mode"] = json!(mode);
+            assert_all_paths_agree(&cfg, ok, &format!("tuic udp_relay_mode {mode}"));
+        }
+        let masque = json!({"outbounds": [{"type": "masque", "tag": "m",
+            "server": "127.0.0.1", "server_port": 443}]});
+        for (field, value, ok) in [
+            ("protocol", json!("connect-udp"), true),
+            ("protocol", json!(""), false),
+            ("protocol", json!("bogus"), false),
+            ("ip", json!("10.0.0.2/32"), true),
+            ("ip", json!("bogus"), false),
+            ("ipv6", json!("fd00::2/128"), true),
+            ("ipv6", json!(""), false),
+        ] {
+            let mut cfg = masque.clone();
+            cfg["outbounds"][0][field] = value;
+            assert_all_paths_agree(&cfg, ok, &format!("masque {field}"));
+        }
+        let ovpn = json!({"outbounds": [{"type": "openvpn", "tag": "ov",
+            "server": "127.0.0.1", "server_port": 1194}]});
+        for (mutate, ok, label) in [
+            (json!({"protocol": "tcp"}), true, "ovpn protocol tcp"),
+            (json!({"protocol": "bogus"}), false, "ovpn protocol bogus"),
+            (json!({"protocol": ""}), false, "ovpn protocol empty"),
+            (
+                json!({"protocol": "udp", "proto": "bogus"}),
+                true,
+                "ovpn first alias wins",
+            ),
+            (
+                json!({"transport": "tcp-client"}),
+                true,
+                "ovpn transport alias",
+            ),
+            (
+                json!({"network": "sctp"}),
+                false,
+                "ovpn network alias bogus",
+            ),
+        ] {
+            let mut cfg = ovpn.clone();
+            for (k, v) in mutate.as_object().unwrap() {
+                cfg["outbounds"][0][k] = v.clone();
+            }
+            assert_all_paths_agree(&cfg, ok, label);
+        }
+        assert_all_paths_agree(
+            &json!({"outbounds": [{"type": "psiphon", "tag": "psi",
+                "protocols": ["OSSH"]}]}),
+            true,
+            "psiphon protocols ok",
+        );
+        assert_all_paths_agree(
+            &json!({"outbounds": [{"type": "psiphon", "tag": "psi",
+                "protocols": ["BOGUS"]}]}),
+            false,
+            "psiphon protocols bogus",
+        );
+        let urltest = json!({"outbounds": [
+            {"type": "direct", "tag": "d"},
+            {"type": "urltest", "tag": "ut", "outbounds": ["d"],
+             "url": "https://example.com/generate_204"}]});
+        assert_all_paths_agree(&urltest, true, "urltest url ok");
+        let mut cfg = urltest.clone();
+        cfg["outbounds"][1]["url"] = json!("");
+        assert_all_paths_agree(&cfg, false, "urltest url empty");
+        // anytls inbound padding_scheme format; shadowtls
+        // strict_mode/version pairing; xhttp mode; http transport.
+        let anytls_in = json!({"inbounds": [{"type": "anytls", "tag": "at",
+                "listen": "127.0.0.1", "listen_port": 8443, "password": "pw"}],
+            "outbounds": [{"type": "direct", "tag": "d"}]});
+        let mut cfg = anytls_in.clone();
+        cfg["inbounds"][0]["padding_scheme"] = json!(["bogus"]);
+        assert_all_paths_agree(&cfg, false, "anytls padding_scheme bogus");
+        let mut cfg = anytls_in.clone();
+        cfg["inbounds"][0]["padding_scheme"] = json!(["stop=8", "0=30-30"]);
+        assert_all_paths_agree(&cfg, true, "anytls padding_scheme ok");
+        assert_all_paths_agree(
+            &json!({"inbounds": [
+                {"type": "socks", "tag": "in", "listen": "127.0.0.1", "listen_port": 1080},
+                {"type": "shadowtls", "tag": "st", "listen": "127.0.0.1",
+                 "listen_port": 8443, "version": 2, "password": "pw",
+                 "strict_mode": true,
+                 "handshake": {"server": "127.0.0.1", "server_port": 443},
+                 "detour": "in"}],
+                "outbounds": [{"type": "direct", "tag": "d"}]}),
+            false,
+            "shadowtls strict_mode version 2",
+        );
+        let mut cfg = vless_out.clone();
+        cfg["outbounds"][0]["transport"] = json!({"type": "xhttp", "mode": "bogus"});
+        assert_all_paths_agree(&cfg, false, "xhttp mode bogus");
+        let mut cfg = vless_out.clone();
+        cfg["outbounds"][0]["transport"] = json!({"type": "xhttp", "mode": "stream-up"});
+        assert_all_paths_agree(&cfg, true, "xhttp mode ok");
+        let mut cfg = vless_out.clone();
+        cfg["outbounds"][0]["transport"] =
+            json!({"type": "http", "host": "example.com", "idle_timeout": "bogus"});
+        assert_all_paths_agree(&cfg, false, "http transport idle_timeout bogus");
+        let mut cfg = vless_out.clone();
+        cfg["outbounds"][0]["transport"] = json!({"type": "http", "host": "example.com"});
+        assert_all_paths_agree(&cfg, true, "http transport ok");
     }
 }

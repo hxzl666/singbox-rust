@@ -222,7 +222,7 @@ fn parse_network_filter(v: &Value) -> Result<NetworkFilter> {
     }
 }
 
-fn check_traffic_pattern(v: &Value) -> Result<()> {
+pub(crate) fn check_traffic_pattern(v: &Value) -> Result<()> {
     if !v.is_object() {
         return Err(anyhow!("mieru config must be an object, got {v}"));
     }
@@ -500,6 +500,7 @@ fn parse_outbound_config(v: &Value, reg: &Registry) -> Result<OutboundConfig> {
 /// (VALIDATE-NAIVE-SEMANTICS-01 same-class). Completeness
 /// (required users/server) stays with the builder.
 pub(crate) fn validate_semantics(v: &Value, inbound: bool) -> Result<()> {
+    check_traffic_pattern(v)?;
     let transport = parse_transport(v)?;
     if inbound {
         if v.get("listen_port").is_some_and(|x| !x.is_null()) {
