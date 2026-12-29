@@ -812,7 +812,7 @@ fn specific_unwired_field_type(k: &str) -> Option<FieldType> {
         | "exclude_android_package" => StrOrList,
         "include_uid" | "exclude_uid" | "include_android_user" => UintOrList,
         "tls" | "fallback" | "fallback_for_alpn" | "headers" | "platform" => Object,
-        "masquerade" | "traffic_pattern" => StrOrObject,
+        "traffic_pattern" => StrOrObject,
         "padding_scheme" => StrArray,
         "users" | "destinations" => Array,
         "udp_timeout" => Duration,
@@ -954,6 +954,7 @@ fn wired_field_type(kind: &str, k: &str) -> Option<FieldType> {
         | "handshake_for_server_name"
         | "extra_headers" => Object,
         "udp_over_tcp" => BoolOrObject,
+        "masquerade" => StrOrObject,
         _ => return None,
     })
 }
@@ -2920,10 +2921,10 @@ pub(crate) fn validate_inbound_schema_for_kind(kind: &str, item: &Value, ctx: &s
                     "up_mbps",
                     "down_mbps",
                     "ignore_client_bandwidth",
+                    "masquerade",
                     "tls",
                 ],
                 &[
-                    "masquerade",
                     "server_ports",
                     "hop_interval",
                     "brutal_debug",
@@ -4129,10 +4130,10 @@ pub(crate) fn validate_inbound_schema_for(kind: &str, item: &Value, ctx: &str) -
                 "up_mbps",
                 "down_mbps",
                 "ignore_client_bandwidth",
+                "masquerade",
                 "tls",
             ],
             &[
-                "masquerade",
                 "server_ports",
                 "hop_interval",
                 "brutal_debug",
@@ -4632,7 +4633,6 @@ mod tests {
         cfg["inbounds"][0]["server_ports"] = json!([]);
         assert_all_paths_agree(&cfg, true, "hy2 inbound empty defaults");
         for (field, value) in [
-            ("masquerade", json!("https://example.com")),
             ("server_ports", json!(["443-444"])),
             ("hop_interval", json!("30s")),
             ("network", json!("")),
@@ -4640,6 +4640,109 @@ mod tests {
             let mut cfg = hy2_in.clone();
             cfg["inbounds"][0][field] = value;
             assert_all_paths_agree(&cfg, false, &format!("hy2 inbound bad {field}"));
+        }
+        // Valid inbound masquerade forms (string URL and file/proxy/string objects).
+        for (label, masq) in [
+            ("string file", json!("file:///var/www")),
+            ("string file localhost", json!("file://localhost/var/www")),
+            ("string http", json!("http://example.com")),
+            ("string https", json!("https://example.com:8443/sub")),
+            ("obj file", json!({"type": "file", "directory": "/var/www"})),
+            (
+                "obj proxy",
+                json!({"type": "proxy", "url": "https://example.com", "rewrite_host": true}),
+            ),
+            (
+                "obj string full",
+                json!({
+                    "type": "string",
+                    "status_code": 403,
+                    "headers": {"Content-Type": "text/plain", "X-Multi": ["a", "b"]},
+                    "content": "forbidden"
+                }),
+            ),
+            (
+                "obj string empty content",
+                json!({"type": "string", "content": ""}),
+            ),
+        ] {
+            let mut cfg = hy2_in.clone();
+            cfg["inbounds"][0]["masquerade"] = masq;
+            assert_all_paths_agree(&cfg, true, &format!("hy2 inbound valid masquerade {label}"));
+        }
+        // Invalid inbound masquerade forms must fail on all paths.
+        for (label, masq) in [
+            ("wrong json type int", json!(123)),
+            ("wrong json type bool", json!(true)),
+            ("wrong json type array", json!([])),
+            ("bad scheme", json!("ftp://example.com")),
+            ("no scheme", json!("example.com")),
+            ("file non-localhost host", json!("file://remote/var/www")),
+            ("proxy bad port", json!("http://example.com:0")),
+            ("proxy missing host", json!("http:///path")),
+            ("missing type", json!({"directory": "/var/www"})),
+            (
+                "bad type",
+                json!({"type": "redirect", "url": "https://example.com"}),
+            ),
+            (
+                "file unknown subfield",
+                json!({"type": "file", "directory": "/var/www", "extra": 1}),
+            ),
+            (
+                "file unknown null subfield",
+                json!({"type": "file", "directory": "/var/www", "extra": null}),
+            ),
+            ("file missing directory", json!({"type": "file"})),
+            (
+                "proxy missing url",
+                json!({"type": "proxy", "rewrite_host": true}),
+            ),
+            (
+                "proxy file scheme",
+                json!({"type": "proxy", "url": "file:///var/www"}),
+            ),
+            (
+                "proxy bad rewrite_host",
+                json!({"type": "proxy", "url": "https://example.com", "rewrite_host": "yes"}),
+            ),
+            (
+                "proxy unknown subfield",
+                json!({"type": "proxy", "url": "https://example.com", "extra": true}),
+            ),
+            ("string missing content", json!({"type": "string"})),
+            (
+                "string status_code too low",
+                json!({"type": "string", "status_code": 99, "content": "x"}),
+            ),
+            (
+                "string status_code too high",
+                json!({"type": "string", "status_code": 600, "content": "x"}),
+            ),
+            (
+                "string status_code zero",
+                json!({"type": "string", "status_code": 0, "content": "x"}),
+            ),
+            (
+                "string headers not object",
+                json!({"type": "string", "headers": "bad", "content": "x"}),
+            ),
+            (
+                "string header value int",
+                json!({"type": "string", "headers": {"X-Test": 123}, "content": "x"}),
+            ),
+            (
+                "string header array elem int",
+                json!({"type": "string", "headers": {"X-Test": ["ok", 42]}, "content": "x"}),
+            ),
+            (
+                "string unknown subfield",
+                json!({"type": "string", "content": "x", "extra": null}),
+            ),
+        ] {
+            let mut cfg = hy2_in.clone();
+            cfg["inbounds"][0]["masquerade"] = masq;
+            assert_all_paths_agree(&cfg, false, &format!("hy2 inbound bad masquerade {label}"));
         }
 
         // mieru port-list format/range + enum fields.
