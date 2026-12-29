@@ -313,6 +313,8 @@ const TUN_REAP_TICK: std::time::Duration = std::time::Duration::from_millis(50);
 const TUN_FIN_RETX: std::time::Duration = std::time::Duration::from_secs(1);
 #[cfg(test)]
 const TUN_FIN_RETX: std::time::Duration = std::time::Duration::from_millis(50);
+/// Fast-retransmit duplicate-ACK threshold (RFC 5681).
+const TUN_DUP_ACK_THRESHOLD: u8 = 3;
 
 struct TunBudget {
     used: std::sync::atomic::AtomicUsize,
@@ -423,6 +425,7 @@ struct TcpFlow {
     upstream_tx: Option<mpsc::Sender<Vec<u8>>>,
     last_active: tokio::time::Instant,
     last_retransmit: Option<tokio::time::Instant>,
+    dup_ack_count: u8,
     /// Half-close state: client FIN seen (upload shut down),
     /// upstream EOF seen (our FIN sent at fin_seq), FIN ACKed.
     /// Flow is removed only when both directions are done and the
@@ -930,6 +933,7 @@ pub(crate) async fn tun_packet_loop_opts(
                             if acked > 0 && (acked as usize) <= window {
                                 flow.sent_unacked.drain(..acked as usize);
                                 flow.sent_base = seg.ack;
+                                flow.dup_ack_count = 0;
                                 flow.shared.sub(acked as usize);
                                 budget.release(acked as usize);
                                 flow.last_active = tokio::time::Instant::now();
@@ -944,6 +948,7 @@ pub(crate) async fn tun_packet_loop_opts(
                                 // ACK of our FIN (data + FIN seq).
                                 flow.sent_unacked.clear();
                                 flow.sent_base = seg.ack;
+                                flow.dup_ack_count = 0;
                                 flow.shared.sub(window);
                                 budget.release(window);
                                 flow.fin_acked = true;
@@ -953,36 +958,41 @@ pub(crate) async fn tun_packet_loop_opts(
                                 && seg.data.is_empty()
                                 && seg.flags & TCP_FIN == 0
                             {
-                                // Duplicate ACK: our download packet
-                                // was likely dropped (out_tx full /
-                                // tun loss). Rate-limited retransmit
-                                // of the first unacked segment --
-                                // without it the hole is permanent.
-                                let now = tokio::time::Instant::now();
-                                let due = flow
-                                    .last_retransmit
-                                    .map(|t| {
-                                        now.duration_since(t)
-                                            >= std::time::Duration::from_millis(200)
-                                    })
-                                    .unwrap_or(true);
-                                if due {
-                                    flow.last_retransmit = Some(now);
-                                    let chunk: Vec<u8> = flow
-                                        .sent_unacked
-                                        .iter()
-                                        .take(1400)
-                                        .copied()
-                                        .collect();
-                                    let pkt = build_tcp(
-                                        server,
-                                        client,
-                                        flow.sent_base,
-                                        flow.client_next,
-                                        TCP_PSH | TCP_ACK,
-                                        &chunk,
-                                    );
-                                    let _ = out_tx.try_send(pkt);
+                                // Fast retransmit on 3 consecutive duplicate
+                                // ACKs (RFC 5681): a single non-advancing ACK
+                                // (e.g. initial SYN-ACK ACK after
+                                // server-speaks-first data, or reordering)
+                                // must not trigger a spurious retransmit.
+                                // Rate-limited to 200ms.
+                                flow.dup_ack_count = flow.dup_ack_count.saturating_add(1);
+                                if flow.dup_ack_count >= TUN_DUP_ACK_THRESHOLD {
+                                    let now = tokio::time::Instant::now();
+                                    let due = flow
+                                        .last_retransmit
+                                        .map(|t| {
+                                            now.duration_since(t)
+                                                >= std::time::Duration::from_millis(200)
+                                        })
+                                        .unwrap_or(true);
+                                    if due {
+                                        flow.dup_ack_count = 0;
+                                        flow.last_retransmit = Some(now);
+                                        let chunk: Vec<u8> = flow
+                                            .sent_unacked
+                                            .iter()
+                                            .take(1400)
+                                            .copied()
+                                            .collect();
+                                        let pkt = build_tcp(
+                                            server,
+                                            client,
+                                            flow.sent_base,
+                                            flow.client_next,
+                                            TCP_PSH | TCP_ACK,
+                                            &chunk,
+                                        );
+                                        let _ = out_tx.try_send(pkt);
+                                    }
                                 }
                             }
                         }
@@ -1146,6 +1156,7 @@ pub(crate) async fn tun_packet_loop_opts(
                                     upstream_tx: Some(up_tx),
                                     last_active: tokio::time::Instant::now(),
                                     last_retransmit: None,
+                                    dup_ack_count: 0,
                                     client_fin: false,
                                     upstream_eof: false,
                                     fin_seq: None,
@@ -3123,6 +3134,131 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(received, 256 * 1024, "download did not resume/complete");
+    }
+
+    #[tokio::test]
+    async fn tun_tcp_dup_ack_fast_retransmit_threshold() {
+        // Server speaks immediately on accept (4200B = 3 x 1400B segments)
+        // with distinct per-segment fill bytes so retransmits are verifiable.
+        let mut payload = vec![b'A'; 1400];
+        payload.extend_from_slice(&[b'B'; 1400]);
+        payload.extend_from_slice(&[b'C'; 1400]);
+        let payload_send = payload.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server_addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut s, _)) = listener.accept().await {
+                let _ = s.write_all(&payload_send).await;
+                let _ = s.flush().await;
+                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            }
+        });
+        let (in_tx, in_rx) = mpsc::channel(64);
+        let (out_tx, mut out_rx) = mpsc::channel(64);
+        tokio::spawn(tun_packet_loop(
+            in_rx,
+            out_tx,
+            test_router(),
+            "tun-in".into(),
+        ));
+        let client: SocketAddr = "10.0.0.2:23458".parse().unwrap();
+        in_tx
+            .send(build_tcp(client, server_addr, 100, 0, TCP_SYN, b""))
+            .await
+            .unwrap();
+        let pkt = tokio::time::timeout(std::time::Duration::from_secs(5), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let synack = parse_tcp(&parse_ip(&pkt).unwrap().payload).unwrap();
+        assert_eq!(synack.flags, TCP_SYN | TCP_ACK);
+        let base = synack.seq.wrapping_add(1);
+
+        // Drain all 4200B of initial server data BEFORE sending any ACK,
+        // guaranteeing sent_unacked is non-empty when the first ACK arrives.
+        let mut received = 0usize;
+        while received < payload.len() {
+            let pkt = tokio::time::timeout(std::time::Duration::from_secs(5), out_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let seg = parse_tcp(&parse_ip(&pkt).unwrap().payload).unwrap();
+            assert_eq!(seg.seq, base.wrapping_add(received as u32));
+            received += seg.data.len();
+        }
+        assert_eq!(received, 4200);
+
+        // 1st and 2nd non-advancing ACKs (including initial SYN-ACK ACK
+        // arriving after server-speaks-first data) must NOT retransmit.
+        for dup in 1..=2 {
+            in_tx
+                .send(build_tcp(client, server_addr, 101, base, TCP_ACK, b""))
+                .await
+                .unwrap();
+            let unexpected =
+                tokio::time::timeout(std::time::Duration::from_millis(80), out_rx.recv()).await;
+            assert!(unexpected.is_err(), "spurious retransmit on dup ACK #{dup}");
+        }
+
+        // 3rd consecutive dup ACK triggers fast retransmit of first 1400B.
+        in_tx
+            .send(build_tcp(client, server_addr, 101, base, TCP_ACK, b""))
+            .await
+            .unwrap();
+        let pkt = tokio::time::timeout(std::time::Duration::from_secs(2), out_rx.recv())
+            .await
+            .expect("missing fast retransmit on 3rd dup ACK")
+            .unwrap();
+        let retx = parse_tcp(&parse_ip(&pkt).unwrap().payload).unwrap();
+        assert_eq!(retx.seq, base);
+        assert_eq!(retx.data, payload[..1400]);
+
+        // Immediate burst of 3 more dup ACKs within 200ms is rate-limited.
+        for _ in 0..3 {
+            in_tx
+                .send(build_tcp(client, server_addr, 101, base, TCP_ACK, b""))
+                .await
+                .unwrap();
+        }
+        let limited =
+            tokio::time::timeout(std::time::Duration::from_millis(80), out_rx.recv()).await;
+        assert!(limited.is_err(), "retransmit rate limit (200ms) bypassed");
+
+        // Advancing ACK resets dup_ack_count and moves sent_base forward.
+        let next_base = base.wrapping_add(1400);
+        in_tx
+            .send(build_tcp(client, server_addr, 101, next_base, TCP_ACK, b""))
+            .await
+            .unwrap();
+        // Wait past the 200ms retransmit rate limit.
+        tokio::time::sleep(std::time::Duration::from_millis(220)).await;
+
+        // Counter was reset by the advancing ACK: 2 dup ACKs must not fire.
+        for dup in 1..=2 {
+            in_tx
+                .send(build_tcp(client, server_addr, 101, next_base, TCP_ACK, b""))
+                .await
+                .unwrap();
+            let unexpected =
+                tokio::time::timeout(std::time::Duration::from_millis(80), out_rx.recv()).await;
+            assert!(
+                unexpected.is_err(),
+                "spurious retransmit after ACK advance on dup ACK #{dup}"
+            );
+        }
+
+        // 3rd dup ACK at new base retransmits the second 1400B segment.
+        in_tx
+            .send(build_tcp(client, server_addr, 101, next_base, TCP_ACK, b""))
+            .await
+            .unwrap();
+        let pkt = tokio::time::timeout(std::time::Duration::from_secs(2), out_rx.recv())
+            .await
+            .expect("missing fast retransmit after ACK advance on 3rd dup ACK")
+            .unwrap();
+        let retx2 = parse_tcp(&parse_ip(&pkt).unwrap().payload).unwrap();
+        assert_eq!(retx2.seq, next_base);
+        assert_eq!(retx2.data, payload[1400..2800]);
     }
     #[test]
     fn tun_global_unacked_budget_cap_and_release() {
