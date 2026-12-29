@@ -3416,6 +3416,15 @@ async fn handle_h3_conn(
     cfg: Arc<NaiveInboundConfig>,
     router: Arc<Router>,
 ) {
+    handle_h3_conn_with_settings_timeout(conn, cfg, router, H3_PEER_SETTINGS_TIMEOUT).await
+}
+
+async fn handle_h3_conn_with_settings_timeout(
+    conn: quinn::Connection,
+    cfg: Arc<NaiveInboundConfig>,
+    router: Arc<Router>,
+    settings_timeout: Duration,
+) {
     // Keep server HTTP/3 control + QPACK uni streams open for the connection
     // lifetime. Partial establishment is fatal, not a degraded connection.
     let _critical = match open_h3_critical_streams(&conn).await {
@@ -3426,17 +3435,17 @@ async fn handle_h3_conn(
         }
     };
     let (_uni_drainer, peer_state) = spawn_h3_uni_drainer(conn.clone());
-    // The peer must open its control stream and send SETTINGS promptly;
-    // request streams may race ahead of it, but a peer that never sends
-    // SETTINGS is not speaking HTTP/3 and gets closed, not served forever.
+    // The peer must open its control stream and send SETTINGS promptly
+    // (RFC 9114 §6.2.1). Request tasks below wait on the same gate
+    // before reading or dispatching anything, so a request stream that
+    // races ahead of SETTINGS is held, never served; this watchdog is
+    // the backstop that closes a connection whose peer never sends
+    // SETTINGS even if it also never opens a request stream.
     {
         let conn = conn.clone();
         let peer_state = peer_state.clone();
         tokio::spawn(async move {
-            if peer_state
-                .wait_settings(H3_PEER_SETTINGS_TIMEOUT)
-                .await
-                .is_err()
+            if peer_state.wait_settings(settings_timeout).await.is_err()
                 && conn.close_reason().is_none()
             {
                 h3_close_conn(
@@ -3464,8 +3473,46 @@ async fn handle_h3_conn(
         let cfg = cfg.clone();
         let router = router.clone();
         let conn_for_stream = conn.clone();
+        let peer_state = peer_state.clone();
         tokio::spawn(async move {
             let pre_auth_permit = pre_auth_permit;
+            // Peer SETTINGS gate (RFC 9114 §6.2.1, same gate as
+            // h3conn's PeerSettingsGate): do not read HEADERS, check
+            // auth, or dispatch to the router until the peer's control
+            // stream SETTINGS has been received and validated. A peer
+            // that withholds SETTINGS gets its request held, then the
+            // connection closed with H3_MISSING_SETTINGS on timeout —
+            // it must not race ahead into route_naive_stream. The
+            // connection watchdog above normally fires first (its
+            // deadline starts at connection start); this wait is the
+            // per-request enforcement and also wakes on conn close.
+            enum Gate {
+                Ready,
+                TimedOut,
+                ConnClosed,
+            }
+            let gate = tokio::select! {
+                res = peer_state.wait_settings(settings_timeout) => {
+                    if res.is_ok() { Gate::Ready } else { Gate::TimedOut }
+                }
+                _ = conn_for_stream.closed() => Gate::ConnClosed,
+            };
+            match gate {
+                Gate::Ready => {}
+                Gate::ConnClosed => return,
+                Gate::TimedOut => {
+                    if conn_for_stream.close_reason().is_none() {
+                        h3_close_conn(
+                            &conn_for_stream,
+                            H3_MISSING_SETTINGS,
+                            "peer control stream SETTINGS not received before request dispatch",
+                        );
+                    }
+                    let _ = send.reset(H3_MISSING_SETTINGS.into());
+                    let _ = recv.stop(H3_MISSING_SETTINGS.into());
+                    return;
+                }
+            }
             let headers =
                 match tokio::time::timeout(HEAD_READ_TIMEOUT, h3_read_headers(&mut recv)).await {
                     Ok(Ok(h)) => h,
@@ -7329,6 +7376,167 @@ mod tests {
             }
             other => panic!("expected ApplicationClosed, got {other:?}"),
         }
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn test_h3_request_held_until_peer_settings_then_dispatched() {
+        // H3-SETTINGS-NAIVE-01: a request stream that races ahead of
+        // the peer control-stream SETTINGS must be held (no auth, no
+        // response, no dispatch), then dispatched once SETTINGS
+        // arrives; a peer that never sends SETTINGS gets the
+        // connection closed with H3_MISSING_SETTINGS.
+        let echo_addr = spawn_tcp_echo().await;
+        let (cert_pem, key_pem) = gen_test_cert();
+        let (_, udp_addr, srv) = start_inbound_for_test(
+            json!({
+                "type": "naive",
+                "tag": "naive-h3-gate",
+                "listen": "127.0.0.1",
+                "listen_port": 0,
+                "network": "udp",
+                "users": [{"username": "u", "password": "p"}],
+                "tls": {"enabled": true, "certificate": cert_pem, "key": key_pem}
+            }),
+            direct_router(),
+        )
+        .await;
+        let srv_addr = udp_addr.unwrap();
+
+        async fn raw_conn(cert_pem: &str, srv_addr: SocketAddr) -> quinn::Connection {
+            let mut roots = rustls::RootCertStore::empty();
+            for cert in decode_pem_certs(cert_pem).unwrap() {
+                roots.add(cert).unwrap();
+            }
+            let mut tls = rustls::ClientConfig::builder_with_provider(quic_crypto_provider())
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+            tls.alpn_protocols = vec![b"h3".to_vec()];
+            let qcfg = quinn::crypto::rustls::QuicClientConfig::try_from(tls).unwrap();
+            let mut ep = make_quic_endpoint("127.0.0.1:0".parse().unwrap(), None).unwrap();
+            ep.set_default_client_config(quinn::ClientConfig::new(Arc::new(qcfg)));
+            // Leak the endpoint so the connection outlives this helper.
+            let conn = ep.connect(srv_addr, "localhost").unwrap().await.unwrap();
+            std::mem::forget(ep);
+            conn
+        }
+
+        async fn send_connect(
+            conn: &quinn::Connection,
+            authority: SocketAddr,
+        ) -> (quinn::SendStream, quinn::RecvStream) {
+            let (mut send, recv) = conn.open_bi().await.unwrap();
+            let headers = vec![
+                (":method".to_string(), "CONNECT".to_string()),
+                (":authority".to_string(), authority.to_string()),
+                ("padding".to_string(), generate_padding_header()),
+                (
+                    "proxy-authorization".to_string(),
+                    format!("Basic {}", B64.encode("u:p")),
+                ),
+            ];
+            send.write_all(&h3_frame(0x01, &qpack_encode(&headers)))
+                .await
+                .unwrap();
+            (send, recv)
+        }
+
+        // (a) Request before SETTINGS: held, no response bytes; after
+        // SETTINGS the same request is dispatched and answered 200.
+        let conn = raw_conn(&cert_pem, srv_addr).await;
+        let (_send, mut recv) = send_connect(&conn, echo_addr).await;
+        let mut buf = [0u8; 4096];
+        let held = tokio::time::timeout(Duration::from_millis(700), recv.read(&mut buf)).await;
+        assert!(
+            held.is_err(),
+            "request must not be dispatched before peer SETTINGS, got {held:?}"
+        );
+        let mut ctl = conn.open_uni().await.unwrap();
+        let mut ctrl = vec![0x00];
+        ctrl.extend_from_slice(&h3_frame(0x04, &h3_settings_payload()));
+        ctl.write_all(&ctrl).await.unwrap();
+        let mut resp = Vec::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let status = loop {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "no response after SETTINGS"
+            );
+            if resp.len() >= 2 {
+                let payload_start = 1 + varint_len(resp[1]);
+                if resp.len() >= payload_start {
+                    let payload_len = decode_varint_exact(&resp[1..payload_start]) as usize;
+                    if resp.len() >= payload_start + payload_len {
+                        assert_eq!(resp[0], 0x01, "first frame must be HEADERS");
+                        let headers =
+                            qpack_decode(&resp[payload_start..payload_start + payload_len])
+                                .unwrap();
+                        break header_get(&headers, ":status").unwrap_or("").to_string();
+                    }
+                }
+            }
+            let n = tokio::time::timeout(Duration::from_secs(5), recv.read(&mut buf))
+                .await
+                .expect("response read timeout")
+                .unwrap()
+                .expect("response stream closed early");
+            resp.extend_from_slice(&buf[..n]);
+        };
+        assert_eq!(status, "200");
+        conn.close(H3_NO_ERROR.into(), b"test done");
+        drop(ctl);
+
+        // (b) SETTINGS never arrives: short gate timeout closes the
+        // connection with H3_MISSING_SETTINGS, request unserved.
+        let cfg = Arc::new(
+            parse_inbound_config(&json!({
+                "type": "naive",
+                "tag": "naive-h3-gate-timeout",
+                "listen": "127.0.0.1",
+                "listen_port": 0,
+                "network": "udp",
+                "users": [{"username": "u", "password": "p"}],
+                "tls": {"enabled": true, "certificate": cert_pem, "key": key_pem}
+            }))
+            .unwrap(),
+        );
+        let sc = build_h3_server_config(&cfg, &cert_pem, &key_pem).unwrap();
+        let ep = make_quic_endpoint("127.0.0.1:0".parse().unwrap(), Some(sc)).unwrap();
+        let gate_addr = ep.local_addr().unwrap();
+        let gate_srv = tokio::spawn(async move {
+            if let Some(incoming) = ep.accept().await {
+                if let Ok(conn) = incoming.await {
+                    handle_h3_conn_with_settings_timeout(
+                        conn,
+                        cfg,
+                        direct_router(),
+                        Duration::from_millis(300),
+                    )
+                    .await;
+                }
+            }
+        });
+        let conn = raw_conn(&cert_pem, gate_addr).await;
+        let (_send, mut recv) = send_connect(&conn, echo_addr).await;
+        let reason = tokio::time::timeout(Duration::from_secs(5), conn.closed())
+            .await
+            .expect("missing SETTINGS must close the connection");
+        match reason {
+            quinn::ConnectionError::ApplicationClosed(close) => {
+                assert_eq!(close.error_code.into_inner(), H3_MISSING_SETTINGS as u64);
+            }
+            other => panic!("expected ApplicationClosed, got {other:?}"),
+        }
+        // No response was dispatched before the close.
+        let mut buf = [0u8; 4096];
+        match tokio::time::timeout(Duration::from_secs(2), recv.read(&mut buf)).await {
+            Ok(Ok(Some(n))) => panic!("request dispatched without SETTINGS: {n} bytes"),
+            Ok(Ok(None)) | Ok(Err(_)) => {}
+            Err(_) => panic!("response stream left hanging after conn close"),
+        }
+        gate_srv.abort();
         srv.abort();
     }
 }

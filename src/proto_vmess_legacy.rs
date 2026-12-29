@@ -125,16 +125,34 @@ fn legacy_auth(id: &[u8; 16], ts: u64) -> [u8; 16] {
 /// Number of timestamps in the ±120s acceptance window.
 const AUTH_WINDOW_TS_COUNT: u64 = 2 * AUTH_WINDOW_SECS + 1;
 /// Hard cap on precomputed auth-table entries per inbound user set.
-/// Bounds memory (~tens of MB worst case) and total generation work;
-/// a user set needing more (e.g. >4 users at alter_id=1024, or >64
-/// users at alter_id=64) fails closed with a warning instead of
-/// falling back to per-connection scanning.
+/// Bounds memory and total generation work; a user set needing more
+/// (e.g. >4 users at alter_id=1024, or >64 users at alter_id=64)
+/// fails closed with a warning instead of falling back to
+/// per-connection scanning.
 const MAX_LEGACY_AUTH_ENTRIES: usize = 1_048_576;
+/// Hard cap on precomputed auth-table entries across *all* cached
+/// validators combined (VMESS-RSS-01). Each validator reserves its
+/// full window-table size (`total_ids * 241`) from this process-wide
+/// budget before building the table; the reservation is released
+/// only when the validator is dropped. When the budget cannot cover
+/// a user set, LRU cached validators' tables are evicted to make
+/// room (see `validator_for`); if it still cannot fit — e.g. other
+/// validators are in flight — that user set fails closed and
+/// retries on the next connection. Together with
+/// [`MAX_CONSUMED_AUTHS`] this bounds legacy-auth memory: at most
+/// 1,048,576 table entries (~40 B/entry payload, ~82 MB of hash
+/// buckets at full load, ~1.5x transiently during rehash) plus
+/// 1,048,576 consumed entries (~24 B/entry, ~50 MB of buckets) —
+/// roughly 175 MB worst case, inside the 512 MB RSS target, instead
+/// of the previous 4 validators x 1,048,576 table entries plus the
+/// consumed registry (several hundred MB).
+const MAX_TOTAL_LEGACY_AUTH_ENTRIES: usize = 1_048_576;
 /// Distinct legacy user sets (inbounds) whose precomputed tables are
 /// cached. Evicting a validator only drops its table (rebuilt on next
 /// use); consumed-auth state lives in the process-global
 /// [`ConsumedAuths`] registry shared by every cached validator, so
-/// eviction can never reopen the replay window.
+/// eviction can never reopen the replay window. The entry budget
+/// above, not this count, is the memory bound.
 const MAX_CACHED_VALIDATORS: usize = 4;
 /// Cap on remembered consumed auth blocks. Entries only ever come
 /// from *successful* authentications and expire with the ±120s
@@ -208,6 +226,72 @@ impl ConsumedAuths {
     }
 }
 
+/// Process-wide budget of precomputed auth-table entries shared by
+/// every cached validator (VMESS-RSS-01). A validator reserves its
+/// full window-table size up front; the RAII reservation is released
+/// when the validator is dropped, so tables held by in-flight
+/// connections keep counting until they actually go away — eviction
+/// from the cache alone never overcommits the budget.
+struct AuthTableBudget {
+    used: Mutex<usize>,
+    max_entries: usize,
+}
+
+impl AuthTableBudget {
+    fn new(max_entries: usize) -> Self {
+        Self {
+            used: Mutex::new(0),
+            max_entries,
+        }
+    }
+
+    fn available(&self) -> usize {
+        self.max_entries.saturating_sub(*self.used.lock().unwrap())
+    }
+
+    fn try_reserve(self: &Arc<Self>, entries: usize) -> Option<BudgetReservation> {
+        let mut used = self.used.lock().unwrap();
+        if entries > self.max_entries.saturating_sub(*used) {
+            return None;
+        }
+        *used += entries;
+        Some(BudgetReservation {
+            budget: self.clone(),
+            entries,
+        })
+    }
+
+    #[cfg(test)]
+    fn used(&self) -> usize {
+        *self.used.lock().unwrap()
+    }
+}
+
+struct BudgetReservation {
+    budget: Arc<AuthTableBudget>,
+    entries: usize,
+}
+
+impl Drop for BudgetReservation {
+    fn drop(&mut self) {
+        let mut used = self.budget.used.lock().unwrap();
+        *used = used.saturating_sub(self.entries);
+    }
+}
+
+/// Entries a user set's full window table needs
+/// (`total_ids * AUTH_WINDOW_TS_COUNT`), or `None` on overflow.
+fn needed_entries_for(users: &[([u8; 16], u32)]) -> Option<usize> {
+    let total_ids: u64 = users
+        .iter()
+        .filter(|(_, alter_id)| *alter_id > 0)
+        .map(|(_, alter_id)| *alter_id as u64 + 1)
+        .sum();
+    total_ids
+        .checked_mul(AUTH_WINDOW_TS_COUNT)
+        .and_then(|n| usize::try_from(n).ok())
+}
+
 /// Precomputed legacy-auth validator for one inbound user set.
 ///
 /// Fixes VMESS-01 (replay) and VMESS-02 (CPU amplification):
@@ -225,8 +309,10 @@ impl ConsumedAuths {
 ///   validator is evicted from the cache and its table regenerated,
 ///   nor under a different user set containing the same UUID.
 ///   Entries expire with the window (pruned once their timestamp
-///   leaves ±120s) and the table is capacity-capped
-///   (`MAX_LEGACY_AUTH_ENTRIES`, fail closed above it). This is the
+///   leaves ±120s) and the table is capacity-capped per validator
+///   (`MAX_LEGACY_AUTH_ENTRIES`) and across all validators combined
+///   (`MAX_TOTAL_LEGACY_AUTH_ENTRIES` shared budget, LRU table
+///   eviction, fail closed when uncovered). This is the
 ///   upstream single-use timed-validator semantics: a client whose
 ///   handshake fails after auth must reconnect with a fresh
 ///   timestamp (upstream clients randomise it within the window).
@@ -235,11 +321,24 @@ impl ConsumedAuths {
 ///   submissions of the same auth block yield exactly one success.
 struct LegacyAuthValidator {
     /// (primary UUID, alter chain incl. primary) per legacy user,
-    /// computed once at construction.
+    /// computed once at construction. Empty when the user set is
+    /// over the per-validator entry cap: chains are not built at
+    /// all then, so a huge configured user set cannot allocate
+    /// chain memory before the capacity check runs.
     chains: Vec<([u8; 16], Vec<[u8; 16]>)>,
     total_ids: usize,
     max_entries: usize,
+    /// Full window-table size this validator must reserve from the
+    /// shared budget before generating (`total_ids * 241`).
+    needed_entries: usize,
     consumed: Arc<ConsumedAuths>,
+    /// Shared cross-validator entry budget; `None` only for
+    /// standalone test validators.
+    budget: Option<Arc<AuthTableBudget>>,
+    /// Held reservation against `budget`. `None` while the budget
+    /// cannot cover this user set: identification then fails closed
+    /// and retries the reservation on each connection.
+    reservation: Mutex<Option<BudgetReservation>>,
     inner: Mutex<LegacyAuthInner>,
 }
 
@@ -253,16 +352,19 @@ struct LegacyAuthInner {
     /// Total HMAC-MD5 computations spent generating the table.
     hmac_computed: u64,
     warned_over_capacity: bool,
+    warned_over_budget: bool,
 }
 
 impl LegacyAuthValidator {
-    /// Standalone validator with its own consumed registry (tests).
+    /// Standalone validator with its own consumed registry and no
+    /// shared budget (tests).
     #[cfg(test)]
     fn new(users: &[([u8; 16], u32)], max_entries: usize) -> Self {
         Self::with_consumed(
             users,
             max_entries,
             Arc::new(ConsumedAuths::new(MAX_CONSUMED_AUTHS)),
+            None,
         )
     }
 
@@ -270,26 +372,69 @@ impl LegacyAuthValidator {
         users: &[([u8; 16], u32)],
         max_entries: usize,
         consumed: Arc<ConsumedAuths>,
+        budget: Option<Arc<AuthTableBudget>>,
     ) -> Self {
-        let chains: Vec<_> = users
+        let total_ids: usize = users
             .iter()
             .filter(|(_, alter_id)| *alter_id > 0)
-            .map(|(uuid, alter_id)| (*uuid, alter_chain(uuid, *alter_id)))
-            .collect();
-        let total_ids = chains.iter().map(|(_, chain)| chain.len()).sum();
+            .map(|(_, alter_id)| *alter_id as usize + 1)
+            .sum();
+        let needed_entries = needed_entries_for(users).unwrap_or(usize::MAX);
+        // Over the per-validator cap: fail closed without building
+        // chains (a huge user set must not allocate first and be
+        // rejected afterwards).
+        let chains: Vec<_> = if needed_entries > max_entries {
+            Vec::new()
+        } else {
+            users
+                .iter()
+                .filter(|(_, alter_id)| *alter_id > 0)
+                .map(|(uuid, alter_id)| (*uuid, alter_chain(uuid, *alter_id)))
+                .collect()
+        };
+        let reservation = match &budget {
+            Some(budget) if needed_entries <= max_entries => budget.try_reserve(needed_entries),
+            _ => None,
+        };
         Self {
             chains,
             total_ids,
             max_entries,
+            needed_entries,
             consumed,
+            budget,
+            reservation: Mutex::new(reservation),
             inner: Mutex::new(LegacyAuthInner::default()),
         }
     }
 
     fn over_capacity(&self) -> bool {
-        (self.total_ids as u64)
-            .checked_mul(AUTH_WINDOW_TS_COUNT)
-            .is_none_or(|needed| needed > self.max_entries as u64)
+        self.needed_entries > self.max_entries
+    }
+
+    /// Ensure this validator holds a budget reservation, retrying
+    /// the shared budget if it could not be covered earlier (other
+    /// validators may have been evicted/dropped since). Standalone
+    /// validators without a budget always pass.
+    fn ensure_budget(&self) -> bool {
+        let Some(budget) = &self.budget else {
+            return true;
+        };
+        let mut slot = self.reservation.lock().unwrap();
+        if slot.is_some() {
+            return true;
+        }
+        match budget.try_reserve(self.needed_entries) {
+            Some(reservation) => {
+                *slot = Some(reservation);
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn has_reservation(&self) -> bool {
+        self.budget.is_none() || self.reservation.lock().unwrap().is_some()
     }
 
     /// Generate table entries for timestamps `start..=end`.
@@ -308,11 +453,8 @@ impl LegacyAuthValidator {
     }
 
     fn identify_at(&self, auth: &[u8; 16], now: u64) -> Option<([u8; 16], u64)> {
-        if self.chains.is_empty() {
-            return None;
-        }
-        let mut inner = self.inner.lock().unwrap();
         if self.over_capacity() {
+            let mut inner = self.inner.lock().unwrap();
             if !inner.warned_over_capacity {
                 inner.warned_over_capacity = true;
                 tracing::warn!(
@@ -323,6 +465,27 @@ impl LegacyAuthValidator {
             }
             return None;
         }
+        if self.chains.is_empty() {
+            return None;
+        }
+        // Cross-validator budget (VMESS-RSS-01): never generate a
+        // table the shared budget cannot cover. Fail closed; the
+        // reservation is retried on every connection, so the user
+        // set recovers once other validators are evicted/dropped.
+        // Consumed-auth state is unaffected either way.
+        if !self.ensure_budget() {
+            let mut inner = self.inner.lock().unwrap();
+            if !inner.warned_over_budget {
+                inner.warned_over_budget = true;
+                tracing::warn!(
+                    needed_entries = self.needed_entries,
+                    "vmess legacy: shared auth-table budget exhausted, rejecting legacy auth (fail closed)"
+                );
+            }
+            return None;
+        }
+        let mut inner = self.inner.lock().unwrap();
+        inner.warned_over_budget = false;
         let window_start = now.saturating_sub(AUTH_WINDOW_SECS);
         let window_end = now.saturating_add(AUTH_WINDOW_SECS);
         // Expire out-of-window entries at most once per second, so a
@@ -391,7 +554,8 @@ impl LegacyAuthValidator {
 /// Validators cached per exact legacy user set, LRU-evicted. Every
 /// cached validator shares the one process-global consumed registry,
 /// so eviction (table rebuild) never resurrects a consumed block.
-type ValidatorCache = Mutex<Vec<(Vec<([u8; 16], u32)>, Arc<LegacyAuthValidator>)>>;
+type ValidatorCacheEntries = Vec<(Vec<([u8; 16], u32)>, Arc<LegacyAuthValidator>)>;
+type ValidatorCache = Mutex<ValidatorCacheEntries>;
 
 fn global_consumed() -> Arc<ConsumedAuths> {
     static CONSUMED: OnceLock<Arc<ConsumedAuths>> = OnceLock::new();
@@ -400,20 +564,88 @@ fn global_consumed() -> Arc<ConsumedAuths> {
         .clone()
 }
 
+fn global_budget() -> Arc<AuthTableBudget> {
+    static BUDGET: OnceLock<Arc<AuthTableBudget>> = OnceLock::new();
+    BUDGET
+        .get_or_init(|| Arc::new(AuthTableBudget::new(MAX_TOTAL_LEGACY_AUTH_ENTRIES)))
+        .clone()
+}
+
+/// Evict LRU cached validators (oldest first, skipping index `keep`)
+/// until `budget` can cover `needed` entries. Only evicts when the
+/// evictions can actually make room: a validator still referenced
+/// by an in-flight connection keeps its reservation until dropped,
+/// so its entries are not counted as releasable, and a doomed
+/// request never destroys other user sets' tables for nothing.
+/// Eviction drops only the precomputed table — consumed-auth state
+/// lives in the shared registry and is never evicted.
+fn evict_for_budget(
+    cache: &mut ValidatorCacheEntries,
+    budget: &AuthTableBudget,
+    needed: usize,
+    mut keep: Option<usize>,
+) {
+    if needed > budget.max_entries || budget.available() >= needed {
+        return;
+    }
+    let releasable: usize = cache
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| Some(*i) != keep)
+        .filter(|(_, (_, v))| Arc::strong_count(v) == 1 && v.has_reservation())
+        .map(|(_, (_, v))| v.needed_entries)
+        .sum();
+    if budget.available() + releasable < needed {
+        return;
+    }
+    let mut i = 0;
+    while budget.available() < needed && i < cache.len() {
+        if Some(i) == keep || Arc::strong_count(&cache[i].1) != 1 {
+            i += 1;
+            continue;
+        }
+        // Dropping the cache's Arc drops the validator (sole owner)
+        // and releases its reservation.
+        cache.remove(i);
+        if let Some(k) = keep.as_mut() {
+            if i < *k {
+                *k -= 1;
+            }
+        }
+    }
+}
+
 fn validator_for(users: &[([u8; 16], u32)]) -> Arc<LegacyAuthValidator> {
     static CACHE: OnceLock<ValidatorCache> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(Vec::new()));
     let mut cache = cache.lock().unwrap();
+    let budget = global_budget();
     if let Some(pos) = cache.iter().position(|(key, _)| key.as_slice() == users) {
         let entry = cache.remove(pos);
         let validator = entry.1.clone();
         cache.push(entry);
+        // A cached validator that previously could not reserve
+        // budget: evict other LRU tables so its retry in
+        // identify_at can succeed instead of failing closed while
+        // idle tables hold the budget.
+        if !validator.has_reservation() && !validator.over_capacity() {
+            let keep = cache.len() - 1;
+            evict_for_budget(&mut cache, &budget, validator.needed_entries, Some(keep));
+        }
         return validator;
+    }
+    // Make room for the new user set's table by evicting LRU
+    // validators before constructing it (construction reserves).
+    if let Some(needed) = needed_entries_for(users) {
+        if needed <= MAX_LEGACY_AUTH_ENTRIES {
+            evict_for_budget(&mut cache, &budget, needed, None);
+        }
     }
     let validator = Arc::new(LegacyAuthValidator::with_consumed(
         users,
         MAX_LEGACY_AUTH_ENTRIES,
         global_consumed(),
+        Some(budget),
     ));
     cache.push((users.to_vec(), validator.clone()));
     if cache.len() > MAX_CACHED_VALIDATORS {
@@ -1335,11 +1567,13 @@ mod tests {
                 &[(uuid, 4)],
                 MAX_LEGACY_AUTH_ENTRIES,
                 consumed.clone(),
+                None,
             )),
             Arc::new(LegacyAuthValidator::with_consumed(
                 &[(uuid, 4), ([0x78u8; 16], 4)],
                 MAX_LEGACY_AUTH_ENTRIES,
                 consumed,
+                None,
             )),
         ];
         let now = 1_800_000_000u64;
@@ -1412,6 +1646,107 @@ mod tests {
         assert_eq!(v.identify_at(&auth, now), None);
         assert!(v.table_len() <= 100);
         assert_eq!(v.hmac_computed(), 0);
+        // Over-cap user sets do not even build alter chains.
+        assert!(v.chains.is_empty());
+    }
+
+    /// VMESS-RSS-01: the entry budget is shared across validators.
+    /// A second user set that cannot be covered fails closed (no
+    /// table generated), recovers once the first validator is
+    /// dropped, and a block consumed under the first set stays
+    /// replay-rejected under the second (consumed state is never
+    /// evicted to satisfy the budget).
+    #[test]
+    fn legacy_auth_shared_budget_fail_closed_and_recovers() {
+        let uuid = [0x31u8; 16];
+        let other = [0x32u8; 16];
+        let now = 1_800_000_000u64;
+        // v1 needs 5*241=1205, v2 needs 10*241=2410; budget fits
+        // either alone but not both.
+        let budget = Arc::new(AuthTableBudget::new(2410));
+        let consumed = Arc::new(ConsumedAuths::new(MAX_CONSUMED_AUTHS));
+        let v1 = LegacyAuthValidator::with_consumed(
+            &[(uuid, 4)],
+            MAX_LEGACY_AUTH_ENTRIES,
+            consumed.clone(),
+            Some(budget.clone()),
+        );
+        assert_eq!(budget.used(), 1205);
+        let auth = legacy_auth(&alter_chain(&uuid, 4)[1], now);
+        assert_eq!(v1.identify_at(&auth, now), Some((uuid, now)));
+
+        let v2 = LegacyAuthValidator::with_consumed(
+            &[(uuid, 4), (other, 4)],
+            MAX_LEGACY_AUTH_ENTRIES,
+            consumed,
+            Some(budget.clone()),
+        );
+        assert!(!v2.has_reservation());
+        let fresh = legacy_auth(&alter_chain(&uuid, 4)[2], now);
+        // Budget exhausted: fail closed, no table generated.
+        assert_eq!(v2.identify_at(&fresh, now), None);
+        assert_eq!(v2.table_len(), 0);
+        assert_eq!(v2.hmac_computed(), 0);
+        assert_eq!(budget.used(), 1205);
+
+        // Dropping v1 releases its reservation; v2's next identify
+        // reserves and succeeds.
+        drop(v1);
+        assert_eq!(budget.used(), 0);
+        assert_eq!(v2.identify_at(&fresh, now), Some((uuid, now)));
+        assert_eq!(budget.used(), 2410);
+        // The block consumed under v1 is still replay-rejected.
+        assert_eq!(v2.identify_at(&auth, now), None);
+        // And the fresh block cannot be replayed either.
+        assert_eq!(v2.identify_at(&fresh, now), None);
+    }
+
+    /// Eviction for budget: LRU tables are dropped to make room,
+    /// but a validator referenced by an in-flight connection keeps
+    /// its reservation, and a request that still cannot fit does
+    /// not destroy other tables.
+    #[test]
+    fn evict_for_budget_releases_lru_but_not_in_flight() {
+        let now = 1_800_000_000u64;
+        let budget = Arc::new(AuthTableBudget::new(2410));
+        let consumed = Arc::new(ConsumedAuths::new(MAX_CONSUMED_AUTHS));
+        let mk = |uuid: [u8; 16]| {
+            Arc::new(LegacyAuthValidator::with_consumed(
+                &[(uuid, 4)],
+                MAX_LEGACY_AUTH_ENTRIES,
+                consumed.clone(),
+                Some(budget.clone()),
+            ))
+        };
+        // Two validators fill the budget (1205 each).
+        let mut cache: ValidatorCacheEntries = vec![
+            (vec![([0x41u8; 16], 4)], mk([0x41u8; 16])),
+            (vec![([0x42u8; 16], 4)], mk([0x42u8; 16])),
+        ];
+        assert_eq!(budget.used(), 2410);
+        // A third set needing 1205 evicts the LRU validator.
+        evict_for_budget(&mut cache, &budget, 1205, None);
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache[0].0, vec![([0x42u8; 16], 4)]);
+        assert_eq!(budget.used(), 1205);
+
+        // In-flight reference: eviction cannot release it, so a
+        // request that cannot fit leaves the cache untouched.
+        let in_flight = cache[0].1.clone();
+        let v3 = mk([0x43u8; 16]); // reserves the freed 1205
+        cache.push((vec![([0x43u8; 16], 4)], v3));
+        assert_eq!(budget.used(), 2410);
+        evict_for_budget(&mut cache, &budget, 2410, None);
+        assert_eq!(cache.len(), 2, "doomed eviction must not destroy tables");
+        assert_eq!(budget.used(), 2410);
+        // The in-flight validator still authenticates.
+        let auth = legacy_auth(&alter_chain(&[0x42u8; 16], 4)[1], now);
+        assert_eq!(in_flight.identify_at(&auth, now), Some(([0x42u8; 16], now)));
+        // Once the in-flight reference is gone, eviction works.
+        drop(in_flight);
+        evict_for_budget(&mut cache, &budget, 2410, None);
+        assert!(cache.is_empty());
+        assert_eq!(budget.used(), 0);
     }
 
     #[test]

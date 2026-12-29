@@ -7,7 +7,10 @@
 //! DoH3: minimal HTTP/3 client over Quinn (ALPN `h3`): control stream
 //! with SETTINGS, QPACK encoder/decoder streams (dynamic table disabled),
 //! one request stream with HEADERS (POST, `application/dns-message`) +
-//! DATA. Default port 443, default path `/dns-query`. Response status and
+//! DATA. The server's own control-stream SETTINGS is awaited (bounded)
+//! before the request stream is opened; a peer that withholds it is
+//! closed with `H3_MISSING_SETTINGS` and never receives the query.
+//! Default port 443, default path `/dns-query`. Response status and
 //! content-type are validated; chunked framing does not exist in H3.
 //!
 //! TLS options honoured from the server `tls` object: `server_name`
@@ -16,10 +19,25 @@
 
 use anyhow::{anyhow, Result};
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 const TIMEOUT: Duration = Duration::from_secs(5);
+/// Bounded wait for the server's control-stream SETTINGS before the
+/// DoH3 request stream is opened (RFC 9114 §6.2.1). Leaves the rest
+/// of the 5s exchange budget for the request/response itself; a
+/// server that withholds SETTINGS fails the query instead of
+/// receiving a request anyway.
+const PEER_SETTINGS_TIMEOUT: Duration = Duration::from_secs(4);
+// HTTP/3 application error codes (RFC 9114 §8.1).
+const H3_STREAM_CREATION_ERROR: u32 = 0x103;
+const H3_FRAME_UNEXPECTED: u32 = 0x105;
+const H3_FRAME_ERROR: u32 = 0x106;
+const H3_SETTINGS_ERROR: u32 = 0x109;
+const H3_MISSING_SETTINGS: u32 = 0x10a;
+const MAX_PEER_SETTINGS_FRAME: u64 = 16 * 1024;
+const MAX_PEER_CONTROL_FRAME: u64 = 64 * 1024;
 
 #[derive(Debug, Clone, Default)]
 pub struct DnsTlsOpts {
@@ -237,6 +255,229 @@ fn qpack_decode(buf: &[u8]) -> Result<Vec<(String, String)>> {
     }
 }
 
+/// Read one QUIC varint from a stream, byte at a time (stream type /
+/// frame header fields are at most 8 bytes).
+async fn read_stream_varint(recv: &mut quinn::RecvStream) -> Result<u64> {
+    let mut first = [0u8; 1];
+    recv.read_exact(&mut first).await?;
+    let len = 1usize << (first[0] >> 6);
+    let mut buf = vec![first[0]];
+    if len > 1 {
+        let start = buf.len();
+        buf.resize(len, 0);
+        recv.read_exact(&mut buf[start..]).await?;
+    }
+    let mut pos = 0;
+    read_varint(&buf, &mut pos)
+}
+
+/// Validate a peer SETTINGS payload (RFC 9114 §7.2.4): identifier/
+/// value varint pairs, no duplicates, no HTTP/2-reserved identifiers
+/// (0x02..=0x05), boolean settings must be 0/1. Unknown/GREASE ids
+/// are ignored. Mirrors the Naive inbound's validator.
+fn validate_peer_settings(payload: &[u8]) -> Result<()> {
+    let mut pos = 0usize;
+    let mut seen: Vec<u64> = Vec::new();
+    while pos < payload.len() {
+        let id = read_varint(payload, &mut pos).map_err(|_| anyhow!("doh3: truncated SETTINGS"))?;
+        let value =
+            read_varint(payload, &mut pos).map_err(|_| anyhow!("doh3: truncated SETTINGS"))?;
+        if seen.contains(&id) {
+            return Err(anyhow!("doh3: SETTINGS duplicate identifier {id:#x}"));
+        }
+        seen.push(id);
+        match id {
+            0x02..=0x05 => {
+                return Err(anyhow!("doh3: SETTINGS reserved HTTP/2 identifier {id:#x}"))
+            }
+            // ENABLE_CONNECT_PROTOCOL / H3_DATAGRAM are boolean.
+            0x08 | 0x33 if value > 1 => {
+                return Err(anyhow!(
+                    "doh3: SETTINGS boolean identifier {id:#x} has value {value}"
+                ))
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Handle one peer unidirectional stream for the SETTINGS gate.
+/// The control stream (type 0x00) must carry SETTINGS as its first
+/// frame: success is reported on `gate_tx`, violations close the
+/// connection with the RFC 9114 error code and report the failure.
+/// Other streams (QPACK encoder/decoder, push, GREASE) are drained
+/// so the peer is never blocked on them. After SETTINGS the control
+/// stream keeps being drained and a second SETTINGS is a connection
+/// error (H3_FRAME_UNEXPECTED).
+async fn handle_peer_uni_stream(
+    mut recv: quinn::RecvStream,
+    conn: quinn::Connection,
+    seen_control: Arc<AtomicBool>,
+    gate_tx: tokio::sync::mpsc::Sender<std::result::Result<(), (u32, String)>>,
+) {
+    let fail = |conn: &quinn::Connection,
+                gate_tx: &tokio::sync::mpsc::Sender<std::result::Result<(), (u32, String)>>,
+                code: u32,
+                msg: String| {
+        conn.close(code.into(), msg.as_bytes());
+        let _ = gate_tx.try_send(Err((code, msg)));
+    };
+    let ty = match read_stream_varint(&mut recv).await {
+        Ok(ty) => ty,
+        Err(_) => return, // stream reset / connection lost
+    };
+    if ty != 0x00 {
+        let _ = recv.read_to_end(256 * 1024).await;
+        return;
+    }
+    if seen_control.swap(true, Ordering::AcqRel) {
+        fail(
+            &conn,
+            &gate_tx,
+            H3_STREAM_CREATION_ERROR,
+            "doh3: duplicate HTTP/3 control stream".into(),
+        );
+        return;
+    }
+    // First control-stream frame must be SETTINGS.
+    let frame_ty = match read_stream_varint(&mut recv).await {
+        Ok(t) => t,
+        Err(_) => {
+            fail(
+                &conn,
+                &gate_tx,
+                H3_MISSING_SETTINGS,
+                "doh3: control stream closed before SETTINGS".into(),
+            );
+            return;
+        }
+    };
+    if frame_ty != 0x04 {
+        fail(
+            &conn,
+            &gate_tx,
+            H3_MISSING_SETTINGS,
+            format!("doh3: first control stream frame is {frame_ty:#x}, not SETTINGS"),
+        );
+        return;
+    }
+    let len = match read_stream_varint(&mut recv).await {
+        Ok(l) => l,
+        Err(_) => return,
+    };
+    if len > MAX_PEER_SETTINGS_FRAME {
+        fail(
+            &conn,
+            &gate_tx,
+            H3_FRAME_ERROR,
+            "doh3: oversized SETTINGS frame".into(),
+        );
+        return;
+    }
+    let mut payload = vec![0u8; len as usize];
+    if recv.read_exact(&mut payload).await.is_err() {
+        return;
+    }
+    if let Err(e) = validate_peer_settings(&payload) {
+        fail(&conn, &gate_tx, H3_SETTINGS_ERROR, e.to_string());
+        return;
+    }
+    let _ = gate_tx.try_send(Ok(()));
+    // Drain the rest of the control stream (GOAWAY etc. ignored for
+    // this single-exchange client); a second SETTINGS is fatal.
+    loop {
+        let frame_ty = match read_stream_varint(&mut recv).await {
+            Ok(t) => t,
+            Err(_) => return,
+        };
+        let len = match read_stream_varint(&mut recv).await {
+            Ok(l) => l,
+            Err(_) => return,
+        };
+        if frame_ty == 0x04 {
+            conn.close(
+                H3_FRAME_UNEXPECTED.into(),
+                b"doh3: second SETTINGS frame on control stream",
+            );
+            return;
+        }
+        if len > MAX_PEER_CONTROL_FRAME {
+            conn.close(H3_FRAME_ERROR.into(), b"doh3: oversized control frame");
+            return;
+        }
+        let mut sink = vec![0u8; len as usize];
+        if recv.read_exact(&mut sink).await.is_err() {
+            return;
+        }
+    }
+}
+
+/// Wait (bounded) for the server's control-stream SETTINGS before
+/// any request is sent — the DoH3 equivalent of h3conn's
+/// `PeerSettingsGate` / `H3ClientConn::connect` gate. A server that
+/// never opens a control stream, delays SETTINGS past `timeout`, or
+/// sends something else first fails the query and the connection is
+/// closed with H3_MISSING_SETTINGS; it never receives the request.
+/// On success a background drainer keeps accepting peer uni streams
+/// for the rest of the exchange.
+async fn await_peer_settings(conn: &quinn::Connection, timeout: Duration) -> Result<()> {
+    let (gate_tx, mut gate_rx) =
+        tokio::sync::mpsc::channel::<std::result::Result<(), (u32, String)>>(4);
+    let seen_control = Arc::new(AtomicBool::new(false));
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        tokio::select! {
+            _ = tokio::time::sleep_until(deadline) => {
+                conn.close(
+                    H3_MISSING_SETTINGS.into(),
+                    b"doh3: peer SETTINGS not received",
+                );
+                return Err(anyhow!(
+                    "doh3: peer SETTINGS not received within {timeout:?} (H3_MISSING_SETTINGS)"
+                ));
+            }
+            ev = gate_rx.recv() => match ev {
+                Some(Ok(())) => {
+                    // Keep draining peer uni streams until the
+                    // connection closes at the end of the exchange.
+                    let conn = conn.clone();
+                    tokio::spawn(async move {
+                        while let Ok(recv) = conn.accept_uni().await {
+                            tokio::spawn(handle_peer_uni_stream(
+                                recv,
+                                conn.clone(),
+                                seen_control.clone(),
+                                gate_tx.clone(),
+                            ));
+                        }
+                    });
+                    return Ok(());
+                }
+                Some(Err((code, msg))) => {
+                    return Err(anyhow!("doh3: peer SETTINGS rejected ({code:#x}): {msg}"));
+                }
+                None => {
+                    return Err(anyhow!(
+                        "doh3: peer SETTINGS not received (H3_MISSING_SETTINGS)"
+                    ));
+                }
+            },
+            accepted = conn.accept_uni() => {
+                let recv = accepted.map_err(|e| {
+                    anyhow!("doh3: connection closed before peer SETTINGS: {e} (H3_MISSING_SETTINGS)")
+                })?;
+                tokio::spawn(handle_peer_uni_stream(
+                    recv,
+                    conn.clone(),
+                    seen_control.clone(),
+                    gate_tx.clone(),
+                ));
+            }
+        }
+    }
+}
+
 /// One DoH3 exchange (POST). Extra `headers` are sent verbatim; a `Host`
 /// header overrides `:authority` (sing-box semantics).
 pub async fn query_doh3(
@@ -291,6 +532,13 @@ pub async fn query_doh3(
         qdec.write_all(&[0x03])
             .await
             .map_err(|e| anyhow!("doh3 qpack write: {e}"))?;
+
+        // Peer SETTINGS gate: the server must open its control
+        // stream and send SETTINGS first (RFC 9114 §6.2.1). No
+        // request stream is opened before it arrives; a server
+        // that withholds SETTINGS fails here, closed with
+        // H3_MISSING_SETTINGS, instead of receiving the query.
+        await_peer_settings(&conn, PEER_SETTINGS_TIMEOUT).await?;
 
         let (mut send, mut recv) = conn
             .open_bi()
@@ -541,6 +789,17 @@ mod tests {
         let (endpoint, addr) = test_server(b"h3");
         tokio::spawn(async move {
             let conn = endpoint.accept().await.unwrap().await.unwrap();
+            // Server critical streams: control + SETTINGS first, then
+            // QPACK encoder/decoder, kept open for the exchange. The
+            // client must not send its request before SETTINGS.
+            let mut ctl = conn.open_uni().await.unwrap();
+            let mut ctrl = vec![0x00];
+            ctrl.extend(h3_frame(0x04, &[]));
+            ctl.write_all(&ctrl).await.unwrap();
+            let mut qenc = conn.open_uni().await.unwrap();
+            qenc.write_all(&[0x02]).await.unwrap();
+            let mut qdec = conn.open_uni().await.unwrap();
+            qdec.write_all(&[0x03]).await.unwrap();
             // Drain uni streams (control/qpack) in background.
             let c2 = conn.clone();
             tokio::spawn(async move {
@@ -600,5 +859,133 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(&resp[resp.len() - 4..], &[93, 184, 216, 34]);
+    }
+
+    #[test]
+    fn peer_settings_validation() {
+        // Empty SETTINGS and ordinary pairs pass.
+        assert!(validate_peer_settings(&[]).is_ok());
+        let mut ok = Vec::new();
+        write_varint(&mut ok, 0x01); // QPACK_MAX_TABLE_CAPACITY
+        write_varint(&mut ok, 0);
+        write_varint(&mut ok, 0x08); // ENABLE_CONNECT_PROTOCOL (boolean)
+        write_varint(&mut ok, 1);
+        write_varint(&mut ok, 0x21); // GREASE
+        write_varint(&mut ok, 7);
+        assert!(validate_peer_settings(&ok).is_ok());
+        // Duplicate identifier, reserved HTTP/2 identifier, boolean
+        // out of range, and truncation all fail.
+        let mut dup = Vec::new();
+        write_varint(&mut dup, 0x01);
+        write_varint(&mut dup, 0);
+        write_varint(&mut dup, 0x01);
+        write_varint(&mut dup, 0);
+        assert!(validate_peer_settings(&dup).is_err());
+        let mut reserved = Vec::new();
+        write_varint(&mut reserved, 0x03);
+        write_varint(&mut reserved, 0);
+        assert!(validate_peer_settings(&reserved).is_err());
+        let mut bad_bool = Vec::new();
+        write_varint(&mut bad_bool, 0x33);
+        write_varint(&mut bad_bool, 2);
+        assert!(validate_peer_settings(&bad_bool).is_err());
+        assert!(validate_peer_settings(&[0x01]).is_err());
+    }
+
+    // H3-SETTINGS-DOH3-01: a server that never sends SETTINGS must
+    // not receive the request; the query fails with
+    // H3_MISSING_SETTINGS after the bounded gate wait.
+    #[tokio::test]
+    #[ignore = "UDP blocked in sandbox"]
+    async fn doh3_missing_peer_settings_rejected_without_request() {
+        let (endpoint, addr) = test_server(b"h3");
+        let (bi_tx, mut bi_rx) = tokio::sync::mpsc::channel::<()>(1);
+        tokio::spawn(async move {
+            let conn = endpoint.accept().await.unwrap().await.unwrap();
+            // Drain client uni streams; never open a control stream.
+            let c2 = conn.clone();
+            tokio::spawn(async move {
+                while let Ok(mut s) = c2.accept_uni().await {
+                    tokio::spawn(async move {
+                        let _ = s.read_to_end(65536).await;
+                    });
+                }
+            });
+            if conn.accept_bi().await.is_ok() {
+                let _ = bi_tx.send(()).await;
+            }
+        });
+        let tls = DnsTlsOpts {
+            server_name: None,
+            insecure: true,
+        };
+        let err = query_doh3(
+            addr,
+            "localhost",
+            addr.port(),
+            "/dns-query",
+            &[],
+            &tls,
+            &dns_query(),
+        )
+        .await
+        .expect_err("missing peer SETTINGS must fail the query");
+        assert!(
+            err.to_string().contains("SETTINGS"),
+            "unexpected error: {err}"
+        );
+        // The server never saw a request stream.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), bi_rx.recv())
+                .await
+                .is_err(),
+            "request stream must not be opened before peer SETTINGS"
+        );
+    }
+
+    // First control-stream frame is GOAWAY, not SETTINGS:
+    // H3_MISSING_SETTINGS, no request sent.
+    #[tokio::test]
+    #[ignore = "UDP blocked in sandbox"]
+    async fn doh3_peer_settings_not_first_frame_rejected() {
+        let (endpoint, addr) = test_server(b"h3");
+        let (bi_tx, mut bi_rx) = tokio::sync::mpsc::channel::<()>(1);
+        tokio::spawn(async move {
+            let conn = endpoint.accept().await.unwrap().await.unwrap();
+            let mut ctl = conn.open_uni().await.unwrap();
+            let mut ctrl = vec![0x00];
+            ctrl.extend(h3_frame(0x07, &[0x00])); // GOAWAY, not SETTINGS
+            ctl.write_all(&ctrl).await.unwrap();
+            if conn.accept_bi().await.is_ok() {
+                let _ = bi_tx.send(()).await;
+            }
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            drop(ctl);
+        });
+        let tls = DnsTlsOpts {
+            server_name: None,
+            insecure: true,
+        };
+        let err = query_doh3(
+            addr,
+            "localhost",
+            addr.port(),
+            "/dns-query",
+            &[],
+            &tls,
+            &dns_query(),
+        )
+        .await
+        .expect_err("non-SETTINGS first frame must fail the query");
+        assert!(
+            err.to_string().contains("SETTINGS"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), bi_rx.recv())
+                .await
+                .is_err(),
+            "request stream must not be opened before peer SETTINGS"
+        );
     }
 }
