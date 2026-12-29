@@ -57,11 +57,11 @@ The configuration structure follows sing-box JSON: `inbounds` / `outbounds` / `e
 
 ### Inbounds
 
-socks, http, mixed, shadowsocks (AEAD + 2022, TCP+UDP, plugins), vmess (AEAD, TCP+UDP), vless (TCP+UDP, xtls-rprx-vision, mlkem768x25519plus encryption), trojan (TCP+UDP), anytls, naive (H1/H2/H3, padding, UoT v1/v2), hysteria2, tuic, shadowtls (v1/v2/v3, detour), snell (v1–v5), mieru (TCP+UDP), tun, tproxy, redirect (the last three are Linux-only).
+socks, http, mixed, shadowsocks (AEAD + 2022, TCP+UDP, plugins), vmess (AEAD, TCP+UDP), vless (TCP+UDP, XUDP, xtls-rprx-vision, mlkem768x25519plus encryption), trojan (TCP+UDP), anytls, naive (H1/H2/H3, padding, UoT v1/v2), hysteria (v1, xplus obfs, TCP+UDP), hysteria2, tuic, shadowtls (v1/v2/v3, detour), snell (v1–v5), mieru (TCP+UDP), tun, tproxy, redirect (the last three are Linux-only).
 
 ### Outbounds
 
-direct, block, dns, selector, urltest, socks, http, shadowsocks (AEAD + 2022 TCP+UDP, simple-obfs / v2ray-plugin), vmess (AEAD, TCP+UDP), vless (TCP+UDP, vision, encryption), trojan (TCP+UDP), anytls, naive (H2/H3, padding, UoT v1/v2), hysteria2, tuic, shadowtls (v1/v2/v3), snell (v1–v5), mieru (TCP+UDP), masque (CONNECT-UDP / CONNECT-TCP / CONNECT-IP), wireguard, openvpn, psiphon.
+direct, block, dns, selector, urltest, socks, http, shadowsocks (AEAD + 2022 TCP+UDP, simple-obfs / v2ray-plugin), vmess (AEAD, TCP+UDP), vless (TCP+UDP, XUDP, vision, encryption), trojan (TCP+UDP), anytls, naive (H2/H3, padding, UoT v1/v2), hysteria (v1, xplus obfs, TCP+UDP), hysteria2, tuic, shadowtls (v1/v2/v3), snell (v1–v5), mieru (TCP+UDP), masque (CONNECT-UDP / CONNECT-TCP / CONNECT-IP), wireguard, openvpn, psiphon.
 
 - **openvpn**: UDP/TCP transport, client certificates, AES-CBC+HMAC-SHA1 and AES-GCM data channels, TAP mode (DHCP/ARP); field-tested against SoftEther/VPN Gate TCP nodes. Long-lived sessions may expire and require restarting the process to recover; automatic keepalive/reconnection is not yet implemented.
 - **psiphon**: official server list, egress region `egress_region`, parallel multi-instance support (independent instances per tag, capable of connecting to different countries simultaneously); protocols OSSH / TLS-OSSH / unfronted meek / meek-HTTPS, UDP via udpgw. fronted meek / inproxy are not integrated.
@@ -83,8 +83,8 @@ direct, block, dns, selector, urltest, socks, http, shadowsocks (AEAD + 2022 TCP
 
 Principle: unsupported features return explicit errors rather than being silently ignored or producing faked results.
 
-- **Not interoperability-tested against upstream**: shadowtls / snell / mieru against official binaries, masque against real servers, `.srs` against officially generated files, `generate ech-keypair` serialization, psiphon udpgw against official servers, and openvpn against standard OpenVPN servers (including tls-crypt).
-- **Protocol gaps**: snell v6, mieru traffic_pattern, vless XUDP / multiplex, v2ray-plugin mux/quic, anytls multi-stream per session, wireguard multiple peers in parallel.
+- **Not interoperability-tested against upstream**: vless XUDP (`cmd=3`, Mux.Cool UDP subset; loopback-tested only; GlobalID is random per outbound session / echoed inbound without cross-connection reuse; `packetaddr`, general mux, and VMess XUDP remain explicit errors), hysteria (v1) against official sing-box / hysteria v1 binaries (loopback-tested only; congestion control uses this kernel's Brutal-like approximation, not official Brutal; port hopping `server_ports`/`hop_interval` and array-form `network` return explicit errors), shadowtls / snell / mieru against official binaries, masque against real servers, `.srs` against officially generated files, `generate ech-keypair` serialization, psiphon udpgw against official servers, and openvpn against standard OpenVPN servers (including tls-crypt).
+- **Protocol gaps**: snell v6, mieru traffic_pattern, vless multiplex, v2ray-plugin mux/quic, anytls multi-stream per session, wireguard multiple peers in parallel.
 - **Vision 0x02 direct**: implemented bidirectionally for plain TLS and REALITY over raw TCP; stays at 0x01 when using vless encryption or non-TCP transports, and explicitly errors if 0x02 is received.
 - **ECH is not supported**.
 - **uTLS is best-effort rustls shaping, not a browser fingerprint.** `tls.utls.fingerprint` (including `chrome`) does **not** produce a Chrome-identical ClientHello and does **not** claim JA3/JA4 equivalence with any browser:

@@ -65,7 +65,7 @@ const QUIC_OPEN_STREAM_TIMEOUT: Duration = Duration::from_secs(10);
 const QUIC_CONN_IDLE: Duration = Duration::from_secs(900);
 const QUIC_WATCHDOG_TICK: Duration = Duration::from_secs(30);
 
-enum OpenStreamFail {
+pub(crate) enum OpenStreamFail {
     /// Connection is truly dead: close it and evict from cache.
     Dead(anyhow::Error),
     /// Open stalled / transient error but connection may be alive:
@@ -105,7 +105,7 @@ fn classify_open_error(
     }
 }
 
-async fn open_bi_timed(
+pub(crate) async fn open_bi_timed(
     conn: &quinn::Connection,
 ) -> std::result::Result<(quinn::SendStream, quinn::RecvStream), OpenStreamFail> {
     match tokio::time::timeout(QUIC_OPEN_STREAM_TIMEOUT, conn.open_bi()).await {
@@ -143,14 +143,14 @@ async fn open_uni_timed(
 /// outbound-global fields: a reconnect must not drop the previous
 /// connection's critical streams or steal its UDP receiver while
 /// its streams/sessions are still alive.
-trait CachedConnState: Send + Sync {
+pub(crate) trait CachedConnState: Send + Sync {
     fn conn(&self) -> &quinn::Connection;
 }
 
 /// Handle an open-stream failure on a *shared cached* connection:
 /// close only if truly dead, always evict from cache so the next
 /// dial builds fresh, never kill sibling streams.
-async fn shared_open_fail<T: CachedConnState>(
+pub(crate) async fn shared_open_fail<T: CachedConnState>(
     cache: &Mutex<Option<Arc<T>>>,
     conn: &quinn::Connection,
     fail: OpenStreamFail,
@@ -165,14 +165,14 @@ async fn shared_open_fail<T: CachedConnState>(
 /// Handle an open-stream failure on a fresh, unshared connection
 /// (handshake/auth, MASQUE): closing it leaks nothing and kills
 /// nothing else.
-fn fresh_open_fail(conn: &quinn::Connection, fail: OpenStreamFail) -> anyhow::Error {
+pub(crate) fn fresh_open_fail(conn: &quinn::Connection, fail: OpenStreamFail) -> anyhow::Error {
     conn.close(0u32.into(), b"open stream failed");
     fail.into_error()
 }
 
 /// Evict from cache iff the connection is truly dead (used after
 /// stream write errors, which are usually stream-level resets).
-async fn evict_if_dead<T: CachedConnState>(
+pub(crate) async fn evict_if_dead<T: CachedConnState>(
     cache: &Mutex<Option<Arc<T>>>,
     conn: &quinn::Connection,
 ) {
@@ -196,7 +196,7 @@ async fn open_uni_best_effort(conn: &quinn::Connection) -> Option<quinn::SendStr
 /// the cache still holds this exact connection) so the next dial
 /// builds a fresh one instead of reusing a zombie. Does not close
 /// the connection: existing streams keep their state Arc alive.
-async fn evict_cached_conn<T: CachedConnState>(
+pub(crate) async fn evict_cached_conn<T: CachedConnState>(
     cache: &Mutex<Option<Arc<T>>>,
     conn: &quinn::Connection,
 ) {
@@ -212,16 +212,20 @@ async fn evict_cached_conn<T: CachedConnState>(
 
 /// UDP session bounds (client routes per connection and server
 /// sessions per connection): refuse new past the cap, reap idle.
-const QUIC_MAX_UDP_SESSIONS: usize = crate::relay::UDP_MAX_SESSIONS;
-const QUIC_UDP_IDLE: Duration = crate::relay::UDP_SESSION_IDLE;
-const QUIC_UDP_REAP_TICK: Duration = Duration::from_secs(30);
+pub(crate) const QUIC_MAX_UDP_SESSIONS: usize = crate::relay::UDP_MAX_SESSIONS;
+pub(crate) const QUIC_UDP_IDLE: Duration = crate::relay::UDP_SESSION_IDLE;
+pub(crate) const QUIC_UDP_REAP_TICK: Duration = Duration::from_secs(30);
 /// Stream head / request write deadline on QUIC streams.
-const QUIC_STREAM_IO_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const QUIC_STREAM_IO_TIMEOUT: Duration = Duration::from_secs(10);
 /// Per-connection QUIC datagram receive buffer (see transport_config
 /// for the aggregate bound: 512 conns x 128KiB = 64MiB).
 const QUIC_DATAGRAM_RECV_BUFFER: usize = 128 << 10;
 
-async fn write_all_timed(w: &mut quinn::SendStream, buf: &[u8], what: &str) -> Result<()> {
+pub(crate) async fn write_all_timed(
+    w: &mut quinn::SendStream,
+    buf: &[u8],
+    what: &str,
+) -> Result<()> {
     tokio::time::timeout(QUIC_STREAM_IO_TIMEOUT, w.write_all(buf))
         .await
         .map_err(|_| anyhow!("quic {what} write timeout"))?
@@ -232,9 +236,9 @@ async fn write_all_timed(w: &mut quinn::SendStream, buf: &[u8], what: &str) -> R
 /// that session's own receiver. The datagram dispatcher routes by
 /// id (try_send: a full/dead session drops its datagram, never
 /// blocks the dispatcher or steals another session's packets).
-type UdpRoutes<K> = Arc<std::sync::Mutex<HashMap<K, mpsc::Sender<(Addr, Vec<u8>)>>>>;
+pub(crate) type UdpRoutes<K> = Arc<std::sync::Mutex<HashMap<K, mpsc::Sender<(Addr, Vec<u8>)>>>>;
 
-fn udp_route_register<K: std::hash::Hash + Eq>(
+pub(crate) fn udp_route_register<K: std::hash::Hash + Eq>(
     routes: &UdpRoutes<K>,
     id: K,
 ) -> Result<mpsc::Receiver<(Addr, Vec<u8>)>> {
@@ -254,7 +258,7 @@ fn udp_route_register<K: std::hash::Hash + Eq>(
     Ok(rx)
 }
 
-fn udp_route_dispatch<K: std::hash::Hash + Eq>(
+pub(crate) fn udp_route_dispatch<K: std::hash::Hash + Eq>(
     routes: &UdpRoutes<K>,
     id: &K,
     addr: Addr,
@@ -270,7 +274,7 @@ fn udp_route_dispatch<K: std::hash::Hash + Eq>(
     }
 }
 
-fn udp_route_unregister<K: std::hash::Hash + Eq>(routes: &UdpRoutes<K>, id: &K) {
+pub(crate) fn udp_route_unregister<K: std::hash::Hash + Eq>(routes: &UdpRoutes<K>, id: &K) {
     routes.lock().unwrap_or_else(|e| e.into_inner()).remove(id);
 }
 
@@ -483,27 +487,27 @@ fn spawn_server_udp_reaper<K: std::hash::Hash + Eq + Clone + Send + 'static>(
 }
 
 /// Server connection activity for the idle watchdog (monotonic).
-struct ConnActivity {
+pub(crate) struct ConnActivity {
     last_ms: std::sync::atomic::AtomicU64,
     active_streams: std::sync::atomic::AtomicUsize,
 }
 
 impl ConnActivity {
-    fn new() -> Arc<Self> {
+    pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self {
             last_ms: std::sync::atomic::AtomicU64::new(crate::relay::monotonic_ms()),
             active_streams: std::sync::atomic::AtomicUsize::new(0),
         })
     }
-    fn touch(&self) {
+    pub(crate) fn touch(&self) {
         self.last_ms
             .store(crate::relay::monotonic_ms(), Ordering::Relaxed);
     }
-    fn stream_started(&self) {
+    pub(crate) fn stream_started(&self) {
         self.active_streams.fetch_add(1, Ordering::Relaxed);
         self.touch();
     }
-    fn stream_ended(&self) {
+    pub(crate) fn stream_ended(&self) {
         // Saturating: a double stream_ended must not underflow to a
         // huge count that makes the connection un-reapable.
         let _ = self
@@ -542,7 +546,7 @@ impl Drop for StreamActivityGuard {
     }
 }
 
-fn spawn_conn_watchdog(
+pub(crate) fn spawn_conn_watchdog(
     conn: &quinn::Connection,
     authed: &Arc<std::sync::atomic::AtomicBool>,
     masquerade_active: Option<&Arc<std::sync::atomic::AtomicBool>>,
@@ -580,7 +584,7 @@ fn spawn_conn_watchdog(
 /// pending permit (quota for not-yet-established connections) is
 /// released as soon as the connection authenticates (or enters
 /// masquerade HTTP/3 mode), or when the deadline closes it.
-fn spawn_auth_deadline(
+pub(crate) fn spawn_auth_deadline(
     conn: &quinn::Connection,
     authed: &Arc<std::sync::atomic::AtomicBool>,
     masquerade_active: Option<&Arc<std::sync::atomic::AtomicBool>>,
@@ -617,13 +621,13 @@ fn tls_obj<'a>(v: &'a Value, ctx: &str) -> Result<Option<&'a Value>> {
         Some(other) => Err(anyhow!("{ctx} tls must be an object, got {other}")),
     }
 }
-fn tls_str<'a>(v: &'a Value, k: &str, ctx: &str) -> Result<Option<&'a str>> {
+pub(crate) fn tls_str<'a>(v: &'a Value, k: &str, ctx: &str) -> Result<Option<&'a str>> {
     match tls_obj(v, ctx)? {
         None => Ok(None),
         Some(t) => core::s_strict(t, k, &format!("{ctx} tls")),
     }
 }
-fn listen_addr(v: &Value, ctx: &str) -> Result<SocketAddr> {
+pub(crate) fn listen_addr(v: &Value, ctx: &str) -> Result<SocketAddr> {
     let ip = core::parse_listen_ip(v, ctx, "0.0.0.0")?;
     // 0..=65535 allows ephemeral listen while preventing narrowing wraps (e.g. 65537 -> 1).
     let port = core::u16_strict(v, "listen_port", ctx)?
@@ -846,7 +850,7 @@ fn quic_provider() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(provider)
 }
 
-fn build_client_config(
+pub(crate) fn build_client_config(
     v: &Value,
     default_alpn: &str,
     ctx: &str,
@@ -892,7 +896,7 @@ fn build_client_config(
     Ok((cc, brutal_rate))
 }
 
-fn client_config(
+pub(crate) fn client_config(
     v: &Value,
     default_alpn: &str,
     ctx: &str,
@@ -928,7 +932,7 @@ fn hy2_window(env_key: &str, default: u64, max: u64) -> u64 {
 /// peer never gets an unnegotiated fixed rate. Client connections start
 /// at the configured `up_mbps` and are adjusted by the server's
 /// Hysteria-CC-RX reply. See docs/hysteria2-brutal.md.
-struct Hy2CcState {
+pub(crate) struct Hy2CcState {
     rate_bps: std::sync::atomic::AtomicU64,
     /// ACK-rate estimator shared between the Brutal controller
     /// (cwnd derivation) and the application-layer rate limiter
@@ -936,16 +940,16 @@ struct Hy2CcState {
     estimator: std::sync::Mutex<AckRateEstimator>,
 }
 impl Hy2CcState {
-    fn new(rate_bps: u64) -> Arc<Self> {
+    pub(crate) fn new(rate_bps: u64) -> Arc<Self> {
         Arc::new(Self {
             rate_bps: std::sync::atomic::AtomicU64::new(rate_bps),
             estimator: std::sync::Mutex::new(AckRateEstimator::new(std::time::Instant::now())),
         })
     }
-    fn rate(&self) -> u64 {
+    pub(crate) fn rate(&self) -> u64 {
         self.rate_bps.load(Ordering::Relaxed)
     }
-    fn set(&self, rate_bps: u64) {
+    pub(crate) fn set(&self, rate_bps: u64) {
         let prev = self.rate_bps.swap(rate_bps, Ordering::Relaxed);
         if prev != rate_bps {
             self.reset_estimator();
@@ -1212,8 +1216,8 @@ impl quinn::congestion::Controller for Brutal {
     }
 }
 #[derive(Clone)]
-struct BrutalConfig {
-    cc: Arc<Hy2CcState>,
+pub(crate) struct BrutalConfig {
+    pub(crate) cc: Arc<Hy2CcState>,
 }
 impl quinn::congestion::ControllerFactory for BrutalConfig {
     fn build(
@@ -1241,7 +1245,7 @@ impl quinn::congestion::ControllerFactory for BrutalConfig {
 /// pacer. At higher RTT the controller's in-flight cap
 /// (0.8*BDP*comp) binds first and this bucket stays full, so the
 /// 50ms behaviour is unchanged. Rate 0 (BBR/"auto") disables it.
-struct Hy2RateLimiter {
+pub(crate) struct Hy2RateLimiter {
     cc: Arc<Hy2CcState>,
     bucket: std::sync::Mutex<Hy2TokenBucket>,
 }
@@ -1250,7 +1254,7 @@ struct Hy2TokenBucket {
     last: std::time::Instant,
 }
 impl Hy2RateLimiter {
-    fn new(cc: Arc<Hy2CcState>) -> Arc<Self> {
+    pub(crate) fn new(cc: Arc<Hy2CcState>) -> Arc<Self> {
         Arc::new(Self {
             cc,
             bucket: std::sync::Mutex::new(Hy2TokenBucket {
@@ -1315,7 +1319,7 @@ impl Hy2RateLimiter {
     /// Async credit for one datagram. A datagram larger than the
     /// burst capacity is allowed to drive the bucket negative
     /// (debt) once some credit exists, so it can never deadlock.
-    async fn acquire(&self, n: usize) {
+    pub(crate) async fn acquire(&self, n: usize) {
         loop {
             let rate = self.rate_bytes();
             if rate <= 0.0 || n == 0 {
@@ -1339,13 +1343,13 @@ impl Hy2RateLimiter {
 /// AsyncWrite wrapper metering writes through a shared
 /// [`Hy2RateLimiter`]. Flush/shutdown pass through unmetered (the
 /// bytes were already credited when written).
-struct RateLimitedWrite<W> {
+pub(crate) struct RateLimitedWrite<W> {
     inner: W,
     limiter: Arc<Hy2RateLimiter>,
     sleep: Option<Pin<Box<tokio::time::Sleep>>>,
 }
 impl<W> RateLimitedWrite<W> {
-    fn new(inner: W, limiter: Arc<Hy2RateLimiter>) -> Self {
+    pub(crate) fn new(inner: W, limiter: Arc<Hy2RateLimiter>) -> Self {
         Self {
             inner,
             limiter,
@@ -1404,14 +1408,14 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for RateLimitedWrite<W> {
 /// malloc_trim does not exist (musl, non-Linux): there the idle
 /// connection close alone bounds retention.
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
-fn trim_allocator() {
+pub(crate) fn trim_allocator() {
     // SAFETY: malloc_trim is thread-safe and takes a pad size.
     unsafe {
         libc::malloc_trim(0);
     }
 }
 #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
-fn trim_allocator() {}
+pub(crate) fn trim_allocator() {}
 
 /// Server-side hy2 bandwidth negotiation (official sing-box semantics,
 /// server point of view): inbound `up_mbps` is the server send rate,
@@ -1500,7 +1504,7 @@ fn hy2_send_mbps(v: &Value) -> Result<u64> {
     Ok(core::u_strict_range(v, "up_mbps", "hysteria2", 0, HY2_MAX_MBPS)?.unwrap_or(0))
 }
 
-fn transport_config_for(
+pub(crate) fn transport_config_for(
     v: &Value,
     server: bool,
     cc_override: Option<Arc<Hy2CcState>>,
@@ -1514,7 +1518,8 @@ fn transport_config_for(
     // conn 窗口，靠入站连接配额 + RSS 压测封顶，不靠压小窗口。
     t.datagram_receive_buffer_size(Some(QUIC_DATAGRAM_RECV_BUFFER));
     let mut brutal_rate = None;
-    if core::s_strict(v, "type", "quic")?.unwrap_or("") == "hysteria2" {
+    let kind = core::s_strict(v, "type", "quic")?.unwrap_or("");
+    if kind == "hysteria2" {
         let sw = hy2_window(
             "SINGBOX_HY2_STREAM_WINDOW",
             HY2_STREAM_WINDOW_DEFAULT,
@@ -1541,6 +1546,8 @@ fn transport_config_for(
         let cc = cc_override.unwrap_or_else(|| Hy2CcState::new(initial_bps));
         t.congestion_controller_factory(Arc::new(BrutalConfig { cc: cc.clone() }));
         brutal_rate = Some(cc);
+    } else if kind == "hysteria" {
+        brutal_rate = crate::proto_hysteria::apply_transport_config(v, server, &mut t, cc_override);
     } else {
         t.receive_window((1u32 << 20).into());
         t.stream_receive_window((128u32 << 10).into());
@@ -1607,7 +1614,7 @@ fn parse_pem_key(pem: &str) -> Result<rustls::pki_types::PrivateKeyDer<'static>>
     bail!("no private key in PEM")
 }
 
-fn validate_server_tls_fields(v: &Value, default_alpn: &str, ctx: &str) -> Result<()> {
+pub(crate) fn validate_server_tls_fields(v: &Value, default_alpn: &str, ctx: &str) -> Result<()> {
     if let Some(t) = tls_obj(v, ctx)? {
         let tctx = format!("{ctx} tls");
         crate::validate::validate_tls(t, &tctx, true)?;
@@ -1619,7 +1626,11 @@ fn validate_server_tls_fields(v: &Value, default_alpn: &str, ctx: &str) -> Resul
     Ok(())
 }
 
-fn server_config(v: &Value, default_alpn: &str, ctx: &str) -> Result<quinn::ServerConfig> {
+pub(crate) fn server_config(
+    v: &Value,
+    default_alpn: &str,
+    ctx: &str,
+) -> Result<quinn::ServerConfig> {
     validate_server_tls_fields(v, default_alpn, ctx)?;
     let (cert_pem, key_pem) = if let Some(t) = tls_obj(v, ctx)? {
         (
@@ -1657,13 +1668,56 @@ fn server_config(v: &Value, default_alpn: &str, ctx: &str) -> Result<quinn::Serv
     Ok(sc)
 }
 
-// ---------- salamander obfs UDP socket 包装 ----------
+// ---------- salamander / xplus obfs UDP socket 包装 ----------
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ObfsKind {
+    /// Hysteria2 salamander: [8B salt][payload XOR BLAKE2b-256(password || salt) 循环]
+    Salamander(Vec<u8>),
+    /// Hysteria v1 xplus: [16B salt][payload XOR SHA-256(key || salt) 循环]
+    XPlus(Vec<u8>),
+}
+
+impl ObfsKind {
+    pub(crate) fn salt_len(&self) -> usize {
+        match self {
+            ObfsKind::Salamander(_) => 8,
+            ObfsKind::XPlus(_) => 16,
+        }
+    }
+
+    pub(crate) fn xform(&self, salt: &[u8], data: &mut [u8]) {
+        match self {
+            ObfsKind::Salamander(password) => {
+                let mut s = [0u8; 8];
+                s.copy_from_slice(&salt[..8]);
+                salamander_xform(password, &s, data);
+            }
+            ObfsKind::XPlus(key) => {
+                let mut s = [0u8; 16];
+                s.copy_from_slice(&salt[..16]);
+                xplus_xform(key, &s, data);
+            }
+        }
+    }
+}
 
 fn salamander_xform(password: &[u8], salt: &[u8; 8], data: &mut [u8]) {
     use blake2::{Blake2b, Digest};
     type Blake2b256 = Blake2b<blake2::digest::consts::U32>;
     let mut h = Blake2b256::new();
     h.update(password);
+    h.update(salt);
+    let ks = h.finalize();
+    for (i, b) in data.iter_mut().enumerate() {
+        *b ^= ks[i % 32];
+    }
+}
+
+pub(crate) fn xplus_xform(key: &[u8], salt: &[u8; 16], data: &mut [u8]) {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(key);
     h.update(salt);
     let ks = h.finalize();
     for (i, b) in data.iter_mut().enumerate() {
@@ -2056,7 +2110,7 @@ impl quinn::AsyncUdpSocket for HopSocket {
 #[derive(Debug)]
 struct ObfsSocket {
     inner: Arc<dyn quinn::AsyncUdpSocket>,
-    password: Vec<u8>,
+    kind: ObfsKind,
 }
 impl quinn::AsyncUdpSocket for ObfsSocket {
     fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn quinn::UdpPoller>> {
@@ -2064,17 +2118,19 @@ impl quinn::AsyncUdpSocket for ObfsSocket {
     }
     fn try_send(&self, transmit: &quinn::udp::Transmit) -> io::Result<()> {
         use rand::RngCore;
+        let salt_len = self.kind.salt_len();
         let seg_size = transmit
             .segment_size
             .filter(|&s| s > 0)
             .unwrap_or(transmit.contents.len().max(1));
         for chunk in transmit.contents.chunks(seg_size) {
-            let mut salt = [0u8; 8];
-            rand::thread_rng().fill_bytes(&mut salt);
-            let mut buf = Vec::with_capacity(8 + chunk.len());
-            buf.extend_from_slice(&salt);
+            let mut salt = [0u8; 16];
+            let salt_slice = &mut salt[..salt_len];
+            rand::thread_rng().fill_bytes(salt_slice);
+            let mut buf = Vec::with_capacity(salt_len + chunk.len());
+            buf.extend_from_slice(salt_slice);
             buf.extend_from_slice(chunk);
-            salamander_xform(&self.password, &salt, &mut buf[8..]);
+            self.kind.xform(salt_slice, &mut buf[salt_len..]);
             let t = quinn::udp::Transmit {
                 destination: transmit.destination,
                 ecn: transmit.ecn,
@@ -2093,7 +2149,8 @@ impl quinn::AsyncUdpSocket for ObfsSocket {
         meta: &mut [quinn::udp::RecvMeta],
     ) -> Poll<io::Result<usize>> {
         // 先收进临时缓冲再去混淆（每包多一次拷贝，换实现简单；兼容 GRO 多段）
-        let extra = 8 * self.inner.max_receive_segments().max(1);
+        let salt_len = self.kind.salt_len();
+        let extra = salt_len * self.inner.max_receive_segments().max(1);
         let mut storage: Vec<Vec<u8>> = bufs.iter().map(|b| vec![0u8; b.len() + extra]).collect();
         let mut slices: Vec<IoSliceMut<'_>> =
             storage.iter_mut().map(|s| IoSliceMut::new(s)).collect();
@@ -2106,22 +2163,20 @@ impl quinn::AsyncUdpSocket for ObfsSocket {
                     } else {
                         meta[i].stride.min(len)
                     };
-                    if stride <= 8 {
+                    if stride <= salt_len {
                         meta[i].len = 0;
                         meta[i].stride = 0;
                         continue;
                     }
                     let mut out_pos = 0usize;
-                    let new_stride = stride - 8;
+                    let new_stride = stride - salt_len;
                     let mut off = 0usize;
                     while off < len {
                         let seg_end = (off + stride).min(len);
                         let seg = &storage[i][off..seg_end];
-                        if seg.len() > 8 {
-                            let mut salt = [0u8; 8];
-                            salt.copy_from_slice(&seg[..8]);
-                            let mut payload = seg[8..].to_vec();
-                            salamander_xform(&self.password, &salt, &mut payload);
+                        if seg.len() > salt_len {
+                            let mut payload = seg[salt_len..].to_vec();
+                            self.kind.xform(&seg[..salt_len], &mut payload);
                             let copy = payload.len().min(bufs[i].len().saturating_sub(out_pos));
                             bufs[i][out_pos..out_pos + copy].copy_from_slice(&payload[..copy]);
                             out_pos += copy;
@@ -2147,7 +2202,10 @@ impl quinn::AsyncUdpSocket for ObfsSocket {
     }
 }
 
-fn bind_reuse_udp(addr: SocketAddr, peer: Option<SocketAddr>) -> io::Result<std::net::UdpSocket> {
+pub(crate) fn bind_reuse_udp(
+    addr: SocketAddr,
+    peer: Option<SocketAddr>,
+) -> io::Result<std::net::UdpSocket> {
     #[cfg(unix)]
     let std_sock = {
         use std::os::unix::io::FromRawFd;
@@ -2558,10 +2616,18 @@ fn udp_sendto_permitted(ipv6: bool) -> bool {
     }
 }
 
-fn make_endpoint(
+pub(crate) fn make_endpoint(
     bind: SocketAddr,
     server_cfg: Option<quinn::ServerConfig>,
-    obfs: Option<Vec<u8>>,
+    obfs: Option<ObfsKind>,
+) -> Result<quinn::Endpoint> {
+    make_endpoint_with_hop(bind, server_cfg, obfs, None)
+}
+
+fn make_endpoint_with_hop(
+    bind: SocketAddr,
+    server_cfg: Option<quinn::ServerConfig>,
+    obfs: Option<ObfsKind>,
     hop: Option<(Hy2HopConfig, SocketAddr)>,
 ) -> Result<quinn::Endpoint> {
     // 无 obfs 的服务端走 quinn 标准 socket：自定义 FallbackUdpSocket 与
@@ -2628,9 +2694,9 @@ fn make_endpoint(
     };
     let socket: Arc<dyn quinn::AsyncUdpSocket> = match obfs {
         None => hopped,
-        Some(password) => Arc::new(ObfsSocket {
+        Some(kind) => Arc::new(ObfsSocket {
             inner: hopped,
-            password,
+            kind,
         }),
     };
     Ok(quinn::Endpoint::new_with_abstract_socket(
@@ -2674,7 +2740,7 @@ impl AsyncWrite for QuicStream {
         tokio::io::AsyncWrite::poll_shutdown(Pin::new(&mut self.send), cx)
     }
 }
-fn box_quic_state<T: Send + Sync + 'static>(
+pub(crate) fn box_quic_state<T: Send + Sync + 'static>(
     state: Arc<T>,
     send: quinn::SendStream,
     recv: quinn::RecvStream,
@@ -2821,18 +2887,21 @@ impl AsyncWrite for Hy2TcpStream {
 
 // ---------- 服务端拨号抽象（测试可注入本地 echo） ----------
 
-type TcpDialer = Arc<
+pub(crate) type TcpDialer = Arc<
     dyn Fn(Addr) -> Pin<Box<dyn std::future::Future<Output = Result<BoxStream>> + Send>>
         + Send
         + Sync,
 >;
-type UdpDialer = Arc<
+pub(crate) type UdpDialer = Arc<
     dyn Fn(Addr) -> Pin<Box<dyn std::future::Future<Output = Result<Box<dyn UdpSession>>> + Send>>
         + Send
         + Sync,
 >;
 
-fn router_dialers(router: Arc<crate::route::Router>, tag: String) -> (TcpDialer, UdpDialer) {
+pub(crate) fn router_dialers(
+    router: Arc<crate::route::Router>,
+    tag: String,
+) -> (TcpDialer, UdpDialer) {
     let r1 = router.clone();
     let t1 = tag.clone();
     let tcp: TcpDialer = Arc::new(move |dest| {
@@ -2856,7 +2925,7 @@ fn router_dialers(router: Arc<crate::route::Router>, tag: String) -> (TcpDialer,
     (tcp, udp)
 }
 
-async fn relay_bidi<AW: AsyncWrite + Unpin>(
+pub(crate) async fn relay_bidi<AW: AsyncWrite + Unpin>(
     mut a_send: AW,
     mut a_recv: quinn::RecvStream,
     upstream: BoxStream,
@@ -2886,7 +2955,7 @@ struct Hy2Outbound {
     password: String,
     sni: String,
     client_cfg: quinn::ClientConfig,
-    obfs: Option<Vec<u8>>,
+    obfs: Option<ObfsKind>,
     up_mbps: u64,
     down_mbps: u64,
     /// Per-connection CC state (shared with the transport config):
@@ -3161,7 +3230,7 @@ impl Hy2Outbound {
             }
             None => (resolved, None),
         };
-        let endpoint = make_endpoint(bind, None, self.obfs.clone(), hop_arg)?;
+        let endpoint = make_endpoint_with_hop(bind, None, self.obfs.clone(), hop_arg)?;
         let conn = tokio::time::timeout(
             Duration::from_secs(10),
             endpoint
@@ -5504,7 +5573,7 @@ impl TuicOutbound {
         } else {
             "0.0.0.0:0".parse().unwrap()
         };
-        let endpoint = make_endpoint(bind, None, None, None)?;
+        let endpoint = make_endpoint(bind, None, None)?;
         let conn = tokio::time::timeout(
             Duration::from_secs(10),
             endpoint
@@ -6151,7 +6220,7 @@ async fn masque_open_connect(
     } else {
         "0.0.0.0:0".parse().unwrap()
     };
-    let endpoint = make_endpoint(bind, None, None, None)?;
+    let endpoint = make_endpoint(bind, None, None)?;
     let conn = tokio::time::timeout(
         Duration::from_secs(10),
         endpoint
@@ -7044,7 +7113,7 @@ fn build_hy2_outbound(v: &Value, tag: String) -> Result<Hy2Outbound> {
     let password = core::s_strict(v, "password", "hysteria2")?
         .unwrap_or("")
         .to_string();
-    let obfs = obfs_password(v, "hysteria2")?;
+    let obfs = obfs_password(v, "hysteria2")?.map(ObfsKind::Salamander);
     let up_mbps = core::u_strict_range(v, "up_mbps", "hysteria2", 0, HY2_MAX_MBPS)?.unwrap_or(0);
     let down_mbps =
         core::u_strict_range(v, "down_mbps", "hysteria2", 0, HY2_MAX_MBPS)?.unwrap_or(0);
@@ -7141,7 +7210,7 @@ pub fn build_outbound(v: &Value) -> Result<Option<OutboundRef>> {
 struct Hy2InboundCfg {
     listen: SocketAddr,
     passwords: Vec<String>,
-    obfs: Option<Vec<u8>>,
+    obfs: Option<ObfsKind>,
     up_mbps: u64,
     down_mbps: u64,
     ignore_client_bandwidth: bool,
@@ -7169,7 +7238,7 @@ fn parse_hy2_inbound_cfg(v: &Value) -> Result<Hy2InboundCfg> {
         passwords.push(p.to_string());
     }
     let listen = listen_addr(v, "hysteria2 inbound")?;
-    let obfs = obfs_password(v, "hysteria2 inbound")?;
+    let obfs = obfs_password(v, "hysteria2 inbound")?.map(ObfsKind::Salamander);
     validate_server_tls_fields(v, "h3", "hysteria2 inbound")?;
     let up_mbps =
         core::u_strict_range(v, "up_mbps", "hysteria2 inbound", 0, HY2_MAX_MBPS)?.unwrap_or(0);
@@ -7303,8 +7372,7 @@ pub async fn serve_inbound(v: Value, router: Arc<crate::route::Router>) -> Resul
                 })?;
             }
             let base_server_cfg = server_config(&v, "h3", "hysteria2 inbound")?;
-            let endpoint =
-                make_endpoint(cfg.listen, Some(base_server_cfg.clone()), cfg.obfs, None)?;
+            let endpoint = make_endpoint(cfg.listen, Some(base_server_cfg.clone()), cfg.obfs)?;
             // Server point of view: up_mbps = server send rate,
             // down_mbps = server receive rate advertised as
             // Hysteria-CC-RX. Each incoming connection gets its own
@@ -7372,7 +7440,6 @@ pub async fn serve_inbound(v: Value, router: Arc<crate::route::Router>) -> Resul
             let endpoint = make_endpoint(
                 cfg.listen,
                 Some(server_config(&v, "h3", "tuic inbound")?),
-                None,
                 None,
             )?;
             let (tcp_dial, udp_dial) = router_dialers(router, tag);
@@ -8219,7 +8286,6 @@ mod tests {
         let endpoint = make_endpoint(
             SocketAddr::from(([127, 0, 0, 1], port)),
             Some(server_config(&serde_json::json!({}), "h3", "test").unwrap()),
-            None,
             None,
         )
         .unwrap();
@@ -10607,8 +10673,7 @@ mod tests {
         let ep = match make_endpoint(
             "127.0.0.1:0".parse().unwrap(),
             None,
-            Some(b"obfs-pw".to_vec()),
-            None,
+            Some(ObfsKind::Salamander(b"obfs-pw".to_vec())),
         ) {
             Ok(ep) => ep,
             Err(e) => {

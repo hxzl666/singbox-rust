@@ -11,6 +11,7 @@ pub mod h3conn;
 pub mod http_types;
 pub mod inbound_local;
 pub mod outbound_basic;
+pub mod proto_hysteria;
 pub mod proto_mieru;
 pub mod proto_naive;
 pub mod proto_shadowtls;

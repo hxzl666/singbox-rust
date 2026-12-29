@@ -1185,9 +1185,9 @@ fn map_xray_tls_certificates(v: &Value, out: &mut Value) -> Result<()> {
     if v.is_null() {
         return Ok(());
     }
-    let arr = v
-        .as_array()
-        .ok_or_else(|| anyhow!("xhttp downloadSettings.tlsSettings.certificates: must be an array"))?;
+    let arr = v.as_array().ok_or_else(|| {
+        anyhow!("xhttp downloadSettings.tlsSettings.certificates: must be an array")
+    })?;
     if arr.is_empty() {
         return Ok(());
     }
@@ -1317,9 +1317,7 @@ fn map_xray_tls_certificates(v: &Value, out: &mut Value) -> Result<()> {
             (Some(pem), None) => inline_pems.push(pem),
             (None, Some(path)) => cert_files.push(path),
             (None, None) => {
-                return Err(anyhow!(
-                    "{ctx}: missing certificate or certificateFile"
-                ));
+                return Err(anyhow!("{ctx}: missing certificate or certificateFile"));
             }
         }
     }
@@ -6328,7 +6326,10 @@ mod tests {
                 "transport":{"type":"xhttp","mode":bad_mode}
             }});
             assert!(
-                parse_config(&cfg_sb).unwrap_err().to_string().contains("mode"),
+                parse_config(&cfg_sb)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("mode"),
                 "sb mode {bad_mode} must fail"
             );
             let cfg_xr = json!({"type":"xhttp","downloadSettings":{
@@ -6336,7 +6337,10 @@ mod tests {
                 "xhttpSettings":{"mode":bad_mode}
             }});
             assert!(
-                parse_config(&cfg_xr).unwrap_err().to_string().contains("mode"),
+                parse_config(&cfg_xr)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("mode"),
                 "xray mode {bad_mode} must fail"
             );
         }
@@ -6458,16 +6462,43 @@ mod tests {
             // certificates invalid usages / keys / combos:
             ("certificates", json!("bad")),
             ("certificates", json!([{"certificate": ["PEM"]}])),
-            ("certificates", json!([{"usage": "encipherment", "certificate": ["PEM"]}])),
-            ("certificates", json!([{"usage": "issue", "certificate": ["PEM"]}])),
-            ("certificates", json!([{"usage": "verify", "certificate": ["PEM"], "key": ["KEY"]}])),
-            ("certificates", json!([{"usage": "verify", "certificate": ["PEM"], "keyFile": "/tmp/k"}])),
-            ("certificates", json!([{"usage": "verify", "certificate": ["PEM"], "certificateFile": "/tmp/c"}])),
+            (
+                "certificates",
+                json!([{"usage": "encipherment", "certificate": ["PEM"]}]),
+            ),
+            (
+                "certificates",
+                json!([{"usage": "issue", "certificate": ["PEM"]}]),
+            ),
+            (
+                "certificates",
+                json!([{"usage": "verify", "certificate": ["PEM"], "key": ["KEY"]}]),
+            ),
+            (
+                "certificates",
+                json!([{"usage": "verify", "certificate": ["PEM"], "keyFile": "/tmp/k"}]),
+            ),
+            (
+                "certificates",
+                json!([{"usage": "verify", "certificate": ["PEM"], "certificateFile": "/tmp/c"}]),
+            ),
             ("certificates", json!([{"usage": "verify"}])),
-            ("certificates", json!([{"usage": "verify", "certificateFile": "/a"}, {"usage": "verify", "certificateFile": "/b"}])),
-            ("certificates", json!([{"usage": "verify", "certificateFile": "/a"}, {"usage": "verify", "certificate": ["PEM"]}])),
-            ("certificates", json!([{"usage": "verify", "certificate": ["PEM"], "oneTimeLoading": true}])),
-            ("certificates", json!([{"usage": "verify", "certificate": ["PEM"], "ocspStapling": 3600}])),
+            (
+                "certificates",
+                json!([{"usage": "verify", "certificateFile": "/a"}, {"usage": "verify", "certificateFile": "/b"}]),
+            ),
+            (
+                "certificates",
+                json!([{"usage": "verify", "certificateFile": "/a"}, {"usage": "verify", "certificate": ["PEM"]}]),
+            ),
+            (
+                "certificates",
+                json!([{"usage": "verify", "certificate": ["PEM"], "oneTimeLoading": true}]),
+            ),
+            (
+                "certificates",
+                json!([{"usage": "verify", "certificate": ["PEM"], "ocspStapling": 3600}]),
+            ),
         ] {
             let mut ts = json!({"serverName": "dl.example"});
             ts[field] = val;
@@ -6540,9 +6571,17 @@ mod tests {
         let down_mgr = get_manager(&d.transport, &d.tls, &d.server).unwrap();
         assert_eq!(down_mgr.concurrency, 7);
         assert_eq!(down_mgr.cfg.xmux.h_max_request_times, Range::fixed(42));
-        assert_eq!(down_mgr.cfg.h2_conn_params().max_read_frame_size, Some(32768));
         assert_eq!(
-            down_mgr.cfg.h2_params.as_ref().unwrap().send_ping_timeout_secs,
+            down_mgr.cfg.h2_conn_params().max_read_frame_size,
+            Some(32768)
+        );
+        assert_eq!(
+            down_mgr
+                .cfg
+                .h2_params
+                .as_ref()
+                .unwrap()
+                .send_ping_timeout_secs,
             Some(5.0)
         );
     }
@@ -6563,7 +6602,10 @@ mod tests {
         for (name, dl) in [("sing-box", dl_sb), ("xray", dl_xr)] {
             let tr = json!({"type": "xhttp", "path": "/up", "mode": "stream-up", "downloadSettings": dl});
             // Outbound validate accepts:
-            assert!(validate(&tr, &Value::Null).is_ok(), "{name} outbound validate ok");
+            assert!(
+                validate(&tr, &Value::Null).is_ok(),
+                "{name} outbound validate ok"
+            );
             // Inbound validate rejects:
             let err = validate_inbound(&tr, &Value::Null).unwrap_err();
             assert!(

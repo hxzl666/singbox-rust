@@ -4156,7 +4156,9 @@ mod tests {
             v[path_field] = serde_json::json!(missing);
             let err_sem = validate_openvpn_semantics(&v)
                 .err()
-                .unwrap_or_else(|| panic!("validate_openvpn_semantics must reject missing {path_field}"))
+                .unwrap_or_else(|| {
+                    panic!("validate_openvpn_semantics must reject missing {path_field}")
+                })
                 .to_string();
             assert!(
                 err_sem.contains(path_field),
@@ -4186,15 +4188,28 @@ mod tests {
         assert!(parse_openvpn(&v_dir).is_err());
 
         // Existing readable files for ca_path / cert_path / key_path pass both check and parse
-        let tmp_base = std::env::temp_dir().join(format!("singbox_ovpn_path_test_{}", std::process::id()));
+        let tmp_base =
+            std::env::temp_dir().join(format!("singbox_ovpn_path_test_{}", std::process::id()));
         let _ = std::fs::create_dir_all(&tmp_base);
         let ca_f = tmp_base.join("ca.crt");
         let cert_f = tmp_base.join("client.crt");
         let key_f = tmp_base.join("client.key");
         let ta_f = tmp_base.join("ta.key");
-        std::fs::write(&ca_f, "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n").unwrap();
-        std::fs::write(&cert_f, "-----BEGIN CERTIFICATE-----\nBBBB\n-----END CERTIFICATE-----\n").unwrap();
-        std::fs::write(&key_f, "-----BEGIN PRIVATE KEY-----\nCCCC\n-----END PRIVATE KEY-----\n").unwrap();
+        std::fs::write(
+            &ca_f,
+            "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &cert_f,
+            "-----BEGIN CERTIFICATE-----\nBBBB\n-----END CERTIFICATE-----\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &key_f,
+            "-----BEGIN PRIVATE KEY-----\nCCCC\n-----END PRIVATE KEY-----\n",
+        )
+        .unwrap();
         let mut ta_text = String::from("-----BEGIN OpenVPN Static key V1-----\n");
         for _ in 0..16 {
             ta_text.push_str("00112233445566778899aabbccddeeff\n");
@@ -4210,7 +4225,9 @@ mod tests {
         v_ok["key_direction"] = serde_json::json!(1);
         assert!(validate_openvpn_semantics(&v_ok).is_ok());
         assert!(parse_openvpn(&v_ok).is_ok());
-        assert!(crate::validate::validate_config(&serde_json::json!({"outbounds": [v_ok]})).is_ok());
+        assert!(
+            crate::validate::validate_config(&serde_json::json!({"outbounds": [v_ok]})).is_ok()
+        );
         let _ = std::fs::remove_dir_all(&tmp_base);
 
         // Psiphon strict fields: strings, arrays, array items
