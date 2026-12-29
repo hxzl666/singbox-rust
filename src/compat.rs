@@ -169,6 +169,7 @@ const CLASH_API_FIELDS: &[&str] = &[
 ///   an error, never a silent pick.
 /// - `store_mode` / `store_selected` are enabled by default when the cache
 ///   file is enabled; explicit `false` disables that persistence.
+///
 /// Returns `Ok(None)` when neither section is present.
 pub fn parse_experimental(cfg: &Value) -> Result<Option<ClashApiConfig>> {
     let Some(exp) = cfg.get("experimental") else {

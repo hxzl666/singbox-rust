@@ -395,12 +395,9 @@ fn vmess_bridge(
         let _up = crate::transport::AbortOnDrop(up);
         let mut counter: u16 = 0;
         let mut to_strip = strip_prefix;
-        loop {
-            let len = match wire_r.read_u16().await {
-                Ok(x) => x as usize,
-                Err(_) => break,
-            };
-            if len < 16 || len > 65535 {
+        while let Ok(x) = wire_r.read_u16().await {
+            let len = x as usize;
+            if !(16..=65535).contains(&len) {
                 break;
             }
             let mut enc_data = vec![0u8; len];
@@ -1555,7 +1552,7 @@ mod tests {
                     h.extend_from_slice(&a.ip().octets());
                 }
             }
-            h.extend(std::iter::repeat(0x5au8).take(actual_pad));
+            h.extend(std::iter::repeat_n(0x5au8, actual_pad));
             let csum = fnv1a32(&h);
             h.extend_from_slice(&csum.to_be_bytes());
             h

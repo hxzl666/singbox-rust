@@ -573,17 +573,15 @@ pub fn validate_log(v: &Value) -> Result<()> {
                     return Err(anyhow!("log.output must be a string"));
                 }
             }
-            "level" => {
-                if !val.is_null() {
-                    let lvl = val
-                        .as_str()
-                        .ok_or_else(|| anyhow!("log.level must be a string"))?
-                        .to_ascii_lowercase();
-                    if !lvl.is_empty() && !LOG_LEVELS.contains(&lvl.as_str()) {
-                        return Err(anyhow!(
-                            "log.level: unknown level '{lvl}' (expected trace|debug|info|warn|error|fatal|panic)"
-                        ));
-                    }
+            "level" if !val.is_null() => {
+                let lvl = val
+                    .as_str()
+                    .ok_or_else(|| anyhow!("log.level must be a string"))?
+                    .to_ascii_lowercase();
+                if !lvl.is_empty() && !LOG_LEVELS.contains(&lvl.as_str()) {
+                    return Err(anyhow!(
+                        "log.level: unknown level '{lvl}' (expected trace|debug|info|warn|error|fatal|panic)"
+                    ));
                 }
             }
             _ => {}
@@ -1417,10 +1415,8 @@ fn validate_users(v: &Value, allowed: &[&str], ctx: &str) -> Result<()> {
                         return Err(anyhow!("{ctx}[{i}].{k} must be a string"));
                     }
                 }
-                "alterId" | "alter_id" => {
-                    if val.as_u64().is_none() {
-                        return Err(anyhow!("{ctx}[{i}].{k} must be a non-negative integer"));
-                    }
+                "alterId" | "alter_id" if val.as_u64().is_none() => {
+                    return Err(anyhow!("{ctx}[{i}].{k} must be a non-negative integer"));
                 }
                 _ => {}
             }
@@ -1474,14 +1470,16 @@ fn validate_inbounds(v: &Value) -> Result<()> {
             return Err(anyhow!("unsupported inbound type: '{kind}'"));
         }
 
-        let (wired, unwired_specific, users_keys, has_tls, has_transport_obj, has_multiplex): (
-            &[&str],
-            &[&str],
-            Option<&[&str]>,
+        type InboundSpec = (
+            &'static [&'static str],
+            &'static [&'static str],
+            Option<&'static [&'static str]>,
             bool,
             bool,
             bool,
-        ) = match kind {
+        );
+        let (wired, unwired_specific, users_keys, has_tls, has_transport_obj, has_multiplex): InboundSpec =
+            match kind {
             "socks" => (
                 &["type", "tag", "listen", "listen_port", "users"],
                 &[],

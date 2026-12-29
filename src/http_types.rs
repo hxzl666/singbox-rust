@@ -45,13 +45,20 @@ impl HttpResponseHead {
     }
 }
 
+/// Boxed future resolving to an HTTP response head and its body stream.
+pub type ResponseFuture =
+    Pin<Box<dyn Future<Output = Result<(HttpResponseHead, BoxStream)>> + Send>>;
+
+/// Boxed callback used by a server handler to send response headers and obtain the body stream.
+pub type RespondFn = Box<dyn FnOnce(u16, Vec<(String, String)>) -> Result<BoxStream> + Send>;
+
 /// Client side of one exchange. `send_body` writes the request body
 /// (shutdown = end of body); `response` resolves to the response
 /// head plus the response body stream. For `end_of_stream` requests
 /// (no body, e.g. GET download leg) `send_body` is already finished.
 pub struct ClientExchange {
     pub send_body: BoxStream,
-    pub response: Pin<Box<dyn Future<Output = Result<(HttpResponseHead, BoxStream)>> + Send>>,
+    pub response: ResponseFuture,
 }
 
 /// Server side of one exchange. Call `respond` exactly once with
@@ -60,7 +67,7 @@ pub struct ClientExchange {
 pub struct ServerExchange {
     pub request: HttpRequest,
     pub recv_body: BoxStream,
-    pub respond: Box<dyn FnOnce(u16, Vec<(String, String)>) -> Result<BoxStream> + Send>,
+    pub respond: RespondFn,
 }
 
 /// Server request handler: invoked once per request stream.

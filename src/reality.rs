@@ -146,7 +146,7 @@ pub fn parse_short_id(value: &str) -> Result<[u8; 8]> {
             "tls.reality.short_id: '{v}' is longer than 16 hex chars"
         ));
     }
-    if v.len() % 2 != 0 {
+    if !v.len().is_multiple_of(2) {
         return Err(anyhow!(
             "tls.reality.short_id: '{v}' must have even hex length"
         ));
@@ -1092,12 +1092,13 @@ pub fn parse_client_hello(hs: &[u8]) -> std::result::Result<ClientHello, String>
     ch.random.copy_from_slice(r.take(32)?);
     ch.session_id = r.vec_u8()?.to_vec();
     let suites = r.vec_u16()?;
-    if suites.len() % 2 != 0 {
+    let (suite_chunks, suite_rem) = suites.as_chunks::<2>();
+    if !suite_rem.is_empty() {
         return Err("clienthello: odd cipher_suites length".into());
     }
-    ch.cipher_suites = suites
-        .chunks_exact(2)
-        .map(|c| u16::from_be_bytes([c[0], c[1]]))
+    ch.cipher_suites = suite_chunks
+        .iter()
+        .map(|c| u16::from_be_bytes(*c))
         .collect();
     let _compression = r.vec_u8()?;
     if r.remaining() == 0 {
@@ -1133,24 +1134,20 @@ pub fn parse_client_hello(hs: &[u8]) -> std::result::Result<ClientHello, String>
             10 => {
                 let mut gr = Reader::new(data);
                 let list = gr.vec_u16()?;
-                if list.len() % 2 != 0 {
+                let (chunks, rem) = list.as_chunks::<2>();
+                if !rem.is_empty() {
                     return Err("clienthello: odd supported_groups length".into());
                 }
-                ch.supported_groups = list
-                    .chunks_exact(2)
-                    .map(|c| u16::from_be_bytes([c[0], c[1]]))
-                    .collect();
+                ch.supported_groups = chunks.iter().map(|c| u16::from_be_bytes(*c)).collect();
             }
             13 => {
                 let mut gr = Reader::new(data);
                 let list = gr.vec_u16()?;
-                if list.len() % 2 != 0 {
+                let (chunks, rem) = list.as_chunks::<2>();
+                if !rem.is_empty() {
                     return Err("clienthello: odd signature_algorithms length".into());
                 }
-                ch.signature_algorithms = list
-                    .chunks_exact(2)
-                    .map(|c| u16::from_be_bytes([c[0], c[1]]))
-                    .collect();
+                ch.signature_algorithms = chunks.iter().map(|c| u16::from_be_bytes(*c)).collect();
             }
             16 => {
                 let mut ar = Reader::new(data);
@@ -1163,13 +1160,11 @@ pub fn parse_client_hello(hs: &[u8]) -> std::result::Result<ClientHello, String>
             43 => {
                 let mut vr = Reader::new(data);
                 let list = vr.vec_u8()?;
-                if list.len() % 2 != 0 {
+                let (chunks, rem) = list.as_chunks::<2>();
+                if !rem.is_empty() {
                     return Err("clienthello: odd supported_versions length".into());
                 }
-                ch.supported_versions = list
-                    .chunks_exact(2)
-                    .map(|c| u16::from_be_bytes([c[0], c[1]]))
-                    .collect();
+                ch.supported_versions = chunks.iter().map(|c| u16::from_be_bytes(*c)).collect();
             }
             51 => {
                 let mut kr = Reader::new(data);
@@ -1674,7 +1669,7 @@ pub async fn server(stream: BoxStream, tls_cfg: &Value) -> Result<ServerOutcome>
             raw,
             stream,
         } => {
-            let prefix = crate::transport::PrefixStream::new(raw, stream);
+            let prefix = crate::transport::PrefixStream::wrap(raw, stream);
             let tls = tokio::time::timeout(Duration::from_secs(15), acceptor.accept(prefix))
                 .await
                 .map_err(|_| anyhow!("reality server handshake timed out"))?
@@ -1686,7 +1681,7 @@ pub async fn server(stream: BoxStream, tls_cfg: &Value) -> Result<ServerOutcome>
 
 pub enum ServerOutcomeVision {
     /// Authenticated: TLS terminated, extractable for Vision direct splice.
-    Stream(VisionWire),
+    Stream(Box<VisionWire>),
     /// Unauthenticated: connection was spliced to the dest and has ended.
     Proxied,
 }
@@ -1703,13 +1698,15 @@ pub async fn server_vision(stream: BoxStream, tls_cfg: &Value) -> Result<ServerO
             raw,
             stream,
         } => {
-            let prefix = crate::transport::PrefixStream::new(raw, stream);
+            let prefix = crate::transport::PrefixStream::wrap(raw, stream);
             let gated = RecordGatedStream::new(prefix);
             let tls = tokio::time::timeout(Duration::from_secs(15), acceptor.accept(gated))
                 .await
                 .map_err(|_| anyhow!("reality server handshake timed out"))?
                 .map_err(|e| anyhow!("reality server handshake: {e}"))?;
-            Ok(ServerOutcomeVision::Stream(VisionWire::Server(tls)))
+            Ok(ServerOutcomeVision::Stream(Box::new(VisionWire::Server(
+                tls,
+            ))))
         }
     }
 }

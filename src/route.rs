@@ -160,7 +160,7 @@ enum LogicalMode {
 
 #[derive(Clone, Debug)]
 enum HeadlessRule {
-    Default(DefaultRuleMatcher),
+    Default(Box<DefaultRuleMatcher>),
     Logical {
         mode: LogicalMode,
         rules: Vec<HeadlessRule>,
@@ -327,9 +327,9 @@ impl HeadlessRule {
                     invert,
                 })
             }
-            None | Some("default") | Some("") => {
-                Ok(HeadlessRule::Default(DefaultRuleMatcher::from_value(v)?))
-            }
+            None | Some("default") | Some("") => Ok(HeadlessRule::Default(Box::new(
+                DefaultRuleMatcher::from_value(v)?,
+            ))),
             Some(other) => Err(anyhow!("unsupported rule type '{other}'")),
         }
     }
@@ -1260,7 +1260,7 @@ fn sniff_dns(data: &[u8], network: &str) -> Option<SniffResult> {
             return None;
         }
         let len = u16::from_be_bytes([data[0], data[1]]) as usize;
-        if len < 12 || len > 4096 || data.len() < 2 + len {
+        if !(12..=4096).contains(&len) || data.len() < 2 + len {
             return None;
         }
         &data[2..2 + len]
@@ -1465,10 +1465,7 @@ impl DomainMatcher {
         }
         // leaves word count should not wildly exceed ceil(num_ones / 64).
         let max_leaf_words = num_ones.div_ceil(64) + 1;
-        if self.leaves.len() > max_leaf_words {
-            return false;
-        }
-        true
+        self.leaves.len() <= max_leaf_words
     }
 }
 
@@ -1847,7 +1844,7 @@ fn read_domain_candidate(
 fn parse_srs_default_rule(r: &mut SrsReader<'_>) -> Result<HeadlessRule> {
     let mut m = DefaultRuleMatcher::default();
     parse_srs_default_items(r, &mut m, true)?;
-    Ok(HeadlessRule::Default(m))
+    Ok(HeadlessRule::Default(Box::new(m)))
 }
 
 fn parse_srs_default_items(

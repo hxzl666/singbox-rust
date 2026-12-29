@@ -376,16 +376,14 @@ async fn handle_socks_udp(mut ctrl: TcpStream, ctx: Arc<InboundCtx>) -> Result<(
     let client_addr: Arc<Mutex<Option<SocketAddr>>> = Arc::new(Mutex::new(None));
     // Capped + idle-reaped session table (dest -> session, target,
     // last activity, reply task).
-    let mut sessions: HashMap<
+    type SocksUdpSessionEntry = (
+        Arc<dyn UdpSession>,
         Addr,
-        (
-            Arc<dyn UdpSession>,
-            Addr,
-            crate::relay::UdpActivity,
-            tokio::task::JoinHandle<()>,
-            tokio::sync::OwnedSemaphorePermit,
-        ),
-    > = HashMap::new();
+        crate::relay::UdpActivity,
+        tokio::task::JoinHandle<()>,
+        tokio::sync::OwnedSemaphorePermit,
+    );
+    let mut sessions: HashMap<Addr, SocksUdpSessionEntry> = HashMap::new();
     let mut reap = tokio::time::interval(Duration::from_secs(30));
     reap.tick().await;
     let mut ctrl_buf = [0u8; 64];

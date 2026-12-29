@@ -164,8 +164,8 @@ enum ServerKind {
     Local,
     Hosts(HostsTable),
     FakeIp {
-        v4: Option<FakeIpPool>,
-        v6: Option<FakeIpPoolV6>,
+        v4: Option<Box<FakeIpPool>>,
+        v6: Option<Box<FakeIpPoolV6>>,
     },
 }
 
@@ -301,10 +301,8 @@ impl<K: Eq + std::hash::Hash + Clone, V: Clone> BoundedCache<K, V> {
     /// wire-cache hits can decrement RR TTLs by the entry age (DNS-01).
     fn get_with_age(&mut self, key: &K, disable_expire: bool) -> Option<(V, Duration)> {
         let now = Instant::now();
-        let expired = match self.map.get(key) {
-            Some(entry) => !disable_expire && now >= entry.expires_at,
-            None => return None,
-        };
+        let entry = self.map.get(key)?;
+        let expired = !disable_expire && now >= entry.expires_at;
         if expired {
             self.map.remove(key);
             return None;
@@ -1095,10 +1093,8 @@ impl DnsClient {
         let mut server_idx_by_tag: HashMap<String, usize> = HashMap::new();
         if explicit_servers {
             for (i, sv) in servers.iter().enumerate() {
-                if !sv.tag.is_empty() {
-                    if server_idx_by_tag.insert(sv.tag.clone(), i).is_some() {
-                        return Err(anyhow!("duplicate dns server tag '{}'", sv.tag));
-                    }
+                if !sv.tag.is_empty() && server_idx_by_tag.insert(sv.tag.clone(), i).is_some() {
+                    return Err(anyhow!("duplicate dns server tag '{}'", sv.tag));
                 }
             }
         }
@@ -2331,8 +2327,11 @@ fn parse_server(
                 ));
             }
             ServerKind::FakeIp {
-                v4: range4.map(FakeIpPool::from_cidr).transpose()?,
-                v6: range6.map(FakeIpPoolV6::from_cidr).transpose()?,
+                v4: range4.map(FakeIpPool::from_cidr).transpose()?.map(Box::new),
+                v6: range6
+                    .map(FakeIpPoolV6::from_cidr)
+                    .transpose()?
+                    .map(Box::new),
             }
         }
         ParsedKindTag::Hosts => ServerKind::Hosts(parse_hosts_server(v, &ctx)?),
@@ -5057,7 +5056,7 @@ mod tests {
                 }
             }))
             .err()
-            .expect(&format!("expected error for matcher {field}"));
+            .unwrap_or_else(|| panic!("expected error for matcher {field}"));
             assert!(err.to_string().contains(field), "{err}");
         }
 
@@ -5070,7 +5069,7 @@ mod tests {
                 }
             }))
             .err()
-            .expect(&format!("expected error for action {act}"));
+            .unwrap_or_else(|| panic!("expected error for action {act}"));
             assert!(err.to_string().contains(act), "{err}");
         }
 
@@ -5101,7 +5100,7 @@ mod tests {
                 "dns": { "servers": [{ "type": stype, "tag": "s" }] }
             }))
             .err()
-            .expect(&format!("expected error for server type {stype}"));
+            .unwrap_or_else(|| panic!("expected error for server type {stype}"));
             assert!(err.to_string().contains(stype), "{err}");
         }
 
@@ -5122,7 +5121,7 @@ mod tests {
                 "dns": { "servers": [Value::Object(sv)] }
             }))
             .err()
-            .expect(&format!("expected error for server field {field}"));
+            .unwrap_or_else(|| panic!("expected error for server field {field}"));
             assert!(err.to_string().contains(field), "{err}");
         }
         let err = DnsClient::new(&json!({

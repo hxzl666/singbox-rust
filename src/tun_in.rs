@@ -127,11 +127,11 @@ pub(crate) fn parse_ip(buf: &[u8]) -> Option<IpPacket> {
 
 pub(crate) fn checksum(data: &[u8]) -> u16 {
     let mut sum: u32 = 0;
-    let mut chunks = data.chunks_exact(2);
-    for c in &mut chunks {
-        sum += u16::from_be_bytes([c[0], c[1]]) as u32;
+    let (chunks, rem) = data.as_chunks::<2>();
+    for c in chunks {
+        sum += u16::from_be_bytes(*c) as u32;
     }
-    if let Some(&last) = chunks.remainder().first() {
+    if let Some(&last) = rem.first() {
         sum += (last as u32) << 8;
     }
     while sum >> 16 != 0 {
@@ -542,6 +542,7 @@ const TUN_UDP_PENDING_QUEUE: usize = 16;
 /// go through per-session queues, and writes to the tun use
 /// try_send (drop = TCP retransmit / UDP loss semantics). One
 /// slow dial or a full output channel cannot stall every flow.
+#[cfg(test)]
 pub(crate) async fn tun_packet_loop(
     in_rx: mpsc::Receiver<Vec<u8>>,
     out_tx: mpsc::Sender<Vec<u8>>,
@@ -562,8 +563,8 @@ pub(crate) async fn tun_packet_loop_opts(
     let mut engine = TunTcpEngine::new();
     let mut udp_sessions: HashMap<FlowKey, TunUdpSession> = HashMap::new();
     let mut tcp_pending: HashMap<FlowKey, (u64, tokio::time::Instant)> = HashMap::new();
-    let mut udp_pending: HashMap<FlowKey, (u64, tokio::time::Instant, Vec<(SocketAddr, Vec<u8>)>)> =
-        HashMap::new();
+    type PendingUdpEntry = (u64, tokio::time::Instant, Vec<(SocketAddr, Vec<u8>)>);
+    let mut udp_pending: HashMap<FlowKey, PendingUdpEntry> = HashMap::new();
     let mut next_generation: u64 = 1;
     macro_rules! next_gen {
         () => {{
@@ -864,8 +865,7 @@ pub(crate) async fn tun_packet_loop_opts(
                                     let dns = router.dns_client();
                                     tokio::spawn(async move {
                                         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-                                        loop {
-                                            let Ok(len) = far.read_u16().await else { break };
+                                        while let Ok(len) = far.read_u16().await {
                                             let mut q = vec![0u8; len as usize];
                                             if far.read_exact(&mut q).await.is_err() {
                                                 break;
@@ -1353,7 +1353,6 @@ pub(crate) struct TunConfig {
     pub mtu: u32,
     pub addresses: Vec<String>,
     pub auto_route: bool,
-    pub strict_route: bool,
     pub route_address: Vec<String>,
     pub route_exclude_address: Vec<String>,
     pub opts: TunOptions,
@@ -1662,7 +1661,6 @@ pub(crate) fn parse_tun_config(v: &Value) -> Result<TunConfig> {
         mtu,
         addresses,
         auto_route,
-        strict_route,
         route_address,
         route_exclude_address,
         opts: TunOptions {
@@ -2371,18 +2369,13 @@ async fn serve_tproxy_udp(listen: SocketAddr, router: Arc<crate::route::Router>,
                         let reply_activity = activity.clone();
                         let reply_sessions = sessions2.clone();
                         let task = tokio::spawn(async move {
-                            loop {
-                                match reply_sess.recv().await {
-                                    Ok((from, data)) => {
-                                        reply_activity.touch();
-                                        let from_sa = match from {
-                                            Addr::Socket(s) => s,
-                                            Addr::Domain(_, p) => SocketAddr::new(orig_dst.ip(), p),
-                                        };
-                                        sendmsg_from(sock2.as_raw_fd(), from_sa, src, &data);
-                                    }
-                                    Err(_) => break,
-                                }
+                            while let Ok((from, data)) = reply_sess.recv().await {
+                                reply_activity.touch();
+                                let from_sa = match from {
+                                    Addr::Socket(s) => s,
+                                    Addr::Domain(_, p) => SocketAddr::new(orig_dst.ip(), p),
+                                };
+                                sendmsg_from(sock2.as_raw_fd(), from_sa, src, &data);
                             }
                             let mut map = reply_sessions.lock().await;
                             if map
@@ -2398,7 +2391,7 @@ async fn serve_tproxy_udp(listen: SocketAddr, router: Arc<crate::route::Router>,
                         e._reply_task = Some(crate::transport::AbortOnDrop(task));
                         e._send_task = Some(send_task);
                     }
-                    _ => return, // reaped while dialling (send_task aborts on drop)
+                    _ => {} // reaped while dialling (send_task aborts on drop)
                 }
             }
         });
@@ -3025,28 +3018,23 @@ mod tests {
         let mut first_round = true;
         for _round in 0..12 {
             // Collect until 600ms of silence (backpressure point).
-            loop {
-                match tokio::time::timeout(std::time::Duration::from_millis(600), out_rx.recv())
-                    .await
-                {
-                    Ok(Some(pkt)) => {
-                        let ip = parse_ip(&pkt).unwrap();
-                        let seg = parse_tcp(&ip.payload).unwrap();
-                        assert_eq!(
-                            seg.flags & TCP_FIN,
-                            0,
-                            "flow FINed for unacked over-cap instead of backpressure"
-                        );
-                        if !seg.data.is_empty() {
-                            assert_eq!(
-                                seg.seq,
-                                base.wrapping_add(received as u32),
-                                "download stream has a hole"
-                            );
-                            received += seg.data.len();
-                        }
-                    }
-                    _ => break,
+            while let Ok(Some(pkt)) =
+                tokio::time::timeout(std::time::Duration::from_millis(600), out_rx.recv()).await
+            {
+                let ip = parse_ip(&pkt).unwrap();
+                let seg = parse_tcp(&ip.payload).unwrap();
+                assert_eq!(
+                    seg.flags & TCP_FIN,
+                    0,
+                    "flow FINed for unacked over-cap instead of backpressure"
+                );
+                if !seg.data.is_empty() {
+                    assert_eq!(
+                        seg.seq,
+                        base.wrapping_add(received as u32),
+                        "download stream has a hole"
+                    );
+                    received += seg.data.len();
                 }
             }
             if first_round {
@@ -3614,8 +3602,10 @@ mod tests {
             "route": { "final": "direct" }
         });
         let router = Arc::new(crate::route::Router::new(&cfg, reg).unwrap());
-        let mut opts = TunOptions::default();
-        opts.dns_hijack_addrs = vec![IpAddr::V4(Ipv4Addr::new(172, 18, 0, 2))];
+        let opts = TunOptions {
+            dns_hijack_addrs: vec![IpAddr::V4(Ipv4Addr::new(172, 18, 0, 2))],
+            ..TunOptions::default()
+        };
         let (in_tx, in_rx) = mpsc::channel(64);
         let (out_tx, mut out_rx) = mpsc::channel(64);
         tokio::spawn(tun_packet_loop_opts(

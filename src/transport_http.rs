@@ -203,7 +203,7 @@ pub async fn server(stream: BoxStream, cfg: &Value) -> Result<BoxStream> {
     }
     let is_h2 = read == 24 && &preface == b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
     let prefix = preface[..read].to_vec();
-    let stream: BoxStream = crate::transport::PrefixStream::new(prefix, stream);
+    let stream: BoxStream = crate::transport::PrefixStream::wrap(prefix, stream);
     if is_h2 {
         Ok(h2_server(stream, tc))
     } else {
@@ -485,7 +485,7 @@ async fn http1_client(
     }
     // Raw stream after the response head (upstream sends a nominal
     // Transfer-Encoding: chunked header but raw body bytes).
-    Ok(crate::transport::PrefixStream::new(rest, stream))
+    Ok(crate::transport::PrefixStream::wrap(rest, stream))
 }
 
 async fn http1_server(mut stream: BoxStream, tc: HttpTransportConfig) -> Result<BoxStream> {
@@ -527,7 +527,7 @@ async fn http1_server(mut stream: BoxStream, tc: HttpTransportConfig) -> Result<
         Ok(chunked_bridge(stream, rest))
     } else {
         // Upstream plain mode: raw proxied stream after the heads.
-        Ok(crate::transport::PrefixStream::new(rest, stream))
+        Ok(crate::transport::PrefixStream::wrap(rest, stream))
     }
 }
 

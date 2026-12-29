@@ -100,20 +100,20 @@ impl Device for QueueDevice {
     }
 }
 
+type ReservePermitFuture = std::pin::Pin<
+    Box<
+        dyn std::future::Future<
+                Output = Result<mpsc::OwnedPermit<Vec<u8>>, mpsc::error::SendError<()>>,
+            > + Send,
+    >,
+>;
+
 /// channel 桥接的字节流（栈任务与应用之间）
 struct ChannelStream {
     rx: mpsc::Receiver<Vec<u8>>,
     leftover: VecDeque<u8>,
     tx: Option<mpsc::Sender<Vec<u8>>>,
-    reserve: Option<
-        std::pin::Pin<
-            Box<
-                dyn std::future::Future<
-                        Output = Result<mpsc::OwnedPermit<Vec<u8>>, mpsc::error::SendError<()>>,
-                    > + Send,
-            >,
-        >,
-    >,
+    reserve: Option<ReservePermitFuture>,
     write_closed: bool,
 }
 impl tokio::io::AsyncRead for ChannelStream {
@@ -306,10 +306,12 @@ impl StackHandle {
     }
 }
 
+type UdpRecvRx = mpsc::Receiver<(Addr, Vec<u8>)>;
+
 pub(crate) struct StackUdpSession {
     id: u64,
     cmd_tx: mpsc::Sender<StackCmd>,
-    rx: Mutex<Option<mpsc::Receiver<(Addr, Vec<u8>)>>>,
+    rx: Mutex<Option<UdpRecvRx>>,
 }
 #[async_trait]
 impl UdpSession for StackUdpSession {
@@ -402,8 +404,8 @@ pub(crate) fn spawn_stack_udp_timeout(
         });
         let mut sockets = SocketSet::new(vec![]);
         let mut tcp_conns: HashMap<SocketHandle, TcpConnState> = HashMap::new();
-        let mut udp_conns: HashMap<u64, (SocketHandle, mpsc::Sender<(Addr, Vec<u8>)>, StdInstant)> =
-            HashMap::new();
+        type StackUdpConnEntry = (SocketHandle, mpsc::Sender<(Addr, Vec<u8>)>, StdInstant);
+        let mut udp_conns: HashMap<u64, StackUdpConnEntry> = HashMap::new();
         let mut listeners: HashMap<SocketHandle, (u16, mpsc::Sender<BoxStream>)> = HashMap::new();
         let mut next_port: u16 = 40000;
         let mut alloc_port = || {
@@ -605,7 +607,7 @@ pub(crate) fn spawn_stack_udp_timeout(
                     sockets.remove(h);
                 }
             }
-            for (_id, (h, tx, last)) in udp_conns.iter_mut() {
+            for (h, tx, last) in udp_conns.values_mut() {
                 let sock = sockets.get_mut::<udp::Socket>(*h);
                 while let Ok((data, meta)) = sock.recv() {
                     let src = match meta.endpoint.addr {
@@ -1043,32 +1045,22 @@ impl WgOutbound {
             let dg_tx = dg_tx.clone();
             tokio::spawn(async move {
                 let mut buf = vec![0u8; 65536];
-                loop {
-                    match rx_sock.recv(&mut buf).await {
-                        Ok(n) => {
-                            if dg_tx.send((buf[..n].to_vec(), endpoint)).await.is_err() {
-                                break;
-                            }
-                        }
-                        Err(_) => break,
+                while let Ok(n) = rx_sock.recv(&mut buf).await {
+                    if dg_tx.send((buf[..n].to_vec(), endpoint)).await.is_err() {
+                        break;
                     }
                 }
             });
             Some(sock)
         }
         // Listen sockets -> processor.
-        for udp in udp_sockets.iter().cloned() {
+        for udp in udp_sockets {
             let dg_tx = dg_tx.clone();
             tokio::spawn(async move {
                 let mut buf = vec![0u8; 65536];
-                loop {
-                    match udp.recv_from(&mut buf).await {
-                        Ok((n, src)) => {
-                            if dg_tx.send((buf[..n].to_vec(), src)).await.is_err() {
-                                break;
-                            }
-                        }
-                        Err(_) => break,
+                while let Ok((n, src)) = udp.recv_from(&mut buf).await {
+                    if dg_tx.send((buf[..n].to_vec(), src)).await.is_err() {
+                        break;
                     }
                 }
             });
@@ -1713,7 +1705,7 @@ fn ovpn_prf(secret: &[u8], label: &str, seed: &[u8], out_len: usize) -> Vec<u8> 
     }
     let mut full_seed = label.as_bytes().to_vec();
     full_seed.extend_from_slice(seed);
-    let half = (secret.len() + 1) / 2;
+    let half = secret.len().div_ceil(2);
     let s1 = &secret[..half];
     let s2 = &secret[secret.len() - half..];
     let a = p_hash(|k, d| hmac_md5(k, d).to_vec(), s1, &full_seed, out_len);
@@ -1871,7 +1863,7 @@ fn ovpn_data_decrypt(keys: &OvpnDataKeys, packet: &[u8]) -> Result<Vec<u8>> {
             .map_err(|_| anyhow!("openvpn cbc HMAC mismatch"))?;
         let iv: [u8; 16] = body[0..16].try_into().unwrap();
         let mut plain = body[16..].to_vec();
-        if plain.len() % 16 != 0 {
+        if !plain.len().is_multiple_of(16) {
             bail!("cbc ct not block aligned");
         }
         ovpn_cbc_xform(&keys.recv_key, &iv, &mut plain, false);
@@ -2557,9 +2549,8 @@ impl OvpnOutbound {
                             f.extend_from_slice(&[0x08, 0x00]);
                             f.extend_from_slice(&ip_pkt);
                             f
-                        } else if st.enabled && ip_pkt.len() >= 14 {
-                            ip_pkt.clone() // 已是 ethernet 帧（ARP 回复）
                         } else {
+                            // 已是 ethernet 帧（ARP 回复）或非 TAP 模式
                             ip_pkt.clone()
                         }
                     };
@@ -2843,17 +2834,13 @@ fn parse_server_key_push(buf: &[u8]) -> Option<([u8; 32], [u8; 32], String)> {
 }
 fn parse_push_peer_id(push: &str) -> Option<u32> {
     let idx = push.find("peer-id ")?;
-    push[idx + 8..]
-        .split(|c: char| c == ' ' || c == ',')
-        .next()?
-        .parse()
-        .ok()
+    push[idx + 8..].split([' ', ',']).next()?.parse().ok()
 }
 fn parse_push_ifconfig(push: &str) -> Option<IpAddr> {
     // PUSH_REPLY,...,ifconfig 10.8.0.2 255.255.255.0,...
     let idx = push.find("ifconfig ")?;
     let rest = &push[idx + 9..];
-    let ip_str = rest.split(|c: char| c == ' ' || c == ',').next()?;
+    let ip_str = rest.split([' ', ',']).next()?;
     ip_str.parse().ok()
 }
 fn parse_pem_certs_pub(pem: &str) -> Result<Vec<rustls::pki_types::CertificateDer<'static>>> {
@@ -3012,11 +2999,13 @@ fn alloc_udpgw_conn_id() -> u16 {
 /// 优点是生命周期隔离简单、单个 session 关闭或读出错不会影响其他 UDP 会话，也便于直接基于任意流测试；
 /// 代价是每次 dial_udp 会多开一条 SSH direct-tcpip channel。
 /// 注：未与真实官方 Psiphon 服务器互通验证。
+type PsiphonUdpRx = mpsc::Receiver<Result<(Addr, Vec<u8>)>>;
+
 struct PsiphonUdpSession<W: tokio::io::AsyncWrite + Unpin + Send + 'static> {
     conn_id: u16,
     first_send: AtomicBool,
     writer: Arc<Mutex<W>>,
-    rx: Mutex<mpsc::Receiver<Result<(Addr, Vec<u8>)>>>,
+    rx: Mutex<PsiphonUdpRx>,
 }
 
 #[async_trait]

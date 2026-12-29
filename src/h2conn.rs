@@ -750,7 +750,7 @@ fn h2_err_to_io(err: h2::Error) -> io::Error {
     if err.is_reset() || err.is_go_away() {
         return io::Error::new(io::ErrorKind::ConnectionReset, err.to_string());
     }
-    io::Error::new(io::ErrorKind::Other, err.to_string())
+    io::Error::other(err.to_string())
 }
 
 #[cfg(test)]

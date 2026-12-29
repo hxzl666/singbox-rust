@@ -44,7 +44,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 // Range values: number | "a-b" | "a" | {from,to}
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Range {
     pub from: i64,
     pub to: i64,
@@ -137,12 +137,6 @@ pub struct Xmux {
     pub h_max_request_times: Range,
     pub h_max_reusable_secs: Range,
     pub h_keep_alive_period: i64,
-}
-
-impl Default for Range {
-    fn default() -> Self {
-        Range { from: 0, to: 0 }
-    }
 }
 
 /// Normalized download leg target (`downloadSettings`).
@@ -696,7 +690,7 @@ pub fn parse_config(cfg: &Value) -> Result<XhttpConfig> {
         }
     }
     let server_max_header_bytes = opt_i64(obj, "serverMaxHeaderBytes")?;
-    if server_max_header_bytes < 0 || server_max_header_bytes > 1024 * 1024 {
+    if !(0..=1024 * 1024).contains(&server_max_header_bytes) {
         return Err(anyhow!(
             "xhttp serverMaxHeaderBytes: out of range 0..=1048576"
         ));
@@ -1553,6 +1547,8 @@ fn default_headers(cfg: &XhttpConfig) -> Vec<(String, String)> {
 }
 
 /// Build a client request (stream or packet) with meta + padding.
+// Request builder taking method, authority, scheme, session, seq, body flag, and extra headers across 12 call sites.
+#[allow(clippy::too_many_arguments)]
 fn build_request(
     cfg: &XhttpConfig,
     method: &str,
@@ -3050,9 +3046,7 @@ fn scheme_of(tls_cfg: &Value) -> &'static str {
 /// bytes deadlocks against peers that flush head after body).
 fn bridge_exchange(
     upload: BoxStream,
-    response: std::pin::Pin<
-        Box<dyn std::future::Future<Output = Result<(HttpResponseHead, BoxStream)>> + Send>,
-    >,
+    response: crate::http_types::ResponseFuture,
     guards: Vec<RunningGuard>,
 ) -> BoxStream {
     let (near, far) = tokio::io::duplex(65536);
@@ -3384,7 +3378,7 @@ async fn post_packet(
     seq: u64,
     data: &[u8],
 ) -> PostOutcome {
-    post_packet_inner(cfg, client, authority, scheme, session, seq, data, false).await
+    post_packet_inner(cfg, client, authority, scheme, session, seq, Some(data)).await
 }
 
 async fn post_packet_eof(
@@ -3395,7 +3389,7 @@ async fn post_packet_eof(
     session: &str,
     seq: u64,
 ) -> PostOutcome {
-    post_packet_inner(cfg, client, authority, scheme, session, seq, &[], true).await
+    post_packet_inner(cfg, client, authority, scheme, session, seq, None).await
 }
 
 async fn post_packet_inner(
@@ -3405,10 +3399,13 @@ async fn post_packet_inner(
     scheme: &str,
     session: &str,
     seq: u64,
-    data: &[u8],
-    eof: bool,
+    payload: Option<&[u8]>,
 ) -> PostOutcome {
     use base64::Engine;
+    let (data, eof) = match payload {
+        Some(d) => (d, false),
+        None => (&[][..], true),
+    };
     let mut extra: Vec<(String, String)> = Vec::new();
     let mut body: Vec<u8> = Vec::new();
     match cfg.uplink_data_placement.as_str() {
@@ -3707,7 +3704,6 @@ struct Session {
     activity: Arc<std::sync::atomic::AtomicU64>,
     stream_up_taken: Arc<std::sync::atomic::AtomicBool>,
     get_taken: Arc<std::sync::atomic::AtomicBool>,
-    pending_posts: Arc<std::sync::atomic::AtomicUsize>,
     token: Arc<()>,
 }
 
@@ -3854,7 +3850,6 @@ fn get_or_create_session(
     ));
     let stream_up_taken = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let get_taken = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let pending_posts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     reg.insert(
         key.to_string(),
         Session {
@@ -3866,7 +3861,6 @@ fn get_or_create_session(
             activity: activity.clone(),
             stream_up_taken: stream_up_taken.clone(),
             get_taken: get_taken.clone(),
-            pending_posts: pending_posts.clone(),
             token: token.clone(),
         },
     );
@@ -4007,8 +4001,6 @@ fn get_or_create_session(
                                 last_drain = tokio::time::Instant::now();
                             }
                             pending.insert(seq, (data, reservation));
-                            pending_posts
-                                .store(pending.len(), std::sync::atomic::Ordering::Relaxed);
                             if pending.len() > max_buffered_posts {
                                 // scMaxBufferedPosts exceeded: tear
                                 // down (Xray uploadQueue behaviour).
@@ -4027,8 +4019,6 @@ fn get_or_create_session(
                                 drop(r);
                                 queued_notify.notify_waiters();
                             }
-                            pending_posts
-                                .store(pending.len(), std::sync::atomic::Ordering::Relaxed);
                             if let Some(eseq) = pending_eof {
                                 if next_seq > eseq {
                                     pending_eof = None;
@@ -4998,7 +4988,7 @@ pub async fn serve_conn(
         prefix.push(byte[0]);
         if prefix.len() <= H2_PREFACE.len() && H2_PREFACE.starts_with(&prefix) {
             if prefix.len() == H2_PREFACE.len() {
-                let replay = crate::transport::PrefixStream::new(prefix, stream);
+                let replay = crate::transport::PrefixStream::wrap(prefix, stream);
                 return crate::h2conn::serve_with_params(
                     replay,
                     handler,

@@ -221,6 +221,7 @@ async fn accept_wire_vision(stream: BoxStream, v: &Value) -> Result<Option<Visio
     match tls_accept_vision(stream, &tls_cfg(v)).await? {
         TlsAcceptVision::Proxied => Ok(None),
         TlsAcceptVision::Stream(wire) => {
+            let wire = *wire;
             let tr = transport_cfg(v);
             let tr_type = s(&tr, "type").unwrap_or("").trim();
             if tr_type.is_empty() || tr_type == "tcp" {
@@ -643,7 +644,9 @@ fn vless_rand_between(mut from: i64, mut to: i64) -> i64 {
     }
 }
 
-fn parse_vless_enc_padding(padding: &str) -> Result<(Vec<[i32; 3]>, Vec<[i32; 3]>)> {
+type VlessEncPaddingSpec = (Vec<[i32; 3]>, Vec<[i32; 3]>);
+
+fn parse_vless_enc_padding(padding: &str) -> Result<VlessEncPaddingSpec> {
     let mut lens = Vec::new();
     let mut gaps = Vec::new();
     if padding.is_empty() {
@@ -1840,7 +1843,7 @@ impl AsyncWrite for VlessEncStream {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
-        if let Poll::Pending = this.poll_drain_pending(cx)? {
+        if this.poll_drain_pending(cx)?.is_pending() {
             return Poll::Pending;
         }
         if buf.is_empty() {
@@ -1887,7 +1890,7 @@ impl AsyncWrite for VlessEncStream {
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        if let Poll::Pending = this.poll_drain_pending(cx)? {
+        if this.poll_drain_pending(cx)?.is_pending() {
             return Poll::Pending;
         }
         Pin::new(&mut this.inner).poll_flush(cx)
@@ -1895,7 +1898,7 @@ impl AsyncWrite for VlessEncStream {
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        if let Poll::Pending = this.poll_drain_pending(cx)? {
+        if this.poll_drain_pending(cx)?.is_pending() {
             return Poll::Pending;
         }
         Pin::new(&mut this.inner).poll_shutdown(cx)
@@ -3461,10 +3464,10 @@ async fn anytls_read_frame<R: tokio::io::AsyncRead + Unpin>(
     Ok(Some((head[0], sid, payload)))
 }
 
+type AnytlsPaddingScheme = (u32, std::collections::HashMap<u32, (usize, usize)>);
+
 /// Parse a pushed padding scheme into (stop, index -> (min,max)).
-fn anytls_parse_scheme(
-    text: &str,
-) -> Option<(u32, std::collections::HashMap<u32, (usize, usize)>)> {
+fn anytls_parse_scheme(text: &str) -> Option<AnytlsPaddingScheme> {
     let mut stop = 0u32;
     let mut rules = std::collections::HashMap::new();
     for line in text.lines() {
@@ -3498,9 +3501,8 @@ fn anytls_bridge(wire: BoxStream, first_payload: Vec<u8>, prefix: Vec<u8>) -> Bo
         // Padding scheme pushed by the server (cmd 6) shapes
         // padding frames inserted before PSH frames for record
         // indices < stop.
-        let scheme: Arc<
-            tokio::sync::Mutex<Option<(u32, std::collections::HashMap<u32, (usize, usize)>)>>,
-        > = Arc::new(tokio::sync::Mutex::new(None));
+        let scheme: Arc<tokio::sync::Mutex<Option<AnytlsPaddingScheme>>> =
+            Arc::new(tokio::sync::Mutex::new(None));
         let ww = wire_w.clone();
         let scheme_up = scheme.clone();
         let up = tokio::spawn(async move {
@@ -3553,29 +3555,26 @@ fn anytls_bridge(wire: BoxStream, first_payload: Vec<u8>, prefix: Vec<u8>) -> Bo
         });
         // Guarded: pump abort (near drop) must not detach this sub-pump.
         let _up = crate::transport::AbortOnDrop(up);
-        loop {
-            match anytls_read_frame(&mut wire_r).await {
-                Ok(Some((cmd, _sid, payload))) => match cmd {
-                    ANYTLS_PSH => {
-                        if far_w.write_all(&payload).await.is_err() {
-                            break;
+        while let Ok(Some((cmd, _sid, payload))) = anytls_read_frame(&mut wire_r).await {
+            match cmd {
+                ANYTLS_PSH => {
+                    if far_w.write_all(&payload).await.is_err() {
+                        break;
+                    }
+                }
+                ANYTLS_UPDATE_PADDING_SCHEME => {
+                    if let Ok(text) = std::str::from_utf8(&payload) {
+                        if let Some(parsed) = anytls_parse_scheme(text) {
+                            *scheme.lock().await = Some(parsed);
                         }
                     }
-                    ANYTLS_UPDATE_PADDING_SCHEME => {
-                        if let Ok(text) = std::str::from_utf8(&payload) {
-                            if let Some(parsed) = anytls_parse_scheme(text) {
-                                *scheme.lock().await = Some(parsed);
-                            }
-                        }
-                    }
-                    ANYTLS_FIN => break,
-                    ANYTLS_HEARTBEAT_REQ => {
-                        let mut w = wire_w.lock().await;
-                        let _ = anytls_write_frame(&mut *w, ANYTLS_HEARTBEAT_RESP, 0, &[]).await;
-                    }
-                    _ => {} // padding/settings/alert ignored
-                },
-                _ => break,
+                }
+                ANYTLS_FIN => break,
+                ANYTLS_HEARTBEAT_REQ => {
+                    let mut w = wire_w.lock().await;
+                    let _ = anytls_write_frame(&mut *w, ANYTLS_HEARTBEAT_RESP, 0, &[]).await;
+                }
+                _ => {} // padding/settings/alert ignored
             }
         }
         let _ = far_w.shutdown().await;
@@ -3879,11 +3878,8 @@ async fn handle_vless_udp(
     // bytes and desync framing).
     let (pkt_tx, mut pkt_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
     let reader = tokio::spawn(async move {
-        loop {
-            let len = match r.read_u16().await {
-                Ok(l) => l as usize,
-                Err(_) => break,
-            };
+        while let Ok(l) = r.read_u16().await {
+            let len = l as usize;
             let mut buf = vec![0u8; len];
             if len > 0 && r.read_exact(&mut buf).await.is_err() {
                 break;
@@ -3970,15 +3966,13 @@ async fn handle_trojan_udp(
     // association must not pin its established permit forever.
     let assoc_activity = crate::relay::UdpActivity::new();
     // Capped + idle-reaped session table.
-    let mut sessions: HashMap<
-        Addr,
-        (
-            Arc<dyn UdpSession>,
-            crate::relay::UdpActivity,
-            tokio::task::JoinHandle<()>,
-            tokio::sync::OwnedSemaphorePermit,
-        ),
-    > = HashMap::new();
+    type TrojanUdpSessionEntry = (
+        Arc<dyn UdpSession>,
+        crate::relay::UdpActivity,
+        tokio::task::JoinHandle<()>,
+        tokio::sync::OwnedSemaphorePermit,
+    );
+    let mut sessions: HashMap<Addr, TrojanUdpSessionEntry> = HashMap::new();
     let (pkt_tx, mut pkt_rx) = tokio::sync::mpsc::channel::<(Addr, Vec<u8>)>(64);
     let reader = tokio::spawn(async move {
         loop {
@@ -5065,7 +5059,7 @@ mod tests {
 
         // 2) Invalid encryption/decryption strings rejected
         let (_, good_enc) = gen_x25519_enc_pair("native", "600s", "1rtt", "");
-        let good_key = good_enc.split('.').last().unwrap();
+        let good_key = good_enc.split('.').next_back().unwrap();
         for bad_enc in [
             "unknown-proto",
             "mlkem768x25519plus.badmode.1rtt.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
@@ -5783,7 +5777,7 @@ mod tests {
         v.extend_from_slice(&(content.len() as u16).to_be_bytes());
         v.extend_from_slice(&(pad_len as u16).to_be_bytes());
         v.extend_from_slice(content);
-        v.extend(std::iter::repeat(0xABu8).take(pad_len));
+        v.extend(std::iter::repeat_n(0xABu8, pad_len));
         v
     }
 
@@ -6098,7 +6092,7 @@ mod tests {
                 .await
                 .unwrap()
                 {
-                    TlsAcceptVision::Stream(w) => w,
+                    TlsAcceptVision::Stream(w) => *w,
                     TlsAcceptVision::Proxied => panic!("plain TLS must not proxy"),
                 };
                 fake_vision_direct_server(wire, uuid).await;
@@ -6133,7 +6127,7 @@ mod tests {
                     .await
                     .unwrap()
                 {
-                    TlsAcceptVision::Stream(w) => w,
+                    TlsAcceptVision::Stream(w) => *w,
                     TlsAcceptVision::Proxied => panic!("authenticated REALITY must not proxy"),
                 };
                 fake_vision_direct_server(wire, uuid).await;
@@ -6235,7 +6229,7 @@ mod tests {
                 .await
                 .unwrap()
                 {
-                    TlsAcceptVision::Stream(w) => w,
+                    TlsAcceptVision::Stream(w) => *w,
                     TlsAcceptVision::Proxied => panic!("plain TLS must not proxy"),
                 };
                 read_vless_header(&mut wire).await;
@@ -6438,7 +6432,7 @@ mod tests {
                 .await
                 .unwrap()
                 {
-                    TlsAcceptVision::Stream(w) => w,
+                    TlsAcceptVision::Stream(w) => *w,
                     TlsAcceptVision::Proxied => panic!("plain TLS must not proxy"),
                 };
                 read_vless_header(&mut wire).await;
@@ -6514,7 +6508,7 @@ mod tests {
                 .await
                 .unwrap()
                 {
-                    TlsAcceptVision::Stream(w) => w,
+                    TlsAcceptVision::Stream(w) => *w,
                     TlsAcceptVision::Proxied => panic!("plain TLS must not proxy"),
                 };
                 read_vless_header(&mut wire).await;

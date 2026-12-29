@@ -1430,7 +1430,7 @@ pub async fn tls_accept(stream: BoxStream, cfg: &Value) -> Result<TlsAccept> {
 
 /// Accept-side TLS result for VLESS Vision (extractable wire).
 pub enum TlsAcceptVision {
-    Stream(VisionWire),
+    Stream(Box<VisionWire>),
     Proxied,
 }
 
@@ -1447,15 +1447,15 @@ pub async fn tls_accept_vision(stream: BoxStream, cfg: &Value) -> Result<TlsAcce
         });
     }
     match tls_acceptor(cfg)? {
-        None => Ok(TlsAcceptVision::Stream(VisionWire::boxed(stream))),
-        Some(acc) => Ok(TlsAcceptVision::Stream(VisionWire::Server(
+        None => Ok(TlsAcceptVision::Stream(Box::new(VisionWire::boxed(stream)))),
+        Some(acc) => Ok(TlsAcceptVision::Stream(Box::new(VisionWire::Server(
             tokio::time::timeout(
                 std::time::Duration::from_secs(30),
                 acc.accept(RecordGatedStream::new(stream)),
             )
             .await
             .map_err(|_| anyhow!("tls server handshake timeout"))??,
-        ))),
+        )))),
     }
 }
 

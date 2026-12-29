@@ -351,18 +351,18 @@ impl Cfb {
         b
     }
     pub fn encrypt(&mut self, data: &mut [u8]) {
-        for i in 0..data.len() {
+        for byte in data.iter_mut() {
             let ks = self.next_byte();
-            data[i] ^= ks;
+            *byte ^= ks;
             let idx = (self.pos - 1) % 16;
-            self.feedback[idx] = data[i];
+            self.feedback[idx] = *byte;
         }
     }
     pub fn decrypt(&mut self, data: &mut [u8]) {
-        for i in 0..data.len() {
-            let cipher = data[i];
+        for byte in data.iter_mut() {
+            let cipher = *byte;
             let ks = self.next_byte();
-            data[i] ^= ks;
+            *byte ^= ks;
             let idx = (self.pos - 1) % 16;
             self.feedback[idx] = cipher;
         }
@@ -837,19 +837,14 @@ fn legacy_bridge(
             }
         }
         let mut raw_buf = vec![0u8; 8192];
-        loop {
-            match read_chunk(&mut read_dir, &mut wire_r, &mut raw_buf).await {
-                Ok(data) => {
-                    if data.is_empty() {
-                        break;
-                    }
-                    if far_w.write_all(&data).await.is_err() {
-                        break;
-                    }
-                    let _ = far_w.flush().await;
-                }
-                Err(_) => break,
+        while let Ok(data) = read_chunk(&mut read_dir, &mut wire_r, &mut raw_buf).await {
+            if data.is_empty() {
+                break;
             }
+            if far_w.write_all(&data).await.is_err() {
+                break;
+            }
+            let _ = far_w.flush().await;
         }
         let _ = far_w.shutdown().await;
     });
@@ -1104,17 +1099,12 @@ pub async fn serve_udp(
         }
     });
     let mut raw_buf = vec![0u8; 65535];
-    loop {
-        match read_chunk(&mut up_dir, &mut wire_r, &mut raw_buf).await {
-            Ok(data) => {
-                if data.is_empty() {
-                    break;
-                }
-                if upstream.send(&req.dest, &data).await.is_err() {
-                    break;
-                }
-            }
-            Err(_) => break,
+    while let Ok(data) = read_chunk(&mut up_dir, &mut wire_r, &mut raw_buf).await {
+        if data.is_empty() {
+            break;
+        }
+        if upstream.send(&req.dest, &data).await.is_err() {
+            break;
         }
     }
     down.abort();

@@ -615,9 +615,11 @@ fn derive_bucket_key(hashed: &[u8; 32], bucket: u64) -> [u8; 32] {
     pbkdf2_hmac_sha256_32(hashed, &time_salt, 64)
 }
 
+type KeyCacheMap = HashMap<(String, u64), [u8; 32]>;
+
 #[derive(Clone, Default)]
 struct KeyCache {
-    inner: Arc<StdMutex<HashMap<(String, u64), [u8; 32]>>>,
+    inner: Arc<StdMutex<KeyCacheMap>>,
 }
 
 impl KeyCache {
@@ -1095,7 +1097,7 @@ fn try_decrypt_metadata(
             others.push(idx);
         }
     }
-    for idx in hint_matched.into_iter().chain(others.into_iter()) {
+    for idx in hint_matched.into_iter().chain(others) {
         if let Some(found) = try_user(idx) {
             return Some(found);
         }
@@ -1574,12 +1576,11 @@ fn spawn_session(
                                 exp = exp.wrapping_add(1);
                             }
                             rx_expected.store(exp, Ordering::Release);
-                        } else if sseq > exp {
-                            if reorder_buf.len() < UDP_MAX_REORDER
-                                && sseq.wrapping_sub(exp) < (UDP_MAX_REORDER as u32 * 2)
-                            {
-                                reorder_insert(&mut reorder_buf, sseq, seg.payload, queued_guard);
-                            }
+                        } else if sseq > exp
+                            && reorder_buf.len() < UDP_MAX_REORDER
+                            && sseq.wrapping_sub(exp) < (UDP_MAX_REORDER as u32 * 2)
+                        {
+                            reorder_insert(&mut reorder_buf, sseq, seg.payload, queued_guard);
                         }
                         let _ = rx_tx
                             .send_data_seg(tx_ack_type, session_id, 0, exp, &[])
@@ -2416,27 +2417,20 @@ async fn handle_server_udp_associate_idle(
     // Past the cap new destinations are refused *before* dialling
     // (previously they dialled + spawned a pump every packet and
     // were simply not cached: unbounded tasks/sockets).
-    let mut assoc: HashMap<
-        Addr,
-        (
-            Arc<dyn UdpSession>,
-            crate::relay::UdpActivity,
-            tokio::task::JoinHandle<()>,
-            tokio::sync::OwnedSemaphorePermit,
-        ),
-    > = HashMap::new();
+    type MieruUdpAssocEntry = (
+        Arc<dyn UdpSession>,
+        crate::relay::UdpActivity,
+        tokio::task::JoinHandle<()>,
+        tokio::sync::OwnedSemaphorePermit,
+    );
+    let mut assoc: HashMap<Addr, MieruUdpAssocEntry> = HashMap::new();
     // Reader task so idle pruning ticks even when the client is
     // silent (cancelling a framed read mid-packet would corrupt it).
     let (pkt_tx, mut pkt_rx) = tokio::sync::mpsc::channel::<(Addr, Vec<u8>)>(64);
     let reader = tokio::spawn(async move {
-        loop {
-            match read_udp_encap(&mut rd).await {
-                Ok(x) => {
-                    if pkt_tx.send(x).await.is_err() {
-                        break;
-                    }
-                }
-                Err(_) => break,
+        while let Ok(x) = read_udp_encap(&mut rd).await {
+            if pkt_tx.send(x).await.is_err() {
+                break;
             }
         }
     });
@@ -2511,35 +2505,28 @@ async fn handle_server_udp_associate_idle(
             let poison_r = poisoned.clone();
             let poison_flag_r = poison_flag.clone();
             let handle = tokio::spawn(async move {
-                loop {
-                    match sess_rx.recv().await {
-                        Ok((src, payload)) => {
-                            act_r.touch();
-                            assoc_act_r.touch();
-                            if let Ok(frame) = encode_udp_encap(&src, &payload) {
-                                let mut w = wr_rx.lock().await;
-                                let Some(writer) = w.as_mut() else {
-                                    break; // poisoned by another pump
-                                };
-                                let written = tokio::time::timeout(
-                                    std::time::Duration::from_secs(30),
-                                    async {
-                                        writer.write_all(&frame).await?;
-                                        writer.flush().await
-                                    },
-                                )
-                                .await;
-                                if !matches!(written, Ok(Ok(()))) {
-                                    // Possible half-frame on the wire:
-                                    // poison + close whole association.
-                                    *w = None;
-                                    poison_flag_r.store(true, Ordering::Release);
-                                    poison_r.notify_waiters();
-                                    break;
-                                }
-                            }
+                while let Ok((src, payload)) = sess_rx.recv().await {
+                    act_r.touch();
+                    assoc_act_r.touch();
+                    if let Ok(frame) = encode_udp_encap(&src, &payload) {
+                        let mut w = wr_rx.lock().await;
+                        let Some(writer) = w.as_mut() else {
+                            break; // poisoned by another pump
+                        };
+                        let written =
+                            tokio::time::timeout(std::time::Duration::from_secs(30), async {
+                                writer.write_all(&frame).await?;
+                                writer.flush().await
+                            })
+                            .await;
+                        if !matches!(written, Ok(Ok(()))) {
+                            // Possible half-frame on the wire:
+                            // poison + close whole association.
+                            *w = None;
+                            poison_flag_r.store(true, Ordering::Release);
+                            poison_r.notify_waiters();
+                            break;
                         }
-                        Err(_) => break,
                     }
                 }
             });

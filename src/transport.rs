@@ -68,7 +68,7 @@ pub struct PrefixStream {
     inner: BoxStream,
 }
 impl PrefixStream {
-    pub fn new(prefix: Vec<u8>, inner: BoxStream) -> BoxStream {
+    pub fn wrap(prefix: Vec<u8>, inner: BoxStream) -> BoxStream {
         if prefix.is_empty() {
             inner
         } else {
@@ -362,46 +362,43 @@ fn ws_bridge(stream: BoxStream, is_client: bool, early: Vec<u8>) -> BoxStream {
         }));
         let mut frag: Vec<u8> = Vec::new();
         let mut frag_res = CoalescedReservation::new();
-        loop {
-            match ws_read_frame(&mut wire_r).await {
-                Ok(Some((fin, opcode, payload, reservation))) => match opcode {
-                    0x8 => break,
-                    // Control frames are <=125B by RFC6455; a giant
-                    // ping must not be echoed back as a giant pong
-                    // (allocation + wire-mutex hold).
-                    0x9 if payload.len() > 125 => break,
-                    0x9 => {
-                        let mut w = wire_w.lock().await;
-                        let _ = ws_write_frame(&mut *w, 0xA, &payload, is_client).await;
+        while let Ok(Some((fin, opcode, payload, reservation))) = ws_read_frame(&mut wire_r).await {
+            match opcode {
+                0x8 => break,
+                // Control frames are <=125B by RFC6455; a giant
+                // ping must not be echoed back as a giant pong
+                // (allocation + wire-mutex hold).
+                0x9 if payload.len() > 125 => break,
+                0x9 => {
+                    let mut w = wire_w.lock().await;
+                    let _ = ws_write_frame(&mut *w, 0xA, &payload, is_client).await;
+                }
+                0xA => {}
+                0x0..=0x2 => {
+                    if frag.len() + payload.len() > 1024 * 1024 {
+                        break; // fragmented message too large
                     }
-                    0xA => {}
-                    0x0 | 0x1 | 0x2 => {
-                        if frag.len() + payload.len() > 1024 * 1024 {
-                            break; // fragmented message too large
-                        }
-                        // Reassembly copy stays charged to the global
-                        // budget until delivered, coalesced in 4KiB
-                        // steps (per-frame reservations let 1-byte
-                        // continuations stack uncharged). The frame's
-                        // own reservation drops after the copy; the
-                        // coalesced charge covers the frag buffer.
-                        let needed = frag.len() + payload.len();
-                        drop(reservation);
-                        if !frag_res.ensure(needed) {
+                    // Reassembly copy stays charged to the global
+                    // budget until delivered, coalesced in 4KiB
+                    // steps (per-frame reservations let 1-byte
+                    // continuations stack uncharged). The frame's
+                    // own reservation drops after the copy; the
+                    // coalesced charge covers the frag buffer.
+                    let needed = frag.len() + payload.len();
+                    drop(reservation);
+                    if !frag_res.ensure(needed) {
+                        break;
+                    }
+                    frag.extend_from_slice(&payload);
+                    if fin {
+                        if far_w.write_all(&frag).await.is_err() {
                             break;
                         }
-                        frag.extend_from_slice(&payload);
-                        if fin {
-                            if far_w.write_all(&frag).await.is_err() {
-                                break;
-                            }
-                            frag.clear();
-                            frag.shrink_to_fit();
-                            frag_res.clear();
-                        }
+                        frag.clear();
+                        frag.shrink_to_fit();
+                        frag_res.clear();
                     }
-                    _ => break,
-                },
+                }
                 _ => break,
             }
         }
@@ -648,72 +645,71 @@ fn grpc_bridge(stream: BoxStream, is_client: bool, service: String, host: String
         let mut sent_headers = is_client;
         let mut grpc_buf: Vec<u8> = Vec::new();
         let mut grpc_res = CoalescedReservation::new();
-        loop {
-            match h2_read_frame(&mut wire_r).await {
-                Ok(Some((typ, flags, sid, payload, reservation))) => match typ {
-                    0 => {
-                        if grpc_buf.len() + payload.len() > 1024 * 1024 {
-                            break; // incomplete grpc message too large
+        while let Ok(Some((typ, flags, sid, payload, reservation))) =
+            h2_read_frame(&mut wire_r).await
+        {
+            match typ {
+                0 => {
+                    if grpc_buf.len() + payload.len() > 1024 * 1024 {
+                        break; // incomplete grpc message too large
+                    }
+                    // Coalesced charge for the partial-message
+                    // buffer (see CoalescedReservation); the
+                    // frame reservation drops after unwrap.
+                    let needed = grpc_buf.len() + payload.len();
+                    drop(reservation);
+                    if !grpc_res.ensure(needed) {
+                        break;
+                    }
+                    for msg in grpc_unwrap(&mut grpc_buf, &payload) {
+                        if far_w.write_all(&msg).await.is_err() {
+                            drop(up);
+                            return;
                         }
-                        // Coalesced charge for the partial-message
-                        // buffer (see CoalescedReservation); the
-                        // frame reservation drops after unwrap.
-                        let needed = grpc_buf.len() + payload.len();
-                        drop(reservation);
-                        if !grpc_res.ensure(needed) {
-                            break;
-                        }
-                        for msg in grpc_unwrap(&mut grpc_buf, &payload) {
-                            if far_w.write_all(&msg).await.is_err() {
-                                drop(up);
-                                return;
-                            }
-                        }
-                        if grpc_buf.is_empty() {
-                            grpc_res.clear();
-                            grpc_buf.shrink_to_fit();
-                        }
+                    }
+                    if grpc_buf.is_empty() {
+                        grpc_res.clear();
+                        grpc_buf.shrink_to_fit();
+                    }
+                    let mut w = wire_w.lock().await;
+                    let inc = (payload.len() as u32).max(1).to_be_bytes();
+                    let _ = w.write_all(&h2_frame(8, 0, 0, &inc)).await;
+                    if sid != 0 {
+                        let _ = w.write_all(&h2_frame(8, 0, sid, &inc)).await;
+                    }
+                    if flags & 0x1 != 0 {
+                        break;
+                    }
+                }
+                1 => {
+                    if !sent_headers {
+                        sent_headers = true;
+                        let mut hp = Vec::new();
+                        hp.extend(hpack_literal(":status", "200"));
+                        hp.extend(hpack_literal("content-type", "application/grpc"));
                         let mut w = wire_w.lock().await;
-                        let inc = (payload.len() as u32).max(1).to_be_bytes();
-                        let _ = w.write_all(&h2_frame(8, 0, 0, &inc)).await;
-                        if sid != 0 {
-                            let _ = w.write_all(&h2_frame(8, 0, sid, &inc)).await;
-                        }
-                        if flags & 0x1 != 0 {
-                            break;
-                        }
+                        let _ = w.write_all(&h2_frame(1, 0x4, stream_id, &hp)).await;
                     }
-                    1 => {
-                        if !sent_headers {
-                            sent_headers = true;
-                            let mut hp = Vec::new();
-                            hp.extend(hpack_literal(":status", "200"));
-                            hp.extend(hpack_literal("content-type", "application/grpc"));
-                            let mut w = wire_w.lock().await;
-                            let _ = w.write_all(&h2_frame(1, 0x4, stream_id, &hp)).await;
-                        }
-                        if flags & 0x1 != 0 {
-                            break;
-                        }
+                    if flags & 0x1 != 0 {
+                        break;
                     }
-                    4 => {
-                        if flags & 0x1 == 0 {
-                            let mut w = wire_w.lock().await;
-                            let _ = w.write_all(&h2_frame(4, 0x1, 0, &[])).await;
-                        }
+                }
+                4 => {
+                    if flags & 0x1 == 0 {
+                        let mut w = wire_w.lock().await;
+                        let _ = w.write_all(&h2_frame(4, 0x1, 0, &[])).await;
                     }
-                    6 => {
-                        // PING payload is exactly 8B; anything else
-                        // is not echoed (allocation/lock hold).
-                        if flags & 0x1 == 0 && payload.len() == 8 {
-                            let mut w = wire_w.lock().await;
-                            let _ = w.write_all(&h2_frame(6, 0x1, 0, &payload)).await;
-                        }
+                }
+                6 => {
+                    // PING payload is exactly 8B; anything else
+                    // is not echoed (allocation/lock hold).
+                    if flags & 0x1 == 0 && payload.len() == 8 {
+                        let mut w = wire_w.lock().await;
+                        let _ = w.write_all(&h2_frame(6, 0x1, 0, &payload)).await;
                     }
-                    7 => break,
-                    _ => {}
-                },
-                _ => break,
+                }
+                7 => break,
+                _ => {}
             }
         }
         let _ = far_w.shutdown().await;

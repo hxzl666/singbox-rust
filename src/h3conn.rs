@@ -742,7 +742,8 @@ async fn handle_peer_uni_stream(
                         }
                         on_event(UniEvent::Goaway);
                     }
-                    FRAME_CANCEL_PUSH | FRAME_MAX_PUSH_ID | _ => {
+                    // Includes FRAME_CANCEL_PUSH, FRAME_MAX_PUSH_ID, and unknown/GREASE frames.
+                    _ => {
                         unknown_frames += 1;
                         unknown_bytes = unknown_bytes.saturating_add(frame_len);
                         if unknown_frames > 1024 || unknown_bytes > 16 * 1024 * 1024 {
@@ -1240,7 +1241,7 @@ fn read_err_to_io(e: quinn::ReadError) -> io::Error {
             io::ErrorKind::ConnectionAborted,
             format!("h3 connection lost: {c}"),
         ),
-        other => io::Error::new(io::ErrorKind::Other, format!("h3 stream read: {other}")),
+        other => io::Error::other(format!("h3 stream read: {other}")),
     }
 }
 

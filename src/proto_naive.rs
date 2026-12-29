@@ -2507,11 +2507,8 @@ async fn handle_uot_inbound(
 
         let (pkt_tx, mut pkt_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
         let _reader = crate::transport::AbortOnDrop(tokio::spawn(async move {
-            loop {
-                let len = match r.read_u16().await {
-                    Ok(l) => l as usize,
-                    Err(_) => break,
-                };
+            while let Ok(l) = r.read_u16().await {
+                let len = l as usize;
                 let mut buf = vec![0u8; len];
                 if len > 0 && r.read_exact(&mut buf).await.is_err() {
                     break;
@@ -4742,7 +4739,7 @@ mod tests {
             wire.extend_from_slice(&(payload.len() as u16).to_be_bytes());
             wire.push(pad_len);
             wire.extend_from_slice(payload.as_bytes());
-            wire.extend(std::iter::repeat(0u8).take(pad_len as usize));
+            wire.extend(std::iter::repeat_n(0u8, pad_len as usize));
             expected.extend_from_slice(payload.as_bytes());
         }
         let raw_tail = b"RAW_9TH_BYTES_UNFRAMED_12345";
@@ -5180,7 +5177,7 @@ mod tests {
         .unwrap();
 
         // >1 MiB echo roundtrip across 2 concurrent streams
-        let payload: Vec<u8> = (0..(1_100_000usize)).map(|i| (i % 251) as u8).collect();
+        let payload: Vec<u8> = (0..1_100_000usize).map(|i| (i % 251) as u8).collect();
         let dest = Addr::Socket(echo_addr);
         let mut s1 = ob.dial_tcp(&dest).await.unwrap();
         let mut s2 = ob.dial_tcp(&dest).await.unwrap();

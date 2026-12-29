@@ -354,12 +354,8 @@ fn derive_key(psk: &str, salt: &[u8], version: u8) -> Result<Vec<u8>> {
 /// and receive: for `i` in `0..padding.len()` while `2*i < payload_ct.len()`,
 /// swap `padding[i]` and `payload_ct[2*i]`.
 fn swap_padding(padding: &mut [u8], payload_ct: &mut [u8]) {
-    for i in 0..padding.len() {
-        let j = 2 * i;
-        if j >= payload_ct.len() {
-            break;
-        }
-        std::mem::swap(&mut padding[i], &mut payload_ct[j]);
+    for (p, c) in padding.iter_mut().zip(payload_ct.iter_mut().step_by(2)) {
+        std::mem::swap(p, c);
     }
 }
 
@@ -749,7 +745,7 @@ async fn obfs_http_server(mut wire: BoxStream) -> Result<BoxStream> {
     };
     wire.write_all(resp.as_bytes()).await?;
     wire.flush().await?;
-    Ok(PrefixStream::new(leftover, wire))
+    Ok(PrefixStream::wrap(leftover, wire))
 }
 
 fn build_fake_client_hello(sni: &str) -> Vec<u8> {
@@ -1489,7 +1485,7 @@ async fn server_handshake(
     rand::thread_rng().fill_bytes(&mut server_salt);
     let enc_key = derive_key(&winning_psk, &server_salt, cfg.version)?;
 
-    let wire = PrefixStream::new(first_hdr_ct, wire);
+    let wire = PrefixStream::wrap(first_hdr_ct, wire);
     let (wire_r, wire_w) = tokio::io::split(wire);
     let mut snell_r = SnellFrameReader::new(wire_r, cfg.version, cipher, dec_key);
     let snell_w = SnellFrameWriter::new(wire_w, cfg.version, cipher, enc_key, server_salt);
@@ -1592,7 +1588,7 @@ async fn handle_conn(
                     };
                     tokio::join!(u2c, c2u);
                 });
-                let stream = PrefixStream::new(buf, deframed);
+                let stream = PrefixStream::wrap(buf, deframed);
                 // Reuse the permit taken for an earlier Ping/Reuse
                 // request instead of double-counting at quota edge.
                 return match established.take() {
@@ -1759,25 +1755,18 @@ async fn handle_udp_over_tcp(
 
     // Capped + idle-reaped session table; past the cap a new
     // destination's packet is dropped, the association survives.
-    let mut sessions: HashMap<
-        String,
-        (
-            Arc<dyn UdpSession>,
-            crate::relay::UdpActivity,
-            tokio::task::JoinHandle<()>,
-            tokio::sync::OwnedSemaphorePermit,
-        ),
-    > = HashMap::new();
+    type SnellUdpSessionEntry = (
+        Arc<dyn UdpSession>,
+        crate::relay::UdpActivity,
+        tokio::task::JoinHandle<()>,
+        tokio::sync::OwnedSemaphorePermit,
+    );
+    let mut sessions: HashMap<String, SnellUdpSessionEntry> = HashMap::new();
     let (pkt_tx, mut pkt_rx) = tokio::sync::mpsc::channel::<(Addr, Vec<u8>)>(64);
     let reader_task = tokio::spawn(async move {
-        loop {
-            match read_udp_datagram(&mut reader).await {
-                Ok(Some(pkt)) => {
-                    if pkt_tx.send(pkt).await.is_err() {
-                        break;
-                    }
-                }
-                _ => break,
+        while let Ok(Some(pkt)) = read_udp_datagram(&mut reader).await {
+            if pkt_tx.send(pkt).await.is_err() {
+                break;
             }
         }
     });
@@ -2104,9 +2093,8 @@ mod tests {
         let mut buf = [0u8; 6];
         let read_res =
             tokio::time::timeout(Duration::from_secs(10), stream.read_exact(&mut buf)).await;
-        match read_res {
-            Ok(Ok(_)) => panic!("expected failure/close with wrong psk, but read echoed bytes"),
-            Ok(Err(_)) | Err(_) => {}
+        if let Ok(Ok(_)) = read_res {
+            panic!("expected failure/close with wrong psk, but read echoed bytes");
         }
         server_task.abort();
     }

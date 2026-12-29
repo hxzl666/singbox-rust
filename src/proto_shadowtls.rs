@@ -650,10 +650,9 @@ impl ShadowTlsInboundCfg {
                     && lower.len() > suffix.len() + 1
                     && lower.ends_with(suffix)
                     && lower.as_bytes()[lower.len() - suffix.len() - 1] == b'.'
+                    && best.map(|(l, _)| suffix.len() > l).unwrap_or(true)
                 {
-                    if best.map(|(l, _)| suffix.len() > l).unwrap_or(true) {
-                        best = Some((suffix.len(), addr));
-                    }
+                    best = Some((suffix.len(), addr));
                 }
             }
         }
@@ -948,9 +947,9 @@ impl TranscriptHash {
 
     fn empty_hash(cipher: Tls13Cipher) -> Vec<u8> {
         if cipher.is_sha384() {
-            <Sha384 as sha2::Digest>::digest(&[]).to_vec()
+            <Sha384 as sha2::Digest>::digest([]).to_vec()
         } else {
-            <Sha256 as sha2::Digest>::digest(&[]).to_vec()
+            <Sha256 as sha2::Digest>::digest([]).to_vec()
         }
     }
 }
@@ -1259,15 +1258,13 @@ fn parse_tls13_server_hello(payload: &[u8]) -> Result<ParsedServerHello> {
                         supported_version = Some(u16::from_be_bytes([data[0], data[1]]));
                     }
                 }
-                0x0033 => {
-                    if data.len() == 36 {
-                        let group = u16::from_be_bytes([data[0], data[1]]);
-                        let klen = u16::from_be_bytes([data[2], data[3]]) as usize;
-                        if group == 0x001d && klen == 32 {
-                            let mut pk = [0u8; 32];
-                            pk.copy_from_slice(&data[4..36]);
-                            server_x25519_pub = Some(pk);
-                        }
+                0x0033 if data.len() == 36 => {
+                    let group = u16::from_be_bytes([data[0], data[1]]);
+                    let klen = u16::from_be_bytes([data[2], data[3]]) as usize;
+                    if group == 0x001d && klen == 32 {
+                        let mut pk = [0u8; 32];
+                        pk.copy_from_slice(&data[4..36]);
+                        server_x25519_pub = Some(pk);
                     }
                 }
                 _ => {}
@@ -1372,8 +1369,7 @@ fn verify_v3_cert_and_sig(
         .map_err(|e| anyhow!("shadowtls v3: CertificateVerify signature invalid: {e:?}"))?;
 
     // 2. Verify certificate chain against webpki-roots + custom CA PEM anchors
-    let mut anchors: Vec<TrustAnchor<'static>> =
-        webpki_roots::TLS_SERVER_ROOTS.iter().cloned().collect();
+    let mut anchors: Vec<TrustAnchor<'static>> = webpki_roots::TLS_SERVER_ROOTS.to_vec();
     for ca_der in &tls.custom_ca_ders {
         let cert_der = CertificateDer::from(ca_der.as_slice());
         let anchor = webpki::anchor_from_trusted_cert(&cert_der)
@@ -2199,7 +2195,7 @@ async fn v2_client_handshake(
         let _ = tokio::join!(write_task, read_task);
     });
 
-    Ok(PrefixStream::new(buffered_plain, data_stream))
+    Ok(PrefixStream::wrap(buffered_plain, data_stream))
 }
 
 async fn serve_v2_conn(
@@ -2423,7 +2419,7 @@ async fn v1_client_handshake(stream: BoxStream, tls: &ClientTlsCfg) -> Result<Bo
     let (leftover, stream) = reader.into_parts();
     let mut prefix = buffered_plain;
     prefix.extend_from_slice(&leftover);
-    Ok(PrefixStream::new(prefix, stream))
+    Ok(PrefixStream::wrap(prefix, stream))
 }
 
 async fn serve_v1_conn(
@@ -2935,9 +2931,8 @@ mod tests {
                 let _ = s.flush().await;
                 let mut buf = [0u8; 15];
                 let res = tokio::time::timeout(Duration::from_millis(500), s.read(&mut buf)).await;
-                match res {
-                    Ok(Ok(n)) => assert_eq!(n, 0, "wrong password must not receive echo data"),
-                    Ok(Err(_)) | Err(_) => {}
+                if let Ok(Ok(n)) = res {
+                    assert_eq!(n, 0, "wrong password must not receive echo data");
                 }
             }
 

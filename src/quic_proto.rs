@@ -414,7 +414,7 @@ async fn server_udp_session<K, F>(
             }
             // Reaped/replaced while dialling: drop fresh session
             // (send_task aborts with its AbortOnDrop).
-            _ => return,
+            _ => {}
         }
     });
 }
@@ -571,7 +571,7 @@ fn spawn_auth_deadline(
     });
 }
 
-fn tls_obj<'a>(v: &'a Value) -> Option<&'a Value> {
+fn tls_obj(v: &Value) -> Option<&Value> {
     v.get("tls")
 }
 fn tls_str<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
@@ -2414,20 +2414,12 @@ async fn hy2_serve_conn(
                     &udp_dial,
                     move |reply_sess, sess_activity| {
                         crate::transport::AbortOnDrop(tokio::spawn(async move {
-                            loop {
-                                match reply_sess.recv().await {
-                                    Ok((src, data)) => {
-                                        sess_activity.touch();
-                                        reply_activity.touch();
-                                        let out = hy2_udp_encode(sid, 0, &src, &data);
-                                        if reply_conn
-                                            .send_datagram(bytes::Bytes::from(out))
-                                            .is_err()
-                                        {
-                                            break;
-                                        }
-                                    }
-                                    Err(_) => break,
+                            while let Ok((src, data)) = reply_sess.recv().await {
+                                sess_activity.touch();
+                                reply_activity.touch();
+                                let out = hy2_udp_encode(sid, 0, &src, &data);
+                                if reply_conn.send_datagram(bytes::Bytes::from(out)).is_err() {
+                                    break;
                                 }
                             }
                             server_udp_remove_if(&reply_sessions, &sid, &reply_sess).await;
@@ -2446,13 +2438,9 @@ async fn hy2_serve_conn(
             while let Ok(mut uni) = conn.accept_uni().await {
                 tokio::spawn(async move {
                     let mut buf = [0u8; 4096];
-                    loop {
-                        match tokio::time::timeout(Duration::from_secs(900), uni.read(&mut buf))
-                            .await
-                        {
-                            Ok(Ok(Some(_))) => continue,
-                            _ => break,
-                        }
+                    while let Ok(Ok(Some(_))) =
+                        tokio::time::timeout(Duration::from_secs(900), uni.read(&mut buf)).await
+                    {
                     }
                 });
             }
@@ -2555,12 +2543,9 @@ async fn hy2_serve_conn(
                 let _ = write_all_timed(&mut send, &resp, "resp").await;
                 // 保持 auth stream 打开直到客户端关闭
                 let mut buf = [0u8; 1024];
-                loop {
-                    match tokio::time::timeout(Duration::from_secs(900), recv.read(&mut buf)).await
-                    {
-                        Ok(Ok(Some(_))) => continue,
-                        _ => break,
-                    }
+                while let Ok(Ok(Some(_))) =
+                    tokio::time::timeout(Duration::from_secs(900), recv.read(&mut buf)).await
+                {
                 }
             } else {
                 // hy2 TCP 请求：已读首字节，需拼回 varint。
@@ -2975,37 +2960,30 @@ async fn tuic_serve_conn(
             udp_dial,
             move |reply_sess, sess_activity| {
                 crate::transport::AbortOnDrop(tokio::spawn(async move {
-                    loop {
-                        match reply_sess.recv().await {
-                            Ok((src, data)) => {
-                                sess_activity.touch();
-                                reply_activity.touch();
-                                let mut out = vec![5u8, 2u8];
-                                out.extend_from_slice(&assoc.to_be_bytes());
-                                out.extend_from_slice(&0u16.to_be_bytes());
-                                out.push(1);
-                                out.push(0);
-                                tuic_write_addr(&mut out, &src);
-                                out.extend_from_slice(&data);
-                                if native {
-                                    if reply_conn.send_datagram(bytes::Bytes::from(out)).is_err() {
-                                        break;
-                                    }
-                                } else if let Some(mut uni) =
-                                    open_uni_best_effort(&reply_conn).await
-                                {
-                                    if write_all_timed(&mut uni, &out, "tuic udp reply")
-                                        .await
-                                        .is_err()
-                                    {
-                                        break;
-                                    }
-                                    let _ = uni.finish();
-                                } else {
-                                    break;
-                                }
+                    while let Ok((src, data)) = reply_sess.recv().await {
+                        sess_activity.touch();
+                        reply_activity.touch();
+                        let mut out = vec![5u8, 2u8];
+                        out.extend_from_slice(&assoc.to_be_bytes());
+                        out.extend_from_slice(&0u16.to_be_bytes());
+                        out.push(1);
+                        out.push(0);
+                        tuic_write_addr(&mut out, &src);
+                        out.extend_from_slice(&data);
+                        if native {
+                            if reply_conn.send_datagram(bytes::Bytes::from(out)).is_err() {
+                                break;
                             }
-                            Err(_) => break,
+                        } else if let Some(mut uni) = open_uni_best_effort(&reply_conn).await {
+                            if write_all_timed(&mut uni, &out, "tuic udp reply")
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                            let _ = uni.finish();
+                        } else {
+                            break;
                         }
                     }
                     server_udp_remove_if(&reply_sessions, &assoc, &reply_sess).await;
@@ -3542,7 +3520,7 @@ impl MasqueTcpStream {
                     }
                     Ok(None) => break,
                     Err(e) => {
-                        let _ = tx.send(Err(io::Error::new(io::ErrorKind::Other, e))).await;
+                        let _ = tx.send(Err(io::Error::other(e))).await;
                         break;
                     }
                 }
@@ -3628,7 +3606,7 @@ impl AsyncWrite for MasqueTcpStream {
             )));
         }
         // 先排空上一帧（提供自然背压，避免无限积压或死锁）
-        if let Poll::Pending = self.poll_drain_write_buf(cx)? {
+        if self.poll_drain_write_buf(cx)?.is_pending() {
             return Poll::Pending;
         }
         if buf.is_empty() {
@@ -3645,7 +3623,7 @@ impl AsyncWrite for MasqueTcpStream {
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if let Poll::Pending = self.poll_drain_write_buf(cx)? {
+        if self.poll_drain_write_buf(cx)?.is_pending() {
             return Poll::Pending;
         }
         Pin::new(&mut self.send).poll_flush(cx)
@@ -3655,14 +3633,14 @@ impl AsyncWrite for MasqueTcpStream {
         if self.shutdown_state == MasqueTcpShutdown::Closed {
             return Poll::Ready(Ok(()));
         }
-        if let Poll::Pending = self.poll_drain_write_buf(cx)? {
+        if self.poll_drain_write_buf(cx)?.is_pending() {
             return Poll::Pending;
         }
         if self.shutdown_state == MasqueTcpShutdown::Open {
             self.write_buf = h3_capsule_frame(CAPSULE_FINAL_DATA, &[]);
             self.write_pos = 0;
             self.shutdown_state = MasqueTcpShutdown::FinalQueued;
-            if let Poll::Pending = self.poll_drain_write_buf(cx)? {
+            if self.poll_drain_write_buf(cx)?.is_pending() {
                 return Poll::Pending;
             }
         }
@@ -3818,12 +3796,7 @@ impl MasqueOutbound {
             let _ctrl = ctrl;
             let _send = send;
             let mut buf = [0u8; 1024];
-            loop {
-                match recv.read(&mut buf).await {
-                    Ok(Some(_)) => continue,
-                    _ => break,
-                }
-            }
+            while let Ok(Some(_)) = recv.read(&mut buf).await {}
         });
         let (tx, rx) = mpsc::channel::<(Addr, Vec<u8>)>(64);
         let datagram_task = {
@@ -4469,7 +4442,9 @@ mod tests {
     fn datagram_buffer_aggregate_bound() {
         // 512 conns x buffer must stay within 64MiB aggregate.
         assert_eq!(QUIC_DATAGRAM_RECV_BUFFER, 128 << 10);
-        assert!(512 * QUIC_DATAGRAM_RECV_BUFFER <= 64 * 1024 * 1024);
+        const {
+            assert!(512 * QUIC_DATAGRAM_RECV_BUFFER <= 64 * 1024 * 1024);
+        }
     }
 
     #[test]
@@ -4919,12 +4894,7 @@ mod tests {
                             while let Ok(mut uni) = conn.accept_uni().await {
                                 tokio::spawn(async move {
                                     let mut buf = [0u8; 4096];
-                                    loop {
-                                        match uni.read(&mut buf).await {
-                                            Ok(Some(_)) => continue,
-                                            _ => break,
-                                        }
-                                    }
+                                    while let Ok(Some(_)) = uni.read(&mut buf).await {}
                                 });
                             }
                         });

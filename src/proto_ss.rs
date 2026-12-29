@@ -1120,13 +1120,15 @@ enum DecInit {
     /// read salt from wire, derive; if Some(client_salt) also consume+verify
     /// a 2022 response header (fixed AEAD chunk)
     Salt {
-        cfg: SsConfig,
+        cfg: Box<SsConfig>,
         expect_resp_header_salt: Option<Vec<u8>>,
     },
 }
 
 /// Bridge variant with explicit starting nonce counters (2022 response
 /// header consumes nonce 0 on the server->client direction).
+// Thin forwarding wrapper to ss_bridge_ctr_init without initial_dec_plain.
+#[allow(clippy::too_many_arguments)]
 fn ss_bridge_ctr(
     wire: BoxStream,
     cipher: Cipher,
@@ -1339,13 +1341,13 @@ impl ReplayWindow {
                 let word_shift = (shift / 64) as usize;
                 let bit_shift = (shift % 64) as u32;
                 let mut next = [0u64; 32];
-                for i in 0..32 {
+                for (i, &word) in self.bits.iter().enumerate() {
                     let dst = i + word_shift;
                     if dst < 32 {
-                        next[dst] |= self.bits[i] << bit_shift;
+                        next[dst] |= word << bit_shift;
                     }
                     if bit_shift > 0 && dst + 1 < 32 {
-                        next[dst + 1] |= self.bits[i] >> (64 - bit_shift);
+                        next[dst + 1] |= word >> (64 - bit_shift);
                     }
                 }
                 self.bits = next;
@@ -1438,6 +1440,8 @@ fn ss2022_next_packet_id(counter: &AtomicU64) -> Result<u64> {
     }
 }
 
+// SS-2022 UDP header fields (session/packet IDs, timestamp, addr, payload); 15+ test and prod call sites.
+#[allow(clippy::too_many_arguments)]
 fn ss2022_udp_encode_packet(
     cfg: &SsConfig,
     is_server: bool,
@@ -1843,7 +1847,7 @@ impl SsOutbound {
                 enc_key,
                 2,
                 DecInit::Salt {
-                    cfg: self.cfg.clone(),
+                    cfg: Box::new(self.cfg.clone()),
                     expect_resp_header_salt: Some(salt),
                 },
                 0,
@@ -1857,7 +1861,7 @@ impl SsOutbound {
                 enc_key,
                 0,
                 DecInit::Salt {
-                    cfg: self.cfg.clone(),
+                    cfg: Box::new(self.cfg.clone()),
                     expect_resp_header_salt: None,
                 },
                 0,
@@ -2549,21 +2553,20 @@ async fn handle_tcp_conn(
     route_and_copy(&router, &inbound_tag, &dest, stream).await
 }
 
+type Ss2022UpstreamEntry = (
+    Arc<dyn UdpSession>,
+    tokio::task::JoinHandle<()>,
+    crate::relay::UdpActivity,
+    tokio::sync::OwnedSemaphorePermit,
+);
+
 struct Ss2022ServerSession {
     peer: Arc<tokio::sync::Mutex<SocketAddr>>,
     server_session_id: u64,
     server_packet_id: Arc<AtomicU64>,
     replay: ReplayWindow,
     last_active: crate::relay::UdpActivity,
-    upstreams: HashMap<
-        Addr,
-        (
-            Arc<dyn UdpSession>,
-            tokio::task::JoinHandle<()>,
-            crate::relay::UdpActivity,
-            tokio::sync::OwnedSemaphorePermit,
-        ),
-    >,
+    upstreams: HashMap<Addr, Ss2022UpstreamEntry>,
 }
 
 impl Ss2022ServerSession {
@@ -2699,15 +2702,10 @@ async fn udp_relay_2022_destinations(sock: Arc<dyn Ss2022UdpTransport>, cfg: SsC
                 let sock_r = sock.clone();
                 let task = tokio::spawn(async move {
                     let mut rbuf = vec![0u8; 65536];
-                    loop {
-                        match u_r.recv(&mut rbuf).await {
-                            Ok(rn) => {
-                                act_r.touch();
-                                // Replies forwarded verbatim to the client.
-                                let _ = sock_r.send_to(&rbuf[..rn], client).await;
-                            }
-                            Err(_) => break,
-                        }
+                    while let Ok(rn) = u_r.recv(&mut rbuf).await {
+                        act_r.touch();
+                        // Replies forwarded verbatim to the client.
+                        let _ = sock_r.send_to(&rbuf[..rn], client).await;
                     }
                 });
                 map.insert(key, (up.clone(), activity, task, udp_permit));
@@ -2728,7 +2726,8 @@ async fn udp_relay_2022(
         udp_relay_2022_destinations(sock, cfg).await;
         return;
     }
-    let sessions: Arc<tokio::sync::Mutex<HashMap<(u64, Vec<u8>), Ss2022ServerSession>>> =
+    type Ss2022SessionMap = HashMap<(u64, Vec<u8>), Ss2022ServerSession>;
+    let sessions: Arc<tokio::sync::Mutex<Ss2022SessionMap>> =
         Arc::new(tokio::sync::Mutex::new(HashMap::new()));
     let mut buf = vec![0u8; 65536];
     loop {
@@ -2917,19 +2916,15 @@ async fn udp_relay(sock: UdpSocket, cfg: SsConfig) {
     let udp_timeout = cfg.udp_timeout;
     // NAT: client addr -> (upstream socket, last activity, pump).
     // Capped + idle-reaped like every other UDP session table.
-    let nat: Arc<
-        tokio::sync::Mutex<
-            HashMap<
-                (SocketAddr, Vec<u8>),
-                (
-                    Arc<UdpSocket>,
-                    crate::relay::UdpActivity,
-                    tokio::task::JoinHandle<()>,
-                    tokio::sync::OwnedSemaphorePermit,
-                ),
-            >,
-        >,
-    > = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+    type SsClassicNatEntry = (
+        Arc<UdpSocket>,
+        crate::relay::UdpActivity,
+        tokio::task::JoinHandle<()>,
+        tokio::sync::OwnedSemaphorePermit,
+    );
+    type SsClassicNatMap = HashMap<(SocketAddr, Vec<u8>), SsClassicNatEntry>;
+    let nat: Arc<tokio::sync::Mutex<SsClassicNatMap>> =
+        Arc::new(tokio::sync::Mutex::new(HashMap::new()));
     // Per-packet spawn cap: packet flood must not accumulate
     // unbounded decrypt/resolve tasks.
     let spawn_sem = Arc::new(tokio::sync::Semaphore::new(256));
@@ -3033,23 +3028,18 @@ async fn udp_relay(sock: UdpSocket, cfg: SsConfig) {
                             let cfg2 = cfg.clone();
                             let task = tokio::spawn(async move {
                                 let mut rbuf = vec![0u8; 65536];
-                                loop {
-                                    match u2.recv_from(&mut rbuf).await {
-                                        Ok((rn, from)) => {
-                                            act_r.touch();
-                                            let kl = cfg2.cipher.key_len();
-                                            let mut salt = vec![0u8; kl];
-                                            rand::thread_rng().fill_bytes(&mut salt);
-                                            let key = session_key(&cfg2, &salt);
-                                            let mut plain = Addr::Socket(from).encode_socks();
-                                            plain.extend_from_slice(&rbuf[..rn]);
-                                            if let Ok(enc) = cfg2.cipher.encrypt(&key, 0, &plain) {
-                                                let mut pkt = salt;
-                                                pkt.extend_from_slice(&enc);
-                                                let _ = sock2.send_to(&pkt, client).await;
-                                            }
-                                        }
-                                        Err(_) => break,
+                                while let Ok((rn, from)) = u2.recv_from(&mut rbuf).await {
+                                    act_r.touch();
+                                    let kl = cfg2.cipher.key_len();
+                                    let mut salt = vec![0u8; kl];
+                                    rand::thread_rng().fill_bytes(&mut salt);
+                                    let key = session_key(&cfg2, &salt);
+                                    let mut plain = Addr::Socket(from).encode_socks();
+                                    plain.extend_from_slice(&rbuf[..rn]);
+                                    if let Ok(enc) = cfg2.cipher.encrypt(&key, 0, &plain) {
+                                        let mut pkt = salt;
+                                        pkt.extend_from_slice(&enc);
+                                        let _ = sock2.send_to(&pkt, client).await;
                                     }
                                 }
                             });
@@ -3186,18 +3176,6 @@ mod tests {
                         }
                     }
                 });
-            }
-        });
-        addr
-    }
-
-    async fn spawn_udp_echo() -> SocketAddr {
-        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let addr = sock.local_addr().unwrap();
-        tokio::spawn(async move {
-            let mut buf = vec![0u8; 65536];
-            while let Ok((n, src)) = sock.recv_from(&mut buf).await {
-                let _ = sock.send_to(&buf[..n], src).await;
             }
         });
         addr

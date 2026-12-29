@@ -36,7 +36,7 @@ pub fn strip_json_comments(input: &str) -> Result<String> {
             match chars.peek().copied() {
                 Some('/') => {
                     chars.next();
-                    while let Some(nc) = chars.next() {
+                    for nc in chars.by_ref() {
                         if nc == '\n' {
                             out.push('\n');
                             break;

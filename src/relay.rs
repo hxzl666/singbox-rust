@@ -36,9 +36,9 @@
 //!
 //! Parameter choice: consensus split between 30s/600s (512MB box, strict)
 //! and 300s/3600s (protect long-poll/SSE after early FIN). We take the
-//! middle: 120s no-progress / 1800s hard (rate-aware, see above). A
-//! >30s long-poll or slow SSE event gap survives, a dead half-close is
-//! gone in 2 minutes instead of never, and drip-feed cannot pin a
+//! middle: 120s no-progress / 1800s hard (rate-aware, see above).
+//! A >30s long-poll or slow SSE event gap survives, a dead half-close
+//! is gone in 2 minutes instead of never, and drip-feed cannot pin a
 //! connection much past 30 minutes.
 //!
 //! Established-connection quota: 512 concurrent metered relays
@@ -1065,11 +1065,7 @@ mod tests {
     }
 
     fn noop_waker() -> std::task::Waker {
-        struct Noop;
-        impl std::task::Wake for Noop {
-            fn wake(self: Arc<Self>) {}
-        }
-        std::task::Waker::from(Arc::new(Noop))
+        std::task::Waker::noop().clone()
     }
 
     #[tokio::test]
