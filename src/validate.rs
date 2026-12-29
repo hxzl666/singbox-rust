@@ -145,6 +145,7 @@ pub const SUPPORTED_INBOUND_TYPES: &[&str] = &[
     "redirect",
     "hysteria2",
     "tuic",
+    "naive",
 ];
 
 /// Outbound types built by `engine::build_outbound`.
@@ -173,7 +174,7 @@ pub const SUPPORTED_OUTBOUND_TYPES: &[&str] = &[
     "psiphon",
 ];
 
-const DETOUR_OUTBOUND_TYPES: &[&str] = &["shadowsocks", "shadowtls", "snell", "mieru"];
+const DETOUR_OUTBOUND_TYPES: &[&str] = &["shadowsocks", "shadowtls", "snell", "mieru", "naive"];
 
 /// Route-level wired fields.
 const ROUTE_WIRED_KEYS: &[&str] = &["final", "rules", "rule_set"];
@@ -1235,9 +1236,11 @@ fn validate_tls(v: &Value, ctx: &str) -> Result<()> {
                     return Err(anyhow!("{ctx}.utls: unknown field '{uk}'"));
                 }
             }
-            if uobj.get("enabled") == Some(&Value::Bool(true)) {
-                return Err(anyhow!("{ctx}.utls not implemented"));
-            }
+            // uTLS shaping is implemented (best-effort rustls shaping,
+            // labelled approximate in README); validate the fingerprint
+            // eagerly so unknown names fail at check time. Inbound-side
+            // rejection (client-only) lives in Engine::new.
+            crate::tls_util::validate_utls(v)?;
             continue;
         }
         if TLS_UNWIRED_KEYS.contains(&ks) {
@@ -1467,7 +1470,7 @@ fn validate_inbounds(v: &Value) -> Result<()> {
             format!("inbound '{tag}' ({kind})")
         };
         if !SUPPORTED_INBOUND_TYPES.contains(&kind) {
-            return Err(anyhow!("unsupported inbound type: '{kind}'"));
+            return Err(anyhow!("unsupported inbound type: {kind}"));
         }
 
         type InboundSpec = (
@@ -1775,6 +1778,23 @@ fn validate_inbounds(v: &Value) -> Result<()> {
                 false,
                 false,
             ),
+            "naive" => (
+                &[
+                    "type",
+                    "tag",
+                    "listen",
+                    "listen_port",
+                    "users",
+                    "network",
+                    "quic_congestion_control",
+                    "tls",
+                ],
+                &[],
+                Some(&["username", "password"]),
+                true,
+                false,
+                false,
+            ),
             _ => unreachable!(),
         };
 
@@ -1890,7 +1910,7 @@ fn validate_outbounds(v: &Value, seen_tags: &mut HashSet<String>) -> Result<()> 
             format!("outbound '{tag}' ({kind})")
         };
         if !SUPPORTED_OUTBOUND_TYPES.contains(&kind) {
-            return Err(anyhow!("unsupported outbound type: '{kind}'"));
+            return Err(anyhow!("unsupported outbound type: {kind}"));
         }
 
         if kind == "wireguard" {
@@ -2117,11 +2137,17 @@ fn validate_outbounds(v: &Value, seen_tags: &mut HashSet<String>) -> Result<()> 
                     "username",
                     "password",
                     "quic",
+                    "quic_congestion_control",
                     "extra_headers",
+                    "insecure_concurrency",
+                    "connection_rotation_interval",
+                    "stream_receive_window",
+                    "connection_receive_window",
+                    "quic_session_receive_window",
                     "tls",
                     "udp_over_tcp",
                 ],
-                &["insecure_concurrency", "quic_congestion_control", "network"],
+                &["network"],
                 true,
                 true,
                 false,

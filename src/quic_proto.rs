@@ -1755,16 +1755,67 @@ fn obfs_password(v: &Value) -> Option<Vec<u8>> {
     }
 }
 
+/// Probe whether unconnected UDP `sendto` is permitted in this
+/// environment (some seccomp sandboxes only allow connect+send and
+/// return EPERM for sendto). Sends one byte to the loopback discard
+/// port from a throwaway socket; only PermissionDenied counts as
+/// restricted, any other outcome keeps the standard socket path.
+fn udp_sendto_permitted(ipv6: bool) -> bool {
+    let (bind, dest) = if ipv6 {
+        ("[::1]:0", "[::1]:9")
+    } else {
+        ("127.0.0.1:0", "127.0.0.1:9")
+    };
+    let Ok(sock) = std::net::UdpSocket::bind(bind) else {
+        return true;
+    };
+    match sock.send_to(&[0u8], dest) {
+        Ok(_) => true,
+        Err(e) => e.kind() != io::ErrorKind::PermissionDenied,
+    }
+}
+
 fn make_endpoint(
     bind: SocketAddr,
     server_cfg: Option<quinn::ServerConfig>,
     obfs: Option<Vec<u8>>,
 ) -> Result<quinn::Endpoint> {
     // 无 obfs 的服务端走 quinn 标准 socket：自定义 FallbackUdpSocket 与
-    // quic-go 客户端握手不兼容（ServerHello 后无 Handshake flight）
+    // quic-go 客户端握手不兼容（ServerHello 后无 Handshake flight）。
+    // 例外：受限环境（seccomp 仅放行 connect+send，未连接 sendto 返回
+    // EPERM）下标准 socket 的回复会被 quinn 静默吞掉、握手永远完不成；
+    // 探测到 EPERM 时改走 FallbackUdpSocket 的已连接 peer socket 回退。
     if obfs.is_none() {
         if let Some(cfg) = server_cfg {
-            return Ok(quinn::Endpoint::server(cfg, bind)?);
+            if !udp_sendto_permitted(bind.is_ipv6()) {
+                tracing::warn!(
+                    "quic server: unconnected UDP sendto denied (EPERM); using connected-peer fallback socket"
+                );
+            } else {
+                return Ok(quinn::Endpoint::server(cfg, bind)?);
+            }
+            // fall through to FallbackUdpSocket with server_cfg
+            let runtime = quinn::default_runtime().ok_or_else(|| anyhow!("no quinn runtime"))?;
+            let std_sock = bind_reuse_udp(bind, None)?;
+            let local_addr = std_sock.local_addr()?;
+            let udp_state = quinn::udp::UdpSocketState::new((&std_sock).into())?;
+            let io = Arc::new(tokio::net::UdpSocket::from_std(std_sock)?);
+            let socket: Arc<dyn quinn::AsyncUdpSocket> = Arc::new(FallbackUdpSocket {
+                io,
+                udp_state,
+                local_addr,
+                handle: tokio::runtime::Handle::current(),
+                peers: std::sync::Mutex::new(HashMap::new()),
+                fallback_active: std::sync::atomic::AtomicBool::new(true),
+                blocked_peer: std::sync::Mutex::new(None),
+                rx_waker: std::sync::Mutex::new(None),
+            });
+            return Ok(quinn::Endpoint::new_with_abstract_socket(
+                quinn::EndpointConfig::default(),
+                Some(cfg),
+                socket,
+                runtime,
+            )?);
         }
     }
     let runtime = quinn::default_runtime().ok_or_else(|| anyhow!("no quinn runtime"))?;
