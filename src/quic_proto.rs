@@ -3015,27 +3015,45 @@ impl Outbound for Hy2Outbound {
 // ---------- Hysteria2 masquerade (HTTP/3 fallback server) ----------
 //
 // Memory / allocation bounds (RSS-conscious):
-// - Incoming H3 request bodies are capped at 16 MiB (discarded without
-//   buffering in `string`/`file` modes; buffered only for `proxy`).
+// - Global masquerade concurrency semaphore (`MASQ_MAX_CONCURRENT_REQUESTS`
+//   = 16, shared across all connections/inbounds). Excess requests are
+//   fast-rejected with HTTP/3 503 Service Unavailable before reading the
+//   request body or touching disk/upstream.
+// - Incoming H3 request bodies are read under the same permit and capped
+//   at 2 MiB (discarded without buffering in `string`/`file` modes;
+//   buffered only for `proxy`, written without duplication, and dropped
+//   before streaming the upstream response). Worst-case buffered bytes
+//   across all 16 permits: 16 * 2 MiB = 32 MiB (+ <= 1.3 MiB header/chunk
+//   buffers, bounded well under 64 MiB total).
 // - Skipped unknown/trailer H3 frames are bounded to 1 MiB per frame
 //   and 2 MiB total per request.
-// - `file` mode buffers responses up to 64 MiB (HEAD skips reading the
-//   file body). Directory listing is intentionally NOT implemented
+// - `file` mode opens targets via fd-relative `openat` + `O_NOFOLLOW` on
+//   Unix (no symlink TOCTOU escape) and streams responses in 16 KiB H3
+//   DATA chunks up to a 64 MiB file cap (HEAD skips reading the file
+//   body). Directory listing is intentionally NOT implemented
 //   (approximation vs upstream Go http.FileServer: directory without
 //   index.html returns 404).
-// - `proxy` mode buffers HTTP/1.1 upstream response bodies up to 64 MiB
-//   (64 KiB header cap) with bounded connect/IO timeouts.
+// - `proxy` mode streams HTTP/1.1 upstream response bodies in 16 KiB H3
+//   DATA chunks up to a 64 MiB transfer cap (64 KiB header buffer cap)
+//   with bounded connect/IO timeouts.
 
-const MASQ_MAX_REQ_BODY: usize = 16 * 1024 * 1024;
+const MASQ_MAX_CONCURRENT_REQUESTS: usize = 16;
+const MASQ_MAX_REQ_BODY: usize = 2 * 1024 * 1024;
 const MASQ_MAX_SKIP_BYTES: usize = 2 * 1024 * 1024;
 const MASQ_MAX_UNKNOWN_FRAME: u64 = 1 << 20;
 const MASQ_REQ_BODY_TIMEOUT: Duration = Duration::from_secs(30);
 const MASQ_MAX_FILE_BYTES: usize = 64 * 1024 * 1024;
+const MASQ_FILE_STREAM_TIMEOUT: Duration = Duration::from_secs(60);
 const MASQ_MAX_PROXY_RESP_HEADERS: usize = 64 * 1024;
 const MASQ_MAX_PROXY_RESP_BODY: usize = 64 * 1024 * 1024;
 const MASQ_PROXY_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const MASQ_PROXY_IO_TIMEOUT: Duration = Duration::from_secs(30);
 const MASQ_H3_DATA_CHUNK: usize = 16 * 1024;
+
+fn masquerade_request_semaphore() -> &'static Arc<tokio::sync::Semaphore> {
+    static SEM: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
+    SEM.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(MASQ_MAX_CONCURRENT_REQUESTS)))
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Hy2ProxyTarget {
@@ -3065,11 +3083,23 @@ enum Hy2Masquerade {
     },
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct MasqueradeResponse {
     status: u16,
     headers: Vec<(String, String)>,
     body: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MasqWriteErr {
+    MidStream,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MasqStreamErr {
+    Overloaded,
+    MidStream,
 }
 
 fn is_http_token(s: &str) -> bool {
@@ -3392,15 +3422,78 @@ fn parse_hy2_masquerade(v: &Value) -> Result<Option<Hy2Masquerade>> {
     }
 }
 
-fn masquerade_plain_response(status: u16, body: &[u8], is_head: bool) -> MasqueradeResponse {
-    MasqueradeResponse {
-        status,
-        headers: vec![
-            ("content-type".into(), "text/plain; charset=utf-8".into()),
-            ("content-length".into(), body.len().to_string()),
-        ],
-        body: if is_head { Vec::new() } else { body.to_vec() },
+async fn write_all_timed_io<W: AsyncWrite + Unpin>(
+    w: &mut W,
+    buf: &[u8],
+    what: &str,
+) -> Result<()> {
+    tokio::time::timeout(QUIC_STREAM_IO_TIMEOUT, w.write_all(buf))
+        .await
+        .map_err(|_| anyhow!("quic {what} write timeout"))?
+        .map_err(|e| anyhow!("quic {what} write: {e}"))
+}
+
+async fn h3_write_headers<W: AsyncWrite + Unpin>(
+    send: &mut W,
+    status: u16,
+    headers: &[(String, String)],
+) -> Result<()> {
+    let mut h3_headers = Vec::with_capacity(headers.len() + 1);
+    h3_headers.push((":status".to_string(), status.to_string()));
+    for (k, v) in headers {
+        let lower = k.to_ascii_lowercase();
+        if lower.is_empty() || lower.starts_with(':') || !is_http_token(&lower) {
+            continue;
+        }
+        if !is_valid_header_value(v) {
+            continue;
+        }
+        h3_headers.push((lower, v.clone()));
     }
+    let head_frame = h3_frame(0x01, &qpack_encode(&h3_headers));
+    write_all_timed_io(send, &head_frame, "masquerade headers").await
+}
+
+async fn h3_write_data_chunk<W: AsyncWrite + Unpin>(send: &mut W, chunk: &[u8]) -> Result<()> {
+    if chunk.is_empty() {
+        return Ok(());
+    }
+    let mut hdr = Vec::with_capacity(10);
+    put_varint(&mut hdr, 0x00);
+    put_varint(&mut hdr, chunk.len() as u64);
+    write_all_timed_io(send, &hdr, "masquerade data header").await?;
+    write_all_timed_io(send, chunk, "masquerade data").await
+}
+
+async fn h3_write_full_response<W: AsyncWrite + Unpin>(
+    send: &mut W,
+    status: u16,
+    headers: &[(String, String)],
+    body: &[u8],
+) -> std::result::Result<(), MasqWriteErr> {
+    h3_write_headers(send, status, headers)
+        .await
+        .map_err(|_| MasqWriteErr::MidStream)?;
+    for chunk in body.chunks(MASQ_H3_DATA_CHUNK) {
+        h3_write_data_chunk(send, chunk)
+            .await
+            .map_err(|_| MasqWriteErr::MidStream)?;
+    }
+    Ok(())
+}
+
+async fn h3_write_plain_response<W: AsyncWrite + Unpin>(
+    send: &mut W,
+    status: u16,
+    body: &[u8],
+    is_head: bool,
+) -> std::result::Result<(), MasqWriteErr> {
+    let headers = vec![
+        ("content-type".into(), "text/plain; charset=utf-8".into()),
+        ("content-length".into(), body.len().to_string()),
+    ];
+    let send_body = if is_head { &[][..] } else { body };
+    h3_write_full_response(send, status, &headers, send_body).await
 }
 
 fn masquerade_content_type(path: &std::path::Path) -> &'static str {
@@ -3433,110 +3526,314 @@ fn masquerade_content_type(path: &std::path::Path) -> &'static str {
     }
 }
 
-async fn masquerade_file_respond(
+struct OpenedMasqFile {
+    file: tokio::fs::File,
+    size: u64,
+    content_type: &'static str,
+}
+
+#[cfg(unix)]
+fn map_openat_errno(errno: Option<i32>) -> u16 {
+    match errno {
+        Some(libc::ELOOP) | Some(libc::EACCES) | Some(libc::EPERM) => 403,
+        _ => 404,
+    }
+}
+
+#[cfg(unix)]
+fn fstat_fd(fd: &std::os::fd::OwnedFd) -> std::result::Result<libc::stat, u16> {
+    use std::os::fd::AsRawFd;
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(fd.as_raw_fd(), &mut st) } < 0 {
+        return Err(404);
+    }
+    Ok(st)
+}
+
+#[cfg(unix)]
+fn open_index_html_fd(
+    dir_fd: &std::os::fd::OwnedFd,
+) -> std::result::Result<(std::fs::File, u64, &'static str), u16> {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    let idx_raw = unsafe {
+        libc::openat(
+            dir_fd.as_raw_fd(),
+            c"index.html".as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+        )
+    };
+    if idx_raw < 0 {
+        return Err(map_openat_errno(io::Error::last_os_error().raw_os_error()));
+    }
+    let idx_fd = unsafe { OwnedFd::from_raw_fd(idx_raw) };
+    let st = fstat_fd(&idx_fd)?;
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+        return Err(404);
+    }
+    let size = u64::try_from(st.st_size).map_err(|_| 404u16)?;
+    Ok((
+        std::fs::File::from(idx_fd),
+        size,
+        masquerade_content_type(std::path::Path::new("index.html")),
+    ))
+}
+
+/// Open a masquerade target file relative to `root` without following any
+/// symlinks inside `root` (eliminating canonicalize-then-open TOCTOU escapes).
+/// Type and size are verified via `fstat` on the opened descriptor itself.
+#[cfg(unix)]
+fn open_masquerade_file_unix(
+    root: &std::path::Path,
+    segments: &[String],
+) -> std::result::Result<(std::fs::File, u64, &'static str), u16> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+
+    let root_c = CString::new(root.as_os_str().as_bytes()).map_err(|_| 404u16)?;
+    let root_raw = unsafe {
+        libc::open(
+            root_c.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if root_raw < 0 {
+        return Err(map_openat_errno(io::Error::last_os_error().raw_os_error()));
+    }
+    let mut dir_fd = unsafe { OwnedFd::from_raw_fd(root_raw) };
+
+    if segments.is_empty() {
+        return open_index_html_fd(&dir_fd);
+    }
+
+    // Walk intermediate directories with openat + O_DIRECTORY | O_NOFOLLOW.
+    for seg in &segments[..segments.len() - 1] {
+        let seg_c = CString::new(seg.as_bytes()).map_err(|_| 403u16)?;
+        let next_raw = unsafe {
+            libc::openat(
+                dir_fd.as_raw_fd(),
+                seg_c.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if next_raw < 0 {
+            let errno = io::Error::last_os_error().raw_os_error();
+            // On Linux, openat(O_DIRECTORY | O_NOFOLLOW) on a symlink returns
+            // ENOTDIR rather than ELOOP; classify symlinks as 403 on the error
+            // path while keeping regular-file prefixes as 404.
+            if errno == Some(libc::ENOTDIR) {
+                let mut st: libc::stat = unsafe { std::mem::zeroed() };
+                if unsafe {
+                    libc::fstatat(
+                        dir_fd.as_raw_fd(),
+                        seg_c.as_ptr(),
+                        &mut st,
+                        libc::AT_SYMLINK_NOFOLLOW,
+                    )
+                } == 0
+                    && (st.st_mode & libc::S_IFMT) == libc::S_IFLNK
+                {
+                    return Err(403);
+                }
+            }
+            return Err(map_openat_errno(errno));
+        }
+        dir_fd = unsafe { OwnedFd::from_raw_fd(next_raw) };
+    }
+
+    // Open final component relative to parent dir_fd with O_NOFOLLOW + O_NONBLOCK
+    // (O_NONBLOCK prevents blocking indefinitely on FIFOs before fstat rejects them).
+    let last = &segments[segments.len() - 1];
+    let last_c = CString::new(last.as_bytes()).map_err(|_| 403u16)?;
+    let target_raw = unsafe {
+        libc::openat(
+            dir_fd.as_raw_fd(),
+            last_c.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+        )
+    };
+    if target_raw < 0 {
+        return Err(map_openat_errno(io::Error::last_os_error().raw_os_error()));
+    }
+    let target_fd = unsafe { OwnedFd::from_raw_fd(target_raw) };
+    let st = fstat_fd(&target_fd)?;
+    match st.st_mode & libc::S_IFMT {
+        libc::S_IFREG => {
+            let size = u64::try_from(st.st_size).map_err(|_| 404u16)?;
+            Ok((
+                std::fs::File::from(target_fd),
+                size,
+                masquerade_content_type(std::path::Path::new(last)),
+            ))
+        }
+        // Approximation vs upstream Go http.FileServer: serve index.html
+        // when present, otherwise 404 (no directory listing).
+        libc::S_IFDIR => open_index_html_fd(&target_fd),
+        _ => Err(404),
+    }
+}
+
+#[cfg(unix)]
+async fn open_masquerade_file(
+    directory: &std::path::Path,
+    segments: &[String],
+) -> std::result::Result<OpenedMasqFile, u16> {
+    let dir = directory.to_path_buf();
+    let segs = segments.to_vec();
+    let (file, size, content_type) =
+        tokio::task::spawn_blocking(move || open_masquerade_file_unix(&dir, &segs))
+            .await
+            .map_err(|_| 500u16)??;
+    Ok(OpenedMasqFile {
+        file: tokio::fs::File::from_std(file),
+        size,
+        content_type,
+    })
+}
+
+#[cfg(not(unix))]
+async fn open_masquerade_file(
+    directory: &std::path::Path,
+    segments: &[String],
+) -> std::result::Result<OpenedMasqFile, u16> {
+    let mut rel = std::path::PathBuf::new();
+    for seg in segments {
+        rel.push(seg);
+    }
+    let root_canon = tokio::fs::canonicalize(directory)
+        .await
+        .map_err(|_| 404u16)?;
+    let candidate = root_canon.join(&rel);
+    let mut target_canon = tokio::fs::canonicalize(&candidate)
+        .await
+        .map_err(|_| 404u16)?;
+    if !target_canon.starts_with(&root_canon) {
+        return Err(403);
+    }
+    let meta = tokio::fs::metadata(&target_canon)
+        .await
+        .map_err(|_| 404u16)?;
+    if meta.is_dir() {
+        let idx = target_canon.join("index.html");
+        let idx_canon = tokio::fs::canonicalize(&idx).await.map_err(|_| 404u16)?;
+        if !idx_canon.starts_with(&root_canon) {
+            return Err(403);
+        }
+        target_canon = idx_canon;
+    }
+    let file = tokio::fs::File::open(&target_canon)
+        .await
+        .map_err(|_| 404u16)?;
+    let fmeta = file.metadata().await.map_err(|_| 404u16)?;
+    if !fmeta.is_file() {
+        return Err(404);
+    }
+    let content_type = masquerade_content_type(&target_canon);
+    Ok(OpenedMasqFile {
+        file,
+        size: fmeta.len(),
+        content_type,
+    })
+}
+
+async fn masquerade_file_stream<W: AsyncWrite + Unpin>(
     directory: &std::path::Path,
     method: &str,
     path: &str,
-) -> MasqueradeResponse {
+    send: &mut W,
+) -> std::result::Result<(), MasqWriteErr> {
     let is_head = method == "HEAD";
     if method != "GET" && !is_head {
-        let mut resp = masquerade_plain_response(405, b"Method Not Allowed\n", false);
-        resp.headers.push(("allow".into(), "GET, HEAD".into()));
-        return resp;
+        let body = b"Method Not Allowed\n";
+        let headers = vec![
+            ("content-type".into(), "text/plain; charset=utf-8".into()),
+            ("content-length".into(), body.len().to_string()),
+            ("allow".into(), "GET, HEAD".into()),
+        ];
+        return h3_write_full_response(send, 405, &headers, body).await;
     }
     let raw_path = path.split(['?', '#']).next().unwrap_or("");
     let raw_path = if raw_path.is_empty() { "/" } else { raw_path };
     if !raw_path.starts_with('/') {
-        return masquerade_plain_response(404, b"404 page not found\n", is_head);
+        return h3_write_plain_response(send, 404, b"404 page not found\n", is_head).await;
     }
     let Ok(decoded) = percent_decode_strict(raw_path) else {
-        return masquerade_plain_response(400, b"400 bad request\n", is_head);
+        return h3_write_plain_response(send, 400, b"400 bad request\n", is_head).await;
     };
     if decoded.bytes().any(|b| b == 0 || b == b'\\') {
-        return masquerade_plain_response(403, b"403 forbidden\n", is_head);
+        return h3_write_plain_response(send, 403, b"403 forbidden\n", is_head).await;
     }
-    let mut rel = std::path::PathBuf::new();
+    let mut segments = Vec::new();
     for seg in decoded.trim_start_matches('/').split('/') {
         if seg.is_empty() || seg == "." {
             continue;
         }
         if seg == ".." {
-            return masquerade_plain_response(403, b"403 forbidden\n", is_head);
+            return h3_write_plain_response(send, 403, b"403 forbidden\n", is_head).await;
         }
-        rel.push(seg);
-    }
-    if rel
-        .components()
-        .any(|c| !matches!(c, std::path::Component::Normal(_)))
-    {
-        return masquerade_plain_response(403, b"403 forbidden\n", is_head);
-    }
-    let Ok(root_canon) = tokio::fs::canonicalize(directory).await else {
-        return masquerade_plain_response(404, b"404 page not found\n", is_head);
-    };
-    let candidate = root_canon.join(&rel);
-    let Ok(mut target_canon) = tokio::fs::canonicalize(&candidate).await else {
-        return masquerade_plain_response(404, b"404 page not found\n", is_head);
-    };
-    if !target_canon.starts_with(&root_canon) {
-        return masquerade_plain_response(403, b"403 forbidden\n", is_head);
-    }
-    let Ok(mut meta) = tokio::fs::metadata(&target_canon).await else {
-        return masquerade_plain_response(404, b"404 page not found\n", is_head);
-    };
-    if meta.is_dir() {
-        // Approximation vs upstream Go http.FileServer: serve index.html
-        // when present, otherwise 404 (no directory listing).
-        let idx = target_canon.join("index.html");
-        let Ok(idx_canon) = tokio::fs::canonicalize(&idx).await else {
-            return masquerade_plain_response(404, b"404 page not found\n", is_head);
-        };
-        if !idx_canon.starts_with(&root_canon) {
-            return masquerade_plain_response(403, b"403 forbidden\n", is_head);
+        let mut comps = std::path::Path::new(seg).components();
+        if !matches!(comps.next(), Some(std::path::Component::Normal(_))) || comps.next().is_some()
+        {
+            return h3_write_plain_response(send, 403, b"403 forbidden\n", is_head).await;
         }
-        let Ok(idx_meta) = tokio::fs::metadata(&idx_canon).await else {
-            return masquerade_plain_response(404, b"404 page not found\n", is_head);
-        };
-        target_canon = idx_canon;
-        meta = idx_meta;
+        segments.push(seg.to_string());
     }
-    if !meta.is_file() {
-        return masquerade_plain_response(404, b"404 page not found\n", is_head);
-    }
-    if meta.len() > MASQ_MAX_FILE_BYTES as u64 {
+
+    let opened = match open_masquerade_file(directory, &segments).await {
+        Ok(f) => f,
+        Err(403) => return h3_write_plain_response(send, 403, b"403 forbidden\n", is_head).await,
+        Err(500) => return h3_write_plain_response(send, 500, b"file read error\n", is_head).await,
+        Err(_) => {
+            return h3_write_plain_response(send, 404, b"404 page not found\n", is_head).await;
+        }
+    };
+
+    if opened.size > MASQ_MAX_FILE_BYTES as u64 {
         tracing::warn!(
-            "hy2 masquerade file exceeds {}B cap: {}",
+            "hy2 masquerade file exceeds {}B cap: {}/{}",
             MASQ_MAX_FILE_BYTES,
-            target_canon.display()
+            directory.display(),
+            segments.join("/")
         );
-        return masquerade_plain_response(500, b"file too large\n", is_head);
+        return h3_write_plain_response(send, 500, b"file too large\n", is_head).await;
     }
-    let ctype = masquerade_content_type(&target_canon);
-    if is_head {
-        return MasqueradeResponse {
-            status: 200,
-            headers: vec![
-                ("content-type".into(), ctype.into()),
-                ("content-length".into(), meta.len().to_string()),
-            ],
-            body: Vec::new(),
-        };
+
+    let headers = vec![
+        ("content-type".into(), opened.content_type.into()),
+        ("content-length".into(), opened.size.to_string()),
+    ];
+    h3_write_headers(send, 200, &headers)
+        .await
+        .map_err(|_| MasqWriteErr::MidStream)?;
+    if is_head || opened.size == 0 {
+        return Ok(());
     }
-    let Ok(file) = tokio::fs::File::open(&target_canon).await else {
-        return masquerade_plain_response(404, b"404 page not found\n", false);
+
+    let mut file = opened.file;
+    let stream_fut = async {
+        let mut remaining = opened.size;
+        let mut buf = [0u8; MASQ_H3_DATA_CHUNK];
+        while remaining > 0 {
+            let want = (remaining as usize).min(buf.len());
+            let n = file.read(&mut buf[..want]).await?;
+            if n == 0 {
+                bail!("masquerade file truncated while streaming");
+            }
+            h3_write_data_chunk(send, &buf[..n]).await?;
+            remaining -= n as u64;
+        }
+        Ok::<(), anyhow::Error>(())
     };
-    let mut body = Vec::with_capacity((meta.len() as usize).min(64 * 1024));
-    let mut limited = file.take((MASQ_MAX_FILE_BYTES + 1) as u64);
-    if limited.read_to_end(&mut body).await.is_err() || body.len() > MASQ_MAX_FILE_BYTES {
-        return masquerade_plain_response(500, b"file read error\n", false);
-    }
-    MasqueradeResponse {
-        status: 200,
-        headers: vec![
-            ("content-type".into(), ctype.into()),
-            ("content-length".into(), body.len().to_string()),
-        ],
-        body,
+    match tokio::time::timeout(MASQ_FILE_STREAM_TIMEOUT, stream_fut).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(e)) => {
+            tracing::debug!("hy2 masquerade file stream error: {e}");
+            Err(MasqWriteErr::MidStream)
+        }
+        Err(_) => {
+            tracing::debug!("hy2 masquerade file stream timeout");
+            Err(MasqWriteErr::MidStream)
+        }
     }
 }
 
@@ -3662,6 +3959,9 @@ impl<'a, R: AsyncRead + Unpin> H1BufReader<'a, R> {
         loop {
             let b = self.buffered();
             if let Some(idx) = b.windows(4).position(|w| w == b"\r\n\r\n") {
+                if idx > cap {
+                    bail!("upstream response headers exceed {cap}B cap");
+                }
                 let head = b[..idx].to_vec();
                 self.consume(idx + 4);
                 return Ok(head);
@@ -3679,6 +3979,9 @@ impl<'a, R: AsyncRead + Unpin> H1BufReader<'a, R> {
         loop {
             let b = self.buffered();
             if let Some(idx) = b.windows(2).position(|w| w == b"\r\n") {
+                if idx > cap {
+                    bail!("upstream chunk line exceeds {cap}B cap");
+                }
                 let line = b[..idx].to_vec();
                 self.consume(idx + 2);
                 return Ok(line);
@@ -3692,11 +3995,17 @@ impl<'a, R: AsyncRead + Unpin> H1BufReader<'a, R> {
         }
     }
 
-    async fn read_exact_into(&mut self, out: &mut Vec<u8>, mut need: usize) -> Result<()> {
+    async fn stream_exact<W: AsyncWrite + Unpin>(
+        &mut self,
+        mut need: usize,
+        send: &mut W,
+    ) -> Result<()> {
         while need > 0 {
             if !self.buffered().is_empty() {
-                let take = need.min(self.buffered().len());
-                out.extend_from_slice(&self.buffered()[..take]);
+                let take = need.min(self.buffered().len()).min(MASQ_H3_DATA_CHUNK);
+                let start = self.pos;
+                let end = self.pos + take;
+                h3_write_data_chunk(send, &self.buf[start..end]).await?;
                 self.consume(take);
                 need -= take;
                 continue;
@@ -3708,60 +4017,83 @@ impl<'a, R: AsyncRead + Unpin> H1BufReader<'a, R> {
         Ok(())
     }
 
-    async fn read_to_eof_capped(&mut self, cap: usize) -> Result<Vec<u8>> {
-        let mut out = Vec::new();
-        if !self.buffered().is_empty() {
-            if self.buffered().len() > cap {
+    async fn stream_to_eof_capped<W: AsyncWrite + Unpin>(
+        &mut self,
+        cap: usize,
+        send: &mut W,
+    ) -> Result<()> {
+        let mut sent = 0usize;
+        while !self.buffered().is_empty() {
+            let take = self.buffered().len().min(MASQ_H3_DATA_CHUNK);
+            if sent.checked_add(take).is_none_or(|n| n > cap) {
                 bail!("upstream response body exceeds {cap}B cap");
             }
-            out.extend_from_slice(self.buffered());
-            let n = self.buffered().len();
-            self.consume(n);
+            let start = self.pos;
+            let end = self.pos + take;
+            h3_write_data_chunk(send, &self.buf[start..end]).await?;
+            self.consume(take);
+            sent += take;
         }
-        let mut tmp = [0u8; 16 * 1024];
+        let mut tmp = [0u8; MASQ_H3_DATA_CHUNK];
         loop {
             let n = self.stream.read(&mut tmp).await?;
             if n == 0 {
                 break;
             }
-            if out.len().saturating_add(n) > cap {
+            if sent.checked_add(n).is_none_or(|t| t > cap) {
                 bail!("upstream response body exceeds {cap}B cap");
             }
-            out.extend_from_slice(&tmp[..n]);
+            h3_write_data_chunk(send, &tmp[..n]).await?;
+            sent += n;
         }
-        Ok(out)
+        Ok(())
     }
 }
 
-async fn read_h1_response<R: AsyncRead + Unpin>(
+enum ProxyStreamErr {
+    /// Failed before committing H3 response headers; caller may send 502.
+    BeforeHeaders(anyhow::Error),
+    /// Failed after H3 response headers were written; caller must reset stream.
+    AfterHeaders(anyhow::Error),
+}
+
+async fn stream_h1_response<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     stream: &mut R,
     is_head: bool,
-) -> Result<MasqueradeResponse> {
+    send: &mut W,
+    headers_committed: &mut bool,
+) -> std::result::Result<(), ProxyStreamErr> {
     let mut reader = H1BufReader::new(stream);
     let mut interim_count = 0usize;
     let (status, raw_headers) = loop {
         let head_bytes = reader
             .read_until_double_crlf(MASQ_MAX_PROXY_RESP_HEADERS)
-            .await?;
-        let head_str = std::str::from_utf8(&head_bytes)
-            .map_err(|_| anyhow!("upstream response headers not utf-8"))?;
+            .await
+            .map_err(ProxyStreamErr::BeforeHeaders)?;
+        let head_str = std::str::from_utf8(&head_bytes).map_err(|_| {
+            ProxyStreamErr::BeforeHeaders(anyhow!("upstream response headers not utf-8"))
+        })?;
         let mut lines = head_str.split("\r\n");
         let status_line = lines
             .next()
-            .ok_or_else(|| anyhow!("empty upstream response"))?;
+            .ok_or_else(|| ProxyStreamErr::BeforeHeaders(anyhow!("empty upstream response")))?;
         let mut parts = status_line.splitn(3, ' ');
         let version = parts.next().unwrap_or("");
         if !version.starts_with("HTTP/1.") {
-            bail!("unexpected upstream HTTP version: {version}");
+            return Err(ProxyStreamErr::BeforeHeaders(anyhow!(
+                "unexpected upstream HTTP version: {version}"
+            )));
         }
-        let code_str = parts
-            .next()
-            .ok_or_else(|| anyhow!("missing upstream status code"))?;
-        let status: u16 = code_str
-            .parse()
-            .map_err(|_| anyhow!("invalid upstream status code: {code_str}"))?;
+        let code_str = parts.next().ok_or_else(|| {
+            ProxyStreamErr::BeforeHeaders(anyhow!("missing upstream status code"))
+        })?;
+        let status: u16 = code_str.parse().map_err(|_| {
+            ProxyStreamErr::BeforeHeaders(anyhow!("invalid upstream status code: {code_str}"))
+        })?;
         if !(100..=599).contains(&status) {
-            bail!("upstream status code out of range: {status}");
+            return Err(ProxyStreamErr::BeforeHeaders(anyhow!(
+                "upstream status code out of range: {status}"
+            )));
         }
         let mut raw_headers = Vec::new();
         for line in lines {
@@ -3769,7 +4101,9 @@ async fn read_h1_response<R: AsyncRead + Unpin>(
                 continue;
             }
             let Some((k, v)) = line.split_once(':') else {
-                bail!("malformed upstream header line");
+                return Err(ProxyStreamErr::BeforeHeaders(anyhow!(
+                    "malformed upstream header line"
+                )));
             };
             let k = k.trim();
             let v = v.trim();
@@ -3780,7 +4114,9 @@ async fn read_h1_response<R: AsyncRead + Unpin>(
         if (100..=199).contains(&status) && status != 101 {
             interim_count += 1;
             if interim_count > 5 {
-                bail!("too many 1xx interim responses from upstream");
+                return Err(ProxyStreamErr::BeforeHeaders(anyhow!(
+                    "too many 1xx interim responses from upstream"
+                )));
             }
             continue;
         }
@@ -3794,12 +4130,14 @@ async fn read_h1_response<R: AsyncRead + Unpin>(
         if k == "transfer-encoding" && v.to_ascii_lowercase().contains("chunked") {
             is_chunked = true;
         } else if k == "content-length" {
-            let parsed: usize = v
-                .parse()
-                .map_err(|_| anyhow!("invalid upstream content-length: {v}"))?;
+            let parsed: usize = v.parse().map_err(|_| {
+                ProxyStreamErr::BeforeHeaders(anyhow!("invalid upstream content-length: {v}"))
+            })?;
             if let Some(prev) = content_length {
                 if prev != parsed {
-                    bail!("conflicting upstream content-length headers");
+                    return Err(ProxyStreamErr::BeforeHeaders(anyhow!(
+                        "conflicting upstream content-length headers"
+                    )));
                 }
             }
             content_length = Some(parsed);
@@ -3807,56 +4145,15 @@ async fn read_h1_response<R: AsyncRead + Unpin>(
     }
 
     let no_body = is_head || (100..=199).contains(&status) || status == 204 || status == 304;
-    let body = if no_body {
-        Vec::new()
-    } else if is_chunked {
-        let mut body = Vec::new();
-        loop {
-            let line = reader.read_line_crlf(4096).await?;
-            let line_str =
-                std::str::from_utf8(&line).map_err(|_| anyhow!("non-utf8 chunk size line"))?;
-            let size_hex = line_str.split(';').next().unwrap_or("").trim();
-            let chunk_size = usize::from_str_radix(size_hex, 16)
-                .map_err(|_| anyhow!("invalid chunk size '{size_hex}'"))?;
-            if chunk_size == 0 {
-                // Consume optional trailer lines until empty line.
-                let mut trailer_lines = 0usize;
-                loop {
-                    let tline = reader.read_line_crlf(4096).await?;
-                    if tline.is_empty() {
-                        break;
-                    }
-                    trailer_lines += 1;
-                    if trailer_lines > 64 {
-                        bail!("too many chunked trailers");
-                    }
-                }
-                break;
-            }
-            if body
-                .len()
-                .checked_add(chunk_size)
-                .is_none_or(|n| n > MASQ_MAX_PROXY_RESP_BODY)
-            {
-                bail!("upstream chunked response exceeds {MASQ_MAX_PROXY_RESP_BODY}B cap");
-            }
-            reader.read_exact_into(&mut body, chunk_size).await?;
-            let crlf = reader.read_line_crlf(4).await?;
-            if !crlf.is_empty() {
-                bail!("missing CRLF after chunk payload");
+    if !no_body && !is_chunked {
+        if let Some(cl) = content_length {
+            if cl > MASQ_MAX_PROXY_RESP_BODY {
+                return Err(ProxyStreamErr::BeforeHeaders(anyhow!(
+                    "upstream content-length {cl} exceeds {MASQ_MAX_PROXY_RESP_BODY}B cap"
+                )));
             }
         }
-        body
-    } else if let Some(cl) = content_length {
-        if cl > MASQ_MAX_PROXY_RESP_BODY {
-            bail!("upstream content-length {cl} exceeds {MASQ_MAX_PROXY_RESP_BODY}B cap");
-        }
-        let mut body = Vec::with_capacity(cl.min(64 * 1024));
-        reader.read_exact_into(&mut body, cl).await?;
-        body
-    } else {
-        reader.read_to_eof_capped(MASQ_MAX_PROXY_RESP_BODY).await?
-    };
+    }
 
     let mut out_headers = Vec::with_capacity(raw_headers.len() + 1);
     for (k, v) in raw_headers {
@@ -3864,40 +4161,156 @@ async fn read_h1_response<R: AsyncRead + Unpin>(
             continue;
         }
         if k == "content-length" {
-            // Recomputed below (for HEAD, preserve upstream content-length).
             continue;
         }
         out_headers.push((k, v));
     }
-    if is_head {
+    if !is_chunked && (is_head || !no_body) {
         if let Some(cl) = content_length {
             out_headers.push(("content-length".into(), cl.to_string()));
         }
-    } else if !no_body {
-        out_headers.push(("content-length".into(), body.len().to_string()));
     }
 
-    Ok(MasqueradeResponse {
-        status,
-        headers: out_headers,
-        body,
-    })
+    *headers_committed = true;
+    h3_write_headers(send, status, &out_headers)
+        .await
+        .map_err(ProxyStreamErr::AfterHeaders)?;
+
+    if no_body {
+        return Ok(());
+    }
+
+    if is_chunked {
+        let mut total_sent = 0usize;
+        loop {
+            let line = reader
+                .read_line_crlf(4096)
+                .await
+                .map_err(ProxyStreamErr::AfterHeaders)?;
+            let line_str = std::str::from_utf8(&line)
+                .map_err(|_| ProxyStreamErr::AfterHeaders(anyhow!("non-utf8 chunk size line")))?;
+            let size_hex = line_str.split(';').next().unwrap_or("").trim();
+            let chunk_size = usize::from_str_radix(size_hex, 16).map_err(|_| {
+                ProxyStreamErr::AfterHeaders(anyhow!("invalid chunk size '{size_hex}'"))
+            })?;
+            if chunk_size == 0 {
+                let mut trailer_lines = 0usize;
+                loop {
+                    let tline = reader
+                        .read_line_crlf(4096)
+                        .await
+                        .map_err(ProxyStreamErr::AfterHeaders)?;
+                    if tline.is_empty() {
+                        break;
+                    }
+                    trailer_lines += 1;
+                    if trailer_lines > 64 {
+                        return Err(ProxyStreamErr::AfterHeaders(anyhow!(
+                            "too many chunked trailers"
+                        )));
+                    }
+                }
+                break;
+            }
+            if total_sent
+                .checked_add(chunk_size)
+                .is_none_or(|n| n > MASQ_MAX_PROXY_RESP_BODY)
+            {
+                return Err(ProxyStreamErr::AfterHeaders(anyhow!(
+                    "upstream chunked response exceeds {MASQ_MAX_PROXY_RESP_BODY}B cap"
+                )));
+            }
+            reader
+                .stream_exact(chunk_size, send)
+                .await
+                .map_err(ProxyStreamErr::AfterHeaders)?;
+            let crlf = reader
+                .read_line_crlf(4)
+                .await
+                .map_err(ProxyStreamErr::AfterHeaders)?;
+            if !crlf.is_empty() {
+                return Err(ProxyStreamErr::AfterHeaders(anyhow!(
+                    "missing CRLF after chunk payload"
+                )));
+            }
+            total_sent += chunk_size;
+        }
+    } else if let Some(cl) = content_length {
+        reader
+            .stream_exact(cl, send)
+            .await
+            .map_err(ProxyStreamErr::AfterHeaders)?;
+    } else {
+        reader
+            .stream_to_eof_capped(MASQ_MAX_PROXY_RESP_BODY, send)
+            .await
+            .map_err(ProxyStreamErr::AfterHeaders)?;
+    }
+
+    Ok(())
 }
 
-async fn masquerade_proxy_exchange(
+async fn proxy_h1_exchange<S, W>(
+    stream: &mut S,
+    req_head: Vec<u8>,
+    req_body: Vec<u8>,
+    is_head: bool,
+    send: &mut W,
+    proto_label: &str,
+) -> std::result::Result<(), ProxyStreamErr>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let mut headers_committed = false;
+    let res = tokio::time::timeout(MASQ_PROXY_IO_TIMEOUT, async {
+        stream.write_all(&req_head).await.map_err(|e| {
+            ProxyStreamErr::BeforeHeaders(anyhow!("proxy {proto_label} write head: {e}"))
+        })?;
+        if !req_body.is_empty() {
+            stream.write_all(&req_body).await.map_err(|e| {
+                ProxyStreamErr::BeforeHeaders(anyhow!("proxy {proto_label} write body: {e}"))
+            })?;
+        }
+        drop(req_head);
+        drop(req_body);
+        stream.flush().await.map_err(|e| {
+            ProxyStreamErr::BeforeHeaders(anyhow!("proxy {proto_label} flush: {e}"))
+        })?;
+        stream_h1_response(stream, is_head, send, &mut headers_committed).await
+    })
+    .await;
+    match res {
+        Ok(r) => r,
+        Err(_) if headers_committed => Err(ProxyStreamErr::AfterHeaders(anyhow!(
+            "proxy {proto_label} io timeout"
+        ))),
+        Err(_) => Err(ProxyStreamErr::BeforeHeaders(anyhow!(
+            "proxy {proto_label} io timeout"
+        ))),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn masquerade_proxy_stream<W: AsyncWrite + Unpin>(
     target: &Hy2ProxyTarget,
     rewrite_host: bool,
     method: &str,
     path: &str,
     authority: &str,
     req_headers: &[(String, String)],
-    req_body: &[u8],
-) -> Result<MasqueradeResponse> {
+    req_body: Vec<u8>,
+    send: &mut W,
+) -> std::result::Result<(), ProxyStreamErr> {
     if !is_http_token(method) {
-        bail!("invalid HTTP method");
+        return Err(ProxyStreamErr::BeforeHeaders(anyhow!(
+            "invalid HTTP method"
+        )));
     }
     if path.chars().any(|c| c.is_whitespace() || c.is_control()) {
-        bail!("invalid request path");
+        return Err(ProxyStreamErr::BeforeHeaders(anyhow!(
+            "invalid request path"
+        )));
     }
     let full_target = join_proxy_target(target, path);
     let host_hdr = if rewrite_host {
@@ -3910,13 +4323,13 @@ async fn masquerade_proxy_exchange(
         target.authority.as_str()
     };
 
-    let mut req = Vec::with_capacity(512 + req_body.len());
-    req.extend_from_slice(method.as_bytes());
-    req.push(b' ');
-    req.extend_from_slice(full_target.as_bytes());
-    req.extend_from_slice(b" HTTP/1.1\r\nHost: ");
-    req.extend_from_slice(host_hdr.as_bytes());
-    req.extend_from_slice(b"\r\nConnection: close\r\n");
+    let mut req_head = Vec::with_capacity(512);
+    req_head.extend_from_slice(method.as_bytes());
+    req_head.push(b' ');
+    req_head.extend_from_slice(full_target.as_bytes());
+    req_head.extend_from_slice(b" HTTP/1.1\r\nHost: ");
+    req_head.extend_from_slice(host_hdr.as_bytes());
+    req_head.extend_from_slice(b"\r\nConnection: close\r\n");
 
     let conn_tokens = parse_connection_tokens(req_headers);
     for (k, v) in req_headers {
@@ -3933,16 +4346,15 @@ async fn masquerade_proxy_exchange(
         if !is_http_token(&lower) || !is_valid_header_value(v) {
             continue;
         }
-        req.extend_from_slice(lower.as_bytes());
-        req.extend_from_slice(b": ");
-        req.extend_from_slice(v.as_bytes());
-        req.extend_from_slice(b"\r\n");
+        req_head.extend_from_slice(lower.as_bytes());
+        req_head.extend_from_slice(b": ");
+        req_head.extend_from_slice(v.as_bytes());
+        req_head.extend_from_slice(b"\r\n");
     }
     if !req_body.is_empty() || matches!(method, "POST" | "PUT" | "PATCH") {
-        req.extend_from_slice(format!("content-length: {}\r\n", req_body.len()).as_bytes());
+        req_head.extend_from_slice(format!("content-length: {}\r\n", req_body.len()).as_bytes());
     }
-    req.extend_from_slice(b"\r\n");
-    req.extend_from_slice(req_body);
+    req_head.extend_from_slice(b"\r\n");
 
     // Resolve and connect with bounded timeout.
     let tcp = tokio::time::timeout(MASQ_PROXY_CONNECT_TIMEOUT, async {
@@ -3973,51 +4385,43 @@ async fn masquerade_proxy_exchange(
         ))
     })
     .await
-    .map_err(|_| anyhow!("proxy connect timeout"))??;
+    .map_err(|_| ProxyStreamErr::BeforeHeaders(anyhow!("proxy connect timeout")))?
+    .map_err(ProxyStreamErr::BeforeHeaders)?;
 
     let is_head = method == "HEAD";
     if target.https {
-        let tls_cfg = masquerade_https_client_config()?;
-        let sni = rustls::pki_types::ServerName::try_from(target.host.clone())
-            .map_err(|_| anyhow!("proxy invalid SNI '{}'", target.host))?;
+        let tls_cfg = masquerade_https_client_config().map_err(ProxyStreamErr::BeforeHeaders)?;
+        let sni = rustls::pki_types::ServerName::try_from(target.host.clone()).map_err(|_| {
+            ProxyStreamErr::BeforeHeaders(anyhow!("proxy invalid SNI '{}'", target.host))
+        })?;
         let connector = tokio_rustls::TlsConnector::from(tls_cfg);
         let mut tls = tokio::time::timeout(MASQ_PROXY_CONNECT_TIMEOUT, connector.connect(sni, tcp))
             .await
-            .map_err(|_| anyhow!("proxy tls handshake timeout"))?
-            .map_err(|e| anyhow!("proxy tls handshake: {e}"))?;
-        tokio::time::timeout(MASQ_PROXY_IO_TIMEOUT, async {
-            tls.write_all(&req).await?;
-            tls.flush().await?;
-            read_h1_response(&mut tls, is_head).await
-        })
-        .await
-        .map_err(|_| anyhow!("proxy https io timeout"))?
+            .map_err(|_| ProxyStreamErr::BeforeHeaders(anyhow!("proxy tls handshake timeout")))?
+            .map_err(|e| ProxyStreamErr::BeforeHeaders(anyhow!("proxy tls handshake: {e}")))?;
+        proxy_h1_exchange(&mut tls, req_head, req_body, is_head, send, "https").await
     } else {
         let mut tcp = tcp;
-        tokio::time::timeout(MASQ_PROXY_IO_TIMEOUT, async {
-            tcp.write_all(&req).await?;
-            tcp.flush().await?;
-            read_h1_response(&mut tcp, is_head).await
-        })
-        .await
-        .map_err(|_| anyhow!("proxy http io timeout"))?
+        proxy_h1_exchange(&mut tcp, req_head, req_body, is_head, send, "http").await
     }
 }
 
-async fn masquerade_respond(
+async fn masquerade_write_response<W: AsyncWrite + Unpin>(
     cfg: &Hy2Masquerade,
     method: &str,
     path: &str,
     authority: &str,
     req_headers: &[(String, String)],
-    req_body: &[u8],
-) -> MasqueradeResponse {
+    req_body: Vec<u8>,
+    send: &mut W,
+) -> std::result::Result<(), MasqWriteErr> {
     match cfg {
         Hy2Masquerade::String {
             status_code,
             headers,
             content,
         } => {
+            drop(req_body);
             let is_head = method == "HEAD";
             let mut out_headers = headers.clone();
             let has_cl = out_headers.iter().any(|(k, _)| k == "content-length");
@@ -4026,39 +4430,42 @@ async fn masquerade_respond(
             if !has_cl && (!no_body_status || !content.is_empty()) {
                 out_headers.push(("content-length".into(), content.len().to_string()));
             }
-            MasqueradeResponse {
-                status: *status_code,
-                headers: out_headers,
-                body: if is_head || (no_body_status && content.is_empty()) {
-                    Vec::new()
-                } else {
-                    content.as_bytes().to_vec()
-                },
-            }
+            let body = if is_head || (no_body_status && content.is_empty()) {
+                &[][..]
+            } else {
+                content.as_bytes()
+            };
+            h3_write_full_response(send, *status_code, &out_headers, body).await
         }
-        Hy2Masquerade::File { directory } => masquerade_file_respond(directory, method, path).await,
+        Hy2Masquerade::File { directory } => {
+            drop(req_body);
+            masquerade_file_stream(directory, method, path, send).await
+        }
         Hy2Masquerade::Proxy {
             target,
             rewrite_host,
-        } => {
-            match masquerade_proxy_exchange(
-                target,
-                *rewrite_host,
-                method,
-                path,
-                authority,
-                req_headers,
-                req_body,
-            )
-            .await
-            {
-                Ok(resp) => resp,
-                Err(e) => {
-                    tracing::debug!("hy2 masquerade proxy failed: {e}");
-                    masquerade_plain_response(502, b"Bad Gateway\n", method == "HEAD")
-                }
+        } => match masquerade_proxy_stream(
+            target,
+            *rewrite_host,
+            method,
+            path,
+            authority,
+            req_headers,
+            req_body,
+            send,
+        )
+        .await
+        {
+            Ok(()) => Ok(()),
+            Err(ProxyStreamErr::BeforeHeaders(e)) => {
+                tracing::debug!("hy2 masquerade proxy failed before headers: {e}");
+                h3_write_plain_response(send, 502, b"Bad Gateway\n", method == "HEAD").await
             }
-        }
+            Err(ProxyStreamErr::AfterHeaders(e)) => {
+                tracing::debug!("hy2 masquerade proxy failed mid-stream: {e}");
+                Err(MasqWriteErr::MidStream)
+            }
+        },
     }
 }
 
@@ -4143,36 +4550,58 @@ async fn h3_read_request_frames<R: AsyncRead + Unpin>(
         .map_err(|_| H3ReqBodyErr::Malformed(anyhow!("h3 request body timeout")))?
 }
 
-async fn h3_write_response(send: &mut quinn::SendStream, resp: MasqueradeResponse) {
-    let mut h3_headers = Vec::with_capacity(resp.headers.len() + 1);
-    h3_headers.push((":status".to_string(), resp.status.to_string()));
-    for (k, v) in resp.headers {
-        let lower = k.to_ascii_lowercase();
-        if lower.is_empty() || lower.starts_with(':') || !is_http_token(&lower) {
-            continue;
-        }
-        if !is_valid_header_value(&v) {
-            continue;
-        }
-        h3_headers.push((lower, v));
+/// Serve one masquerade HTTP/3 request under a concurrency semaphore permit.
+/// Fast-rejects with 503 Service Unavailable when all permits are busy before
+/// reading the request body or touching disk/upstream.
+#[allow(clippy::too_many_arguments)]
+async fn serve_masquerade_h3_stream<R, W>(
+    sem: &Arc<tokio::sync::Semaphore>,
+    masq: &Hy2Masquerade,
+    method: &str,
+    path: &str,
+    authority: &str,
+    headers: &[(String, String)],
+    recv: &mut R,
+    send: &mut W,
+    masquerade_active: Option<&Arc<std::sync::atomic::AtomicBool>>,
+) -> std::result::Result<(), MasqStreamErr>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let Ok(_permit) = sem.clone().try_acquire_owned() else {
+        let body = b"Service Unavailable\n";
+        let resp_headers = vec![
+            ("content-type".into(), "text/plain; charset=utf-8".into()),
+            ("content-length".into(), body.len().to_string()),
+            ("retry-after".into(), "1".into()),
+        ];
+        let send_body = if method == "HEAD" { &[][..] } else { body };
+        let _ = h3_write_full_response(send, 503, &resp_headers, send_body).await;
+        return Err(MasqStreamErr::Overloaded);
+    };
+    if let Some(flag) = masquerade_active {
+        flag.store(true, Ordering::Relaxed);
     }
-    let head_frame = h3_frame(0x01, &qpack_encode(&h3_headers));
-    if write_all_timed(send, &head_frame, "masquerade headers")
-        .await
-        .is_err()
-    {
-        return;
-    }
-    for chunk in resp.body.chunks(MASQ_H3_DATA_CHUNK) {
-        let data_frame = h3_frame(0x00, chunk);
-        if write_all_timed(send, &data_frame, "masquerade data")
-            .await
-            .is_err()
-        {
-            return;
+    let collect_body = matches!(masq, Hy2Masquerade::Proxy { .. });
+    match h3_read_request_frames(recv, collect_body, MASQ_MAX_REQ_BODY).await {
+        Ok(req_body) => {
+            masquerade_write_response(masq, method, path, authority, headers, req_body, send)
+                .await
+                .map_err(|_| MasqStreamErr::MidStream)
+        }
+        Err(H3ReqBodyErr::PayloadTooLarge) => {
+            h3_write_plain_response(send, 413, b"Payload Too Large\n", method == "HEAD")
+                .await
+                .map_err(|_| MasqStreamErr::MidStream)
+        }
+        Err(H3ReqBodyErr::Malformed(e)) => {
+            tracing::debug!("hy2 masquerade malformed request body: {e}");
+            h3_write_plain_response(send, 400, b"Bad Request\n", method == "HEAD")
+                .await
+                .map_err(|_| MasqStreamErr::MidStream)
         }
     }
-    let _ = send.finish();
 }
 
 /// Per-connection server negotiation inputs (see hy2_server_negotiate).
@@ -4317,21 +4746,28 @@ async fn hy2_serve_conn(
                     Ok(Ok(len)) if len <= 1 << 20 => len,
                     _ => return,
                 };
-                let mut payload = vec![0u8; len as usize];
-                if tokio::time::timeout(QUIC_STREAM_IO_TIMEOUT, recv.read_exact(&mut payload))
-                    .await
-                    .map(|r| r.is_err())
-                    .unwrap_or(true)
+                let mut payload = Vec::with_capacity((len as usize).min(8192));
+                if tokio::time::timeout(
+                    QUIC_STREAM_IO_TIMEOUT,
+                    (&mut recv).take(len).read_to_end(&mut payload),
+                )
+                .await
+                .map(|r| r.is_err() || payload.len() != len as usize)
+                .unwrap_or(true)
                 {
                     return;
                 }
-                let headers = match qpack_decode(&payload) {
+                let decoded_headers = qpack_decode(&payload);
+                drop(payload);
+                let headers = match decoded_headers {
                     Ok(h) => h,
                     Err(e) => {
                         tracing::warn!("hy2 h3 qpack decode failed: {e}");
                         if masquerade.is_some() {
-                            let resp = masquerade_plain_response(400, b"Bad Request\n", false);
-                            h3_write_response(&mut send, resp).await;
+                            let _ =
+                                h3_write_plain_response(&mut send, 400, b"Bad Request\n", false)
+                                    .await;
+                            let _ = send.finish();
                             return;
                         }
                         Vec::new()
@@ -4380,32 +4816,33 @@ async fn hy2_serve_conn(
                     {
                     }
                 } else if let Some(masq) = masquerade.as_ref() {
-                    masquerade_active.store(true, Ordering::Relaxed);
                     let _guard = StreamActivityGuard::new(&activity);
                     let method = header_get(&headers, ":method").unwrap_or("GET");
                     let authority = header_get(&headers, ":authority").unwrap_or("");
-                    let collect_body = matches!(masq.as_ref(), Hy2Masquerade::Proxy { .. });
-                    let resp =
-                        match h3_read_request_frames(&mut recv, collect_body, MASQ_MAX_REQ_BODY)
-                            .await
-                        {
-                            Ok(req_body) => {
-                                masquerade_respond(
-                                    masq, method, path, authority, &headers, &req_body,
-                                )
-                                .await
-                            }
-                            Err(H3ReqBodyErr::PayloadTooLarge) => masquerade_plain_response(
-                                413,
-                                b"Payload Too Large\n",
-                                method == "HEAD",
-                            ),
-                            Err(H3ReqBodyErr::Malformed(e)) => {
-                                tracing::debug!("hy2 masquerade malformed request body: {e}");
-                                masquerade_plain_response(400, b"Bad Request\n", method == "HEAD")
-                            }
-                        };
-                    h3_write_response(&mut send, resp).await;
+                    match serve_masquerade_h3_stream(
+                        masquerade_request_semaphore(),
+                        masq,
+                        method,
+                        path,
+                        authority,
+                        &headers,
+                        &mut recv,
+                        &mut send,
+                        Some(&masquerade_active),
+                    )
+                    .await
+                    {
+                        Ok(()) => {
+                            let _ = send.finish();
+                        }
+                        Err(MasqStreamErr::Overloaded) => {
+                            let _ = recv.stop(0x0100u32.into());
+                            let _ = send.finish();
+                        }
+                        Err(MasqStreamErr::MidStream) => {
+                            let _ = send.reset(0x0102u32.into());
+                        }
+                    }
                 }
             } else {
                 // hy2 TCP 请求：已读首字节，需拼回 varint。
@@ -8876,6 +9313,57 @@ mod tests {
         );
     }
 
+    async fn decode_h3_response(wire: &[u8]) -> MasqueradeResponse {
+        let mut cur = io::Cursor::new(wire);
+        let raw_headers = h3_read_headers(&mut cur).await.expect("decode H3 HEADERS");
+        let status: u16 = header_get(&raw_headers, ":status")
+            .expect("missing :status header")
+            .parse()
+            .expect("valid :status");
+        let headers: Vec<(String, String)> = raw_headers
+            .into_iter()
+            .filter(|(k, _)| k != ":status")
+            .collect();
+        let mut body = Vec::new();
+        while let Some(ty) = read_varint_opt(&mut cur).await.expect("frame type") {
+            let len = read_varint(&mut cur).await.expect("frame len") as usize;
+            let mut chunk = vec![0u8; len];
+            cur.read_exact(&mut chunk).await.expect("frame payload");
+            assert_ne!(ty, 0x01, "unexpected second HEADERS frame in H3 response");
+            if ty == 0x00 {
+                body.extend_from_slice(&chunk);
+            }
+        }
+        MasqueradeResponse {
+            status,
+            headers,
+            body,
+        }
+    }
+
+    async fn masquerade_respond(
+        cfg: &Hy2Masquerade,
+        method: &str,
+        path: &str,
+        authority: &str,
+        req_headers: &[(String, String)],
+        req_body: &[u8],
+    ) -> MasqueradeResponse {
+        let mut out = Vec::new();
+        masquerade_write_response(
+            cfg,
+            method,
+            path,
+            authority,
+            req_headers,
+            req_body.to_vec(),
+            &mut out,
+        )
+        .await
+        .expect("masquerade_write_response succeeded");
+        decode_h3_response(&out).await
+    }
+
     #[tokio::test]
     async fn hy2_masquerade_string_handler() {
         let cfg = Hy2Masquerade::String {
@@ -9176,7 +9664,8 @@ mod tests {
             String::from_utf8_lossy(&resp.body)
         );
 
-        // Chunked response decoded and transfer-encoding stripped.
+        // Chunked response streamed: decoded body, transfer-encoding & connection stripped,
+        // and no buffered content-length fabricated ahead of streaming.
         let resp = masquerade_respond(
             &cfg_rewrite,
             "GET",
@@ -9188,12 +9677,12 @@ mod tests {
         .await;
         assert_eq!(resp.status, 200);
         assert_eq!(resp.body, b"hello world");
-        assert_eq!(header_get(&resp.headers, "content-length"), Some("11"));
+        assert!(header_get(&resp.headers, "content-length").is_none());
         assert!(header_get(&resp.headers, "transfer-encoding").is_none());
         assert!(header_get(&resp.headers, "connection").is_none());
         assert_eq!(header_get(&resp.headers, "x-upstream"), Some("yes"));
 
-        // Connection-close / EOF body.
+        // Connection-close / EOF body streamed without buffering.
         let resp = masquerade_respond(
             &cfg_rewrite,
             "GET",
@@ -9205,7 +9694,7 @@ mod tests {
         .await;
         assert_eq!(resp.status, 200);
         assert_eq!(resp.body, b"eof-body");
-        assert_eq!(header_get(&resp.headers, "content-length"), Some("8"));
+        assert!(header_get(&resp.headers, "content-length").is_none());
 
         // HEAD preserves Content-Length with empty body.
         let resp = masquerade_respond(
@@ -9274,6 +9763,272 @@ mod tests {
             h3_read_request_frames(&mut cur4, true, 1024).await,
             Err(H3ReqBodyErr::Malformed(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn hy2_masquerade_concurrency_permit_exhaustion_fast_503() {
+        let sem = Arc::new(tokio::sync::Semaphore::new(2));
+        let cfg = Hy2Masquerade::String {
+            status_code: 200,
+            headers: vec![("content-type".into(), "text/plain".into())],
+            content: "ok".into(),
+        };
+
+        // 1. Occupy all permits via two in-flight requests stalled on reading their request bodies.
+        let (w1, mut r1) = tokio::io::duplex(64);
+        let (w2, mut r2) = tokio::io::duplex(64);
+        let active_inflight = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let t1 = {
+            let sem = sem.clone();
+            let cfg = cfg.clone();
+            let flag = active_inflight.clone();
+            tokio::spawn(async move {
+                let mut out = Vec::new();
+                let res = serve_masquerade_h3_stream(
+                    &sem,
+                    &cfg,
+                    "POST",
+                    "/slow1",
+                    "example.com",
+                    &[],
+                    &mut r1,
+                    &mut out,
+                    Some(&flag),
+                )
+                .await;
+                (res, out)
+            })
+        };
+        let t2 = {
+            let sem = sem.clone();
+            let cfg = cfg.clone();
+            let flag = active_inflight.clone();
+            tokio::spawn(async move {
+                let mut out = Vec::new();
+                let res = serve_masquerade_h3_stream(
+                    &sem,
+                    &cfg,
+                    "POST",
+                    "/slow2",
+                    "example.com",
+                    &[],
+                    &mut r2,
+                    &mut out,
+                    Some(&flag),
+                )
+                .await;
+                (res, out)
+            })
+        };
+
+        // Wait until both permits are acquired by the two in-flight tasks.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while sem.available_permits() != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("both permits acquired");
+
+        // 2. Excess request with an open/stalled recv stream must fail fast with 503
+        //    WITHOUT waiting for request body EOF and without flipping masquerade_active.
+        let (_stalled_writer, mut stalled_recv) = tokio::io::duplex(64);
+        let mut out_503 = Vec::new();
+        let rejected_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let err = tokio::time::timeout(
+            Duration::from_millis(250),
+            serve_masquerade_h3_stream(
+                &sem,
+                &cfg,
+                "POST",
+                "/excess",
+                "example.com",
+                &[],
+                &mut stalled_recv,
+                &mut out_503,
+                Some(&rejected_flag),
+            ),
+        )
+        .await
+        .expect("503 rejection must be fast even with stalled body")
+        .unwrap_err();
+        assert_eq!(err, MasqStreamErr::Overloaded);
+        assert!(
+            !rejected_flag.load(Ordering::Relaxed),
+            "rejected request must not mark connection masquerade_active"
+        );
+        let resp_503 = decode_h3_response(&out_503).await;
+        assert_eq!(resp_503.status, 503);
+        assert_eq!(header_get(&resp_503.headers, "retry-after"), Some("1"));
+        assert_eq!(resp_503.body, b"Service Unavailable\n");
+        assert_eq!(header_get(&resp_503.headers, "content-length"), Some("20"));
+
+        // HEAD when overloaded returns 503 with content-length but empty body.
+        let (_stalled_writer_head, mut stalled_recv_head) = tokio::io::duplex(64);
+        let mut out_head_503 = Vec::new();
+        let head_err = tokio::time::timeout(
+            Duration::from_millis(250),
+            serve_masquerade_h3_stream(
+                &sem,
+                &cfg,
+                "HEAD",
+                "/excess",
+                "example.com",
+                &[],
+                &mut stalled_recv_head,
+                &mut out_head_503,
+                None,
+            ),
+        )
+        .await
+        .expect("HEAD 503 rejection must be fast")
+        .unwrap_err();
+        assert_eq!(head_err, MasqStreamErr::Overloaded);
+        let resp_head_503 = decode_h3_response(&out_head_503).await;
+        assert_eq!(resp_head_503.status, 503);
+        assert!(resp_head_503.body.is_empty());
+        assert_eq!(
+            header_get(&resp_head_503.headers, "content-length"),
+            Some("20")
+        );
+
+        // 3. Finish the two in-flight requests so permits are released, then verify recovery.
+        drop(w1);
+        drop(w2);
+        let (r1_res, r1_out) = t1.await.unwrap();
+        let (r2_res, r2_out) = t2.await.unwrap();
+        assert!(r1_res.is_ok());
+        assert!(r2_res.is_ok());
+        assert_eq!(decode_h3_response(&r1_out).await.status, 200);
+        assert_eq!(decode_h3_response(&r2_out).await.status, 200);
+        assert_eq!(sem.available_permits(), 2);
+
+        let mut empty_recv = io::Cursor::new(Vec::<u8>::new());
+        let mut out_ok = Vec::new();
+        let ok_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        serve_masquerade_h3_stream(
+            &sem,
+            &cfg,
+            "GET",
+            "/recovered",
+            "example.com",
+            &[],
+            &mut empty_recv,
+            &mut out_ok,
+            Some(&ok_flag),
+        )
+        .await
+        .expect("request succeeds after permits freed");
+        assert!(ok_flag.load(Ordering::Relaxed));
+        let resp_ok = decode_h3_response(&out_ok).await;
+        assert_eq!(resp_ok.status, 200);
+        assert_eq!(resp_ok.body, b"ok");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn hy2_masquerade_file_symlink_escape_blocked() {
+        use std::os::unix::fs::symlink;
+
+        let base = std::env::temp_dir().join(format!(
+            "hy2-masq-sym-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let root = base.join("root");
+        let root_link = base.join("root_link");
+        let outside_dir = base.join("outside");
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::create_dir_all(root.join("sub_symidx")).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+
+        let outside_secret = outside_dir.join("secret.txt");
+        let outside_index = outside_dir.join("index.html");
+        std::fs::write(&outside_secret, b"OUTSIDE-SECRET").unwrap();
+        std::fs::write(&outside_index, b"OUTSIDE-INDEX").unwrap();
+
+        // Legitimate files inside root (including >16KiB multi-chunk payload).
+        let multi_chunk = vec![b'Z'; MASQ_H3_DATA_CHUNK * 2 + 123];
+        std::fs::write(root.join("index.html"), b"ROOT-OK").unwrap();
+        std::fs::write(root.join("sub/nested.txt"), &multi_chunk).unwrap();
+
+        // Symlinked root itself (operator-configured dir symlink) -> allowed to open root.
+        symlink(&root, &root_link).unwrap();
+        // 1. Direct file symlink escaping root.
+        symlink(&outside_secret, root.join("escape_file.txt")).unwrap();
+        // 2. Intermediate/trailing directory symlink escaping root.
+        symlink(&outside_dir, root.join("escape_dir")).unwrap();
+        // 3. Symlinked index.html inside a real subdir.
+        symlink(&outside_index, root.join("sub_symidx/index.html")).unwrap();
+        // 4. Same-root internal symlink (also rejected by O_NOFOLLOW to prevent TOCTOU swap).
+        symlink(root.join("index.html"), root.join("internal_link.html")).unwrap();
+
+        let cfg = Hy2Masquerade::File {
+            directory: root.clone(),
+        };
+
+        for blocked_path in [
+            "/escape_file.txt",
+            "/escape_dir/secret.txt",
+            "/escape_dir",
+            "/escape_dir/",
+            "/sub_symidx",
+            "/sub_symidx/",
+            "/internal_link.html",
+        ] {
+            let r = masquerade_respond(&cfg, "GET", blocked_path, "example.com", &[], &[]).await;
+            assert_eq!(
+                r.status, 403,
+                "symlink path {blocked_path} must be blocked with 403, got {}",
+                r.status
+            );
+            assert!(
+                !String::from_utf8_lossy(&r.body).contains("OUTSIDE"),
+                "secret leaked on {blocked_path}"
+            );
+        }
+
+        // Regular file used as directory prefix returns 404 (not 403).
+        let r_notdir = masquerade_respond(
+            &cfg,
+            "GET",
+            "/index.html/child.txt",
+            "example.com",
+            &[],
+            &[],
+        )
+        .await;
+        assert_eq!(r_notdir.status, 404);
+
+        // Real nested multi-chunk file streams cleanly.
+        let r = masquerade_respond(&cfg, "GET", "/sub/nested.txt", "example.com", &[], &[]).await;
+        assert_eq!(r.status, 200);
+        assert_eq!(r.body, multi_chunk);
+        assert_eq!(
+            header_get(&r.headers, "content-length"),
+            Some(multi_chunk.len().to_string().as_str())
+        );
+
+        // Configured root directory being a symlink works, while symlinks inside it stay blocked.
+        let cfg_via_root_link = Hy2Masquerade::File {
+            directory: root_link.clone(),
+        };
+        let r_ok =
+            masquerade_respond(&cfg_via_root_link, "GET", "/", "example.com", &[], &[]).await;
+        assert_eq!(r_ok.status, 200);
+        assert_eq!(r_ok.body, b"ROOT-OK");
+        let r_blk = masquerade_respond(
+            &cfg_via_root_link,
+            "GET",
+            "/escape_dir/secret.txt",
+            "example.com",
+            &[],
+            &[],
+        )
+        .await;
+        assert_eq!(r_blk.status, 403);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[tokio::test]
