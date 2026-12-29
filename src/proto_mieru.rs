@@ -590,12 +590,7 @@ fn parse_inbound_config(v: &Value, require_ports: bool) -> Result<InboundConfig>
         .to_string();
     let transport = parse_transport(v)?;
 
-    let listen_str = s_strict(v, "listen", "mieru inbound")?
-        .filter(|x| !x.is_empty())
-        .unwrap_or("0.0.0.0");
-    let listen: IpAddr = listen_str
-        .parse()
-        .map_err(|e| anyhow!("mieru inbound: invalid listen address '{listen_str}': {e}"))?;
+    let listen = parse_listen_ip(v, "mieru inbound", "0.0.0.0")?;
 
     let users_arr = arr_strict(v, "users", "mieru inbound")?;
     if users_arr.is_empty() {

@@ -402,6 +402,59 @@ pub fn is_valid_bare_host(host: &str) -> bool {
     true
 }
 
+/// Inbound `listen` address: an IP literal (upstream sing-box
+/// `netip.Addr`), never a hostname/userinfo/path. Absent/null/empty
+/// is the zero value and falls back to the caller's default, like
+/// every other explicit-default field. Shared by `validate_config`
+/// and every inbound builder/serve parser so a garbage listen
+/// (`user@host`, `localhost`, `[::1]`) rejects at check time on
+/// all paths instead of failing at bind time (HOST-FORMAT-02).
+pub fn parse_listen_ip(v: &Value, ctx: &str, default: &str) -> Result<std::net::IpAddr> {
+    let listen = s_strict(v, "listen", ctx)?
+        .filter(|x| !x.is_empty())
+        .unwrap_or(default);
+    listen
+        .parse()
+        .map_err(|_| anyhow!("{ctx}: listen '{listen}' is not a valid IP address"))
+}
+
+/// TLS SNI / cert name format, using the exact parser the runtime
+/// hands the name to (`rustls::pki_types::ServerName`): a DNS name
+/// or an IP literal. Empty is the zero value (unset -> caller
+/// default) and passes; a non-empty garbage name (`bad/name`,
+/// `bad host`, `user@host`, `host:443`, `*.example.com`) rejects
+/// at validate/build time instead of at connect time
+/// (TLS-SNI-FORMAT-01). `ctx` names the field, e.g.
+/// `outbound 'x' (hysteria2).tls.server_name`.
+pub fn check_server_name(name: &str, ctx: &str) -> Result<()> {
+    if name.is_empty() {
+        return Ok(());
+    }
+    rustls::pki_types::ServerName::try_from(name.to_string())
+        .map(|_| ())
+        .map_err(|_| anyhow!("{ctx} '{name}' is not a valid server name"))
+}
+
+/// ShadowTLS `handshake_for_server_name` map key: an exact SNI
+/// name or a `*.suffix` wildcard whose suffix is a valid server
+/// name. Anything else can never match a ClientHello SNI.
+pub fn check_sni_map_key(key: &str, ctx: &str) -> Result<()> {
+    let name = key.strip_prefix("*.").unwrap_or(key);
+    if name.is_empty() {
+        return Err(anyhow!("{ctx} key '{key}' is not a valid server name"));
+    }
+    check_server_name(name, &format!("{ctx} key"))
+}
+
+/// `check_server_name` for a `tls` object's `server_name` field
+/// (absent/null/empty = unset). `ctx` names the tls object.
+pub fn check_tls_server_name(tls: &Value, ctx: &str) -> Result<()> {
+    if let Some(name) = s_strict(tls, "server_name", ctx)? {
+        check_server_name(name, &format!("{ctx}.server_name"))?;
+    }
+    Ok(())
+}
+
 pub fn server_addr(v: &Value) -> Result<Addr> {
     let host = s_strict(v, "server", "outbound")?.ok_or_else(|| anyhow!("missing server"))?;
     // `server` is a bare host (IP or domain): empty, bracketed or

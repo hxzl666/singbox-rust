@@ -50,7 +50,7 @@ struct InboundCtx {
 struct LocalInboundConfig {
     tag: String,
     kind: String,
-    listen: String,
+    listen: IpAddr,
     listen_port: u16,
     users: Vec<(String, String)>,
 }
@@ -73,9 +73,7 @@ fn parse_config(v: &Value) -> Result<LocalInboundConfig> {
     } else {
         format!("{kind} inbound '{tag}'")
     };
-    let listen = s_strict(v, "listen", &ctx)?
-        .unwrap_or("127.0.0.1")
-        .to_string();
+    let listen = parse_listen_ip(v, &ctx, "127.0.0.1")?;
     // 0..=65535 allows ephemeral port 0 for listen_port while rejecting wraps (>65535).
     let listen_port =
         u16_strict(v, "listen_port", &ctx)?.ok_or_else(|| anyhow!("{ctx}: missing listen_port"))?;
@@ -108,7 +106,7 @@ pub fn validate_inbound(v: &Value) -> Result<()> {
 
 pub async fn serve(v: Value, router: Arc<Router>) -> Result<()> {
     let cfg = parse_config(&v)?;
-    let listener = TcpListener::bind((cfg.listen.as_str(), cfg.listen_port)).await?;
+    let listener = TcpListener::bind((cfg.listen, cfg.listen_port)).await?;
     let listen_ip = listener.local_addr()?.ip();
     tracing::info!(
         tag = %cfg.tag,

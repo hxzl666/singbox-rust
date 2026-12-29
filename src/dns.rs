@@ -2148,26 +2148,111 @@ fn is_non_default_val(v: &Value) -> bool {
 // Server config parsing (new and legacy sing-box formats)
 // ============================================================================
 
-/// Legacy scheme-form address (`tls://user@host:853/...`): strip
-/// the scheme and any URL userinfo from the authority segment
-/// (before the first `/`) so only host[:port] is host-validated
-/// (HOST-FORMAT-01). Returns None when the scheme is absent --
-/// a bare `user@host` address is not a URL and must reject as an
-/// invalid host downstream, not silently drop the userinfo.
-fn legacy_url_rest(addr: &str, scheme: &str) -> Option<String> {
-    if !addr
-        .get(..scheme.len())
-        .is_some_and(|p| p.eq_ignore_ascii_case(scheme))
-    {
-        return None;
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LegacyKind {
+    Local,
+    FakeIp,
+    Udp,
+    Tcp,
+    Tls,
+    Https,
+    Quic,
+    H3,
+}
+
+struct LegacyAddress {
+    kind: LegacyKind,
+    label: &'static str,
+    host: String,
+    port: u16,
+    path: Option<String>,
+}
+
+/// Shared legacy `address` parser for the builder (`parse_server`)
+/// and `validate_config` (`validate_server_hosts`), so the two
+/// paths cannot drift on scheme whitelist, URL userinfo, or
+/// host/port/path splitting (DNS-URL-USERINFO-01).
+///
+/// Policy: scheme-form addresses are URLs -- userinfo in the
+/// authority (`https://user:pass@dns.example/dns-query`) is
+/// accepted and ignored, only host[:port] (and the https/h3
+/// path) is used. A bare `user@host` (no scheme) is not a URL
+/// and rejects as an invalid host. Only https/h3 forms carry a
+/// path; for every other form a `/` is part of the host field
+/// and rejects. Unknown schemes (`udp://`, `foo://`) and the
+/// unimplemented `dhcp`/`mdns`/`rcode` types reject here, on
+/// both paths. Scheme matching is case-insensitive (RFC 3986).
+fn parse_legacy_address(addr: &str, ctx: &str) -> Result<LegacyAddress> {
+    let addr_low = addr.to_ascii_lowercase();
+    if addr_low == "local" || addr_low == "fakeip" {
+        let (kind, label) = if addr_low == "local" {
+            (LegacyKind::Local, "local")
+        } else {
+            (LegacyKind::FakeIp, "fakeip")
+        };
+        return Ok(LegacyAddress {
+            kind,
+            label,
+            host: String::new(),
+            port: 0,
+            path: None,
+        });
     }
-    let rest = &addr[scheme.len()..];
-    let authority_end = rest.find('/').unwrap_or(rest.len());
-    let authority = match rest[..authority_end].rsplit_once('@') {
-        Some((_, host_port)) => host_port,
-        None => &rest[..authority_end],
+    let (kind, label, default_port, host_port, path) = if let Some((scheme, rest)) =
+        addr.split_once("://")
+    {
+        let (kind, label, default_port, path_bearing) = match scheme.to_ascii_lowercase().as_str() {
+            "https" => (LegacyKind::Https, "https", 443, true),
+            "quic" => (LegacyKind::Quic, "quic", 853, false),
+            "h3" | "http3" => (LegacyKind::H3, "h3", 443, true),
+            "tls" => (LegacyKind::Tls, "tls", 853, false),
+            "tcp" => (LegacyKind::Tcp, "tcp", 53, false),
+            "dhcp" | "mdns" | "rcode" => {
+                return Err(anyhow!(
+                    "unsupported dns server type '{}'",
+                    scheme.to_ascii_lowercase()
+                ));
+            }
+            _ => {
+                return Err(anyhow!(
+                    "{ctx}: unsupported dns server address scheme in '{addr}'"
+                ));
+            }
+        };
+        let authority_end = rest.find('/').unwrap_or(rest.len());
+        // URL authority: strip userinfo before host validation.
+        let authority = match rest[..authority_end].rsplit_once('@') {
+            Some((_, host_port)) => host_port,
+            None => &rest[..authority_end],
+        };
+        let (host_port, path) = if path_bearing {
+            let path = if authority_end < rest.len() {
+                Some(rest[authority_end..].to_string())
+            } else {
+                None
+            };
+            (authority.to_string(), path)
+        } else {
+            // No path in this form: keep the tail attached so
+            // the host check rejects it.
+            (format!("{authority}{}", &rest[authority_end..]), None)
+        };
+        (kind, label, default_port, host_port, path)
+    } else {
+        (LegacyKind::Udp, "udp", 53, addr.to_string(), None)
     };
-    Some(format!("{authority}{}", &rest[authority_end..]))
+    let (host, port) = split_host_port(&host_port, default_port)
+        .map_err(|e| anyhow!("{ctx}: invalid address '{addr}': {e}"))?;
+    if !crate::core::is_valid_bare_host(&host) {
+        return Err(anyhow!("{ctx}: server '{host}' is not a valid host"));
+    }
+    Ok(LegacyAddress {
+        kind,
+        label,
+        host,
+        port,
+        path,
+    })
 }
 
 const SERVER_COMMON_FIELDS: &[&str] = &[
@@ -2214,58 +2299,37 @@ fn parse_server(
     }
 
     let is_legacy = parse_opt_str(v, "type", &ctx)?.is_none();
-    let (kind_tag, kind_label, legacy_addr) =
-        if let Some(kind_str) = parse_opt_str(v, "type", &ctx)? {
-            let kt = match kind_str {
-                "local" => ParsedKindTag::Local,
-                "fakeip" => ParsedKindTag::FakeIp,
-                "hosts" => ParsedKindTag::Hosts,
-                "udp" => ParsedKindTag::Udp,
-                "tcp" => ParsedKindTag::Tcp,
-                "tls" => ParsedKindTag::Tls,
-                "https" => ParsedKindTag::Https,
-                "quic" => ParsedKindTag::Quic,
-                "h3" => ParsedKindTag::H3,
-                other => return Err(anyhow!("unsupported dns server type '{other}'")),
-            };
-            (kt, kind_str, None)
-        } else {
-            let addr = parse_opt_str(v, "address", &ctx)?
-                .filter(|a| !a.is_empty())
-                .ok_or_else(|| anyhow!("{ctx} missing both type and address"))?;
-            // Scheme matching is case-insensitive (RFC 3986): "QUIC://..." must
-            // hit the same loud error as "quic://...", never fall through to UDP.
-            let addr_low = addr.to_ascii_lowercase();
-            if let Some(scheme) = ["dhcp://", "mdns://", "rcode://"]
-                .iter()
-                .find(|p| addr_low.starts_with(*p))
-            {
-                let name = scheme.trim_end_matches("://");
-                return Err(anyhow!("unsupported dns server type '{name}'"));
-            }
-            let (kt, label) = if addr_low == "local" {
-                (ParsedKindTag::Local, "local")
-            } else if addr_low == "fakeip" {
-                (ParsedKindTag::FakeIp, "fakeip")
-            } else if addr_low.starts_with("https://") {
-                (ParsedKindTag::Https, "https")
-            } else if addr_low.starts_with("quic://") {
-                (ParsedKindTag::Quic, "quic")
-            } else if addr_low.starts_with("h3://") || addr_low.starts_with("http3://") {
-                (ParsedKindTag::H3, "h3")
-            } else if addr_low.starts_with("tls://") {
-                (ParsedKindTag::Tls, "tls")
-            } else if addr_low.starts_with("tcp://") {
-                (ParsedKindTag::Tcp, "tcp")
-            } else if addr.contains("://") {
-                return Err(anyhow!(
-                    "{ctx}: unsupported dns server address scheme in '{addr}'"
-                ));
-            } else {
-                (ParsedKindTag::Udp, "udp")
-            };
-            (kt, label, Some(addr))
+    let (kind_tag, kind_label, legacy) = if let Some(kind_str) = parse_opt_str(v, "type", &ctx)? {
+        let kt = match kind_str {
+            "local" => ParsedKindTag::Local,
+            "fakeip" => ParsedKindTag::FakeIp,
+            "hosts" => ParsedKindTag::Hosts,
+            "udp" => ParsedKindTag::Udp,
+            "tcp" => ParsedKindTag::Tcp,
+            "tls" => ParsedKindTag::Tls,
+            "https" => ParsedKindTag::Https,
+            "quic" => ParsedKindTag::Quic,
+            "h3" => ParsedKindTag::H3,
+            other => return Err(anyhow!("unsupported dns server type '{other}'")),
         };
+        (kt, kind_str, None)
+    } else {
+        let addr = parse_opt_str(v, "address", &ctx)?
+            .filter(|a| !a.is_empty())
+            .ok_or_else(|| anyhow!("{ctx} missing both type and address"))?;
+        let legacy = parse_legacy_address(addr, &ctx)?;
+        let kt = match legacy.kind {
+            LegacyKind::Local => ParsedKindTag::Local,
+            LegacyKind::FakeIp => ParsedKindTag::FakeIp,
+            LegacyKind::Udp => ParsedKindTag::Udp,
+            LegacyKind::Tcp => ParsedKindTag::Tcp,
+            LegacyKind::Tls => ParsedKindTag::Tls,
+            LegacyKind::Https => ParsedKindTag::Https,
+            LegacyKind::Quic => ParsedKindTag::Quic,
+            LegacyKind::H3 => ParsedKindTag::H3,
+        };
+        (kt, legacy.label, Some(legacy))
+    };
 
     let extra_allowed: &[&str] = match kind_tag {
         ParsedKindTag::Local => &[],
@@ -2359,9 +2423,8 @@ fn parse_server(
         }
         ParsedKindTag::Hosts => ServerKind::Hosts(parse_hosts_server(v, &ctx)?),
         ParsedKindTag::Udp => {
-            let (host, port) = if let Some(addr) = legacy_addr {
-                let rest = legacy_url_rest(addr, "udp://").unwrap_or_else(|| addr.to_string());
-                split_host_port(&rest, 53)?
+            let (host, port) = if let Some(legacy) = &legacy {
+                (legacy.host.clone(), legacy.port)
             } else {
                 let host = parse_opt_str(v, "server", &ctx)?
                     .filter(|h| !h.is_empty())
@@ -2373,9 +2436,8 @@ fn parse_server(
             ServerKind::Udp { host, port }
         }
         ParsedKindTag::Tcp => {
-            let (host, port) = if let Some(addr) = legacy_addr {
-                let rest = legacy_url_rest(addr, "tcp://").unwrap_or_else(|| addr.to_string());
-                split_host_port(&rest, 53)?
+            let (host, port) = if let Some(legacy) = &legacy {
+                (legacy.host.clone(), legacy.port)
             } else {
                 let host = parse_opt_str(v, "server", &ctx)?
                     .filter(|h| !h.is_empty())
@@ -2387,9 +2449,8 @@ fn parse_server(
             ServerKind::Tcp { host, port }
         }
         ParsedKindTag::Tls => {
-            let (host, port) = if let Some(addr) = legacy_addr {
-                let rest = legacy_url_rest(addr, "tls://").unwrap_or_else(|| addr.to_string());
-                split_host_port(&rest, 853)?
+            let (host, port) = if let Some(legacy) = &legacy {
+                (legacy.host.clone(), legacy.port)
             } else {
                 let host = parse_opt_str(v, "server", &ctx)?
                     .filter(|h| !h.is_empty())
@@ -2402,18 +2463,14 @@ fn parse_server(
         }
         ParsedKindTag::Https => {
             let headers = parse_https_headers(v, &ctx)?;
-            let (host, port, path) = if let Some(addr) = legacy_addr {
-                let rest = legacy_url_rest(addr, "https://").unwrap_or_else(|| addr.to_string());
-                let split = rest.find('/').unwrap_or(rest.len());
-                let (host, port) = split_host_port(&rest[..split], 443)?;
-                let path = if split < rest.len() {
-                    rest[split..].to_string()
-                } else {
-                    parse_opt_str(v, "path", &ctx)?
+            let (host, port, path) = if let Some(legacy) = &legacy {
+                let path = match &legacy.path {
+                    Some(path) => path.clone(),
+                    None => parse_opt_str(v, "path", &ctx)?
                         .unwrap_or("/dns-query")
-                        .to_string()
+                        .to_string(),
                 };
-                (host, port, path)
+                (legacy.host.clone(), legacy.port, path)
             } else {
                 let host = parse_opt_str(v, "server", &ctx)?
                     .filter(|h| !h.is_empty())
@@ -2434,9 +2491,8 @@ fn parse_server(
         }
         ParsedKindTag::Quic => {
             let tls = parse_dns_tls(v, &tag)?;
-            let (host, port) = if let Some(addr) = legacy_addr {
-                let rest = legacy_url_rest(addr, "quic://").unwrap_or_else(|| addr.to_string());
-                split_host_port(&rest, 853)?
+            let (host, port) = if let Some(legacy) = &legacy {
+                (legacy.host.clone(), legacy.port)
             } else {
                 let host = parse_opt_str(v, "server", &ctx)?
                     .filter(|h| !h.is_empty())
@@ -2450,20 +2506,14 @@ fn parse_server(
         ParsedKindTag::H3 => {
             let headers = parse_https_headers(v, &ctx)?;
             let tls = parse_dns_tls(v, &tag)?;
-            let (host, port, path) = if let Some(addr) = legacy_addr {
-                let rest = legacy_url_rest(addr, "h3://")
-                    .or_else(|| legacy_url_rest(addr, "http3://"))
-                    .unwrap_or_else(|| addr.to_string());
-                let split = rest.find('/').unwrap_or(rest.len());
-                let (host, port) = split_host_port(&rest[..split], 443)?;
-                let path = if split < rest.len() {
-                    rest[split..].to_string()
-                } else {
-                    parse_opt_str(v, "path", &ctx)?
+            let (host, port, path) = if let Some(legacy) = &legacy {
+                let path = match &legacy.path {
+                    Some(path) => path.clone(),
+                    None => parse_opt_str(v, "path", &ctx)?
                         .unwrap_or("/dns-query")
-                        .to_string()
+                        .to_string(),
                 };
-                (host, port, path)
+                (legacy.host.clone(), legacy.port, path)
             } else {
                 let host = parse_opt_str(v, "server", &ctx)?
                     .filter(|h| !h.is_empty())
@@ -2512,83 +2562,72 @@ fn parse_server(
     })
 }
 
-/// `validate_config` entry point: DNS server host format only
+/// `validate_config` entry point: DNS server shape/host format
 /// (the rest of the dns section stays with `DnsClient::new` on
-/// the Engine/check path), mirroring `parse_server`'s host gate
-/// so a whitespace/control/empty host rejects on all three
-/// paths. Absent/null `server`/`address` is completeness, left
-/// to the builder (an explicit empty string rejects like the
-/// builder's missing-server error); non-object entries and
-/// unknown types are likewise left to `DnsClient::new`.
+/// the Engine/check path), mirroring `parse_server` so a
+/// non-object entry, unknown type/scheme, or garbage host
+/// rejects on all three paths (DNS-SERVER-SHAPE-01,
+/// DNS-URL-USERINFO-01). Absent/null `server`/`address` is
+/// completeness, left to the builder; an explicit empty
+/// `server`/`address` rejects like the builder.
 pub(crate) fn validate_server_hosts(cfg: &Value) -> Result<()> {
-    let Some(servers) = cfg
-        .get("dns")
-        .and_then(|d| d.get("servers"))
-        .and_then(|s| s.as_array())
-    else {
+    let Some(dns) = cfg.get("dns").filter(|d| !d.is_null()) else {
         return Ok(());
     };
+    let dns_obj = dns
+        .as_object()
+        .ok_or_else(|| anyhow!("dns config must be an object"))?;
+    let Some(servers_val) = dns_obj.get("servers").filter(|s| !s.is_null()) else {
+        return Ok(());
+    };
+    let servers = servers_val
+        .as_array()
+        .ok_or_else(|| anyhow!("dns.servers must be an array"))?;
     for sv in servers {
-        let Some(obj) = sv.as_object() else { continue };
-        let tag = obj.get("tag").and_then(|x| x.as_str()).unwrap_or("");
+        sv.as_object()
+            .ok_or_else(|| anyhow!("dns server entry must be an object"))?;
+        let tag = crate::core::s_strict(sv, "tag", "dns server")?.unwrap_or("");
         let ctx = if tag.is_empty() {
             "dns server".to_string()
         } else {
             format!("dns server '{tag}'")
         };
-        match obj.get("type") {
-            Some(Value::String(t))
-                if matches!(t.as_str(), "udp" | "tcp" | "tls" | "https" | "quic" | "h3") =>
-            {
-                if let Some(host) = obj.get("server").and_then(|x| x.as_str()) {
-                    if !crate::core::is_valid_bare_host(host) {
-                        return Err(anyhow!("{ctx}: server '{host}' is not a valid host"));
+        // Wrong-typed shape fields reject like the builder's
+        // parse_opt_str, never silently skip the entry.
+        let ty = crate::core::s_strict(sv, "type", &ctx)?;
+        let address = crate::core::s_strict(sv, "address", &ctx)?;
+        let server = crate::core::s_strict(sv, "server", &ctx)?;
+        let check_tls_sni = |sv: &Value| -> Result<()> {
+            if let Some(tls) = sv.get("tls").filter(|t| !t.is_null()) {
+                crate::core::check_tls_server_name(tls, &format!("{ctx} tls"))?;
+            }
+            Ok(())
+        };
+        match ty {
+            Some(t) => match t {
+                "local" | "fakeip" | "hosts" => {}
+                "udp" | "tcp" | "tls" | "https" | "quic" | "h3" => {
+                    if let Some(host) = server {
+                        if !crate::core::is_valid_bare_host(host) {
+                            return Err(anyhow!("{ctx}: server '{host}' is not a valid host"));
+                        }
+                    }
+                    if matches!(t, "quic" | "h3") {
+                        check_tls_sni(sv)?;
+                    }
+                }
+                other => return Err(anyhow!("unsupported dns server type '{other}'")),
+            },
+            None => {
+                // Legacy `address` form (type absent/null), via
+                // the builder's shared parser.
+                if let Some(addr) = address {
+                    let legacy = parse_legacy_address(addr, &ctx)?;
+                    if matches!(legacy.kind, LegacyKind::Quic | LegacyKind::H3) {
+                        check_tls_sni(sv)?;
                     }
                 }
             }
-            Some(Value::Null) | None => {
-                // Legacy `address` form (type absent/null).
-                let Some(addr) = obj.get("address").and_then(|x| x.as_str()) else {
-                    continue;
-                };
-                let addr_low = addr.to_ascii_lowercase();
-                if addr_low == "local" || addr_low == "fakeip" {
-                    continue;
-                }
-                let (rest, has_scheme) = match addr.split_once("://") {
-                    Some((_, r)) => (r, true),
-                    None => (addr, false),
-                };
-                // Only https/h3 legacy forms carry a path; for
-                // every other form a `/` is part of the host
-                // field and must reject, mirroring `parse_server`
-                // (which only splits the path for https/h3).
-                let path_bearing = ["https://", "h3://", "http3://"]
-                    .iter()
-                    .any(|s| addr_low.starts_with(s));
-                let host_port = if path_bearing {
-                    rest.split('/').next().unwrap_or("")
-                } else {
-                    rest
-                };
-                // URL authority: strip userinfo before host
-                // validation; a bare `user@host` (no scheme)
-                // keeps the `@` and rejects as an invalid host.
-                let host_port = if has_scheme {
-                    match host_port.rsplit_once('@') {
-                        Some((_, hp)) => hp,
-                        None => host_port,
-                    }
-                } else {
-                    host_port
-                };
-                let (host, _) = split_host_port(host_port, 53)
-                    .map_err(|e| anyhow!("{ctx}: invalid address '{addr}': {e}"))?;
-                if !crate::core::is_valid_bare_host(&host) {
-                    return Err(anyhow!("{ctx}: server '{host}' is not a valid host"));
-                }
-            }
-            _ => {}
         }
     }
     Ok(())
@@ -3329,7 +3368,12 @@ fn parse_dns_tls(v: &Value, tag: &str) -> Result<crate::dns_quic::DnsTlsOpts> {
             "dns server '{tag}': tls.enabled=false invalid for quic/h3 dns (TLS is mandatory)"
         ));
     }
-    opts.server_name = crate::core::s_strict(tls, "server_name", &tls_ctx)?.map(|x| x.to_string());
+    opts.server_name = crate::core::s_strict(tls, "server_name", &tls_ctx)?
+        .filter(|x| !x.is_empty())
+        .map(|x| x.to_string());
+    if let Some(name) = &opts.server_name {
+        crate::core::check_server_name(name, &format!("{tls_ctx}.server_name"))?;
+    }
     opts.insecure = crate::core::b_strict(tls, "insecure", &tls_ctx)?;
     Ok(opts)
 }

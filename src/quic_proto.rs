@@ -592,15 +592,10 @@ fn tls_str<'a>(v: &'a Value, k: &str, ctx: &str) -> Result<Option<&'a str>> {
     }
 }
 fn listen_addr(v: &Value, ctx: &str) -> Result<SocketAddr> {
-    let host = core::s_strict(v, "listen", ctx)?
-        .filter(|s| !s.is_empty())
-        .unwrap_or("0.0.0.0");
+    let ip = core::parse_listen_ip(v, ctx, "0.0.0.0")?;
     // 0..=65535 allows ephemeral listen while preventing narrowing wraps (e.g. 65537 -> 1).
     let port = core::u16_strict(v, "listen_port", ctx)?
         .ok_or_else(|| anyhow!("{ctx}: missing listen_port"))?;
-    let ip: std::net::IpAddr = host
-        .parse()
-        .map_err(|_| anyhow!("{ctx} listen '{host}' invalid IP"))?;
     Ok(SocketAddr::new(ip, port))
 }
 
@@ -829,6 +824,7 @@ fn client_config(
         let tctx = format!("{ctx} tls");
         let _ = core::b_strict(t, "enabled", &tctx)?;
         let _ = core::b_strict(t, "disable_sni", &tctx)?;
+        core::check_tls_server_name(t, &tctx)?;
         crate::tls_util::validate_utls(t)?;
         crate::tls_util::warn_utls_quic_if_enabled(t);
         core::b_strict(t, "insecure", &tctx)?
@@ -1554,7 +1550,7 @@ fn validate_server_tls_fields(v: &Value, default_alpn: &str, ctx: &str) -> Resul
         let _ = core::s_strict(t, "certificate_path", &tctx)?;
         let _ = core::s_strict(t, "key", &tctx)?;
         let _ = core::s_strict(t, "key_path", &tctx)?;
-        let _ = core::s_strict(t, "server_name", &tctx)?;
+        core::check_tls_server_name(t, &tctx)?;
     }
     let _ = alpn_list(v, default_alpn, ctx)?;
     Ok(())
@@ -4863,6 +4859,7 @@ pub fn build_outbound(v: &Value) -> Result<Option<OutboundRef>> {
                 bail!("hysteria2 server_port must be in 1..=65535, got 0");
             }
             let sni = tls_str(v, "server_name", "hysteria2")?
+                .filter(|s| !s.is_empty())
                 .map(|s| s.to_string())
                 .unwrap_or_else(|| server.host());
             let password = core::s_strict(v, "password", "hysteria2")?
@@ -4896,6 +4893,7 @@ pub fn build_outbound(v: &Value) -> Result<Option<OutboundRef>> {
                 bail!("tuic server_port must be in 1..=65535, got 0");
             }
             let sni = tls_str(v, "server_name", "tuic")?
+                .filter(|s| !s.is_empty())
                 .map(|s| s.to_string())
                 .unwrap_or_else(|| server.host());
             let uuid_str =
@@ -4930,6 +4928,7 @@ pub fn build_outbound(v: &Value) -> Result<Option<OutboundRef>> {
                 bail!("masque server_port must be in 1..=65535, got 0");
             }
             let sni = tls_str(v, "server_name", "masque")?
+                .filter(|s| !s.is_empty())
                 .map(|s| s.to_string())
                 .unwrap_or_else(|| server.host());
             let protocol = parse_masque_protocol(v)?;

@@ -3542,7 +3542,7 @@ fn validate_anytls_outbound(v: &Value) -> Result<()> {
 pub fn validate_anytls_inbound(v: &Value) -> Result<()> {
     validate_tls_and_transport_objects(v, "anytls inbound")?;
     let _ = s_strict(v, "tag", "anytls inbound")?;
-    let _ = s_strict(v, "listen", "anytls inbound")?;
+    parse_listen_ip(v, "anytls inbound", "0.0.0.0")?;
     let _ = u16_strict(v, "listen_port", "anytls inbound")?;
     crate::reality::validate_inbound(v)?;
     anytls_padding_scheme(v)?;
@@ -3850,10 +3850,10 @@ pub fn build_outbound(v: &Value) -> Result<Option<OutboundRef>> {
 
 fn listen_addr(v: &Value) -> Result<SocketAddr> {
     let ctx = format!("{} inbound", kind_of(v));
-    let listen = s_strict(v, "listen", &ctx)?.unwrap_or("0.0.0.0");
+    let listen = parse_listen_ip(v, &ctx, "0.0.0.0")?;
     let port =
         u16_strict(v, "listen_port", &ctx)?.ok_or_else(|| anyhow!("{ctx}: missing listen_port"))?;
-    Ok(format!("{listen}:{port}").parse()?)
+    Ok(SocketAddr::new(listen, port))
 }
 
 fn user_passwords(v: &Value, ctx: &str) -> Result<Vec<String>> {
@@ -4401,7 +4401,7 @@ async fn handle_anytls_with_pool_deadline(
 fn validate_vless_inbound(v: &Value) -> Result<(Vec<VlessUser>, Option<Arc<VlessEncServer>>)> {
     validate_tls_and_transport_objects(v, "vless inbound")?;
     let _ = s_strict(v, "tag", "vless inbound")?;
-    let _ = s_strict(v, "listen", "vless inbound")?;
+    parse_listen_ip(v, "vless inbound", "0.0.0.0")?;
     let _ = u16_strict(v, "listen_port", "vless inbound")?;
     crate::reality::validate_inbound(v)?;
     validate_no_multiplex(v, "vless")?;
@@ -4419,7 +4419,7 @@ fn validate_vless_inbound(v: &Value) -> Result<(Vec<VlessUser>, Option<Arc<Vless
 fn validate_trojan_inbound(v: &Value) -> Result<Vec<String>> {
     validate_tls_and_transport_objects(v, "trojan inbound")?;
     let _ = s_strict(v, "tag", "trojan inbound")?;
-    let _ = s_strict(v, "listen", "trojan inbound")?;
+    parse_listen_ip(v, "trojan inbound", "0.0.0.0")?;
     let _ = u16_strict(v, "listen_port", "trojan inbound")?;
     crate::reality::validate_inbound(v)?;
     validate_no_multiplex(v, "trojan")?;

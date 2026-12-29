@@ -1170,7 +1170,7 @@ pub async fn serve_inbound(v: Value, router: Arc<crate::route::Router>) -> Resul
         return Ok(None);
     }
     let (uuids, legacy_users) = parse_vmess_inbound_cfg(&v)?;
-    let listen = s_strict(&v, "listen", "vmess inbound")?.unwrap_or("0.0.0.0");
+    let listen = parse_listen_ip(&v, "vmess inbound", "0.0.0.0")?;
     let port = u16_strict(&v, "listen_port", "vmess inbound")?
         .ok_or_else(|| anyhow!("vmess inbound: missing listen_port"))?;
     let transport = v.get("transport").cloned().unwrap_or(Value::Null);
@@ -1202,7 +1202,7 @@ pub async fn serve_inbound(v: Value, router: Arc<crate::route::Router>) -> Resul
         crate::xhttp::serve_inbound(&v, scope, on_session).await?;
         return Ok(Some(()));
     }
-    let listener = TcpListener::bind(format!("{listen}:{port}").parse::<SocketAddr>()?).await?;
+    let listener = TcpListener::bind(SocketAddr::new(listen, port)).await?;
     loop {
         let (tcp, _peer) = listener.accept().await?;
         let Some(pending) = crate::relay::try_acquire_pending() else {
@@ -1245,7 +1245,7 @@ pub async fn handle_stream(
     router: Arc<crate::route::Router>,
 ) -> Result<()> {
     let (uuids, legacy_users) = parse_vmess_inbound_cfg(v)?;
-    let _ = s_strict(v, "listen", "vmess inbound")?;
+    parse_listen_ip(v, "vmess inbound", "0.0.0.0")?;
     let _ = u16_strict(v, "listen_port", "vmess inbound")?;
     let transport = v.get("transport").cloned().unwrap_or(Value::Null);
     let tls = if crate::xhttp::is_xhttp_transport(&transport) {

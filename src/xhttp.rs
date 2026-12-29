@@ -32,7 +32,7 @@
 //!   packet-up keep-alive pool; H1 stream legs are one connection
 //!   per leg by nature.
 
-use crate::core::{b_strict, s, s_strict, u_strict_range, Addr, BoxStream};
+use crate::core::{b_strict, parse_listen_ip, s, s_strict, u_strict_range, Addr, BoxStream};
 use crate::http_types::{ClientExchange, HttpRequest, HttpResponseHead, ServerExchange};
 use anyhow::{anyhow, Result};
 use serde_json::Value;
@@ -5111,11 +5111,7 @@ pub async fn serve_inbound(
     let transport_cfg = inbound.get("transport").cloned().unwrap_or(Value::Null);
     let tls_cfg = inbound.get("tls").cloned().unwrap_or(Value::Null);
     let cfg = Arc::new(validate(&transport_cfg, &tls_cfg)?);
-    let listen: std::net::IpAddr = s_strict(inbound, "listen", "xhttp inbound")?
-        .filter(|x| !x.is_empty())
-        .unwrap_or("0.0.0.0")
-        .parse()
-        .map_err(|e| anyhow!("xhttp inbound: bad listen address: {e}"))?;
+    let listen = parse_listen_ip(inbound, "xhttp inbound", "0.0.0.0")?;
     let port = u_strict_range(inbound, "listen_port", "xhttp inbound", 1, 65535)?
         .ok_or_else(|| anyhow!("xhttp inbound: missing listen_port"))? as u16;
     let addr = std::net::SocketAddr::new(listen, port);

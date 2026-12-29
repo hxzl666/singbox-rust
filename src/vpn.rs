@@ -3016,12 +3016,32 @@ fn parse_openvpn_proto(v: &Value) -> Result<bool> {
     }
 }
 
+/// Effective openvpn verify name: first non-empty of
+/// `server_name` / `tls_server_name` / `verify_x509_name`
+/// (empty = unset, later aliases still type-checked). The name
+/// is handed to `ServerName::try_from` at cert-verify time, so
+/// its format is checked here, shared by builder and validate
+/// (TLS-SNI-FORMAT-01 sweep).
+fn parse_openvpn_server_name(v: &Value) -> Result<Option<String>> {
+    let mut server_name: Option<String> = None;
+    for k in ["server_name", "tls_server_name", "verify_x509_name"] {
+        if let Some(val) = core::s_strict(v, k, "openvpn")?.filter(|x| !x.is_empty()) {
+            if server_name.is_none() {
+                core::check_server_name(val, &format!("openvpn {k}"))?;
+                server_name = Some(val.to_string());
+            }
+        }
+    }
+    Ok(server_name)
+}
+
 /// `validate_config` entry point (openvpn): protocol alias enum
 /// via the builder's parser. `cipher`/`auth` are negotiated
 /// strings the builder stores verbatim, so they stay type-only
 /// here exactly like the builder.
 pub(crate) fn validate_openvpn_semantics(v: &Value) -> Result<()> {
-    parse_openvpn_proto(v).map(|_| ())
+    parse_openvpn_proto(v)?;
+    parse_openvpn_server_name(v).map(|_| ())
 }
 
 /// `validate_config` entry point (psiphon): protocols enum and
@@ -3118,14 +3138,7 @@ fn parse_openvpn(v: &Value) -> Result<OutboundRef> {
     let auth = core::s_strict(v, "auth", "openvpn")?
         .unwrap_or("SHA256")
         .to_string();
-    let mut server_name: Option<String> = None;
-    for k in ["server_name", "tls_server_name", "verify_x509_name"] {
-        if let Some(val) = core::s_strict(v, k, "openvpn")? {
-            if server_name.is_none() {
-                server_name = Some(val.to_string());
-            }
-        }
-    }
+    let server_name = parse_openvpn_server_name(v)?;
     let mtu = core::u_strict_range(v, "mtu", "openvpn", 576, 65535)?.unwrap_or(1400) as usize;
     Ok(Arc::new(OvpnOutbound {
         tag,

@@ -41,7 +41,10 @@
 //! approximate, not browser-fingerprint equivalent; loud-fail / uTLS
 //! backend is tracked on the merge branch, do not claim L4 here.
 
-use crate::core::{b, b_strict, kind_of, s_strict, u_strict_range, Addr, BoxStream};
+use crate::core::{
+    b, b_strict, check_server_name, is_valid_bare_host, kind_of, s_strict, u_strict_range, Addr,
+    BoxStream,
+};
 use crate::tls_util::{RecordGatedStream, VisionWire};
 use anyhow::{anyhow, Result};
 use base64::{
@@ -258,6 +261,9 @@ pub fn parse_client_cfg(tls_cfg: &Value) -> Result<ClientCfg> {
         }
     };
     let alpn = crate::tls_util::alpn_list_strict(tls_cfg)?;
+    if let Some(name) = s_strict(tls_cfg, "server_name", "tls")? {
+        check_server_name(name, "tls.server_name")?;
+    }
     Ok(ClientCfg {
         public_key,
         short_id,
@@ -358,10 +364,14 @@ pub fn parse_server_cfg(tls_cfg: &Value) -> Result<ServerCfg> {
         }
     };
     let dest_host = s_strict(handshake, "server", "tls.reality.handshake")?
-        .filter(|x| !x.trim().is_empty())
+        .filter(|x| !x.is_empty())
         .ok_or_else(|| anyhow!("tls.reality.handshake.server: missing"))?
-        .trim()
         .to_string();
+    if !is_valid_bare_host(&dest_host) {
+        return Err(anyhow!(
+            "tls.reality.handshake.server '{dest_host}' is not a valid host"
+        ));
+    }
     let dest_port = u_strict_range(
         handshake,
         "server_port",
@@ -372,10 +382,10 @@ pub fn parse_server_cfg(tls_cfg: &Value) -> Result<ServerCfg> {
     .map(|p| p as u16)
     .unwrap_or(443);
     let server_name = s_strict(tls_cfg, "server_name", "tls")?
-        .filter(|x| !x.trim().is_empty())
+        .filter(|x| !x.is_empty())
         .ok_or_else(|| anyhow!("tls.server_name: required for REALITY server (accepted SNI)"))?
-        .trim()
         .to_string();
+    check_server_name(&server_name, "tls.server_name")?;
     let max_time_difference = match r.get("max_time_difference") {
         None | Some(Value::Null) => None,
         Some(Value::String(x)) => parse_duration(x)?,

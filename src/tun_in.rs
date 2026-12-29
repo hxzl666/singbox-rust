@@ -2124,15 +2124,10 @@ pub(crate) fn parse_transparent_config(v: &Value, tproxy: bool) -> Result<(Strin
     if tproxy {
         let _ = core::s_strict(v, "network", &ctx)?;
     }
-    let host = core::s_strict(v, "listen", &ctx)?
-        .filter(|s| !s.is_empty())
-        .unwrap_or("0.0.0.0");
+    let ip = core::parse_listen_ip(v, &ctx, "0.0.0.0")?;
     // 0..=65535 allows ephemeral listen while preventing narrowing wraps (e.g. 65537 -> 1).
     let port = core::u16_strict(v, "listen_port", &ctx)?
         .ok_or_else(|| anyhow!("{ctx}: missing listen_port"))?;
-    let ip: IpAddr = host
-        .parse()
-        .map_err(|_| anyhow!("{ctx} listen '{host}' invalid IP"))?;
     Ok((tag, ip, port))
 }
 

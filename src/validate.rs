@@ -1930,6 +1930,14 @@ fn validate_tls(v: &Value, ctx: &str) -> Result<()> {
             if let Some(ty) = tls_wired_field_type(ks) {
                 check_field_type(ctx, ks, val, ty)?;
             }
+            // SNI format, not just type: a garbage server_name
+            // would only fail at connect/cert time
+            // (TLS-SNI-FORMAT-01). Empty = unset.
+            if ks == "server_name" {
+                if let Some(name) = val.as_str() {
+                    crate::core::check_server_name(name, &format!("{ctx}.server_name"))?;
+                }
+            }
             continue;
         }
         if ks == "ech" {
@@ -2935,6 +2943,13 @@ fn validate_inbounds(v: &Value) -> Result<()> {
             return Err(anyhow!("{ctx}: unknown field '{k}'"));
         }
         crate::core::u16_strict(item, "listen_port", &ctx)?;
+        // Listen address format, not just type: `listen` is an IP
+        // literal for every inbound kind (tun rejects the field
+        // above); garbage would only fail at bind time
+        // (HOST-FORMAT-02). Empty = zero value/default.
+        if kind != "tun" {
+            crate::core::parse_listen_ip(item, &ctx, "0.0.0.0")?;
+        }
         validate_numeric_ranges(kind, item, &ctx)?;
         if kind == "tun" {
             // Reuse the runtime parser for value semantics
@@ -2996,6 +3011,13 @@ fn validate_inbounds(v: &Value) -> Result<()> {
                     anyhow!("{ctx}.handshake_for_server_name must be a JSON object")
                 })?;
                 for (sni, hs) in map {
+                    // Map keys are exact SNI names or `*.suffix`
+                    // wildcards; a garbage key can never match a
+                    // ClientHello SNI (TLS-SNI-FORMAT-01 sweep).
+                    crate::core::check_sni_map_key(
+                        sni,
+                        &format!("{ctx}.handshake_for_server_name"),
+                    )?;
                     validate_handshake_obj(
                         hs,
                         &format!("{ctx}.handshake_for_server_name['{sni}']"),
@@ -5357,6 +5379,324 @@ mod tests {
             let mut cfg = urltest.clone();
             cfg["outbounds"][1]["url"] = json!(url);
             assert_all_paths_agree(&cfg, false, &format!("urltest url {url:?}"));
+        }
+    }
+    /// Eleven-round rereview P2x4: inbound listen format, DNS
+    /// legacy userinfo/scheme parity, dns.servers shape, TLS
+    /// server_name format -- validate_config, Engine::new and
+    /// check must agree on every case.
+    #[test]
+    fn rereview11_listen_dns_sni_agree_all_paths() {
+        let uuid = "00000000-0000-0000-0000-000000000001";
+        // ---- #1 listen format: every inbound kind ----
+        // `listen` is an IP literal; empty = default. Garbage and
+        // hostnames reject everywhere, bare IPv6 accepts.
+        let inbounds: Vec<Value> = vec![
+            json!({"type": "socks", "tag": "in", "listen_port": 1080}),
+            json!({"type": "http", "tag": "in", "listen_port": 1080}),
+            json!({"type": "mixed", "tag": "in", "listen_port": 1080}),
+            json!({"type": "shadowsocks", "tag": "in", "listen_port": 8388,
+                   "method": "aes-128-gcm", "password": "pw"}),
+            json!({"type": "snell", "tag": "in", "listen_port": 8443, "psk": "k"}),
+            json!({"type": "mieru", "tag": "in", "listen_port": 8000,
+                   "users": [{"name": "u", "password": "p"}]}),
+            json!({"type": "vmess", "tag": "in", "listen_port": 8443,
+                   "users": [{"uuid": uuid}]}),
+            json!({"type": "vless", "tag": "in", "listen_port": 8443,
+                   "users": [{"uuid": uuid}]}),
+            json!({"type": "trojan", "tag": "in", "listen_port": 8443,
+                   "users": [{"password": "pw"}]}),
+            json!({"type": "anytls", "tag": "in", "listen_port": 8443,
+                   "password": "pw"}),
+            json!({"type": "hysteria2", "tag": "in", "listen_port": 8443,
+                   "users": [{"password": "pw"}]}),
+            json!({"type": "tuic", "tag": "in", "listen_port": 8443,
+                   "users": [{"uuid": uuid, "password": "pw"}]}),
+            json!({"type": "naive", "tag": "in", "listen_port": 8443,
+                   "network": ["tcp"],
+                   "users": [{"username": "u", "password": "p"}]}),
+            json!({"type": "tproxy", "tag": "in", "listen_port": 8443}),
+            json!({"type": "redirect", "tag": "in", "listen_port": 8443}),
+        ];
+        for inbound in &inbounds {
+            let kind = inbound["type"].as_str().unwrap();
+            for (listen, ok) in [
+                ("127.0.0.1", true),
+                ("0.0.0.0", true),
+                ("::1", true),
+                ("::", true),
+                ("", true),
+                ("user@host", false),
+                ("localhost", false),
+                ("bad host", false),
+                ("example.com/path", false),
+                ("127.0.0.1:1080", false),
+                ("[::1]", false),
+                ("999.1.1.1", false),
+            ] {
+                let mut ib = inbound.clone();
+                ib["listen"] = json!(listen);
+                assert_all_paths_agree(
+                    &json!({"inbounds": [ib],
+                        "outbounds": [{"type": "direct", "tag": "d"}]}),
+                    ok,
+                    &format!("{kind} listen {listen:?}"),
+                );
+            }
+        }
+        // ShadowTLS inbound (needs a detour inbound alongside).
+        for (listen, ok) in [
+            ("127.0.0.1", true),
+            ("::1", true),
+            ("user@host", false),
+            ("", true),
+        ] {
+            assert_all_paths_agree(
+                &json!({"inbounds": [
+                    {"type": "socks", "tag": "in", "listen": "127.0.0.1", "listen_port": 1080},
+                    {"type": "shadowtls", "tag": "st", "listen": listen,
+                     "listen_port": 8443, "version": 3, "password": "pw",
+                     "handshake": {"server": "127.0.0.1", "server_port": 443},
+                     "detour": "in"}],
+                    "outbounds": [{"type": "direct", "tag": "d"}]}),
+                ok,
+                &format!("shadowtls listen {listen:?}"),
+            );
+        }
+
+        // ---- #2 DNS legacy userinfo / scheme parity ----
+        // Scheme-form userinfo is URL authority: accepted and
+        // ignored on both paths. Unknown/unimplemented schemes
+        // and bare user@host reject on both paths.
+        for (addr, ok) in [
+            ("https://user:pass@dns.example/dns-query", true),
+            ("https://user@dns.example:8443/dns-query", true),
+            ("HTTPS://user:pass@dns.example/dns-query", true),
+            ("tls://user:pass@dns.example:853", true),
+            ("tcp://user:pass@dns.example:53", true),
+            ("quic://user:pass@dns.example:853", true),
+            ("h3://user:pass@dns.example/dns-query", true),
+            ("http3://user:pass@dns.example/dns-query", true),
+            ("https://user:pass@[::1]/dns-query", true),
+            ("https://user:pass@dns.example:bad/dns-query", false),
+            ("https://user:pass@/dns-query", false),
+            ("user:pass@dns.example", false),
+            ("udp://8.8.8.8", false),
+            ("foo://dns.example", false),
+            ("dhcp://auto", false),
+            ("mdns://dns.example", false),
+            ("rcode://success", false),
+            ("tls://dns.example/path", false),
+        ] {
+            assert_all_paths_agree(
+                &json!({"dns": {"servers": [{"tag": "u", "address": addr}]},
+                    "outbounds": [{"type": "direct", "tag": "d"}]}),
+                ok,
+                &format!("dns legacy address {addr:?}"),
+            );
+        }
+
+        // ---- #3 dns.servers shape ----
+        for servers in [
+            json!([false]),
+            json!([null]),
+            json!(["8.8.8.8"]),
+            json!([123]),
+            json!([[]]),
+            json!([{"type": false, "server": "8.8.8.8"}]),
+            json!([{"type": "bogus", "server": "8.8.8.8"}]),
+            json!([{"type": "udp", "server": false}]),
+            json!([{"address": false}]),
+            json!([{"tag": false, "address": "8.8.8.8"}]),
+        ] {
+            assert_all_paths_agree(
+                &json!({"dns": {"servers": servers},
+                    "outbounds": [{"type": "direct", "tag": "d"}]}),
+                false,
+                "dns.servers shape",
+            );
+        }
+        for dns in [
+            json!(false),
+            json!({"servers": false}),
+            json!({"servers": {}}),
+        ] {
+            assert_all_paths_agree(
+                &json!({"dns": dns, "outbounds": [{"type": "direct", "tag": "d"}]}),
+                false,
+                "dns section shape",
+            );
+        }
+        assert_all_paths_agree(
+            &json!({"dns": {"servers": [{"type": "udp", "tag": "u", "server": "8.8.8.8"}]},
+                "outbounds": [{"type": "direct", "tag": "d"}]}),
+            true,
+            "dns.servers ok",
+        );
+
+        // ---- #4 TLS server_name format ----
+        // Core syntax table (runtime ServerName parser).
+        for name in ["example.com", "localhost", "127.0.0.1", "::1", ""] {
+            assert!(
+                crate::core::check_server_name(name, "sni").is_ok(),
+                "{name:?} ok"
+            );
+        }
+        for name in [
+            "bad/name",
+            "bad host",
+            "user@example.com",
+            "example.com:443",
+            "*.example.com",
+            "[::1]",
+            "-bad.com",
+            "a..b.com",
+        ] {
+            assert!(
+                crate::core::check_server_name(name, "sni").is_err(),
+                "{name:?} bad"
+            );
+        }
+        // hy2 outbound (priority): bad SNI rejects, empty = server
+        // host default, IP SNI accepts.
+        let hy2 = json!({"outbounds": [{"type": "hysteria2", "tag": "o",
+            "server": "127.0.0.1", "server_port": 443, "password": "pw",
+            "tls": {"enabled": true, "server_name": "example.com", "insecure": true}}]});
+        for (sni, ok) in [
+            ("example.com", true),
+            ("localhost", true),
+            ("127.0.0.1", true),
+            ("::1", true),
+            ("", true),
+            ("bad/name", false),
+            ("bad host", false),
+            ("user@example.com", false),
+            ("example.com:443", false),
+            ("*.example.com", false),
+        ] {
+            let mut cfg = hy2.clone();
+            cfg["outbounds"][0]["tls"]["server_name"] = json!(sni);
+            assert_all_paths_agree(&cfg, ok, &format!("hy2 server_name {sni:?}"));
+        }
+        // tuic / masque outbound SNI.
+        for base in [
+            json!({"outbounds": [{"type": "tuic", "tag": "o",
+                "server": "127.0.0.1", "server_port": 443, "uuid": uuid,
+                "password": "pw",
+                "tls": {"enabled": true, "server_name": "example.com", "insecure": true}}]}),
+            json!({"outbounds": [{"type": "masque", "tag": "o",
+                "server": "127.0.0.1", "server_port": 443,
+                "tls": {"enabled": true, "server_name": "example.com", "insecure": true}}]}),
+        ] {
+            assert_all_paths_agree(&base, true, "quic outbound sni base");
+            for (sni, ok) in [("bad/name", false), ("", true)] {
+                let mut cfg = base.clone();
+                cfg["outbounds"][0]["tls"]["server_name"] = json!(sni);
+                assert_all_paths_agree(&cfg, ok, &format!("quic outbound sni {sni:?}"));
+            }
+        }
+        // Generic TLS outbound + inbound cert name.
+        let trojan = json!({"outbounds": [{"type": "trojan", "tag": "o",
+            "server": "127.0.0.1", "server_port": 443, "password": "pw",
+            "tls": {"enabled": true, "server_name": "example.com", "insecure": true}}]});
+        let mut cfg = trojan.clone();
+        cfg["outbounds"][0]["tls"]["server_name"] = json!("bad/name");
+        assert_all_paths_agree(&cfg, false, "trojan server_name bad");
+        let hy2_in = json!({"inbounds": [{"type": "hysteria2", "tag": "in",
+                "listen": "127.0.0.1", "listen_port": 8443,
+                "users": [{"password": "pw"}],
+                "tls": {"enabled": true, "server_name": "example.com"}}],
+            "outbounds": [{"type": "direct", "tag": "d"}]});
+        assert_all_paths_agree(&hy2_in, true, "hy2 inbound sni base");
+        let mut cfg = hy2_in.clone();
+        cfg["inbounds"][0]["tls"]["server_name"] = json!("bad/name");
+        assert_all_paths_agree(&cfg, false, "hy2 inbound server_name bad");
+        // Naive outbound/inbound SNI.
+        let naive = json!({"outbounds": [{"type": "naive", "tag": "o",
+            "server": "127.0.0.1", "server_port": 443,
+            "tls": {"enabled": true, "server_name": "example.com"}}]});
+        assert_all_paths_agree(&naive, true, "naive sni base");
+        let mut cfg = naive.clone();
+        cfg["outbounds"][0]["tls"]["server_name"] = json!("bad/name");
+        assert_all_paths_agree(&cfg, false, "naive outbound server_name bad");
+        // DNS quic/h3 tls.server_name (modern + legacy).
+        for server in [
+            json!({"type": "quic", "tag": "u", "server": "dns.example",
+                   "tls": {"server_name": "bad/name"}}),
+            json!({"tag": "u", "address": "quic://dns.example:853",
+                   "tls": {"server_name": "bad/name"}}),
+            json!({"type": "h3", "tag": "u", "server": "dns.example",
+                   "tls": {"server_name": "bad host"}}),
+        ] {
+            assert_all_paths_agree(
+                &json!({"dns": {"servers": [server]},
+                    "outbounds": [{"type": "direct", "tag": "d"}]}),
+                false,
+                "dns tls server_name bad",
+            );
+        }
+        assert_all_paths_agree(
+            &json!({"dns": {"servers": [{"type": "quic", "tag": "u",
+                        "server": "dns.example",
+                        "tls": {"server_name": "example.com"}}]},
+                "outbounds": [{"type": "direct", "tag": "d"}]}),
+            true,
+            "dns tls server_name ok",
+        );
+        // OpenVPN verify-name aliases: first non-empty wins.
+        let ovpn = json!({"outbounds": [{"type": "openvpn", "tag": "ov",
+            "server": "127.0.0.1", "server_port": 1194}]});
+        for (mutate, ok, label) in [
+            (json!({"server_name": "example.com"}), true, "ovpn sni ok"),
+            (json!({"server_name": "bad/name"}), false, "ovpn sni bad"),
+            (
+                json!({"tls_server_name": "bad/name"}),
+                false,
+                "ovpn tls sni bad",
+            ),
+            (
+                json!({"verify_x509_name": "bad/name"}),
+                false,
+                "ovpn verify name bad",
+            ),
+            (
+                json!({"server_name": "", "tls_server_name": "example.com"}),
+                true,
+                "ovpn empty alias unset",
+            ),
+            (
+                json!({"server_name": "example.com", "tls_server_name": "bad/name"}),
+                true,
+                "ovpn later alias inert",
+            ),
+        ] {
+            let mut cfg = ovpn.clone();
+            for (k, v) in mutate.as_object().unwrap() {
+                cfg["outbounds"][0][k] = v.clone();
+            }
+            assert_all_paths_agree(&cfg, ok, label);
+        }
+        // ShadowTLS handshake_for_server_name keys: exact or
+        // `*.suffix` wildcard; garbage keys reject.
+        let st = json!({"inbounds": [
+                {"type": "socks", "tag": "in", "listen": "127.0.0.1", "listen_port": 1080},
+                {"type": "shadowtls", "tag": "st", "listen": "127.0.0.1",
+                 "listen_port": 8443, "version": 3, "password": "pw",
+                 "handshake": {"server": "127.0.0.1", "server_port": 443},
+                 "detour": "in"}],
+            "outbounds": [{"type": "direct", "tag": "d"}]});
+        for (key, ok) in [
+            ("example.com", true),
+            ("*.example.com", true),
+            ("bad/name", false),
+            ("*.", false),
+            ("", false),
+            ("*.*.example.com", false),
+        ] {
+            let mut cfg = st.clone();
+            cfg["inbounds"][1]["handshake_for_server_name"] =
+                json!({key: {"server": "127.0.0.1", "server_port": 443}});
+            assert_all_paths_agree(&cfg, ok, &format!("shadowtls sni map key {key:?}"));
         }
     }
 }

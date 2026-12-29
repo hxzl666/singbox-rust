@@ -301,11 +301,7 @@ fn parse_inbound_cfg(v: &Value) -> Result<SnellInboundCfg> {
     let (obfs_mode, obfs_host) = parse_obfs(v, version)?;
     let network = parse_network(v)?;
 
-    if let Some(listen) = s_strict(v, "listen", "snell inbound")?.filter(|x| !x.is_empty()) {
-        listen
-            .parse::<IpAddr>()
-            .map_err(|_| anyhow!("snell inbound: invalid 'listen' address \"{listen}\""))?;
-    }
+    parse_listen_ip(v, "snell inbound", "0.0.0.0")?;
     let _ = u_strict_range(v, "listen_port", "snell inbound", 1, 65535)?;
 
     let mut psks = Vec::new();
@@ -1404,11 +1400,7 @@ pub fn validate_inbound(v: &Value) -> Result<()> {
 
 pub async fn serve_inbound(v: Value, router: Arc<crate::route::Router>) -> Result<()> {
     let cfg = Arc::new(parse_inbound_cfg(&v)?);
-    let listen: IpAddr = s_strict(&v, "listen", "snell inbound")?
-        .filter(|x| !x.is_empty())
-        .unwrap_or("0.0.0.0")
-        .parse()
-        .map_err(|e| anyhow!("snell inbound: invalid 'listen' address: {e}"))?;
+    let listen = parse_listen_ip(&v, "snell inbound", "0.0.0.0")?;
     let port = u_strict_range(&v, "listen_port", "snell inbound", 1, 65535)?
         .ok_or_else(|| anyhow!("snell inbound: missing required field 'listen_port'"))?
         as u16;

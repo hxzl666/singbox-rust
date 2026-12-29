@@ -2817,15 +2817,7 @@ fn parse_inbound_config(v: &Value) -> Result<NaiveInboundConfig> {
     let tag = s_strict(v, "tag", "naive inbound")?
         .unwrap_or("")
         .to_string();
-    let listen_ip_str = match v.get("listen") {
-        None | Some(Value::Null) => "0.0.0.0",
-        Some(Value::String(x)) if x.is_empty() => "0.0.0.0",
-        Some(Value::String(x)) => x.as_str(),
-        Some(other) => bail!("naive inbound: listen must be a string, got {other}"),
-    };
-    let listen_ip: IpAddr = listen_ip_str
-        .parse()
-        .map_err(|_| anyhow!("naive inbound: invalid listen address '{listen_ip_str}'"))?;
+    let listen_ip = crate::core::parse_listen_ip(v, "naive inbound", "0.0.0.0")?;
     let port_u64 = match v.get("listen_port") {
         None | Some(Value::Null) => bail!("naive inbound: missing listen_port"),
         Some(val) => val
@@ -2904,6 +2896,9 @@ fn parse_inbound_config(v: &Value) -> Result<NaiveInboundConfig> {
         if let Some(sn) = tls_raw.get("server_name") {
             if !sn.is_null() && !sn.is_string() {
                 bail!("naive inbound: tls.server_name must be a string, got {sn}");
+            }
+            if let Some(name) = sn.as_str() {
+                crate::core::check_server_name(name, "naive inbound tls.server_name")?;
             }
         }
         let _ = tls_alpn_strings(&tls_raw)?;
@@ -3781,6 +3776,7 @@ fn validate_outbound_tls(v: &Value) -> Result<(String, Option<String>)> {
         Some(Value::String(x)) => x.clone(),
         Some(other) => bail!("naive outbound: tls.server_name must be a string, got {other}"),
     };
+    crate::core::check_server_name(&server_name, "naive outbound tls.server_name")?;
     let trusted_ca_pem = pem_from_tls_cfg(tls, "certificate", "certificate_path")?;
     if let Some(pem) = &trusted_ca_pem {
         let _ = decode_pem_certs(pem)?;

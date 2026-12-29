@@ -2424,7 +2424,7 @@ pub(crate) fn validate_semantics(v: &Value, inbound: bool) -> Result<()> {
 
 pub fn validate_inbound(v: &Value) -> Result<()> {
     config_from_value(v, false)?;
-    let _ = s_strict(v, "listen", "shadowsocks inbound")?;
+    parse_listen_ip(v, "shadowsocks inbound", "0.0.0.0")?;
     let _ = u16_strict(v, "listen_port", "shadowsocks inbound")?;
     Ok(())
 }
@@ -2460,7 +2460,7 @@ pub async fn handle_stream(
     router: Arc<crate::route::Router>,
 ) -> Result<()> {
     let cfg = config_from_value(v, false)?;
-    let _ = s_strict(v, "listen", "shadowsocks inbound")?;
+    parse_listen_ip(v, "shadowsocks inbound", "0.0.0.0")?;
     let _ = u16_strict(v, "listen_port", "shadowsocks inbound")?;
     let inbound_tag = cfg.tag.clone();
     handle_tcp_conn(stream, cfg, router, inbound_tag).await
@@ -3183,10 +3183,10 @@ async fn udp_relay(sock: UdpSocket, cfg: SsConfig) {
 
 pub async fn serve_inbound(v: Value, router: Arc<crate::route::Router>) -> Result<()> {
     let cfg = config_from_value(&v, false)?;
-    let listen = s_strict(&v, "listen", "shadowsocks inbound")?.unwrap_or("0.0.0.0");
+    let listen = parse_listen_ip(&v, "shadowsocks inbound", "0.0.0.0")?;
     let port = u16_strict(&v, "listen_port", "shadowsocks inbound")?
         .ok_or_else(|| anyhow!("shadowsocks inbound: missing listen_port"))?;
-    let bind: SocketAddr = format!("{listen}:{port}").parse()?;
+    let bind = SocketAddr::new(listen, port);
     let inbound_tag = cfg.tag.clone();
     let network = cfg.network.clone().unwrap_or_default();
     if network == "udp" {

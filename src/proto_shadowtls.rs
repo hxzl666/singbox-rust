@@ -58,7 +58,7 @@ use sha1::{Digest as Sha1Digest, Sha1};
 use sha2::{Sha256, Sha384};
 use std::collections::HashMap;
 use std::io::{Cursor, Read};
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::ops::Range;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -568,6 +568,7 @@ fn parse_client_tls(v: &Value, default_sni: &str) -> Result<ClientTlsCfg> {
                     "shadowtls outbound: tls.server_name missing and server host empty"
                 ));
             }
+            check_server_name(&server_name, "shadowtls outbound tls.server_name")?;
             let insecure = b_strict(tls, "insecure", "shadowtls tls")?;
             let alpn = parse_alpn(tls)?;
             let custom_ca_ders = load_ca_ders(tls)?;
@@ -658,7 +659,7 @@ impl Outbound for ShadowTlsOutbound {
 #[derive(Clone)]
 struct ShadowTlsInboundCfg {
     tag: String,
-    listen: String,
+    listen: IpAddr,
     listen_port: u16,
     version: u8,
     passwords: Vec<String>,
@@ -708,10 +709,7 @@ fn parse_inbound_cfg(v: &Value) -> Result<ShadowTlsInboundCfg> {
     let tag = s_strict(v, "tag", "shadowtls inbound")?
         .unwrap_or("")
         .to_string();
-    let listen = s_strict(v, "listen", "shadowtls inbound")?
-        .filter(|x| !x.is_empty())
-        .unwrap_or("0.0.0.0")
-        .to_string();
+    let listen = parse_listen_ip(v, "shadowtls inbound", "0.0.0.0")?;
     let listen_port = u16_strict(v, "listen_port", "shadowtls inbound")?
         .ok_or_else(|| anyhow!("shadowtls inbound '{tag}': missing listen_port"))?;
 
@@ -758,6 +756,7 @@ fn parse_inbound_cfg(v: &Value) -> Result<ShadowTlsInboundCfg> {
             )
         })?;
         for (k, hs) in obj {
+            check_sni_map_key(k, "shadowtls inbound handshake_for_server_name")?;
             if !hs.is_object() {
                 return Err(anyhow!(
                     "shadowtls inbound '{tag}': handshake_for_server_name['{k}'] must be an object, got {hs}"
@@ -847,7 +846,7 @@ async fn serve_inbound_with_deadline(
             cfg.detour
         )
     })?;
-    let bind_addr = format!("{}:{}", cfg.listen, cfg.listen_port);
+    let bind_addr = SocketAddr::new(cfg.listen, cfg.listen_port);
     let listener = TcpListener::bind(&bind_addr)
         .await
         .map_err(|e| anyhow!("shadowtls inbound '{}': bind {bind_addr}: {e}", cfg.tag))?;
