@@ -1,9 +1,13 @@
 //! VPN 系 outbound：WireGuard / OpenVPN client / Psiphon，按公开协议规范原生实现。
 //!
 //! 完成度说明：
-//! - WireGuard：boringtun Tunn + smoltcp 用户态 IP 栈，TCP/UDP dial 可用；多 peer 时按
-//!   allowed_ips 选首个匹配 peer 建隧道（单隧道，非多隧道并行）；endpoint 形态配置
-//!   （peers[]/address[]）在此作为 outbound 处理，endpoint 入站未接 engine。
+//! - WireGuard：boringtun 多 peer（单 UDP socket、每 peer 一个 Tunn、
+//!   allowed_ips 最长前缀选 peer、入站源地址 cryptokey 校验、endpoint
+//!   roaming 学习）+ smoltcp 用户态 IP 栈；endpoint 形态
+//!   （peers[]/address[]/listen_port）作为 outbound 注册且入站包经
+//!   Router 转发（本地地址进栈、其余走路由），engine 启动时 eager
+//!   建栈。system=true/workers/peers[].tag 明确报错不吞参；mtu 默认
+//!   endpoint 1408 / 旧 outbound 1280；udp_timeout 接入转发 UDP 会话。
 //! - OpenVPN：控制通道（hard reset / 可靠层 ack / tls-auth HMAC-SHA1）、TLS 内 key-method-2
 //!   认证、PUSH_REPLY 解析、PRF 派生、P_DATA_V2 AES-256-GCM 数据通道 + smoltcp 栈。
 //!   tls-crypt 为尽力实现。以上均未与真实 OpenVPN server 互通验证，细节（静态密钥分块、
@@ -359,8 +363,24 @@ fn to_smol_ip(ip: IpAddr) -> IpAddress {
 pub(crate) fn spawn_stack(
     local_addrs: Vec<IpAddr>,
     mtu: usize,
+    inbound_rx: mpsc::Receiver<Vec<u8>>,
+    outbound_tx: mpsc::Sender<Vec<u8>>,
+) -> StackHandle {
+    spawn_stack_udp_timeout(
+        local_addrs,
+        mtu,
+        inbound_rx,
+        outbound_tx,
+        Duration::from_secs(300),
+    )
+}
+
+pub(crate) fn spawn_stack_udp_timeout(
+    local_addrs: Vec<IpAddr>,
+    mtu: usize,
     mut inbound_rx: mpsc::Receiver<Vec<u8>>,
     outbound_tx: mpsc::Sender<Vec<u8>>,
+    udp_timeout: Duration,
 ) -> StackHandle {
     let (cmd_tx, mut cmd_rx) = mpsc::channel::<StackCmd>(64);
     let handle = StackHandle {
@@ -385,8 +405,14 @@ pub(crate) fn spawn_stack(
         });
         let mut sockets = SocketSet::new(vec![]);
         let mut tcp_conns: HashMap<SocketHandle, TcpConnState> = HashMap::new();
-        let mut udp_conns: HashMap<u64, (SocketHandle, mpsc::Sender<(Addr, Vec<u8>)>)> =
-            HashMap::new();
+        let mut udp_conns: HashMap<
+            u64,
+            (
+                SocketHandle,
+                mpsc::Sender<(Addr, Vec<u8>)>,
+                StdInstant,
+            ),
+        > = HashMap::new();
         let mut listeners: HashMap<SocketHandle, (u16, mpsc::Sender<BoxStream>)> = HashMap::new();
         let mut next_port: u16 = 40000;
         let mut alloc_port = || {
@@ -433,12 +459,14 @@ pub(crate) fn spawn_stack(
                         };
                         if sock.bind(bind_port).is_ok() {
                             let h = sockets.add(sock);
-                            udp_conns.insert(id, (h, rx_tx));
+                            udp_conns.insert(id, (h, rx_tx, StdInstant::now()));
                         }
                     }
                     StackCmd::UdpSend { id, dest, data } => {
-                        if let Some((h, _)) = udp_conns.get(&id) {
-                            let sock = sockets.get_mut::<udp::Socket>(*h);
+                        if let Some((h, _, last)) = udp_conns.get_mut(&id) {
+                            *last = StdInstant::now();
+                            let h = *h;
+                            let sock = sockets.get_mut::<udp::Socket>(h);
                             let remote = IpEndpoint::new(to_smol_ip(dest.ip()), dest.port());
                             let _ = sock.send_slice(&data, remote);
                         }
@@ -578,21 +606,24 @@ pub(crate) fn spawn_stack(
             // (socket + buffers freed, handle not leaked on wrap).
             let dead_udp: Vec<u64> = udp_conns
                 .iter()
-                .filter(|(_, (_, tx))| tx.is_closed())
+                .filter(|(_, (_, tx, last))| {
+                    tx.is_closed() || last.elapsed() >= udp_timeout
+                })
                 .map(|(id, _)| *id)
                 .collect();
             for id in dead_udp {
-                if let Some((h, _tx)) = udp_conns.remove(&id) {
+                if let Some((h, _tx, _)) = udp_conns.remove(&id) {
                     sockets.remove(h);
                 }
             }
-            for (_id, (h, tx)) in udp_conns.iter() {
+            for (_id, (h, tx, last)) in udp_conns.iter_mut() {
                 let sock = sockets.get_mut::<udp::Socket>(*h);
                 while let Ok((data, meta)) = sock.recv() {
                     let src = match meta.endpoint.addr {
                         IpAddress::Ipv4(v4) => SocketAddr::from((v4, meta.endpoint.port)),
                         IpAddress::Ipv6(v6) => SocketAddr::from((v6, meta.endpoint.port)),
                     };
+                    *last = StdInstant::now();
                     let _ = tx.try_send((Addr::Socket(src), data.to_vec()));
                 }
             }
@@ -612,17 +643,16 @@ fn b64_key(s: &str) -> Result<[u8; 32]> {
     v.try_into().map_err(|_| anyhow!("key must be 32 bytes"))
 }
 
-#[derive(Clone)]
-struct WgPeer {
-    public_key: [u8; 32],
-    endpoint: Addr,
-    allowed_ips: Vec<(IpAddr, u8)>,
-    preshared_key: Option<[u8; 32]>,
-    keepalive: Option<u16>,
-}
+
 pub(crate) fn parse_cidr(s: &str) -> Option<(IpAddr, u8)> {
     if let Some((ip, prefix)) = s.split_once('/') {
-        Some((ip.parse().ok()?, prefix.parse().ok()?))
+        let ip: IpAddr = ip.parse().ok()?;
+        let prefix: u8 = prefix.parse().ok()?;
+        let max = if ip.is_ipv4() { 32 } else { 128 };
+        if prefix > max {
+            return None;
+        }
+        Some((ip, prefix))
     } else {
         let ip: IpAddr = s.parse().ok()?;
         Some((ip, if ip.is_ipv4() { 32 } else { 128 }))
@@ -631,23 +661,78 @@ pub(crate) fn parse_cidr(s: &str) -> Option<(IpAddr, u8)> {
 fn cidr_contains(net: &(IpAddr, u8), ip: IpAddr) -> bool {
     match (net.0, ip) {
         (IpAddr::V4(n), IpAddr::V4(a)) => {
-            let mask = if net.1 == 0 {
-                0
-            } else {
-                u32::MAX << (32 - net.1.min(32))
-            };
+            let mask = if net.1 == 0 { 0 } else { u32::MAX << (32 - net.1.min(32)) };
             (u32::from(n) & mask) == (u32::from(a) & mask)
         }
         (IpAddr::V6(n), IpAddr::V6(a)) => {
-            let mask = if net.1 == 0 {
-                0
-            } else {
-                u128::MAX << (128 - net.1.min(128))
-            };
+            let mask = if net.1 == 0 { 0 } else { u128::MAX << (128 - net.1.min(128)) };
             (u128::from(n) & mask) == (u128::from(a) & mask)
         }
         _ => false,
     }
+}
+
+#[derive(Clone)]
+struct WgPeer {
+    public_key: [u8; 32],
+    /// None = server-side peer: endpoint learned from handshake (roaming).
+    endpoint: Option<Addr>,
+    allowed_ips: Vec<(IpAddr, u8)>,
+    preshared_key: Option<[u8; 32]>,
+    keepalive: Option<u16>,
+    reserved: [u8; 3],
+}
+
+fn peer_route_prefix(peer: &WgPeer, ip: IpAddr) -> Option<u8> {
+    peer.allowed_ips
+        .iter()
+        .filter(|n| cidr_contains(n, ip))
+        .map(|n| n.1)
+        .max()
+}
+
+/// Longest-prefix cryptokey routing across peers. A single peer with
+/// empty allowed_ips is the legacy fallback; with multiple peers an
+/// empty allowed_ips peer routes nothing (upstream semantics).
+fn wg_peer_index_for(peers: &[WgPeer], ip: IpAddr, legacy_fallback: bool) -> Option<usize> {
+    let mut best: Option<(u8, usize)> = None;
+    for (i, p) in peers.iter().enumerate() {
+        if let Some(prefix) = peer_route_prefix(p, ip) {
+            if best.is_none_or(|(bp, _)| prefix > bp) {
+                best = Some((prefix, i));
+            }
+        }
+    }
+    if let Some((_, i)) = best {
+        return Some(i);
+    }
+    if legacy_fallback && peers.len() == 1 && peers[0].allowed_ips.is_empty() {
+        return Some(0);
+    }
+    None
+}
+
+fn ip_packet_addrs(pkt: &[u8]) -> Option<(IpAddr, IpAddr)> {
+    match pkt.first()? >> 4 {
+        4 if pkt.len() >= 20 => Some((
+            IpAddr::V4(Ipv4Addr::new(pkt[12], pkt[13], pkt[14], pkt[15])),
+            IpAddr::V4(Ipv4Addr::new(pkt[16], pkt[17], pkt[18], pkt[19])),
+        )),
+        6 if pkt.len() >= 40 => {
+            let mut s = [0u8; 16];
+            let mut d = [0u8; 16];
+            s.copy_from_slice(&pkt[8..24]);
+            d.copy_from_slice(&pkt[24..40]);
+            Some((IpAddr::V6(Ipv6Addr::from(s)), IpAddr::V6(Ipv6Addr::from(d))))
+        }
+        _ => None,
+    }
+}
+
+struct WgPeerState {
+    cfg: WgPeer,
+    tunn: std::sync::Mutex<boringtun::noise::Tunn>,
+    endpoint: Mutex<Option<SocketAddr>>,
 }
 
 struct WgOutbound {
@@ -656,41 +741,231 @@ struct WgOutbound {
     peers: Vec<WgPeer>,
     local_addrs: Vec<IpAddr>,
     mtu: usize,
-    reserved: [u8; 3],
     listen_port: u16,
+    udp_timeout: Duration,
+    endpoint_form: bool,
     stack: Mutex<Option<StackHandle>>,
+    router: std::sync::Mutex<Option<Arc<crate::route::Router>>>,
+    self_weak: std::sync::Mutex<Option<std::sync::Weak<WgOutbound>>>,
+}
+
+/// Bind UDP sockets for WireGuard: separate IPv4 and IPv6 sockets on
+/// the same port (IPV6_V6ONLY), so v4 peers are reached from a v4
+/// socket and v6 peers from a v6 socket. A single dual-stack socket
+/// sending to IPv4-mapped addresses is not reliable in every
+/// environment (observed EPERM), and plain V4 send_to on a v6 socket
+/// fails EAFNOSUPPORT.
+fn wg_bind_sockets(listen_port: u16) -> Result<Vec<Arc<tokio::net::UdpSocket>>> {
+    let mut sockets = Vec::new();
+    let mut port = listen_port;
+    // IPv6 first (V6ONLY), then IPv4 on the same port.
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::FromRawFd;
+        unsafe {
+            let fd = libc::socket(
+                libc::AF_INET6,
+                libc::SOCK_DGRAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+                0,
+            );
+            if fd >= 0 {
+                let one: libc::c_int = 1;
+                libc::setsockopt(
+                    fd,
+                    libc::SOL_SOCKET,
+                    libc::SO_REUSEADDR,
+                    &one as *const _ as *const libc::c_void,
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                );
+                libc::setsockopt(
+                    fd,
+                    libc::IPPROTO_IPV6,
+                    libc::IPV6_V6ONLY,
+                    &one as *const _ as *const libc::c_void,
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                );
+                let mut addr: libc::sockaddr_in6 = std::mem::zeroed();
+                addr.sin6_family = libc::AF_INET6 as libc::sa_family_t;
+                addr.sin6_port = listen_port.to_be();
+                addr.sin6_addr = libc::in6addr_any;
+                if libc::bind(
+                    fd,
+                    &addr as *const _ as *const libc::sockaddr,
+                    std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t,
+                ) == 0
+                {
+                    let std_sock = std::net::UdpSocket::from_raw_fd(fd);
+                    if let Ok(local) = std_sock.local_addr() {
+                        port = local.port();
+                    }
+                    if let Ok(s) = tokio::net::UdpSocket::from_std(std_sock) {
+                        sockets.push(Arc::new(s));
+                    }
+                } else {
+                    libc::close(fd);
+                }
+            }
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::FromRawFd;
+        unsafe {
+            let fd = libc::socket(
+                libc::AF_INET,
+                libc::SOCK_DGRAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+                0,
+            );
+            if fd >= 0 {
+                let one: libc::c_int = 1;
+                libc::setsockopt(
+                    fd,
+                    libc::SOL_SOCKET,
+                    libc::SO_REUSEADDR,
+                    &one as *const _ as *const libc::c_void,
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                );
+                let mut addr: libc::sockaddr_in = std::mem::zeroed();
+                addr.sin_family = libc::AF_INET as libc::sa_family_t;
+                addr.sin_port = port.to_be();
+                addr.sin_addr.s_addr = libc::INADDR_ANY.to_be();
+                if libc::bind(
+                    fd,
+                    &addr as *const _ as *const libc::sockaddr,
+                    std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+                ) == 0
+                {
+                    let std_sock = std::net::UdpSocket::from_raw_fd(fd);
+                    if let Ok(s) = tokio::net::UdpSocket::from_std(std_sock) {
+                        sockets.push(Arc::new(s));
+                    }
+                } else {
+                    libc::close(fd);
+                }
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    match std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, port)) {
+        Ok(std_sock) => {
+            let _ = std_sock.set_nonblocking(true);
+            if let Ok(s) = tokio::net::UdpSocket::from_std(std_sock) {
+                sockets.push(Arc::new(s));
+            }
+        }
+        Err(e) => {
+            if sockets.is_empty() {
+                return Err(anyhow!("wireguard bind udp {listen_port}: {e}"));
+            }
+        }
+    }
+    if sockets.is_empty() {
+        return Err(anyhow!("wireguard bind udp {listen_port}: no socket"));
+    }
+    Ok(sockets)
+}
+
+
+
+/// Connected UDP socket bound to `bind_port` with SO_REUSEADDR
+/// (unix), connected to `endpoint`. None on failure.
+fn wg_connected_socket(
+    endpoint: SocketAddr,
+    bind_port: u16,
+) -> Option<Arc<tokio::net::UdpSocket>> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::FromRawFd;
+        unsafe {
+            let family = if endpoint.is_ipv4() {
+                libc::AF_INET
+            } else {
+                libc::AF_INET6
+            };
+            let fd = libc::socket(
+                family,
+                libc::SOCK_DGRAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+                0,
+            );
+            if fd < 0 {
+                return None;
+            }
+            let one: libc::c_int = 1;
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_REUSEADDR,
+                &one as *const _ as *const libc::c_void,
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+            if endpoint.is_ipv6() {
+                libc::setsockopt(
+                    fd,
+                    libc::IPPROTO_IPV6,
+                    libc::IPV6_V6ONLY,
+                    &one as *const _ as *const libc::c_void,
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                );
+            }
+            let bound = if endpoint.is_ipv4() {
+                let mut addr: libc::sockaddr_in = std::mem::zeroed();
+                addr.sin_family = libc::AF_INET as libc::sa_family_t;
+                addr.sin_port = bind_port.to_be();
+                addr.sin_addr.s_addr = libc::INADDR_ANY.to_be();
+                libc::bind(
+                    fd,
+                    &addr as *const _ as *const libc::sockaddr,
+                    std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+                ) == 0
+            } else {
+                let mut addr: libc::sockaddr_in6 = std::mem::zeroed();
+                addr.sin6_family = libc::AF_INET6 as libc::sa_family_t;
+                addr.sin6_port = bind_port.to_be();
+                addr.sin6_addr = libc::in6addr_any;
+                libc::bind(
+                    fd,
+                    &addr as *const _ as *const libc::sockaddr,
+                    std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t,
+                ) == 0
+            };
+            if !bound {
+                libc::close(fd);
+                return None;
+            }
+            let std_sock = std::net::UdpSocket::from_raw_fd(fd);
+            std_sock.connect(endpoint).ok()?;
+            let sock = tokio::net::UdpSocket::from_std(std_sock).ok()?;
+            return Some(Arc::new(sock));
+        }
+    }
+    #[allow(unreachable_code)]
+    {
+        let bind: SocketAddr = if endpoint.is_ipv4() {
+            SocketAddr::from((Ipv4Addr::UNSPECIFIED, bind_port))
+        } else {
+            SocketAddr::from((Ipv6Addr::UNSPECIFIED, bind_port))
+        };
+        let std_sock = std::net::UdpSocket::bind(bind).ok()?;
+        std_sock.set_nonblocking(true).ok()?;
+        std_sock.connect(endpoint).ok()?;
+        tokio::net::UdpSocket::from_std(std_sock)
+            .ok()
+            .map(Arc::new)
+    }
 }
 
 impl WgOutbound {
-    fn peer_for(&self, dest: &Addr) -> Result<&WgPeer> {
-        if let Addr::Socket(sa) = dest {
-            for p in &self.peers {
-                if p.allowed_ips.is_empty()
-                    || p.allowed_ips.iter().any(|n| cidr_contains(n, sa.ip()))
-                {
-                    return Ok(p);
-                }
-            }
-            bail!("wireguard: dest {dest} not in any peer allowed_ips");
-        }
-        Ok(&self.peers[0])
-    }
-    async fn stack(&self, dest: &Addr) -> Result<StackHandle> {
+    async fn ensure_stack(&self) -> Result<StackHandle> {
         let mut guard = self.stack.lock().await;
         if let Some(s) = guard.as_ref() {
             return Ok(s.clone());
         }
-        let peer = self.peer_for(dest)?.clone();
-        let endpoint = peer.endpoint.resolve().await?;
-        let bind: SocketAddr = if endpoint.is_ipv6() {
-            SocketAddr::from((Ipv6Addr::UNSPECIFIED, self.listen_port))
-        } else {
-            SocketAddr::from((Ipv4Addr::UNSPECIFIED, self.listen_port))
-        };
-        let udp = Arc::new(tokio::net::UdpSocket::bind(bind).await?);
-        udp.connect(endpoint).await?;
-        let tunn = Arc::new(std::sync::Mutex::new(
-            boringtun::noise::Tunn::new(
+        // UDP sockets (v4+v6) shared by all peers; listen_port is
+        // the server-mode port.
+        let udp_sockets = wg_bind_sockets(self.listen_port)?;
+        let mut peer_states: Vec<Arc<WgPeerState>> = Vec::new();
+        for peer in &self.peers {
+            let tunn = boringtun::noise::Tunn::new(
                 boringtun::x25519::StaticSecret::from(self.private_key),
                 boringtun::x25519::PublicKey::from(peer.public_key),
                 peer.preshared_key,
@@ -698,107 +973,292 @@ impl WgOutbound {
                 rand::random(),
                 None,
             )
-            .map_err(|e| anyhow!("boringtun: {e}"))?,
-        ));
-        let (in_tx, in_rx) = mpsc::channel::<Vec<u8>>(256); // 隧道 -> 栈 (IP包)
-        let (out_tx, mut out_rx) = mpsc::channel::<Vec<u8>>(256); // 栈 -> 隧道 (IP包)
-        let reserved = self.reserved;
-        // 发送任务：IP包 -> encapsulate -> UDP；并定时 keepalive/握手重试
+            .map_err(|e| anyhow!("boringtun: {e}"))?;
+            let endpoint = match &peer.endpoint {
+                Some(addr) => Some(addr.resolve().await?),
+                None => None,
+            };
+            peer_states.push(Arc::new(WgPeerState {
+                cfg: peer.clone(),
+                tunn: std::sync::Mutex::new(tunn),
+                endpoint: Mutex::new(endpoint),
+            }));
+        }
+        let peer_states = Arc::new(peer_states);
+        let (in_tx, in_rx) = mpsc::channel::<Vec<u8>>(256); // stack-bound IP packets
+        let (out_tx, mut out_rx) = mpsc::channel::<Vec<u8>>(256); // stack -> peers
+        // Endpoint inbound forwarding: peer packets addressed outside
+        // local_addrs go through the router like a TUN inbound;
+        // replies merge back into the peer-routing channel.
+        let (fwd_in_tx, fwd_in_rx) = mpsc::channel::<Vec<u8>>(256);
+        let (fwd_out_tx, mut fwd_out_rx) = mpsc::channel::<Vec<u8>>(256);
+        if let Some(router) = self.router.lock().unwrap().clone() {
+            let tag = self.tag.clone();
+            let opts = crate::tun_in::TunOptions {
+                udp_timeout: self.udp_timeout,
+                endpoint_independent_nat: false,
+                dns_hijack_addrs: Vec::new(),
+            };
+            tokio::spawn(crate::tun_in::tun_packet_loop_opts(
+                fwd_in_rx, fwd_out_tx, router, tag, opts,
+            ));
+            let out_tx2 = out_tx.clone();
+            tokio::spawn(async move {
+                while let Some(pkt) = fwd_out_rx.recv().await {
+                    if out_tx2.send(pkt).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        } else {
+            drop(fwd_out_tx);
+            tokio::spawn(async move {
+                let mut rx = fwd_in_rx;
+                while rx.recv().await.is_some() {}
+            });
+        }
+        // Datagram channel: listen sockets and per-endpoint
+        // connected sockets feed one processor (peer identification
+        // must be serialized per Tunn anyway).
+        let listen_port = self.listen_port;
+        let endpoint_form = self.endpoint_form;
+        let (dg_tx, mut dg_rx) = mpsc::channel::<(Vec<u8>, SocketAddr)>(256);
+        // Per-endpoint connected UDP sockets for sending. Connected
+        // sockets (send, not send_to) are required in environments
+        // where unconnected send_to is blocked (EPERM), and they
+        // also pin the source for roaming peers. Replies arriving
+        // on a connected socket feed the same processor; the peer
+        // learns the connected socket's ephemeral source port via
+        // roaming, as with any NAT.
+        type SenderCache =
+            Arc<Mutex<std::collections::HashMap<SocketAddr, Arc<tokio::net::UdpSocket>>>>;
+        let senders: SenderCache = Arc::new(Mutex::new(std::collections::HashMap::new()));
+        async fn wg_sender(
+            cache: &SenderCache,
+            dg_tx: &mpsc::Sender<(Vec<u8>, SocketAddr)>,
+            endpoint: SocketAddr,
+            listen_port: u16,
+        ) -> Option<Arc<tokio::net::UdpSocket>> {
+            if let Some(s) = cache.lock().await.get(&endpoint) {
+                return Some(s.clone());
+            }
+            // Bind the connected sender to listen_port (SO_REUSEADDR
+            // shared with the listen sockets) so replies originate
+            // from the port peers expect; a connected peer socket
+            // drops datagrams from any other source port. Fall back
+            // to ephemeral if the reuse bind fails.
+            let sock = wg_connected_socket(endpoint, listen_port)
+                .or_else(|| wg_connected_socket(endpoint, 0))?;
+            cache
+                .lock()
+                .await
+                .insert(endpoint, sock.clone());
+            let rx_sock = sock.clone();
+            let dg_tx = dg_tx.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 65536];
+                loop {
+                    match rx_sock.recv(&mut buf).await {
+                        Ok(n) => {
+                            if dg_tx.send((buf[..n].to_vec(), endpoint)).await.is_err() {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            Some(sock)
+        }
+        // Listen sockets -> processor.
+        for udp in udp_sockets.iter().cloned() {
+            let dg_tx = dg_tx.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 65536];
+                loop {
+                    match udp.recv_from(&mut buf).await {
+                        Ok((n, src)) => {
+                            if dg_tx.send((buf[..n].to_vec(), src)).await.is_err() {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+        }
+        // Send task: route each IP packet to a peer by longest-prefix
+        // allowed_ips, encapsulate, send to that peer's endpoint.
+        // A 1s tick drives handshake initiation / persistent keepalive
+        // per peer with a known endpoint.
         {
-            let udp = udp.clone();
-            let tunn = tunn.clone();
+            let senders = senders.clone();
+            let dg_tx = dg_tx.clone();
+            let peers = peer_states.clone();
             tokio::spawn(async move {
                 let mut tick = tokio::time::interval(Duration::from_secs(1));
                 loop {
                     tokio::select! {
                         pkt = out_rx.recv() => {
                             let Some(pkt) = pkt else { break };
-                            let mut dst = vec![0u8; pkt.len() + 64];
+                            let Some((_, dst)) = ip_packet_addrs(&pkt) else { continue };
+                            let cfgs: Vec<WgPeer> = peers.iter().map(|p| p.cfg.clone()).collect();
+                            let Some(idx) = wg_peer_index_for(&cfgs, dst, !endpoint_form) else {
+                                tracing::debug!("wireguard: no peer allowed_ips for {dst}, drop");
+                                continue;
+                            };
+                            let peer = &peers[idx];
+                            let Some(endpoint) = *peer.endpoint.lock().await else {
+                                tracing::debug!("wireguard: peer endpoint unknown yet, drop packet to {dst}");
+                                continue;
+                            };
+                            let mut buf = vec![0u8; pkt.len() + 64];
                             let res = {
-                                let mut t = tunn.lock().unwrap();
-                                match t.encapsulate(&pkt, &mut dst) {
+                                let mut t = peer.tunn.lock().unwrap();
+                                match t.encapsulate(&pkt, &mut buf) {
                                     boringtun::noise::TunnResult::WriteToNetwork(b) => Some(b.to_vec()),
                                     _ => None,
                                 }
                             };
                             if let Some(mut b) = res {
-                                if b.len() >= 4 { b[1..4].copy_from_slice(&reserved); }
-                                let _ = udp.send(&b).await;
+                                if b.len() >= 4 && b[0] == 4 { b[1..4].copy_from_slice(&peer.cfg.reserved); }
+                                if let Some(s) = wg_sender(&senders, &dg_tx, endpoint, listen_port).await {
+                                    let _ = s.send(&b).await;
+                                }
                             }
                         }
                         _ = tick.tick() => {
-                            // 触发握手/keepalive：encapsulate 空包
-                            let mut dst = vec![0u8; 256];
-                            let res = {
-                                let mut t = tunn.lock().unwrap();
-                                match t.encapsulate(&[], &mut dst) {
-                                    boringtun::noise::TunnResult::WriteToNetwork(b) => Some(b.to_vec()),
-                                    _ => None,
+                            for peer in peers.iter() {
+                                let Some(endpoint) = *peer.endpoint.lock().await else { continue };
+                                let mut buf = vec![0u8; 256];
+                                let res = {
+                                    let mut t = peer.tunn.lock().unwrap();
+                                    match t.encapsulate(&[], &mut buf) {
+                                        boringtun::noise::TunnResult::WriteToNetwork(b) => Some(b.to_vec()),
+                                        _ => None,
+                                    }
+                                };
+                                if let Some(mut b) = res {
+                                    if b.len() >= 4 && b[0] == 4 { b[1..4].copy_from_slice(&peer.cfg.reserved); }
+                                    if let Some(s) = wg_sender(&senders, &dg_tx, endpoint, listen_port).await {
+                                        let _ = s.send(&b).await;
+                                    }
                                 }
-                            };
-                            if let Some(mut b) = res {
-                                if b.len() >= 4 { b[1..4].copy_from_slice(&reserved); }
-                                let _ = udp.send(&b).await;
                             }
                         }
                     }
                 }
             });
         }
-        // 接收任务：UDP -> decapsulate -> IP包给栈；握手响应回发
+        // Processor: identify the peer (endpoint match first, then
+        // try each Tunn), validate inner source against that peer's
+        // allowed_ips (cryptokey routing), learn roaming endpoint,
+        // deliver to stack (local dst) or router forwarding.
+        // Incoming datagrams are passed unchanged: reserved bytes
+        // are covered by handshake MAC1, zeroing them would break
+        // peers sending non-zero reserved.
         {
-            let udp = udp.clone();
-            let tunn = tunn.clone();
+            let peers = peer_states.clone();
+            let local_addrs = self.local_addrs.clone();
+            let senders = senders.clone();
             tokio::spawn(async move {
-                let mut buf = vec![0u8; 65536];
-                loop {
-                    let n = match udp.recv(&mut buf).await {
-                        Ok(n) => n,
-                        Err(_) => break,
-                    };
-                    let mut datagram = buf[..n].to_vec();
-                    if datagram.len() >= 4 {
-                        datagram[1..4].copy_from_slice(&[0, 0, 0]);
+                while let Some((datagram, src)) = dg_rx.recv().await {
+                    let mut order: Vec<usize> = (0..peers.len()).collect();
+                    for (i, peer) in peers.iter().enumerate() {
+                        if *peer.endpoint.lock().await == Some(src) {
+                            order.retain(|&x| x != i);
+                            order.insert(0, i);
+                            break;
+                        }
                     }
-                    let mut dst = vec![0u8; 65536];
-                    let mut first = true;
-                    loop {
-                        let res = {
-                            let mut t = tunn.lock().unwrap();
-                            let input: &[u8] = if first { &datagram } else { &[] };
-                            match t.decapsulate(None, input, &mut dst) {
-                                boringtun::noise::TunnResult::WriteToNetwork(b) => {
-                                    (Some(b.to_vec()), None, true)
+                    for idx in order {
+                        let peer = &peers[idx];
+                        let mut dst = vec![0u8; 65536];
+                        let mut first = true;
+                        let mut handled = false;
+                        loop {
+                            let res = {
+                                let mut t = peer.tunn.lock().unwrap();
+                                let input: &[u8] = if first { &datagram } else { &[] };
+                                match t.decapsulate(None, input, &mut dst) {
+                                    boringtun::noise::TunnResult::WriteToNetwork(b) => {
+                                        (Some(b.to_vec()), None, true)
+                                    }
+                                    boringtun::noise::TunnResult::WriteToTunnelV4(b, _) => {
+                                        (None, Some(b.to_vec()), true)
+                                    }
+                                    boringtun::noise::TunnResult::WriteToTunnelV6(b, _) => {
+                                        (None, Some(b.to_vec()), true)
+                                    }
+                                    boringtun::noise::TunnResult::Err(_) => (None, None, false),
+                                    // Done: not proof this peer owns
+                                    // the packet (a handshake initiation
+                                    // for another peer also yields
+                                    // Done/Err here); keep trying peers.
+                                    // Only WriteToNetwork/WriteToTunnel
+                                    // mark the peer as identified.
+                                    _ => (None, None, false)
                                 }
-                                boringtun::noise::TunnResult::WriteToTunnelV4(b, _) => {
-                                    (None, Some(b.to_vec()), true)
-                                }
-                                boringtun::noise::TunnResult::WriteToTunnelV6(b, _) => {
-                                    (None, Some(b.to_vec()), true)
-                                }
-                                _ => (None, None, false),
+                            };
+                            first = false;
+                            if res.0.is_some() || res.1.is_some() {
+                                handled = true;
+                                // Roaming: learn/update peer endpoint.
+                                *peer.endpoint.lock().await = Some(src);
                             }
-                        };
-                        first = false;
-                        if let Some(mut b) = res.0 {
-                            if b.len() >= 4 {
-                                b[1..4].copy_from_slice(&reserved);
+                            if let Some(mut b) = res.0 {
+                                if b.len() >= 4 && b[0] == 4 {
+                                    b[1..4].copy_from_slice(&peer.cfg.reserved);
+                                }
+                                if let Some(s) = wg_sender(&senders, &dg_tx, src, listen_port).await {
+                                    let _ = s.send(&b).await;
+                                }
                             }
-                            let _ = udp.send(&b).await;
+                            if let Some(pkt) = res.1 {
+                                if !pkt.is_empty() {
+                                    if let Some((inner_src, inner_dst)) = ip_packet_addrs(&pkt) {
+                                        let cfgs: Vec<WgPeer> =
+                                            peers.iter().map(|p| p.cfg.clone()).collect();
+                                        let allowed = peer_route_prefix(&peer.cfg, inner_src)
+                                            .is_some()
+                                            || (!endpoint_form
+                                                && peers.len() == 1
+                                                && peer.cfg.allowed_ips.is_empty());
+                                        // Source must route back via this
+                                        // peer (longest prefix), not merely
+                                        // be inside its allowed_ips.
+                                        let routes_here =
+                                            wg_peer_index_for(&cfgs, inner_src, !endpoint_form) == Some(idx);
+                                        if !allowed || !routes_here {
+                                            tracing::debug!(
+                                                "wireguard: drop packet src {inner_src} not routed via peer {idx}"
+                                            );
+                                        } else if local_addrs.contains(&inner_dst) {
+                                            let _ = in_tx.send(pkt).await;
+                                        } else {
+                                            let _ = fwd_in_tx.send(pkt).await;
+                                        }
+                                    }
+                                }
+                            }
+                            if !res.2 {
+                                break;
+                            }
                         }
-                        if let Some(pkt) = res.1 {
-                            if !pkt.is_empty() {
-                                let _ = in_tx.send(pkt).await;
-                            }
-                        }
-                        if !res.2 {
+                        if handled {
                             break;
                         }
                     }
                 }
             });
         }
-        let stack = spawn_stack(self.local_addrs.clone(), self.mtu, in_rx, out_tx);
+        let stack = spawn_stack_udp_timeout(
+            self.local_addrs.clone(),
+            self.mtu,
+            in_rx,
+            out_tx,
+            self.udp_timeout,
+        );
         *guard = Some(stack.clone());
         Ok(stack)
     }
@@ -812,111 +1272,272 @@ impl Outbound for WgOutbound {
     fn kind(&self) -> &str {
         "wireguard"
     }
+    fn attach_router(&self, router: Arc<crate::route::Router>) {
+        *self.router.lock().unwrap() = Some(router);
+    }
+    fn is_endpoint_server(&self) -> bool {
+        self.endpoint_form
+            && (self.listen_port > 0 || self.peers.iter().any(|p| p.endpoint.is_none()))
+    }
+    async fn start(&self) -> Result<()> {
+        // Endpoint semantics: device starts with the engine; peers
+        // without endpoints wait for handshakes on listen_port.
+        // Bind/resolve failures are fatal here, as upstream.
+        let weak = self.self_weak.lock().unwrap().clone();
+        if let Some(this) = weak.and_then(|w| w.upgrade()) {
+            this.ensure_stack().await?;
+        }
+        Ok(())
+    }
     async fn dial_tcp(&self, dest: &Addr) -> Result<BoxStream> {
-        let stack = self.stack(dest).await?;
         let sa = dest.resolve().await?;
+        if wg_peer_index_for(&self.peers, sa.ip(), !self.endpoint_form).is_none() {
+            bail!("wireguard: dest {dest} not in any peer allowed_ips");
+        }
+        let stack = self.ensure_stack().await?;
         stack.dial_tcp(sa).await
     }
     async fn dial_udp(&self, dest: &Addr) -> Result<Box<dyn UdpSession>> {
-        let stack = self.stack(dest).await?;
+        let sa = dest.resolve().await?;
+        if wg_peer_index_for(&self.peers, sa.ip(), !self.endpoint_form).is_none() {
+            bail!("wireguard: dest {dest} not in any peer allowed_ips");
+        }
+        let stack = self.ensure_stack().await?;
         Ok(Box::new(stack.dial_udp().await?))
+    }
+}
+
+fn parse_reserved(v: &Value, key: &str) -> Result<Option<[u8; 3]>> {
+    match v.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Array(arr)) => {
+            if arr.len() != 3 {
+                return Err(anyhow!("wireguard reserved must be 3 bytes"));
+            }
+            let mut out = [0u8; 3];
+            for (i, x) in arr.iter().enumerate() {
+                let n = x
+                    .as_u64()
+                    .ok_or_else(|| anyhow!("wireguard reserved entries must be numbers"))?;
+                if n > 255 {
+                    return Err(anyhow!("wireguard reserved entry {n} > 255"));
+                }
+                out[i] = n as u8;
+            }
+            Ok(Some(out))
+        }
+        Some(other) => Err(anyhow!("wireguard reserved must be array, got {other}")),
+    }
+}
+
+fn parse_allowed_ips(v: &Value) -> Result<Vec<(IpAddr, u8)>> {
+    let mut out = Vec::new();
+    for a in core::arr(v, "allowed_ips") {
+        let s = a
+            .as_str()
+            .ok_or_else(|| anyhow!("wireguard allowed_ips entries must be strings"))?;
+        out.push(
+            parse_cidr(s).ok_or_else(|| anyhow!("wireguard allowed_ips '{s}' invalid"))?,
+        );
+    }
+    if let Some(s) = core::s(v, "allowed_ips") {
+        out.push(
+            parse_cidr(s).ok_or_else(|| anyhow!("wireguard allowed_ips '{s}' invalid"))?,
+        );
+    }
+    Ok(out)
+}
+
+fn parse_wg_duration(v: &Value, key: &str) -> Result<Option<Duration>> {
+    match v.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(n)) => n
+            .as_f64()
+            .map(|s| core::duration_from_secs_f64(s).map(Some))
+            .ok_or_else(|| anyhow!("wireguard {key}: bad duration"))?,
+        Some(Value::String(s)) => core::parse_go_duration(s)
+            .map(Some)
+            .map_err(|e| anyhow!("wireguard {key}: {e}")),
+        Some(other) => Err(anyhow!("wireguard {key} must be duration, got {other}")),
     }
 }
 
 fn parse_wireguard(v: &Value) -> Result<OutboundRef> {
     let tag = core::tag_of(v);
+    if core::b(v, "system") {
+        return Err(anyhow!(
+            "wireguard system=true unsupported in this kernel (userspace stack only)"
+        ));
+    }
+    if core::s(v, "name").is_some_and(|s| !s.is_empty()) {
+        return Err(anyhow!(
+            "wireguard name is only for system interface (system=false here)"
+        ));
+    }
+    if core::u(v, "workers").is_some_and(|n| n != 0) {
+        return Err(anyhow!(
+            "wireguard workers unsupported in this kernel (single worker)"
+        ));
+    }
+    for key in ["udp_mapping", "udp_filtering"] {
+        if v.get(key).is_some_and(|x| !x.is_null()) {
+            return Err(anyhow!("wireguard {key} unsupported in this kernel"));
+        }
+    }
+    if core::u(v, "udp_nat_max").unwrap_or(0) != 0 {
+        return Err(anyhow!("wireguard udp_nat_max unsupported in this kernel"));
+    }
+    let endpoint_form = !core::arr(v, "peers").is_empty() || v.get("address").is_some();
     let private_key = b64_key(
         core::s(v, "private_key").ok_or_else(|| anyhow!("wireguard missing private_key"))?,
     )?;
     let mut local_addrs: Vec<IpAddr> = Vec::new();
     for key in ["local_address", "address"] {
         for a in core::arr(v, key) {
-            if let Some(s) = a.as_str() {
-                if let Some((ip, _)) = parse_cidr(s) {
-                    local_addrs.push(ip);
-                }
-            }
+            let s = a
+                .as_str()
+                .ok_or_else(|| anyhow!("wireguard {key} entries must be strings"))?;
+            let (ip, _) =
+                parse_cidr(s).ok_or_else(|| anyhow!("wireguard {key} '{s}' invalid"))?;
+            local_addrs.push(ip);
         }
         if let Some(s) = core::s(v, key) {
-            if let Some((ip, _)) = parse_cidr(s) {
-                local_addrs.push(ip);
-            }
+            let (ip, _) =
+                parse_cidr(s).ok_or_else(|| anyhow!("wireguard {key} '{s}' invalid"))?;
+            local_addrs.push(ip);
         }
     }
     if local_addrs.is_empty() {
+        if endpoint_form {
+            return Err(anyhow!("wireguard address is required (endpoint form)"));
+        }
         local_addrs.push("10.0.0.2".parse().unwrap());
     }
+    let top_reserved = parse_reserved(v, "reserved")?.unwrap_or([0; 3]);
     let mut peers = Vec::new();
     for p in core::arr(v, "peers") {
+        if core::s(p, "tag").is_some_and(|s| !s.is_empty()) {
+            return Err(anyhow!(
+                "wireguard peers[].tag route selection unsupported in this kernel"
+            ));
+        }
         let public_key = b64_key(
             core::s(p, "public_key").ok_or_else(|| anyhow!("wg peer missing public_key"))?,
         )?;
         let endpoint = if let Some(ep) = core::s(p, "endpoint") {
-            // "host:port"
-            let (h, port) = ep
-                .rsplit_once(':')
-                .ok_or_else(|| anyhow!("bad wg endpoint"))?;
-            let port: u16 = port.parse()?;
-            match h.trim_matches(|c| c == '[' || c == ']').parse::<IpAddr>() {
+            // host:port, or [v6]:port. Unbracketed IPv6 is ambiguous
+            // (would misparse the last group as the port): reject.
+            let (h, port) = if let Some(rest) = ep.strip_prefix('[') {
+                let (host, tail) = rest
+                    .split_once(']')
+                    .ok_or_else(|| anyhow!("bad wg endpoint '{ep}'"))?;
+                let port = tail
+                    .strip_prefix(':')
+                    .ok_or_else(|| anyhow!("bad wg endpoint '{ep}'"))?;
+                (host, port)
+            } else {
+                if ep.matches(':').count() != 1 {
+                    return Err(anyhow!(
+                        "bad wg endpoint '{ep}' (expected host:port or [v6]:port)"
+                    ));
+                }
+                ep.rsplit_once(':').unwrap()
+            };
+            let port: u16 = port
+                .parse()
+                .map_err(|_| anyhow!("bad wg endpoint port in '{ep}'"))?;
+            if port == 0 {
+                return Err(anyhow!("bad wg endpoint port 0 in '{ep}'"));
+            }
+            Some(match h.parse::<IpAddr>() {
                 Ok(ip) => Addr::Socket(SocketAddr::new(ip, port)),
                 Err(_) => Addr::Domain(h.to_string(), port),
+            })
+        } else if let Some(host) = core::s(p, "address") {
+            let port = core::u(p, "port").unwrap_or(0) as u16;
+            if port == 0 {
+                return Err(anyhow!("wg peer address set but port missing/0"));
             }
-        } else if core::s(p, "address").is_some() {
-            let host = core::s(p, "address").unwrap();
-            let port = core::u(p, "port").unwrap_or(51820) as u16;
-            match host.parse::<IpAddr>() {
+            Some(match host.parse::<IpAddr>() {
                 Ok(ip) => Addr::Socket(SocketAddr::new(ip, port)),
                 Err(_) => Addr::Domain(host.to_string(), port),
-            }
+            })
         } else {
-            bail!("wg peer missing endpoint/address");
+            None // server-side peer, endpoint learned from handshake
         };
-        let allowed_ips = core::arr(p, "allowed_ips")
-            .iter()
-            .filter_map(|a| a.as_str().and_then(parse_cidr))
-            .collect();
+        let keepalive = match core::u(p, "persistent_keepalive_interval") {
+            Some(n) if n > u16::MAX as u64 => {
+                return Err(anyhow!("wireguard persistent_keepalive_interval too large"))
+            }
+            Some(0) | None => None,
+            Some(n) => Some(n as u16),
+        };
         peers.push(WgPeer {
             public_key,
             endpoint,
-            allowed_ips,
+            allowed_ips: parse_allowed_ips(p)?,
             preshared_key: core::s(p, "pre_shared_key").map(b64_key).transpose()?,
-            keepalive: core::u(p, "persistent_keepalive_interval").map(|n| n as u16),
+            keepalive,
+            reserved: parse_reserved(p, "reserved")?.unwrap_or(top_reserved),
         });
     }
     if peers.is_empty() {
-        // 旧式 outbound 形态：peer_public_key + server/server_port
+        if endpoint_form {
+            return Err(anyhow!("wireguard peers is required (endpoint form)"));
+        }
+        // Legacy outbound form: peer_public_key + server/server_port.
         let public_key = b64_key(
             core::s(v, "peer_public_key")
                 .ok_or_else(|| anyhow!("wireguard missing peer_public_key/peers"))?,
         )?;
+        let keepalive = match core::u(v, "persistent_keepalive_interval") {
+            Some(n) if n > u16::MAX as u64 => {
+                return Err(anyhow!("wireguard persistent_keepalive_interval too large"))
+            }
+            Some(0) | None => None,
+            Some(n) => Some(n as u16),
+        };
         peers.push(WgPeer {
             public_key,
-            endpoint: core::server_addr(v)?,
-            allowed_ips: core::arr(v, "allowed_ips")
-                .iter()
-                .filter_map(|a| a.as_str().and_then(parse_cidr))
-                .collect(),
+            endpoint: Some(core::server_addr(v)?),
+            allowed_ips: parse_allowed_ips(v)?,
             preshared_key: core::s(v, "pre_shared_key").map(b64_key).transpose()?,
-            keepalive: core::u(v, "persistent_keepalive_interval").map(|n| n as u16),
+            keepalive,
+            reserved: top_reserved,
         });
     }
-    let mut reserved = [0u8; 3];
-    if let Some(arr) = v.get("reserved").and_then(|r| r.as_array()) {
-        for (i, x) in arr.iter().take(3).enumerate() {
-            reserved[i] = x.as_u64().unwrap_or(0) as u8;
-        }
+    let listen_port = core::u(v, "listen_port").unwrap_or(0);
+    if listen_port > u16::MAX as u64 {
+        return Err(anyhow!("wireguard listen_port too large"));
     }
-    Ok(Arc::new(WgOutbound {
+    if listen_port == 0 && peers.iter().any(|p| p.endpoint.is_none()) {
+        return Err(anyhow!(
+            "wireguard peer without address requires listen_port (server endpoint)"
+        ));
+    }
+    let mtu = core::u(v, "mtu").unwrap_or(if endpoint_form { 1408 } else { 1280 }) as usize;
+    if !(576..=65535).contains(&mtu) {
+        return Err(anyhow!("wireguard mtu {mtu} out of range"));
+    }
+    let udp_timeout =
+        parse_wg_duration(v, "udp_timeout")?.unwrap_or(Duration::from_secs(300));
+    let ob = Arc::new(WgOutbound {
         tag,
         private_key,
         peers,
         local_addrs,
-        mtu: core::u(v, "mtu").unwrap_or(1280) as usize,
-        reserved,
-        listen_port: core::u(v, "listen_port").unwrap_or(0) as u16,
+        mtu,
+        listen_port: listen_port as u16,
+        udp_timeout,
+        endpoint_form,
         stack: Mutex::new(None),
-    }))
+        router: std::sync::Mutex::new(None),
+        self_weak: std::sync::Mutex::new(None),
+    });
+    *ob.self_weak.lock().unwrap() = Some(Arc::downgrade(&ob));
+    Ok(ob)
 }
+
 
 // ================= OpenVPN client =================
 //
@@ -2940,22 +3561,29 @@ mod tests {
             private_key: private,
             peers: vec![WgPeer {
                 public_key: peer_pub,
-                endpoint: Addr::Socket(SocketAddr::from(([127, 0, 0, 1], peer_port))),
+                endpoint: Some(Addr::Socket(SocketAddr::from((
+                    [127, 0, 0, 1],
+                    peer_port,
+                )))),
                 allowed_ips: vec![("0.0.0.0".parse().unwrap(), 0)],
                 preshared_key: None,
                 keepalive: Some(5),
+                reserved: [0; 3],
             }],
             local_addrs: vec![local.parse().unwrap()],
             mtu: 1280,
-            reserved: [0; 3],
             listen_port: listen,
+            udp_timeout: Duration::from_secs(300),
+            endpoint_form: true,
             stack: Mutex::new(None),
+            router: std::sync::Mutex::new(None),
+            self_weak: std::sync::Mutex::new(None),
         };
         let a = mk("wg-a", a_priv, b_pub, port_b, "10.0.0.1", port_a);
         let b = mk("wg-b", b_priv, a_pub, port_a, "10.0.0.2", port_b);
         // B 侧监听 8080 echo
         let dest_b = Addr::Socket("10.0.0.2:8080".parse().unwrap());
-        let b_stack = b.stack(&dest_b).await.unwrap();
+        let b_stack = b.ensure_stack().await.unwrap();
         let mut accept_rx = b_stack.listen_tcp(8080).await.unwrap();
         tokio::spawn(async move {
             while let Some(s) = accept_rx.recv().await {
@@ -3074,5 +3702,120 @@ mod tests {
         stream.read_to_end(&mut resp).await.unwrap();
         let text = String::from_utf8_lossy(&resp);
         assert!(text.contains("\"countryCode\":\"US\""), "resp: {text}");
+    }
+
+    #[test]
+    fn wg_peer_longest_prefix_and_config_validation() {
+        let mk_peer = |allowed: Vec<(IpAddr, u8)>| WgPeer {
+            public_key: [1u8; 32],
+            endpoint: None,
+            allowed_ips: allowed,
+            preshared_key: None,
+            keepalive: None,
+            reserved: [0; 3],
+        };
+        let peers = vec![
+            mk_peer(vec![("0.0.0.0".parse().unwrap(), 0)]),
+            mk_peer(vec![("10.0.0.0".parse().unwrap(), 8)]),
+            mk_peer(vec![("10.1.0.0".parse().unwrap(), 16)]),
+        ];
+        assert_eq!(wg_peer_index_for(&peers, "10.1.2.3".parse().unwrap(), false), Some(2));
+        assert_eq!(wg_peer_index_for(&peers, "10.2.3.4".parse().unwrap(), false), Some(1));
+        assert_eq!(wg_peer_index_for(&peers, "8.8.8.8".parse().unwrap(), false), Some(0));
+        // config validation: system/workers/bad allowed_ips/no listen for server peer
+        let (priv_key, _pub) = wg_keys();
+        let priv_b64 = {
+            use base64::Engine;
+            base64::engine::general_purpose::STANDARD.encode(priv_key)
+        };
+        let base = serde_json::json!({
+            "type": "wireguard", "tag": "wg", "address": ["10.0.0.1/32"],
+            "private_key": priv_b64,
+            "peers": [{"public_key": priv_b64, "address": "127.0.0.1", "port": 51820,
+                       "allowed_ips": ["0.0.0.0/0"]}]
+        });
+        assert!(parse_wireguard(&base).is_ok());
+        let mut v = base.clone();
+        v["system"] = serde_json::json!(true);
+        assert!(parse_wireguard(&v).is_err());
+        let mut v = base.clone();
+        v["peers"][0]["allowed_ips"] = serde_json::json!(["bogus"]);
+        assert!(parse_wireguard(&v).is_err());
+        let mut v = base.clone();
+        v["peers"][0].as_object_mut().unwrap().remove("address");
+        v["peers"][0].as_object_mut().unwrap().remove("port");
+        assert!(parse_wireguard(&v).is_err(), "server peer needs listen_port");
+        v["listen_port"] = serde_json::json!(51821);
+        assert!(parse_wireguard(&v).is_ok());
+    }
+
+    #[tokio::test]
+    async fn wireguard_multi_peer_loopback() {
+        // A has two peers B (10.0.1.0/24) and C (10.0.2.0/24); dialing
+        // each range must reach the correct peer's stack echo.
+        let (a_priv, a_pub) = wg_keys();
+        let (b_priv, b_pub) = wg_keys();
+        let (c_priv, c_pub) = wg_keys();
+        let (port_a, port_b, port_c) = (free_udp_port(), free_udp_port(), free_udp_port());
+        let mk_peer = |pub_key: [u8; 32], port: u16, allowed: &str| WgPeer {
+            public_key: pub_key,
+            endpoint: Some(Addr::Socket(SocketAddr::from(([127, 0, 0, 1], port)))),
+            allowed_ips: vec![parse_cidr(allowed).unwrap()],
+            preshared_key: None,
+            keepalive: Some(5),
+            reserved: [0; 3],
+        };
+        let mk_ob = |tag: &str, private: [u8; 32], peers: Vec<WgPeer>, local: &str, listen: u16| {
+            WgOutbound {
+                tag: tag.into(),
+                private_key: private,
+                peers,
+                local_addrs: vec![local.parse().unwrap()],
+                mtu: 1280,
+                listen_port: listen,
+                udp_timeout: Duration::from_secs(300),
+                endpoint_form: true,
+                stack: Mutex::new(None),
+                router: std::sync::Mutex::new(None),
+                self_weak: std::sync::Mutex::new(None),
+            }
+        };
+        let a = mk_ob(
+            "wg-a",
+            a_priv,
+            vec![
+                mk_peer(b_pub, port_b, "10.0.1.0/24"),
+                mk_peer(c_pub, port_c, "10.0.2.0/24"),
+            ],
+            "10.0.0.1",
+            port_a,
+        );
+        let b = mk_ob("wg-b", b_priv, vec![mk_peer(a_pub, port_a, "10.0.0.0/24")], "10.0.1.1", port_b);
+        let c = mk_ob("wg-c", c_priv, vec![mk_peer(a_pub, port_a, "10.0.0.0/24")], "10.0.2.1", port_c);
+        for (ob, _name) in [(&b, "b"), (&c, "c")] {
+            let stack = ob.ensure_stack().await.unwrap();
+            let mut accept_rx = stack.listen_tcp(8080).await.unwrap();
+            tokio::spawn(async move {
+                while let Some(s) = accept_rx.recv().await {
+                    tokio::spawn(async move {
+                        let (mut r, mut w) = tokio::io::split(s);
+                        let _ = tokio::io::copy(&mut r, &mut w).await;
+                    });
+                }
+            });
+        }
+        for (dest_ip, msg) in [("10.0.1.1", b"via-b-peer"), ("10.0.2.1", b"via-c-peer")] {
+            let dest = Addr::Socket(format!("{dest_ip}:8080").parse().unwrap());
+            let mut stream = tokio::time::timeout(Duration::from_secs(15), a.dial_tcp(&dest))
+                .await.unwrap().unwrap();
+            stream.write_all(msg).await.unwrap();
+            let mut buf = vec![0u8; msg.len()];
+            tokio::time::timeout(Duration::from_secs(10), stream.read_exact(&mut buf))
+                .await.unwrap().unwrap();
+            assert_eq!(&buf, msg);
+        }
+        // dest outside all allowed_ips is an explicit error
+        let bad = Addr::Socket("192.0.2.1:8080".parse().unwrap());
+        assert!(a.dial_tcp(&bad).await.is_err());
     }
 }

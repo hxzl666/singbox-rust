@@ -137,12 +137,32 @@ impl Engine {
             }
         }
         let router = Arc::new(Router::new(cfg, reg.clone())?);
+        for tag in &reg.order {
+            if let Some(ob) = reg.outbounds.get(tag) {
+                ob.attach_router(router.clone());
+            }
+        }
         let inbounds = arr(cfg, "inbounds").into_iter().cloned().collect();
         Ok(Self { router, registry: reg, inbounds })
     }
 
     pub async fn run(self) -> Result<()> {
+        // Endpoint-only configs (e.g. WireGuard server) have no
+        // inbounds: start endpoints and serve until killed.
+        let mut started_endpoint = false;
+        for tag in &self.registry.order {
+            if let Some(ob) = self.registry.outbounds.get(tag) {
+                ob.start().await?;
+                if ob.is_endpoint_server() {
+                    started_endpoint = true;
+                }
+            }
+        }
         if self.inbounds.is_empty() {
+            if started_endpoint {
+                std::future::pending::<()>().await;
+                return Ok(());
+            }
             return Err(anyhow!("no inbounds configured"));
         }
         // Inbounds that are only a shadowtls detour target and carry no
@@ -324,8 +344,11 @@ pub fn check(cfg: &Value) -> Result<Vec<String>> {
             "snell" => crate::proto_snell::validate_inbound(v)?,
             "mieru" => crate::proto_mieru::validate_inbound(v)?,
             "naive" => crate::proto_naive::validate_inbound(v)?,
-            "socks" | "http" | "mixed" | "shadowsocks" | "vmess" | "vless" | "trojan"
-            | "anytls" | "hysteria2" | "tuic" | "tun" | "tproxy" | "redirect" => {}
+            "shadowsocks" => crate::proto_ss::validate_inbound(v)?,
+            "anytls" => crate::proto_vless_trojan::validate_anytls_inbound(v)?,
+            "tun" => crate::tun_in::validate_tun_inbound(v)?,
+            "socks" | "http" | "mixed" | "vmess" | "vless" | "trojan"
+            | "hysteria2" | "tuic" | "tproxy" | "redirect" => {}
             other => return Err(anyhow!("unsupported inbound type: {other}")),
         }
         lines.push(format!("inbound {} ({})", tag_of(v), kind_of(v)));
