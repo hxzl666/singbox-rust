@@ -175,13 +175,24 @@ fn reject_13_experimental_v2ray_api_listen() {
 
 #[test]
 fn reject_14_experimental_cache_file_enabled() {
+    // cache_file is implemented (single Clash API graft): enabled is
+    // accepted; store_dns/store_rdrc remain explicit rejections.
+    let dir = std::env::temp_dir().join(format!("sb-strict-cache-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
     let cfg = json!({
         "experimental": {
-            "cache_file": { "enabled": true, "path": "cache.db" }
+            "cache_file": { "enabled": true, "path": dir.join("cache.db").to_str().unwrap() }
         },
         "outbounds": [{ "type": "direct", "tag": "direct" }]
     });
-    assert_reject(&cfg, "cache_file");
+    assert!(check(&cfg).is_ok(), "cache_file enabled must be accepted");
+    let cfg_dns = json!({
+        "experimental": {
+            "cache_file": { "enabled": true, "store_dns": true }
+        },
+        "outbounds": [{ "type": "direct", "tag": "direct" }]
+    });
+    assert_reject(&cfg_dns, "store_dns");
 }
 
 #[test]
@@ -513,7 +524,8 @@ fn reject_34_tls_unwired_fields_ech_client_cert_utls() {
     });
     assert_reject(&cfg_cc, "client_certificate");
 
-    // utls
+    // utls shaping is implemented: valid fingerprint accepted,
+    // unknown fingerprint rejected eagerly.
     let cfg_utls = json!({
         "outbounds": [{
             "type": "trojan",
@@ -528,7 +540,13 @@ fn reject_34_tls_unwired_fields_ech_client_cert_utls() {
             }
         }]
     });
-    assert_reject(&cfg_utls, "utls");
+    assert!(
+        check(&cfg_utls).is_ok(),
+        "utls chrome shaping must be accepted"
+    );
+    let mut cfg_utls_bad = cfg_utls.clone();
+    cfg_utls_bad["outbounds"][0]["tls"]["utls"]["fingerprint"] = json!("bogus-fp");
+    assert_reject(&cfg_utls_bad, "fingerprint");
 }
 
 #[test]
@@ -605,13 +623,13 @@ fn valid_comprehensive_config_passes() {
             "type": "wireguard",
             "tag": "wg-ep",
             "system": false,
-            "name": "wg0",
+            // "name" (system interface only) and "workers" are
+            // loud-fail unimplemented in the userspace WG stack.
             "mtu": 1280,
             "address": ["10.0.0.2/32"],
             "private_key": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=",
             "listen_port": 0,
             "udp_timeout": "5m",
-            "workers": 2,
             "peers": [{
                 "public_key": "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=",
                 "address": "1.2.3.4",

@@ -183,15 +183,28 @@ pub fn parse_experimental(cfg: &Value) -> Result<Option<ClashApiConfig>> {
         &["cache_file", "clash_api", "v2ray_api", "debug"],
         "experimental",
     )?;
+    // v2ray_api/debug are unimplemented, but all-default values
+    // (empty listen, stats.enabled=false, empty object) are accepted
+    // like the strict validator does; any non-default leaf is loud.
+    fn has_non_default_leaf(v: &Value) -> bool {
+        match v {
+            Value::Null | Value::Bool(false) => false,
+            Value::Bool(true) => true,
+            Value::Number(n) => n.as_f64().map(|f| f != 0.0).unwrap_or(true),
+            Value::String(s) => !s.is_empty(),
+            Value::Array(a) => a.iter().any(has_non_default_leaf),
+            Value::Object(o) => o.values().any(has_non_default_leaf),
+        }
+    }
     if let Some(v2) = exp.get("v2ray_api") {
-        if !v2.is_null() && v2.as_object().map(|o| !o.is_empty()).unwrap_or(true) {
+        if !v2.is_null() && has_non_default_leaf(v2) {
             return Err(anyhow!(
                 "experimental.v2ray_api: unsupported feature (gRPC stats service not implemented in this kernel)"
             ));
         }
     }
     if let Some(dbg) = exp.get("debug") {
-        if !dbg.is_null() && dbg.as_object().map(|o| !o.is_empty()).unwrap_or(true) {
+        if !dbg.is_null() && has_non_default_leaf(dbg) {
             return Err(anyhow!(
                 "experimental.debug: unsupported feature (debug options not implemented in this kernel)"
             ));
