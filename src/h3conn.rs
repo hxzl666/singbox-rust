@@ -2547,12 +2547,24 @@ mod tests {
             let Some((_se, _ce, srv_conn, cli_conn)) = make_quic_pair().await else {
                 return;
             };
+            let (received_tx, received_rx) = oneshot::channel::<()>();
+            let received_tx = Arc::new(tokio::sync::Mutex::new(Some(received_tx)));
             let (err_tx, err_rx) = oneshot::channel::<bool>();
             let err_tx = Arc::new(tokio::sync::Mutex::new(Some(err_tx)));
 
             let handler: ServerHandler = Arc::new(move |mut ex: ServerExchange| {
+                let received_tx = received_tx.clone();
                 let err_tx = err_tx.clone();
                 tokio::spawn(async move {
+                    // Same handshake as cancel test: ensure HEADERS decoded
+                    // and partial DATA read before client drops the body,
+                    // else reset can discard HEADERS and handler never runs.
+                    let mut head = [0u8; 7];
+                    ex.recv_body.read_exact(&mut head).await.unwrap();
+                    assert_eq!(&head, b"partial");
+                    if let Some(tx) = received_tx.lock().await.take() {
+                        let _ = tx.send(());
+                    }
                     let mut buf = Vec::new();
                     let res = ex.recv_body.read_to_end(&mut buf).await;
                     if let Some(tx) = err_tx.lock().await.take() {
@@ -2579,6 +2591,7 @@ mod tests {
                 .unwrap();
             ex.send_body.write_all(b"partial").await.unwrap();
             ex.send_body.flush().await.unwrap();
+            received_rx.await.unwrap();
             // Drop without shutdown() -> must reset stream so server does not hang.
             drop(ex.send_body);
 
@@ -3299,13 +3312,28 @@ mod tests {
             let Some((_se, _ce, srv_conn, cli_conn)) = make_quic_pair().await else {
                 return;
             };
+            let (received_tx, received_rx) = oneshot::channel::<()>();
+            let received_tx = Arc::new(tokio::sync::Mutex::new(Some(received_tx)));
             let (report_tx, report_rx) = oneshot::channel::<bool>();
             let report_tx = Arc::new(tokio::sync::Mutex::new(Some(report_tx)));
             let handler = ok_or(move |mut ex: ServerExchange| {
+                let received_tx = received_tx.clone();
                 let report_tx = report_tx.clone();
                 tokio::spawn(async move {
-                    let mut buf = Vec::new();
-                    let res = ex.recv_body.read_to_end(&mut buf).await;
+                    // Synchronize until the server has decoded HEADERS and
+                    // read the flushed partial DATA frame before the client
+                    // drops the exchange. Otherwise flush() only guarantees
+                    // local SendBuffer queueing, so an immediate reset can
+                    // discard/clear HEADERS before read_first_headers_block
+                    // completes and prevent this handler from ever running.
+                    let mut head = [0u8; 7];
+                    ex.recv_body.read_exact(&mut head).await.unwrap();
+                    assert_eq!(&head, b"partial");
+                    if let Some(tx) = received_tx.lock().await.take() {
+                        let _ = tx.send(());
+                    }
+                    let mut rest = Vec::new();
+                    let res = ex.recv_body.read_to_end(&mut rest).await;
                     if let Some(tx) = report_tx.lock().await.take() {
                         let _ = tx.send(res.is_err());
                     }
@@ -3329,6 +3357,8 @@ mod tests {
                 .unwrap();
             ex.send_body.write_all(b"partial").await.unwrap();
             ex.send_body.flush().await.unwrap();
+            // Ensure the server handler is mid-request before cancelling.
+            received_rx.await.unwrap();
             // Cancel the request entirely.
             drop(ex);
 
