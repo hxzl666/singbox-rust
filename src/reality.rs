@@ -34,9 +34,12 @@
 //! (`tls.utls` is validated and warns once when enabled, without reshaping the
 //! REALITY hello), no dest ServerHello/record-length
 //! mimicry, no spider, no ML-DSA-65 (config requiring it is rejected),
-//! Vision `CommandPaddingDirect (0x02)` receive-side unwrap over REALITY
-//! is implemented via the record-gated `client_vision` / `server_vision`
-//! streams (see `proto_vless_trojan`); we never emit `0x02` ourselves.
+//! Vision `CommandPaddingDirect (0x02)` emit + receive-side unwrap over
+//! REALITY is implemented via the record-gated extractable wires
+//! (`client_vision` / `server_vision`, see `proto_vless_trojan`).
+//! `tls.utls.fingerprint` is currently IGNORED (rustls-shaped hello):
+//! approximate, not browser-fingerprint equivalent; loud-fail / uTLS
+//! backend is tracked on the merge branch, do not claim L4 here.
 
 use crate::core::{b, kind_of, s, u, Addr, BoxStream};
 use crate::tls_util::{RecordGatedStream, VisionWire};

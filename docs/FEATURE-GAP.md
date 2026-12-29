@@ -42,7 +42,7 @@ branch (named), not duplicated here.
 
 | Item | Status | Notes |
 |---|---|---|
-| HY2 Brutal | OTHER + APPROX-labelled | `feat/hy2-window-brutal-20261228` owns the Brutal CC. On this branch `up_mbps`/`down_mbps` are advertised to the peer but Quinn default CC runs; a one-time warning labels this as not Brutal-equivalent. |
+| HY2 Brutal | WIRED (hy2 group merged) | Brutal CC + CC-RX negotiation + window tuning in `src/quic_proto.rs`, see `docs/hysteria2-brutal.md`. No-bandwidth/auto falls back to Quinn BBR (labelled experimental there). |
 | Vision `0x02` (CommandPaddingDirect) | DONE (pre-existing) | Implemented in proto_vless_trojan/tls_util incl. REALITY receive-side unwrap; we never emit `0x02` ourselves (labelled in reality.rs). Interop evidence in module header. |
 | XUDP / PacketAddr | ERR | VLESS `cmd=3`, `packet_encoding: xudp/packetaddr` (VLESS+VMess), Vision UDP all explicit errors. Not faked with fixed-dest cmd=2. TODO P1. |
 | REALITY | DONE (pre-existing) | Client+server on stock rustls, hybrid X25519MLKEM768, short_id/time window, dest splice fallback. ML-DSA-65 = ERR; no spider/dest mimicry; uTLS does not reshape the REALITY hello (warns). |

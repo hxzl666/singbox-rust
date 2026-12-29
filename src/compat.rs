@@ -343,27 +343,12 @@ pub fn parse_experimental(cfg: &Value) -> Result<Option<ClashApiConfig>> {
 // ---------------------------------------------------------------------------
 
 static PARROT_WARN: Once = Once::new();
-static BRUTAL_WARN: Once = Once::new();
 
 /// Validate the whole config for features this kernel explicitly does not
 /// implement as upstream equivalents. Called from `Engine::new` so `check`
 /// and `run` agree.
 pub fn validate_unsupported(cfg: &Value) -> Result<()> {
     for v in arr(cfg, "endpoints") {
-        if kind_of(v) == "hysteria2"
-            && (crate::core::u(v, "up_mbps").unwrap_or(0) > 0
-                || crate::core::u(v, "down_mbps").unwrap_or(0) > 0)
-        {
-            // Bandwidth values are advertised to the peer, but the Brutal
-            // congestion controller itself is not in this branch (hy2
-            // window/brutal group owns it). Label the approximation
-            // loudly instead of silently claiming Brutal behaviour.
-            BRUTAL_WARN.call_once(|| {
-                tracing::warn!(
-                    "hysteria2: up_mbps/down_mbps advertised, but Brutal congestion control                      is not implemented in this kernel yet; Quinn default congestion control                      is used (approximation, not Brutal-equivalent)"
-                );
-            });
-        }
         if kind_of(v) == "tailscale" {
             return Err(anyhow!(
                 "endpoint {}: tailscale endpoint unsupported feature (no pure-Rust Tailscale control plane/DERP/MagicDNS equivalent in this kernel; use an external tailscaled)",
@@ -420,20 +405,6 @@ pub fn validate_unsupported(cfg: &Value) -> Result<()> {
                     ))
                 }
             }
-        }
-        if kind_of(v) == "hysteria2"
-            && (crate::core::u(v, "up_mbps").unwrap_or(0) > 0
-                || crate::core::u(v, "down_mbps").unwrap_or(0) > 0)
-        {
-            // Bandwidth values are advertised to the peer, but the Brutal
-            // congestion controller itself is not in this branch (hy2
-            // window/brutal group owns it). Label the approximation
-            // loudly instead of silently claiming Brutal behaviour.
-            BRUTAL_WARN.call_once(|| {
-                tracing::warn!(
-                    "hysteria2: up_mbps/down_mbps advertised, but Brutal congestion control                      is not implemented in this kernel yet; Quinn default congestion control                      is used (approximation, not Brutal-equivalent)"
-                );
-            });
         }
         if kind_of(v) == "tailscale" {
             return Err(anyhow!(

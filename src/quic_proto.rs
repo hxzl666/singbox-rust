@@ -4,7 +4,9 @@
 //! 完成度说明：
 //! - Hysteria2：HTTP/3 auth（QPACK 含 Huffman/静态表）、TCP stream、UDP datagram、
 //!   salamander obfs（自定义 UDP socket 包装）。salamander 细节（salt8 + BLAKE2b-256(password||salt)
-//!   循环 XOR）未经与上游 hysteria 互通验证；带宽字段仅映射为本地收发窗口提示，未实现 Brutal 拥塞。
+//!   循环 XOR）未经与上游 hysteria 互通验证。窗口默认 1/2.5MiB（env 可调至官方 8/20MiB）；
+//!   带宽字段接自研 Brutal-like 固定速率 CC（非官方 Brutal 等价，推导/边界见
+//!   docs/hysteria2-brutal.md），无带宽/协商为 auto 时回退 quinn BBR（experimental）。
 //! - TUIC v5：auth/Connect/Packet/Dissociate/Heartbeat。token 派生为
 //!   HMAC-SHA256(password, uuid || TLS exporter)，与上游 TUIC 的 exporter 用法可能不一致，未互通验证。
 //! - MASQUE：支持 CONNECT-UDP（RFC 9298）、connect-tcp（draft-ietf-httpbis-connect-tcp，
@@ -779,7 +781,10 @@ fn quic_provider() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(provider)
 }
 
-fn client_config(v: &Value, default_alpn: &str) -> Result<quinn::ClientConfig> {
+fn client_config(
+    v: &Value,
+    default_alpn: &str,
+) -> Result<(quinn::ClientConfig, Option<Arc<Hy2CcState>>)> {
     if let Some(tls) = tls_obj(v) {
         crate::tls_util::validate_utls(tls)?;
         crate::tls_util::warn_utls_quic_if_enabled(tls);
@@ -806,25 +811,411 @@ fn client_config(v: &Value, default_alpn: &str) -> Result<quinn::ClientConfig> {
     let quic_cfg = quinn::crypto::rustls::QuicClientConfig::try_from(cfg)
         .map_err(|e| anyhow!("quic client config: {e}"))?;
     let mut cc = quinn::ClientConfig::new(Arc::new(quic_cfg));
-    cc.transport_config(Arc::new(transport_config()));
-    Ok(cc)
+    let (tc, brutal_rate) = transport_config_for(v, false, None);
+    cc.transport_config(Arc::new(tc));
+    Ok((cc, brutal_rate))
 }
 
-fn transport_config() -> quinn::TransportConfig {
+// ---------- Hysteria2 窗口 / 拥塞控制 ----------
+//
+// 窗口：默认 stream 1MiB / conn 2.5MiB（2:5，512MB 设备低内存档），
+// env SINGBOX_HY2_STREAM_WINDOW / SINGBOX_HY2_CONN_WINDOW（字节）可调，
+// 上限对齐官方 8/20MiB。sing-box hy2 配置本身无窗口字段，故不发明
+// 配置字段、只走 env 内部调优。窗口是流控上限不是预分配：quinn
+// buffer 按数据到达才物化。
+const HY2_STREAM_WINDOW_DEFAULT: u64 = 1 << 20;
+const HY2_CONN_WINDOW_DEFAULT: u64 = 5 << 19; // 2.5MiB
+const HY2_STREAM_WINDOW_MAX: u64 = 8 << 20;
+const HY2_CONN_WINDOW_MAX: u64 = 20 << 20;
+
+fn hy2_window(env_key: &str, default: u64, max: u64) -> u64 {
+    std::env::var(env_key)
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|v| v.clamp(64 << 10, max))
+        .unwrap_or(default)
+}
+
+/// Per-connection hy2 congestion-control state shared between the
+/// transport config (controller factory) and the auth handler.
+/// `rate_bps == 0` means BBR ("auto"); `> 0` means Brutal-like fixed
+/// rate at that many bits/s. Server connections start at 0 (BBR) and
+/// only switch after successful auth negotiation, so an unauthenticated
+/// peer never gets an unnegotiated fixed rate. Client connections start
+/// at the configured `up_mbps` and are adjusted by the server's
+/// Hysteria-CC-RX reply. See docs/hysteria2-brutal.md.
+#[derive(Debug, Default)]
+struct Hy2CcState {
+    rate_bps: std::sync::atomic::AtomicU64,
+}
+impl Hy2CcState {
+    fn new(rate_bps: u64) -> Arc<Self> {
+        Arc::new(Self {
+            rate_bps: std::sync::atomic::AtomicU64::new(rate_bps),
+        })
+    }
+    fn rate(&self) -> u64 {
+        self.rate_bps.load(Ordering::Relaxed)
+    }
+    fn set(&self, rate_bps: u64) {
+        self.rate_bps.store(rate_bps, Ordering::Relaxed);
+    }
+}
+
+/// Sliding-window ACK-rate estimator: 5 slots x 1s, byte-counted
+/// (quinn's Controller API reports acked/lost bytes, not packet
+/// counts, so this differs from upstream's packet counting).
+/// Samples older than 5s expire, so a loss burst stops inflating the
+/// compensation once it leaves the window; an idle gap > 5s resets
+/// the estimate naturally. Below the minimum sample the estimate is
+/// 1.0 (no compensation) to avoid acting on noise.
+#[derive(Clone)]
+struct AckRateEstimator {
+    epoch: std::time::Instant,
+    // (second index, acked bytes, lost bytes) per slot
+    slots: [(u64, u64, u64); 5],
+}
+const ACK_RATE_MIN_SAMPLE_BYTES: u64 = 50 * 1200;
+const ACK_RATE_FLOOR: f64 = 0.8;
+impl AckRateEstimator {
+    fn new(now: std::time::Instant) -> Self {
+        Self {
+            epoch: now,
+            slots: [(u64::MAX, 0, 0); 5],
+        }
+    }
+    fn second(&self, now: std::time::Instant) -> u64 {
+        now.saturating_duration_since(self.epoch).as_secs()
+    }
+    fn record(&mut self, now: std::time::Instant, acked: u64, lost: u64) {
+        if acked == 0 && lost == 0 {
+            return;
+        }
+        let sec = self.second(now);
+        let slot = &mut self.slots[(sec % 5) as usize];
+        if slot.0 != sec {
+            *slot = (sec, 0, 0);
+        }
+        slot.1 = slot.1.saturating_add(acked);
+        slot.2 = slot.2.saturating_add(lost);
+    }
+    fn ack_rate(&self, now: std::time::Instant) -> f64 {
+        let sec = self.second(now);
+        let (mut acked, mut lost) = (0u64, 0u64);
+        for &(slot_sec, a, l) in &self.slots {
+            if slot_sec != u64::MAX && sec.saturating_sub(slot_sec) < 5 {
+                acked = acked.saturating_add(a);
+                lost = lost.saturating_add(l);
+            }
+        }
+        let total = acked + lost;
+        if total < ACK_RATE_MIN_SAMPLE_BYTES {
+            return 1.0;
+        }
+        (acked as f64 / total as f64).clamp(ACK_RATE_FLOOR, 1.0)
+    }
+    fn reset(&mut self) {
+        self.slots = [(u64::MAX, 0, 0); 5];
+    }
+}
+
+/// Self-developed Brutal-like fixed-rate congestion control on quinn's
+/// Controller interface. NOT equivalent to upstream Hysteria Brutal:
+/// quinn couples pacing and window into the single `window()` knob
+/// (its pacer refills tokens at 1.25 * window / smoothed_rtt, and
+/// `ControllerMetrics::pacing_rate` is qlog-only), whereas upstream
+/// has an independent token-bucket pacer.
+///
+/// Derivation (negotiated rate = target goodput, loss compensation
+/// `comp = 1 / ack_rate`, ack_rate floored at 0.8 so comp <= 1.25):
+///   pacing refill = 1.25 * cwnd / RTT  must equal  rate * comp / 8
+///   => cwnd = rate / 8 * RTT * comp / 1.25
+/// The previous formula omitted the /1.25, so pacing refill ran at
+/// 1.25 * rate * comp, systematically overshooting the negotiated
+/// rate. Trade-off of the single knob: the in-flight cap is then
+/// 0.8 * BDP * comp, so under ideal ACK clocking throughput can
+/// undershoot the target by up to ~20%; that is the price of never
+/// pacing above rate * comp with quinn. A floor of 10 * mtu keeps
+/// very low rate*RTT paths from starving; at such paths the floor
+/// (not the formula) bounds the burst, documented in
+/// docs/hysteria2-brutal.md.
+///
+/// When the shared rate is 0 the controller delegates to quinn BBR
+/// (experimental). BBR and the estimator are fed events in both
+/// modes so a post-auth mode switch starts from warm state.
+struct Brutal {
+    cc: Arc<Hy2CcState>,
+    mtu: u64,
+    rtt: Option<Duration>,
+    estimator: AckRateEstimator,
+    bbr: Box<dyn quinn::congestion::Controller>,
+}
+impl Brutal {
+    fn new(cc: Arc<Hy2CcState>, now: std::time::Instant, mtu: u16) -> Self {
+        let bbr = quinn::congestion::ControllerFactory::build(
+            Arc::new(quinn::congestion::BbrConfig::default()),
+            now,
+            mtu,
+        );
+        Self {
+            cc,
+            mtu: mtu as u64,
+            rtt: None,
+            estimator: AckRateEstimator::new(now),
+            bbr,
+        }
+    }
+    fn loss_comp(&self) -> f64 {
+        1.0 / self.estimator.ack_rate(std::time::Instant::now())
+    }
+    fn cwnd(&self) -> u64 {
+        let rate = self.cc.rate() as f64; // bits/s, >0 in Brutal mode
+                                          // Before the first RTT sample use 100ms; initial_window()
+                                          // caps the pre-sample burst. Clamp keeps a bogus sample from
+                                          // collapsing or exploding the window.
+        let rtt = self
+            .rtt
+            .unwrap_or(Duration::from_millis(100))
+            .clamp(Duration::from_millis(1), Duration::from_secs(2));
+        let bdp = rate / 8.0 * rtt.as_secs_f64() * self.loss_comp() / 1.25;
+        (bdp as u64).max(4 * self.mtu)
+    }
+}
+impl quinn::congestion::Controller for Brutal {
+    fn on_sent(&mut self, now: std::time::Instant, bytes: u64, last_packet_number: u64) {
+        self.bbr.on_sent(now, bytes, last_packet_number);
+    }
+    fn on_ack(
+        &mut self,
+        now: std::time::Instant,
+        sent: std::time::Instant,
+        bytes: u64,
+        app_limited: bool,
+        rtt: &quinn_proto::RttEstimator,
+    ) {
+        self.bbr.on_ack(now, sent, bytes, app_limited, rtt);
+        self.estimator.record(now, bytes, 0);
+        let r = rtt.get();
+        if !r.is_zero() {
+            // rtt.get() is already quinn's smoothed estimate; taking
+            // it directly avoids the old slow EWMA from a 100ms
+            // initial guess inflating the window on low-RTT paths.
+            self.rtt = Some(r);
+        }
+    }
+    fn on_end_acks(
+        &mut self,
+        now: std::time::Instant,
+        in_flight: u64,
+        app_limited: bool,
+        largest_packet_num_acked: Option<u64>,
+    ) {
+        self.bbr
+            .on_end_acks(now, in_flight, app_limited, largest_packet_num_acked);
+    }
+    fn on_congestion_event(
+        &mut self,
+        now: std::time::Instant,
+        sent: std::time::Instant,
+        is_persistent_congestion: bool,
+        lost_bytes: u64,
+    ) {
+        self.bbr
+            .on_congestion_event(now, sent, is_persistent_congestion, lost_bytes);
+        if is_persistent_congestion {
+            // Persistent congestion: forget the loss history rather
+            // than keep compensating into a dead path. The sliding
+            // window re-estimates from fresh samples.
+            self.estimator.reset();
+        } else {
+            self.estimator.record(now, 0, lost_bytes);
+        }
+    }
+    fn on_mtu_update(&mut self, new_mtu: u16) {
+        self.mtu = new_mtu as u64;
+        self.bbr.on_mtu_update(new_mtu);
+    }
+    fn window(&self) -> u64 {
+        if self.cc.rate() == 0 {
+            self.bbr.window()
+        } else {
+            self.cwnd()
+        }
+    }
+    fn metrics(&self) -> quinn::congestion::ControllerMetrics {
+        let rate = self.cc.rate();
+        if rate == 0 {
+            return self.bbr.metrics();
+        }
+        let mut m = quinn::congestion::ControllerMetrics::default();
+        m.congestion_window = self.cwnd();
+        // Matches the actual pacer refill derived above:
+        // 1.25 * cwnd / RTT * 8 = rate * comp (above the mtu floor).
+        m.pacing_rate = Some((rate as f64 * self.loss_comp()) as u64);
+        m
+    }
+    fn clone_box(&self) -> Box<dyn quinn::congestion::Controller> {
+        Box::new(Brutal {
+            cc: self.cc.clone(),
+            mtu: self.mtu,
+            rtt: self.rtt,
+            estimator: self.estimator.clone(),
+            bbr: self.bbr.clone_box(),
+        })
+    }
+    fn initial_window(&self) -> u64 {
+        if self.cc.rate() == 0 {
+            self.bbr.initial_window()
+        } else {
+            self.cwnd().min(64 * 1024).max(4 * self.mtu)
+        }
+    }
+    fn into_any(self: Box<Self>) -> Box<dyn std::any::Any> {
+        self
+    }
+}
+#[derive(Clone)]
+struct BrutalConfig {
+    cc: Arc<Hy2CcState>,
+}
+impl quinn::congestion::ControllerFactory for BrutalConfig {
+    fn build(
+        self: Arc<Self>,
+        now: std::time::Instant,
+        current_mtu: u16,
+    ) -> Box<dyn quinn::congestion::Controller> {
+        Box::new(Brutal::new(self.cc.clone(), now, current_mtu))
+    }
+}
+
+/// Server-side hy2 bandwidth negotiation (official sing-box semantics,
+/// server point of view): inbound `up_mbps` is the server send rate,
+/// `down_mbps` is the server receive rate advertised as
+/// Hysteria-CC-RX (bytes/s). The client advertises its receive rate
+/// the same way in the auth request; 0/absent means BBR ("auto").
+struct Hy2ServerDecision {
+    /// Hysteria-CC-RX value for the auth response: bytes/s, "0" =
+    /// unlimited, "auto" = client must use BBR.
+    reply_cc_rx: String,
+    /// Server send rate for this connection; 0 = BBR.
+    send_rate_bps: u64,
+    /// Reject the auth (ignore_client_bandwidth with down_mbps set
+    /// denies BBR clients).
+    reject: bool,
+}
+fn hy2_server_negotiate(
+    up_mbps: u64,
+    down_mbps: u64,
+    ignore_client_bandwidth: bool,
+    client_cc_rx_bytes: u64,
+) -> Hy2ServerDecision {
+    if ignore_client_bandwidth && down_mbps == 0 {
+        // Force BBR in both directions; up_mbps has no effect.
+        return Hy2ServerDecision {
+            reply_cc_rx: "auto".into(),
+            send_rate_bps: 0,
+            reject: false,
+        };
+    }
+    if client_cc_rx_bytes == 0 {
+        if ignore_client_bandwidth {
+            // down_mbps set here: deny clients that want BBR.
+            return Hy2ServerDecision {
+                reply_cc_rx: (down_mbps * 125_000).to_string(),
+                send_rate_bps: 0,
+                reject: true,
+            };
+        }
+        // No client download rate: BBR both directions.
+        return Hy2ServerDecision {
+            reply_cc_rx: "auto".into(),
+            send_rate_bps: 0,
+            reject: false,
+        };
+    }
+    let mut rate_bps = client_cc_rx_bytes.saturating_mul(8);
+    if up_mbps > 0 {
+        rate_bps = rate_bps.min(up_mbps * 1_000_000);
+    }
+    Hy2ServerDecision {
+        reply_cc_rx: (down_mbps * 125_000).to_string(),
+        send_rate_bps: rate_bps,
+        reject: false,
+    }
+}
+
+/// Client-side send rate after the auth response. `up_mbps` is the
+/// client's own send rate; 0 means BBR regardless of the reply.
+/// Reply "auto" forces BBR, numeric >0 caps at the server receive
+/// rate, "0"/absent/unparseable means unlimited server receive.
+fn hy2_client_negotiate(up_mbps: u64, server_cc_rx: Option<&str>) -> u64 {
+    if up_mbps == 0 {
+        return 0;
+    }
+    let local = up_mbps * 1_000_000;
+    match server_cc_rx {
+        Some("auto") => 0,
+        Some(s) => match s.parse::<u64>() {
+            Ok(rx) if rx > 0 => local.min(rx.saturating_mul(8)),
+            _ => local,
+        },
+        None => local,
+    }
+}
+
+/// hy2 本端发送方向带宽（Mbps）：出站与入站都是 up_mbps（各自
+/// 视角的上传；入站 up_mbps 即服务端发送、客户端下载，down_mbps
+/// 是本端接收带宽、经 Hysteria-CC-RX 通告对端）。旧代码入站误用
+/// down_mbps 作发送速率、up_mbps 作通告，已按官方语义修正。
+fn hy2_send_mbps(v: &Value) -> u64 {
+    core::u(v, "up_mbps").unwrap_or(0)
+}
+
+fn transport_config_for(
+    v: &Value,
+    server: bool,
+    cc_override: Option<Arc<Hy2CcState>>,
+) -> (quinn::TransportConfig, Option<Arc<Hy2CcState>>) {
     let mut t = quinn::TransportConfig::default();
     t.max_concurrent_bidi_streams(512u32.into());
     t.max_concurrent_uni_streams(256u32.into());
-    // Aggregate product bound (512MB box, up to 512 QUIC conns):
-    // datagram 128KiB x 512 = 64MiB, receive window 1MiB/conn is
-    // the flow-control ceiling a peer can actually fill (stream
-    // window 128KiB keeps one stream from monopolising it). 64KiB
-    // dropped burst datagrams too readily (~50 full-size packets);
-    // 128KiB doubles burst headroom within the aggregate bound.
-    // Quinn buffers only materialise as data arrives; these caps
-    // are the worst case a flooding peer can force per connection.
+    // Aggregate bound: datagram 128KiB/conn. hy2 窗口默认
+    // 1/2.5MiB（可调至官方 8/20MiB）是流控上限非预分配，quinn
+    // buffer 按数据到达物化；洪泛对端能逼出的最坏占用 = 连接数 x
+    // conn 窗口，靠入站连接配额 + RSS 压测封顶，不靠压小窗口。
     t.datagram_receive_buffer_size(Some(QUIC_DATAGRAM_RECV_BUFFER));
-    t.receive_window((1u32 << 20).into());
-    t.stream_receive_window((128u32 << 10).into());
+    let mut brutal_rate = None;
+    if core::kind_of(v) == "hysteria2" {
+        let sw = hy2_window(
+            "SINGBOX_HY2_STREAM_WINDOW",
+            HY2_STREAM_WINDOW_DEFAULT,
+            HY2_STREAM_WINDOW_MAX,
+        );
+        let cw = hy2_window(
+            "SINGBOX_HY2_CONN_WINDOW",
+            HY2_CONN_WINDOW_DEFAULT,
+            HY2_CONN_WINDOW_MAX,
+        )
+        .max(sw);
+        t.stream_receive_window((sw as u32).into());
+        t.receive_window((cw as u32).into());
+        // Always install the delegating controller for hy2 so the
+        // mode can switch after auth negotiation. Client starts at
+        // its configured up_mbps (0 = BBR); server starts at 0 (BBR)
+        // until per-connection negotiation sets the rate, unless the
+        // caller supplied the per-connection state via cc_override.
+        let initial_bps = if server {
+            0
+        } else {
+            hy2_send_mbps(v) * 1_000_000
+        };
+        let cc = cc_override.unwrap_or_else(|| Hy2CcState::new(initial_bps));
+        t.congestion_controller_factory(Arc::new(BrutalConfig { cc: cc.clone() }));
+        brutal_rate = Some(cc);
+    } else {
+        t.receive_window((1u32 << 20).into());
+        t.stream_receive_window((128u32 << 10).into());
+    }
     // Keep-alive on both sides for compatibility: official hy2/tuic
     // peers expect periodic PINGs (NAT mapping, idle detection), and
     // disabling it server-side dropped authenticated idle connections
@@ -839,7 +1230,7 @@ fn transport_config() -> quinn::TransportConfig {
     if let Ok(idle) = quinn::IdleTimeout::try_from(Duration::from_secs(60)) {
         t.max_idle_timeout(Some(idle));
     }
-    t
+    (t, brutal_rate)
 }
 
 fn parse_pem_certs(pem: &str) -> Result<Vec<rustls::pki_types::CertificateDer<'static>>> {
@@ -917,7 +1308,7 @@ fn server_config(v: &Value, default_alpn: &str) -> Result<quinn::ServerConfig> {
     let quic_cfg = quinn::crypto::rustls::QuicServerConfig::try_from(cfg)
         .map_err(|e| anyhow!("quic server config: {e}"))?;
     let mut sc = quinn::ServerConfig::with_crypto(Arc::new(quic_cfg));
-    sc.transport_config(Arc::new(transport_config()));
+    sc.transport_config(Arc::new(transport_config_for(v, true, None).0));
     Ok(sc)
 }
 
@@ -1054,6 +1445,30 @@ fn bind_reuse_udp(addr: SocketAddr, peer: Option<SocketAddr>) -> io::Result<std:
                 fd,
                 libc::SOL_SOCKET,
                 libc::SO_REUSEPORT,
+                &one as *const _ as *const libc::c_void,
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+            // UDP 队列：默认 rmem（常 208KiB）丢包环境下收包队列
+            // 溢出是间歇 timeout 主因之一。放大到 2MiB（受
+            // net.core.rmem_max 钳制，best-effort）；SO_RXQ_OVFL
+            // 让溢出可计数排查。无 obfs 服务端走 quinn 标准
+            // socket 不经此路径，其队列仍为系统默认（待 netem
+            // 对照确认是否需切换）。
+            let buf: libc::c_int = 2 << 20;
+            for opt in [libc::SO_RCVBUF, libc::SO_SNDBUF] {
+                libc::setsockopt(
+                    fd,
+                    libc::SOL_SOCKET,
+                    opt,
+                    &buf as *const _ as *const libc::c_void,
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                );
+            }
+            #[cfg(target_os = "linux")]
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                40, // SO_RXQ_OVFL
                 &one as *const _ as *const libc::c_void,
                 std::mem::size_of::<libc::c_int>() as libc::socklen_t,
             );
@@ -1624,7 +2039,14 @@ struct Hy2Outbound {
     sni: String,
     client_cfg: quinn::ClientConfig,
     obfs: Option<Vec<u8>>,
+    up_mbps: u64,
     down_mbps: u64,
+    /// Per-connection CC state (shared with the transport config):
+    /// reset to up_mbps on every new connection attempt, then set
+    /// from the server's Hysteria-CC-RX reply after auth
+    /// (0 = BBR). Resetting matters: a previous connection's lower
+    /// cap or "auto" must not leak into the next connection.
+    cc: Option<Arc<Hy2CcState>>,
     conn: Mutex<Option<Arc<Hy2ConnState>>>,
     /// Serialises connection establishment only; the cache lock
     /// itself is never held across handshake/auth, so cache reads
@@ -1669,6 +2091,9 @@ impl Hy2Outbound {
             if c.conn.close_reason().is_none() {
                 return Ok(c.clone());
             }
+        }
+        if let Some(cc) = &self.cc {
+            cc.set(self.up_mbps * 1_000_000);
         }
         let bind: SocketAddr = if self.server.resolve().await?.is_ipv6() {
             "[::]:0".parse().unwrap()
@@ -1764,6 +2189,15 @@ impl Hy2Outbound {
         if status != "233" {
             conn.close(0u32.into(), b"hy2 auth rejected");
             bail!("hy2 auth rejected: status {status}");
+        }
+        // Server Hysteria-CC-RX: "auto" forces BBR, numeric caps the
+        // send rate at the server receive bandwidth, 0/absent is
+        // unlimited. See hy2_client_negotiate.
+        if let Some(cc) = &self.cc {
+            cc.set(hy2_client_negotiate(
+                self.up_mbps,
+                header_get(&resp, "hysteria-cc-rx"),
+            ));
         }
         // Keep the auth stream halves alive with the H3 streams,
         // inside this connection's own state.
@@ -1929,12 +2363,22 @@ impl Outbound for Hy2Outbound {
     }
 }
 
+/// Per-connection server negotiation inputs (see hy2_server_negotiate).
+#[derive(Clone)]
+struct Hy2ServerNego {
+    up_mbps: u64,
+    down_mbps: u64,
+    ignore_client_bandwidth: bool,
+    cc: Arc<Hy2CcState>,
+}
+
 async fn hy2_serve_conn(
     conn: quinn::Connection,
     passwords: Arc<Vec<String>>,
     tcp_dial: TcpDialer,
     udp_dial: UdpDialer,
     pending: Option<tokio::sync::OwnedSemaphorePermit>,
+    nego: Hy2ServerNego,
 ) {
     let authed = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let activity = ConnActivity::new();
@@ -2044,6 +2488,7 @@ async fn hy2_serve_conn(
         let tcp_dial = tcp_dial.clone();
         let authed = authed.clone();
         let activity = activity.clone();
+        let nego = nego.clone();
         tokio::spawn(async move {
             // 首字节区分：H3 HEADERS 帧 0x01 vs hy2 TCP 请求 varint 0x401(编码 0x44 0x01)
             // Bounded head read: an authed peer opening streams and
@@ -2078,12 +2523,35 @@ async fn hy2_serve_conn(
                 tracing::debug!("hy2 auth headers: {headers:?}");
                 let path = header_get(&headers, ":path").unwrap_or("");
                 let auth = header_get(&headers, "hysteria-auth").unwrap_or("");
-                let ok = path == "/auth" && passwords.iter().any(|p| p == auth);
+                let client_cc_rx = header_get(&headers, "hysteria-cc-rx")
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .unwrap_or(0);
+                let decision = hy2_server_negotiate(
+                    nego.up_mbps,
+                    nego.down_mbps,
+                    nego.ignore_client_bandwidth,
+                    client_cc_rx,
+                );
+                let ok = path == "/auth" && passwords.iter().any(|p| p == auth) && !decision.reject;
                 if ok {
                     authed.store(true, Ordering::Relaxed);
+                    // Per-connection send rate takes effect only
+                    // after successful auth + negotiation.
+                    nego.cc.set(decision.send_rate_bps);
                 }
                 let status = if ok { "233" } else { "404" };
-                let resp = h3_frame(0x01, &qpack_encode(&[(":status".into(), status.into())]));
+                // Auth response: Hysteria-CC-RX (server receive
+                // bytes/s, 0 = unlimited, "auto" = use BBR),
+                // Hysteria-UDP, padding.
+                let resp = h3_frame(
+                    0x01,
+                    &qpack_encode(&[
+                        (":status".into(), status.into()),
+                        ("hysteria-cc-rx".into(), decision.reply_cc_rx.clone()),
+                        ("hysteria-udp".into(), "true".into()),
+                        ("hysteria-padding".into(), "x".repeat(64)),
+                    ]),
+                );
                 let _ = write_all_timed(&mut send, &resp, "resp").await;
                 // 保持 auth stream 打开直到客户端关闭
                 let mut buf = [0u8; 1024];
@@ -3667,22 +4135,46 @@ impl UdpSession for MasqueUdpSession {
 
 // ---------- 构建 / 入站入口 ----------
 
+/// 未实现 hy2 字段 loud fail，不吞参（Clara 原则定版 2026-12-28）：
+/// masquerade / 端口跳跃（server_ports+hop_interval）/ brutal_debug
+/// 尚未实现，配置了就报错，不静默忽略。ignore_client_bandwidth
+/// 已按官方语义逐连接接线（见 hy2_server_negotiate 与
+/// docs/hysteria2-brutal.md），CC 本身为自研非官方等价。
+fn validate_hy2_fields(v: &Value) -> Result<()> {
+    if v.get("masquerade").is_some() {
+        bail!(
+            "hysteria2 masquerade unsupported in this kernel (not implemented, refusing to ignore)"
+        );
+    }
+    if v.get("server_ports").is_some() || v.get("hop_interval").is_some() {
+        bail!("hysteria2 port hopping (server_ports/hop_interval) unsupported in this kernel");
+    }
+    if core::b(v, "brutal_debug") {
+        bail!("hysteria2 brutal_debug unsupported in this kernel");
+    }
+    Ok(())
+}
+
 pub fn build_outbound(v: &Value) -> Result<Option<OutboundRef>> {
     let tag = core::tag_of(v);
     match core::kind_of(v).as_str() {
         "hysteria2" => {
+            validate_hy2_fields(v)?;
             let server = core::server_addr(v)?;
             let sni = tls_str(v, "server_name")
                 .map(|s| s.to_string())
                 .unwrap_or_else(|| server.host());
+            let (client_cfg, cc) = client_config(v, "h3")?;
             Ok(Some(Arc::new(Hy2Outbound {
                 tag,
                 server,
                 password: core::s(v, "password").unwrap_or("").to_string(),
                 sni,
-                client_cfg: client_config(v, "h3")?,
+                client_cfg,
                 obfs: obfs_password(v),
+                up_mbps: core::u(v, "up_mbps").unwrap_or(0),
                 down_mbps: core::u(v, "down_mbps").unwrap_or(0),
+                cc,
                 conn: Mutex::new(None),
                 connecting: Mutex::new(()),
                 next_session: AtomicU32::new(1),
@@ -3702,7 +4194,7 @@ pub fn build_outbound(v: &Value) -> Result<Option<OutboundRef>> {
                 uuid: *uuid.as_bytes(),
                 password: core::s(v, "password").unwrap_or("").to_string(),
                 sni,
-                client_cfg: client_config(v, "h3")?,
+                client_cfg: client_config(v, "h3")?.0,
                 udp_native: core::s(v, "udp_relay_mode") == Some("native"),
                 conn: Mutex::new(None),
                 connecting: Mutex::new(()),
@@ -3737,7 +4229,7 @@ pub fn build_outbound(v: &Value) -> Result<Option<OutboundRef>> {
                 tag,
                 server,
                 sni,
-                client_cfg: client_config(v, "h3")?,
+                client_cfg: client_config(v, "h3")?.0,
                 protocol,
                 path_template: core::s(v, "path").map(|s| s.to_string()),
                 static_addrs,
@@ -3754,6 +4246,7 @@ pub async fn serve_inbound(v: Value, router: Arc<crate::route::Router>) -> Resul
     let tag = core::tag_of(&v);
     match kind.as_str() {
         "hysteria2" => {
+            validate_hy2_fields(&v)?;
             let mut passwords: Vec<String> = core::arr(&v, "users")
                 .iter()
                 .filter_map(|u| core::s(u, "password").map(|s| s.to_string()))
@@ -3761,11 +4254,21 @@ pub async fn serve_inbound(v: Value, router: Arc<crate::route::Router>) -> Resul
             if let Some(p) = core::s(&v, "password") {
                 passwords.push(p.to_string());
             }
+            let base_server_cfg = server_config(&v, "h3")?;
             let endpoint = make_endpoint(
                 listen_addr(&v)?,
-                Some(server_config(&v, "h3")?),
+                Some(base_server_cfg.clone()),
                 obfs_password(&v),
             )?;
+            // Server point of view: up_mbps = server send rate,
+            // down_mbps = server receive rate advertised as
+            // Hysteria-CC-RX. Each incoming connection gets its own
+            // transport config + CC state via accept_with, so
+            // negotiation is truly per-connection.
+            let nego_up = core::u(&v, "up_mbps").unwrap_or(0);
+            let nego_down = core::u(&v, "down_mbps").unwrap_or(0);
+            let nego_ignore = core::b(&v, "ignore_client_bandwidth");
+            let inbound_cfg = v.clone();
             let (tcp_dial, udp_dial) = router_dialers(router, tag);
             {
                 let passwords = Arc::new(passwords);
@@ -3783,11 +4286,31 @@ pub async fn serve_inbound(v: Value, router: Arc<crate::route::Router>) -> Resul
                     let passwords = passwords.clone();
                     let tcp_dial = tcp_dial.clone();
                     let udp_dial = udp_dial.clone();
+                    let cc = Hy2CcState::new(0); // BBR until negotiated
+                    let mut per_conn_cfg = base_server_cfg.clone();
+                    per_conn_cfg.transport_config(Arc::new(
+                        transport_config_for(&inbound_cfg, true, Some(cc.clone())).0,
+                    ));
+                    let nego = Hy2ServerNego {
+                        up_mbps: nego_up,
+                        down_mbps: nego_down,
+                        ignore_client_bandwidth: nego_ignore,
+                        cc,
+                    };
                     tokio::spawn(async move {
                         let _conn_permit = conn_permit;
-                        if let Ok(conn) = incoming.await {
-                            hy2_serve_conn(conn, passwords, tcp_dial, udp_dial, Some(pending))
+                        if let Ok(connecting) = incoming.accept_with(Arc::new(per_conn_cfg)) {
+                            if let Ok(conn) = connecting.await {
+                                hy2_serve_conn(
+                                    conn,
+                                    passwords,
+                                    tcp_dial,
+                                    udp_dial,
+                                    Some(pending),
+                                    nego,
+                                )
                                 .await;
+                            }
                         }
                     });
                 }
@@ -3947,6 +4470,184 @@ mod tests {
         // 512 conns x buffer must stay within 64MiB aggregate.
         assert_eq!(QUIC_DATAGRAM_RECV_BUFFER, 128 << 10);
         assert!(512 * QUIC_DATAGRAM_RECV_BUFFER <= 64 * 1024 * 1024);
+    }
+
+    #[test]
+    fn hy2_window_defaults_and_clamp() {
+        assert_eq!(HY2_STREAM_WINDOW_DEFAULT, 1 << 20);
+        assert_eq!(HY2_CONN_WINDOW_DEFAULT, 5 << 19);
+        assert_eq!(HY2_STREAM_WINDOW_MAX, 8 << 20);
+        assert_eq!(HY2_CONN_WINDOW_MAX, 20 << 20);
+        // 2:5 比例
+        assert_eq!(HY2_CONN_WINDOW_DEFAULT * 2, HY2_STREAM_WINDOW_DEFAULT * 5);
+        std::env::set_var("SINGBOX_HY2_STREAM_WINDOW", "999999999");
+        assert_eq!(
+            hy2_window(
+                "SINGBOX_HY2_STREAM_WINDOW",
+                HY2_STREAM_WINDOW_DEFAULT,
+                HY2_STREAM_WINDOW_MAX
+            ),
+            HY2_STREAM_WINDOW_MAX
+        );
+        std::env::set_var("SINGBOX_HY2_STREAM_WINDOW", "1");
+        assert_eq!(
+            hy2_window(
+                "SINGBOX_HY2_STREAM_WINDOW",
+                HY2_STREAM_WINDOW_DEFAULT,
+                HY2_STREAM_WINDOW_MAX
+            ),
+            64 << 10
+        );
+        std::env::remove_var("SINGBOX_HY2_STREAM_WINDOW");
+    }
+
+    #[test]
+    fn hy2_cc_selection_by_bandwidth() {
+        // Send rate is up_mbps from each side's own point of view
+        // (inbound up = server send / client download). The old code
+        // used down_mbps for the server send rate: direction bug.
+        let cfg = serde_json::json!({"type":"hysteria2","up_mbps":50,"down_mbps":100});
+        assert_eq!(hy2_send_mbps(&cfg), 50);
+        let none = serde_json::json!({"type":"hysteria2"});
+        assert_eq!(hy2_send_mbps(&none), 0);
+        // Client starts at configured up_mbps; server starts BBR (0)
+        // until per-connection negotiation after auth.
+        let (_, cc) = transport_config_for(&cfg, false, None);
+        assert_eq!(cc.unwrap().rate(), 50_000_000);
+        let (_, cc) = transport_config_for(&cfg, true, None);
+        assert_eq!(cc.unwrap().rate(), 0);
+        let (_, cc) = transport_config_for(&none, false, None);
+        assert_eq!(cc.unwrap().rate(), 0); // BBR
+    }
+
+    fn brutal_at(rate_bps: u64, rtt_ms: u64, acked: u64, lost: u64) -> Brutal {
+        let now = std::time::Instant::now();
+        let mut b = Brutal::new(Hy2CcState::new(rate_bps), now, 1200);
+        b.rtt = Some(Duration::from_millis(rtt_ms));
+        b.estimator.record(now, acked, lost);
+        b
+    }
+
+    #[test]
+    fn brutal_pacing_never_exceeds_rate_times_capped_comp() {
+        use quinn::congestion::Controller as _;
+        // quinn pacer refill = 1.25 * window / RTT (bytes/s). For
+        // every rate/RTT/loss cell it must equal rate*comp/8 (comp
+        // capped at 1.25), never the old 1.25*rate*comp overshoot.
+        for mbps in [10u64, 50, 100] {
+            for rtt_ms in [10u64, 100, 200] {
+                for loss_pct in [0u64, 1, 3, 5, 10, 20, 50] {
+                    let total = 10_000_000u64;
+                    let lost = total * loss_pct / 100;
+                    let b = brutal_at(mbps * 1_000_000, rtt_ms, total - lost, lost);
+                    let ack_rate = (1.0 - loss_pct as f64 / 100.0).clamp(0.8, 1.0);
+                    let comp = 1.0 / ack_rate;
+                    assert!(comp <= 1.25 + 1e-9, "comp cap {comp}");
+                    let refill_bps = 1.25 * b.window() as f64 / (rtt_ms as f64 / 1000.0) * 8.0;
+                    let target = mbps as f64 * 1e6 * comp;
+                    assert!(
+                        refill_bps <= target * 1.001,
+                        "{mbps}Mbps rtt{rtt_ms} loss{loss_pct}%: refill {refill_bps} > {target}"
+                    );
+                    assert!(
+                        refill_bps >= target * 0.99,
+                        "{mbps}Mbps rtt{rtt_ms} loss{loss_pct}%: refill {refill_bps} << {target}"
+                    );
+                    let pacing = b.metrics().pacing_rate.unwrap() as f64;
+                    assert!((pacing - target).abs() <= target * 0.001);
+                }
+            }
+        }
+        // Exact anchor: 100Mbps, 100ms, no loss ->
+        // cwnd = 100e6/8 * 0.1 / 1.25 = 1_000_000 (old code: 1_250_000,
+        // pacing refill 125Mbps for a 100Mbps negotiation).
+        let b = brutal_at(100_000_000, 100, 0, 0);
+        assert_eq!(b.window(), 1_000_000);
+        assert_eq!(b.metrics().pacing_rate, Some(100_000_000));
+        // 10% loss -> comp 1/0.9, pacing = rate/0.9.
+        let b = brutal_at(100_000_000, 100, 9_000_000, 1_000_000);
+        assert!((b.window() as f64 - 1_000_000.0 / 0.9).abs() < 2.0);
+        // 90% loss -> ack_rate floored at 0.8, comp capped 1.25 (not 2x).
+        let b = brutal_at(100_000_000, 100, 1_000_000, 9_000_000);
+        assert_eq!(b.window(), 1_250_000);
+        assert_eq!(b.metrics().pacing_rate, Some(125_000_000));
+        // Low rate*RTT: 4*mtu floor bounds the burst (documented
+        // exception to the pacing formula at tiny BDP).
+        let b = brutal_at(1_000_000, 1, 0, 0);
+        assert_eq!(b.window(), 4 * 1200);
+    }
+
+    #[test]
+    fn ack_rate_estimator_sliding_window_and_reset() {
+        use quinn::congestion::Controller as _;
+        let t0 = std::time::Instant::now();
+        let mut est = AckRateEstimator::new(t0);
+        // Below minimum sample: no compensation.
+        est.record(t0, 1_000, 1_000);
+        assert_eq!(est.ack_rate(t0), 1.0);
+        // 10% loss over a full sample.
+        est.record(t0, 899_000, 99_000);
+        assert!((est.ack_rate(t0) - 0.9).abs() < 1e-9);
+        // Still counted 4s later, expired after the 5s window: old
+        // loss no longer inflates compensation (lifetime stats did).
+        assert!((est.ack_rate(t0 + Duration::from_secs(4)) - 0.9).abs() < 1e-9);
+        assert_eq!(est.ack_rate(t0 + Duration::from_secs(6)), 1.0);
+        // Fresh clean traffic after expiry: ack_rate back to 1.
+        est.record(t0 + Duration::from_secs(6), 1_000_000, 0);
+        assert_eq!(est.ack_rate(t0 + Duration::from_secs(6)), 1.0);
+        // Ack-rate floor 0.8 at extreme loss.
+        let mut est = AckRateEstimator::new(t0);
+        est.record(t0, 100_000, 900_000);
+        assert_eq!(est.ack_rate(t0), 0.8);
+        // Persistent congestion resets the estimator via the controller.
+        let mut b = brutal_at(100_000_000, 100, 1_000_000, 9_000_000);
+        assert_eq!(b.metrics().pacing_rate, Some(125_000_000));
+        b.on_congestion_event(t0, t0, true, 1200);
+        assert_eq!(b.metrics().pacing_rate, Some(100_000_000));
+        assert_eq!(b.window(), 1_000_000);
+    }
+
+    #[test]
+    fn hy2_server_negotiation_table() {
+        // (up, down, ignore, client_cc_rx_bytes) -> (reply, rate, reject)
+        let cases: &[(u64, u64, bool, u64, &str, u64, bool)] = &[
+            // client wants 100Mbps down, server uncapped, down unset
+            (0, 0, false, 12_500_000, "0", 100_000_000, false),
+            // server up caps at 50Mbps; down advertised as bytes/s
+            (50, 20, false, 12_500_000, "2500000", 50_000_000, false),
+            // client rate below server cap wins
+            (50, 20, false, 1_250_000, "2500000", 10_000_000, false),
+            // client CC-RX 0 -> BBR both ways ("auto")
+            (50, 20, false, 0, "auto", 0, false),
+            (0, 0, false, 0, "auto", 0, false),
+            // ignore + down unset -> force BBR even with client rate
+            (50, 0, true, 12_500_000, "auto", 0, false),
+            (0, 0, true, 12_500_000, "auto", 0, false),
+            (0, 0, true, 0, "auto", 0, false),
+            // ignore + down set -> deny BBR clients, others normal
+            (50, 20, true, 0, "2500000", 0, true),
+            (50, 20, true, 12_500_000, "2500000", 50_000_000, false),
+        ];
+        for &(up, down, ignore, rx, reply, rate, reject) in cases {
+            let d = hy2_server_negotiate(up, down, ignore, rx);
+            assert_eq!(
+                (d.reply_cc_rx.as_str(), d.send_rate_bps, d.reject),
+                (reply, rate, reject),
+                "up={up} down={down} ignore={ignore} rx={rx}"
+            );
+        }
+    }
+
+    #[test]
+    fn hy2_client_negotiation_table() {
+        assert_eq!(hy2_client_negotiate(0, Some("auto")), 0);
+        assert_eq!(hy2_client_negotiate(0, Some("12500000")), 0); // no local bw: BBR
+        assert_eq!(hy2_client_negotiate(50, Some("auto")), 0); // forced BBR
+        assert_eq!(hy2_client_negotiate(50, Some("2500000")), 20_000_000);
+        assert_eq!(hy2_client_negotiate(50, Some("12500000")), 50_000_000);
+        assert_eq!(hy2_client_negotiate(50, Some("0")), 50_000_000); // unlimited
+        assert_eq!(hy2_client_negotiate(50, None), 50_000_000);
+        assert_eq!(hy2_client_negotiate(50, Some("garbage")), 50_000_000);
     }
 
     #[tokio::test]
