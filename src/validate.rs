@@ -303,6 +303,7 @@ const WIREGUARD_KEYS: &[&str] = &[
 ];
 
 const WIREGUARD_PEER_KEYS: &[&str] = &[
+    "tag",
     "public_key",
     "endpoint",
     "address",
@@ -464,6 +465,17 @@ pub(crate) enum FieldType {
     Array,
     BoolOrObject,
     StrOrObject,
+    /// Go duration: string ("5m") or number of seconds. The runtime
+    /// parsers (tun/shadowsocks/wireguard udp_timeout) accept both.
+    Duration,
+    /// Byte-size: uint or unit string ("8MB", naive receive windows).
+    UintOrStr,
+    /// Port list: string range, uint, or array mixing both (mieru).
+    PortList,
+    /// Array of strings only (padding_scheme, protocols, ...).
+    StrArray,
+    /// Array of uints only (wireguard reserved).
+    UintArray,
 }
 
 pub(crate) fn check_field_type(ctx: &str, k: &str, val: &Value, ty: FieldType) -> Result<()> {
@@ -482,6 +494,14 @@ pub(crate) fn check_field_type(ctx: &str, k: &str, val: &Value, ty: FieldType) -
         (Array, Value::Array(_)) => true,
         (BoolOrObject, Value::Bool(_) | Value::Object(_)) => true,
         (StrOrObject, Value::String(_) | Value::Object(_)) => true,
+        (Duration, Value::String(_) | Value::Number(_)) => true,
+        (UintOrStr, Value::String(_)) => true,
+        (UintOrStr, Value::Number(n)) => n.as_u64().is_some(),
+        (PortList, Value::String(_)) => true,
+        (PortList, Value::Number(n)) => n.as_u64().is_some(),
+        (PortList, Value::Array(a)) => a.iter().all(|x| x.is_string() || x.as_u64().is_some()),
+        (StrArray, Value::Array(a)) => a.iter().all(|x| x.is_string()),
+        (UintArray, Value::Array(a)) => a.iter().all(|x| x.as_u64().is_some()),
         _ => false,
     };
     if ok {
@@ -500,6 +520,11 @@ pub(crate) fn check_field_type(ctx: &str, k: &str, val: &Value, ty: FieldType) -
                 Array => "an array",
                 BoolOrObject => "a boolean or object",
                 StrOrObject => "a string or object",
+                Duration => "a duration string or number of seconds",
+                UintOrStr => "a non-negative integer or byte-size string",
+                PortList => "a port, port range string, or array of those",
+                StrArray => "an array of strings",
+                UintArray => "an array of non-negative integers",
             }
         ))
     }
@@ -565,7 +590,6 @@ fn listen_field_type(k: &str) -> Option<FieldType> {
         | "netns"
         | "tcp_keep_alive"
         | "tcp_keep_alive_interval"
-        | "udp_timeout"
         | "sniff_timeout"
         | "domain_strategy" => Str,
         "routing_mark" => Uint,
@@ -745,7 +769,9 @@ fn specific_unwired_field_type(k: &str) -> Option<FieldType> {
         | "strict_route"
         | "auto_redirect"
         | "exclude_mptcp"
-        | "endpoint_independent_nat" => Bool,
+        | "multi_queue"
+        | "global_padding"
+        | "authenticated_length" => Bool,
         "override_port"
         | "proxy_protocol"
         | "min_idle_session"
@@ -755,7 +781,9 @@ fn specific_unwired_field_type(k: &str) -> Option<FieldType> {
         | "auto_redirect_nfqueue"
         | "auto_redirect_iproute2_fallback_rule_index"
         | "iproute2_table_index"
-        | "iproute2_rule_index" => Uint,
+        | "iproute2_rule_index"
+        | "udp_nat_max"
+        | "listen_port" => Uint,
         "bbr_profile"
         | "congestion_control"
         | "auth_timeout"
@@ -767,16 +795,17 @@ fn specific_unwired_field_type(k: &str) -> Option<FieldType> {
         | "hop_interval"
         | "idle_session_check_interval"
         | "idle_session_timeout"
+        | "udp_mapping"
+        | "udp_filtering"
+        | "userkey"
+        | "mode"
+        | "packet_encoding"
+        | "encryption_cipher"
+        | "flow"
+        | "listen"
         | "stack" => Str,
-        "padding_scheme"
-        | "server_ports"
+        "server_ports"
         | "loopback_address"
-        | "route_address"
-        | "inet4_route_address"
-        | "inet6_route_address"
-        | "route_exclude_address"
-        | "inet4_route_exclude_address"
-        | "inet6_route_exclude_address"
         | "route_address_set"
         | "route_exclude_address_set"
         | "include_interface"
@@ -784,10 +813,15 @@ fn specific_unwired_field_type(k: &str) -> Option<FieldType> {
         | "include_uid_range"
         | "exclude_uid_range"
         | "include_package"
-        | "exclude_package" => StrOrList,
+        | "exclude_package"
+        | "include_android_package"
+        | "exclude_android_package" => StrOrList,
         "include_uid" | "exclude_uid" | "include_android_user" => UintOrList,
         "tls" | "fallback" | "fallback_for_alpn" | "headers" | "platform" => Object,
-        "masquerade" => StrOrObject,
+        "masquerade" | "traffic_pattern" => StrOrObject,
+        "padding_scheme" => StrArray,
+        "users" | "destinations" => Array,
+        "udp_timeout" => Duration,
         _ => return None,
     })
 }
@@ -801,16 +835,19 @@ fn wired_field_type(kind: &str, k: &str) -> Option<FieldType> {
     match (kind, k) {
         ("socks", "version") => return Some(Str),
         ("mieru", "transport") => return Some(Str),
+        // OpenVPN proto selector is a string, not a transport object.
+        ("openvpn", "transport") => return Some(Str),
+        // Naive inbound network accepts "tcp"/"udp" or a list of both.
+        ("naive", "network") => return Some(StrOrList),
         _ => {}
     }
     Some(match k {
         "auto_route"
-        | "global_padding"
-        | "authenticated_length"
         | "strict_mode"
         | "reuse"
         | "quic"
         | "ignore_client_bandwidth"
+        | "endpoint_independent_nat"
         | "system" => Bool,
         "listen_port"
         | "server_port"
@@ -819,14 +856,12 @@ fn wired_field_type(kind: &str, k: &str) -> Option<FieldType> {
         | "version"
         | "tolerance"
         | "insecure_concurrency"
-        | "stream_receive_window"
-        | "connection_receive_window"
-        | "quic_session_receive_window"
         | "up_mbps"
         | "down_mbps"
         | "key_direction"
         | "workers"
         | "persistent_keepalive_interval"
+        | "alterId"
         | "port" => Uint,
         "type"
         | "tag"
@@ -844,14 +879,9 @@ fn wired_field_type(kind: &str, k: &str) -> Option<FieldType> {
         | "obfs_mode"
         | "obfs_host"
         | "psk"
-        | "userkey"
-        | "mode"
-        | "traffic_pattern"
         | "security"
-        | "packet_encoding"
         | "decryption"
         | "encryption"
-        | "encryption_cipher"
         | "quic_congestion_control"
         | "default"
         | "url"
@@ -885,19 +915,43 @@ fn wired_field_type(kind: &str, k: &str) -> Option<FieldType> {
         | "multiplexing"
         | "handshake_mode"
         | "interface_name"
+        | "dns_mode"
         | "name"
         | "endpoint"
         | "pre_shared_key"
         | "peer_public_key"
         | "public_key"
-        | "udp_timeout"
         | "connection_rotation_interval" => Str,
-        "outbounds" | "protocols" | "server_entries" | "server_ports" | "listen_ports"
-        | "address" | "inet4_address" | "inet6_address" | "local_address" | "allowed_ips"
-        | "ca" | "cert" | "certificate" | "client_cert" | "key" | "private_key" | "client_key"
-        | "tls_crypt" | "tls_auth" => StrOrList,
-        "reserved" => UintOrList,
-        "users" | "peers" | "port_bindings" | "portBindings" => Array,
+        "outbounds"
+        | "address"
+        | "inet4_address"
+        | "inet6_address"
+        | "local_address"
+        | "allowed_ips"
+        | "dns_address"
+        | "route_address"
+        | "inet4_route_address"
+        | "inet6_route_address"
+        | "route_exclude_address"
+        | "inet4_route_exclude_address"
+        | "inet6_route_exclude_address"
+        | "ca"
+        | "cert"
+        | "certificate"
+        | "client_cert"
+        | "key"
+        | "private_key"
+        | "client_key"
+        | "tls_crypt"
+        | "tls_auth" => StrOrList,
+        "reserved" => UintArray,
+        "udp_timeout" => Duration,
+        "server_ports" | "listen_ports" => PortList,
+        "stream_receive_window" | "connection_receive_window" | "quic_session_receive_window" => {
+            UintOrStr
+        }
+        "padding_scheme" | "protocols" | "server_entries" => StrArray,
+        "users" | "peers" | "port_bindings" | "portBindings" | "destinations" => Array,
         "tls"
         | "transport"
         | "multiplex"
@@ -908,6 +962,34 @@ fn wired_field_type(kind: &str, k: &str) -> Option<FieldType> {
         "udp_over_tcp" => BoolOrObject,
         _ => return None,
     })
+}
+
+/// Seconds value of a duration field in the forms the runtime
+/// parsers accept: number, or string with ms/s/m/h suffix (bare
+/// number string = seconds). `None` for null/wrong type/unparseable.
+fn duration_secs_value(val: &Value) -> Option<f64> {
+    match val {
+        Value::Number(n) => n.as_f64().filter(|f| f.is_finite() && *f >= 0.0),
+        Value::String(s) => {
+            let s = s.trim();
+            let (num, mult) = if let Some(x) = s.strip_suffix("ms") {
+                (x, 0.001)
+            } else if let Some(x) = s.strip_suffix('s') {
+                (x, 1.0)
+            } else if let Some(x) = s.strip_suffix('m') {
+                (x, 60.0)
+            } else if let Some(x) = s.strip_suffix('h') {
+                (x, 3600.0)
+            } else {
+                (s, 1.0)
+            };
+            num.parse::<f64>()
+                .ok()
+                .map(|n| n * mult)
+                .filter(|f| f.is_finite() && *f >= 0.0)
+        }
+        _ => None,
+    }
 }
 
 /// Top-level strict configuration validation. Called from `Engine::new` (enforced
@@ -1314,6 +1396,24 @@ fn validate_wireguard_endpoint(v: &Value, ctx: &str) -> Result<()> {
             "{ctx}: wireguard system: true is not implemented (userspace stack only)"
         ));
     }
+    if obj
+        .get("name")
+        .and_then(|x| x.as_str())
+        .is_some_and(|s| !s.is_empty())
+    {
+        return Err(anyhow!(
+            "{ctx}: wireguard name is only for system interface (not implemented)"
+        ));
+    }
+    if obj
+        .get("workers")
+        .and_then(|x| x.as_u64())
+        .is_some_and(|n| n != 0)
+    {
+        return Err(anyhow!(
+            "{ctx}: wireguard workers is not implemented (single worker)"
+        ));
+    }
     for (k, val) in obj {
         let ks = k.as_str();
         if WIREGUARD_KEYS.contains(&ks) {
@@ -1327,11 +1427,14 @@ fn validate_wireguard_endpoint(v: &Value, ctx: &str) -> Result<()> {
             }
             continue;
         }
-        if matches!(ks, "gso" | "network" | "interface_name") {
-            let ty = if ks == "gso" {
-                FieldType::Bool
-            } else {
-                FieldType::Str
+        if matches!(
+            ks,
+            "gso" | "network" | "interface_name" | "udp_mapping" | "udp_filtering" | "udp_nat_max"
+        ) {
+            let ty = match ks {
+                "gso" => FieldType::Bool,
+                "udp_nat_max" => FieldType::Uint,
+                _ => FieldType::Str,
             };
             if typed_is_non_default(ctx, ks, val, Some(ty))? {
                 return Err(anyhow!("{ctx} (wireguard): field '{k}' is not implemented"));
@@ -1366,8 +1469,17 @@ fn validate_wireguard_endpoint(v: &Value, ctx: &str) -> Result<()> {
                 &format!("{ctx}.peers[{pi}]"),
                 &[],
                 &["port", "persistent_keepalive_interval"],
-                &["public_key", "endpoint", "address", "pre_shared_key"],
+                &["tag", "public_key", "endpoint", "address", "pre_shared_key"],
             )?;
+            if peer
+                .get("tag")
+                .and_then(|x| x.as_str())
+                .is_some_and(|s| !s.is_empty())
+            {
+                return Err(anyhow!(
+                    "{ctx}.peers[{pi}]: wireguard peers[].tag route selection is not implemented"
+                ));
+            }
             for (pk, pv) in pobj {
                 if let Some(ty) = wired_field_type("wireguard", pk) {
                     check_field_type(&format!("{ctx}.peers[{pi}]"), pk, pv, ty)?;
@@ -2130,9 +2242,15 @@ fn validate_users(v: &Value, allowed: &[&str], ctx: &str) -> Result<()> {
                 continue;
             }
             match ks {
-                "username" | "password" | "name" | "uuid" | "flow" | "psk" => {
+                "username" | "password" | "name" | "uuid" | "flow" | "psk" | "security" => {
                     if !val.is_string() {
                         return Err(anyhow!("{ctx}[{i}].{k} must be a string"));
+                    }
+                    if ks == "flow"
+                        && ctx.contains("(trojan)")
+                        && val.as_str().is_some_and(|f| !f.trim().is_empty())
+                    {
+                        return Err(anyhow!("{ctx}[{i}].flow is not implemented for trojan"));
                     }
                 }
                 "alterId" | "alter_id" => {
@@ -2158,13 +2276,15 @@ fn validate_port_bindings(v: &Value, ctx: &str) -> Result<()> {
                 return Err(anyhow!("{ctx}[{i}]: unknown field '{k}'"));
             }
             let ty = if k == "port" {
-                FieldType::Uint
+                FieldType::UintOrStr
             } else {
                 FieldType::Str
             };
             check_field_type(&format!("{ctx}[{i}]"), k, val, ty)?;
         }
-        crate::core::u16_strict(item, "port", &format!("{ctx}[{i}]"))?;
+        if item.get("port").is_some_and(|x| x.is_number()) {
+            crate::core::u16_strict(item, "port", &format!("{ctx}[{i}]"))?;
+        }
     }
     Ok(())
 }
@@ -2312,6 +2432,8 @@ fn validate_inbounds(v: &Value) -> Result<()> {
                     "plugin",
                     "plugin_opts",
                     "users",
+                    "destinations",
+                    "udp_timeout",
                     "udp_over_tcp",
                     "multiplex",
                 ],
@@ -2353,10 +2475,8 @@ fn validate_inbounds(v: &Value) -> Result<()> {
                     "obfs_mode",
                     "obfs_host",
                     "network",
-                    "userkey",
-                    "mode",
                 ],
-                &[],
+                &["userkey", "mode"],
                 Some(&["name", "psk"]),
                 false,
                 false,
@@ -2373,9 +2493,8 @@ fn validate_inbounds(v: &Value) -> Result<()> {
                     "portBindings",
                     "transport",
                     "users",
-                    "traffic_pattern",
                 ],
-                &[],
+                &["traffic_pattern"],
                 Some(&["name", "username", "password"]),
                 false,
                 false,
@@ -2390,16 +2509,14 @@ fn validate_inbounds(v: &Value) -> Result<()> {
                     "users",
                     "uuid",
                     "alter_id",
+                    "alterId",
                     "security",
                     "tls",
                     "transport",
                     "multiplex",
-                    "global_padding",
-                    "authenticated_length",
-                    "packet_encoding",
                 ],
-                &[],
-                Some(&["name", "uuid", "alterId", "alter_id"]),
+                &["global_padding", "authenticated_length", "packet_encoding"],
+                Some(&["name", "uuid", "alterId", "alter_id", "security"]),
                 true,
                 true,
                 true,
@@ -2432,12 +2549,11 @@ fn validate_inbounds(v: &Value) -> Result<()> {
                     "listen_port",
                     "users",
                     "password",
-                    "flow",
                     "tls",
                     "transport",
                     "multiplex",
                 ],
-                &["fallback", "fallback_for_alpn"],
+                &["fallback", "fallback_for_alpn", "flow"],
                 Some(&["name", "password", "flow"]),
                 true,
                 true,
@@ -2451,10 +2567,11 @@ fn validate_inbounds(v: &Value) -> Result<()> {
                     "listen_port",
                     "users",
                     "password",
+                    "padding_scheme",
                     "tls",
                     "transport",
                 ],
-                &["padding_scheme"],
+                &[],
                 Some(&["name", "password"]),
                 true,
                 true,
@@ -2470,27 +2587,35 @@ fn validate_inbounds(v: &Value) -> Result<()> {
                     "inet4_address",
                     "inet6_address",
                     "auto_route",
-                ],
-                &[
-                    "stack",
-                    "gso",
-                    "strict_route",
-                    "auto_redirect",
-                    "auto_redirect_input_mark",
-                    "auto_redirect_output_mark",
-                    "auto_redirect_reset_mark",
-                    "auto_redirect_nfqueue",
-                    "exclude_mptcp",
-                    "loopback_address",
                     "route_address",
                     "inet4_route_address",
                     "inet6_route_address",
                     "route_exclude_address",
                     "inet4_route_exclude_address",
                     "inet6_route_exclude_address",
+                    "dns_mode",
+                    "dns_address",
+                    "udp_timeout",
+                    "endpoint_independent_nat",
+                ],
+                &[
+                    "stack",
+                    "gso",
+                    "strict_route",
+                    "auto_redirect",
+                    "multi_queue",
+                    "auto_redirect_input_mark",
+                    "auto_redirect_output_mark",
+                    "auto_redirect_reset_mark",
+                    "auto_redirect_nfqueue",
+                    "auto_redirect_iproute2_fallback_rule_index",
+                    "exclude_mptcp",
+                    "udp_mapping",
+                    "udp_filtering",
+                    "udp_nat_max",
+                    "loopback_address",
                     "route_address_set",
                     "route_exclude_address_set",
-                    "endpoint_independent_nat",
                     "include_interface",
                     "exclude_interface",
                     "include_uid",
@@ -2498,11 +2623,15 @@ fn validate_inbounds(v: &Value) -> Result<()> {
                     "exclude_uid",
                     "exclude_uid_range",
                     "include_android_user",
+                    "include_android_package",
+                    "exclude_android_package",
                     "include_package",
                     "exclude_package",
                     "platform",
                     "iproute2_table_index",
                     "iproute2_rule_index",
+                    "listen",
+                    "listen_port",
                 ],
                 None,
                 false,
@@ -2541,6 +2670,8 @@ fn validate_inbounds(v: &Value) -> Result<()> {
                 ],
                 &[
                     "masquerade",
+                    "server_ports",
+                    "hop_interval",
                     "brutal_debug",
                     "bbr_profile",
                 ],
@@ -2612,6 +2743,19 @@ fn validate_inbounds(v: &Value) -> Result<()> {
                         return Err(anyhow!("{ctx}: field 'tls' is not implemented"));
                     }
                     continue;
+                }
+                // tun stack: ""/"system" is the implemented userspace
+                // stack; gvisor/mixed loud-fail (parse_tun_config parity).
+                if kind == "tun" && ks == "stack" {
+                    check_field_type(&ctx, ks, val, FieldType::Str)?;
+                    match val.as_str() {
+                        None | Some("" | "system") => continue,
+                        Some(other) => {
+                            return Err(anyhow!(
+                                "{ctx}: field 'stack' value '{other}' is not implemented"
+                            ));
+                        }
+                    }
                 }
                 if typed_is_non_default(&ctx, ks, val, specific_unwired_field_type(ks))? {
                     return Err(anyhow!("{ctx}: field '{k}' is not implemented"));
@@ -2807,9 +2951,8 @@ fn validate_outbounds(v: &Value, seen_tags: &mut HashSet<String>) -> Result<()> 
                     "detour",
                     "udp_over_tcp",
                     "multiplex",
-                    "users",
                 ],
-                &[],
+                &["users", "destinations", "udp_timeout"],
                 true,
                 false,
                 false,
@@ -2845,10 +2988,8 @@ fn validate_outbounds(v: &Value, seen_tags: &mut HashSet<String>) -> Result<()> 
                     "network",
                     "reuse",
                     "detour",
-                    "userkey",
-                    "mode",
                 ],
-                &[],
+                &["userkey", "mode"],
                 true,
                 false,
                 false,
@@ -2870,9 +3011,8 @@ fn validate_outbounds(v: &Value, seen_tags: &mut HashSet<String>) -> Result<()> 
                     "handshake_mode",
                     "network",
                     "detour",
-                    "traffic_pattern",
                 ],
-                &[],
+                &["traffic_pattern"],
                 true,
                 false,
                 false,
@@ -2887,13 +3027,11 @@ fn validate_outbounds(v: &Value, seen_tags: &mut HashSet<String>) -> Result<()> 
                     "uuid",
                     "flow",
                     "encryption",
-                    "encryption_cipher",
-                    "packet_encoding",
                     "tls",
                     "transport",
                     "multiplex",
                 ],
-                &["network"],
+                &["network", "encryption_cipher", "packet_encoding"],
                 true,
                 true,
                 true,
@@ -2906,12 +3044,11 @@ fn validate_outbounds(v: &Value, seen_tags: &mut HashSet<String>) -> Result<()> 
                     "server",
                     "server_port",
                     "password",
-                    "flow",
                     "tls",
                     "transport",
                     "multiplex",
                 ],
-                &["network"],
+                &["network", "flow"],
                 true,
                 true,
                 true,
@@ -2931,6 +3068,7 @@ fn validate_outbounds(v: &Value, seen_tags: &mut HashSet<String>) -> Result<()> 
                     "idle_session_check_interval",
                     "idle_session_timeout",
                     "min_idle_session",
+                    "padding_scheme",
                     "network",
                 ],
                 true,
@@ -2956,12 +3094,13 @@ fn validate_outbounds(v: &Value, seen_tags: &mut HashSet<String>) -> Result<()> 
                     "quic_session_receive_window",
                     "tls",
                     "udp_over_tcp",
+                    "multiplex",
                 ],
                 &["network"],
                 true,
                 true,
                 false,
-                false,
+                true,
             ),
             "vmess" => (
                 &[
@@ -2975,11 +3114,13 @@ fn validate_outbounds(v: &Value, seen_tags: &mut HashSet<String>) -> Result<()> 
                     "tls",
                     "transport",
                     "multiplex",
+                ],
+                &[
+                    "network",
                     "global_padding",
                     "authenticated_length",
                     "packet_encoding",
                 ],
-                &["network"],
                 true,
                 true,
                 true,
@@ -3139,6 +3280,25 @@ fn validate_outbounds(v: &Value, seen_tags: &mut HashSet<String>) -> Result<()> 
                     }
                     continue;
                 }
+                // AnyTLS session-pool fields: upstream defaults
+                // (30s) are accepted by the runtime parser; only
+                // non-default values loud-fail.
+                if kind == "anytls"
+                    && matches!(ks, "idle_session_check_interval" | "idle_session_timeout")
+                {
+                    match duration_secs_value(val) {
+                        Some(secs) if (secs - 30.0).abs() <= f64::EPSILON => continue,
+                        Some(_) => {
+                            return Err(anyhow!("{ctx}: field '{k}' is not implemented"));
+                        }
+                        None if val.is_null() => continue,
+                        None => {
+                            return Err(anyhow!(
+                                "{ctx} {k} has wrong type: expected a duration, got {val}"
+                            ));
+                        }
+                    }
+                }
                 if typed_is_non_default(&ctx, ks, val, specific_unwired_field_type(ks))? {
                     return Err(anyhow!("{ctx}: field '{k}' is not implemented"));
                 }
@@ -3201,4 +3361,200 @@ fn validate_outbounds(v: &Value, seen_tags: &mut HashSet<String>) -> Result<()> 
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn tun_full_config() -> Value {
+        json!({
+            "inbounds": [{
+                "type": "tun",
+                "tag": "tun-in",
+                "interface_name": "tun0",
+                "mtu": 9000,
+                "address": ["172.18.0.1/30", "fdfe:dcba:9876::1/126"],
+                "inet4_address": ["172.19.0.1/30"],
+                "inet6_address": ["fdfe:dcba:9877::1/126"],
+                "auto_route": true,
+                "route_address": ["10.0.0.0/8"],
+                "inet4_route_address": ["192.168.0.0/16"],
+                "inet6_route_address": ["2001:db8::/32"],
+                "route_exclude_address": ["203.0.113.0/24"],
+                "inet4_route_exclude_address": ["198.51.100.0/24"],
+                "inet6_route_exclude_address": ["2001:db8:1::/48"],
+                "dns_mode": "hijack",
+                "dns_address": ["172.18.0.2", "fdfe:dcba:9876::2"],
+                "udp_timeout": "60s",
+                "endpoint_independent_nat": true,
+                "stack": "system",
+                "strict_route": false,
+                "multi_queue": false,
+                "udp_nat_max": 0,
+                "include_android_package": [],
+                "exclude_android_package": []
+            }],
+            "outbounds": [{ "type": "direct", "tag": "direct" }]
+        })
+    }
+
+    /// VALIDATE-TUN-IMPLEMENTED-01: every implemented TUN field must
+    /// pass validate + Engine::new + check (parse_tun_config parity).
+    #[test]
+    fn tun_implemented_fields_pass_validate_engine_and_check() {
+        let cfg = tun_full_config();
+        validate_config(&cfg).expect("validate_config must accept wired TUN fields");
+        crate::engine::Engine::new(&cfg).expect("Engine::new must accept wired TUN fields");
+        crate::engine::check(&cfg).expect("check must accept wired TUN fields");
+
+        // Numeric udp_timeout and string dns_address forms are also
+        // accepted by parse_tun_config.
+        let mut cfg = tun_full_config();
+        cfg["inbounds"][0]["udp_timeout"] = json!(60);
+        cfg["inbounds"][0]["dns_address"] = json!("172.18.0.2");
+        cfg["inbounds"][0]["route_address"] = json!("10.0.0.0/8");
+        validate_config(&cfg).expect("numeric udp_timeout / string lists");
+        crate::engine::check(&cfg).expect("check numeric udp_timeout");
+    }
+
+    #[test]
+    fn tun_wrong_typed_and_unimplemented_fields_rejected() {
+        for (field, value) in [
+            ("dns_mode", json!(123)),
+            ("dns_mode", json!(false)),
+            ("dns_address", json!(123)),
+            ("dns_address", json!([123])),
+            ("udp_timeout", json!(false)),
+            ("udp_timeout", json!([60])),
+            ("endpoint_independent_nat", json!("true")),
+            ("route_address", json!([123])),
+            ("inet4_route_exclude_address", json!(123)),
+            ("stack", json!(123)),
+            ("stack", json!("gvisor")),
+            ("strict_route", json!(true)),
+            ("multi_queue", json!(true)),
+            ("udp_nat_max", json!(1024)),
+            ("include_android_package", json!(["com.example"])),
+            ("bogus_field", json!(true)),
+        ] {
+            let mut cfg = tun_full_config();
+            cfg["inbounds"][0][field] = value;
+            assert!(
+                validate_config(&cfg).is_err(),
+                "validate_config must reject tun {field}={}",
+                cfg["inbounds"][0][field]
+            );
+            assert!(
+                crate::engine::Engine::new(&cfg).is_err(),
+                "Engine::new must reject tun {field}"
+            );
+        }
+    }
+
+    /// Same-class audit: implemented fields on other inbounds /
+    /// outbounds / endpoints that validate used to mis-reject.
+    #[test]
+    fn other_implemented_fields_not_misrejected() {
+        let ok_configs = [
+            // shadowsocks inbound udp_timeout (listen field, wired)
+            json!({"inbounds": [{"type": "shadowsocks", "tag": "ss", "listen": "127.0.0.1",
+                "listen_port": 8388, "method": "aes-128-gcm", "password": "pw",
+                "udp_timeout": "30s", "destinations": []}],
+                "outbounds": [{"type": "direct", "tag": "d"}]}),
+            // anytls inbound padding_scheme (wired, pushed to clients)
+            json!({"inbounds": [{"type": "anytls", "tag": "at", "listen": "127.0.0.1",
+                "listen_port": 8443, "password": "pw",
+                "padding_scheme": ["stop=8", "0=30-30"]}],
+                "outbounds": [{"type": "direct", "tag": "d"}]}),
+            // vmess inbound root alterId + user security
+            json!({"inbounds": [{"type": "vmess", "tag": "v", "listen": "127.0.0.1",
+                "listen_port": 8443, "alterId": 0,
+                "users": [{"name": "u", "uuid": "00000000-0000-0000-0000-000000000001",
+                    "security": "auto"}]}],
+                "outbounds": [{"type": "direct", "tag": "d"}]}),
+            // naive inbound network list form
+            json!({"inbounds": [{"type": "naive", "tag": "n", "listen": "127.0.0.1",
+                "listen_port": 8443, "network": ["tcp"],
+                "users": [{"username": "u", "password": "p"}]}],
+                "outbounds": [{"type": "direct", "tag": "d"}]}),
+            // openvpn transport string form
+            json!({"outbounds": [{"type": "openvpn", "tag": "ov", "server": "127.0.0.1",
+                "server_port": 1194, "transport": "udp"}]}),
+            // mieru numeric server_ports / listen_ports + string port binding
+            json!({"inbounds": [{"type": "mieru", "tag": "m", "listen": "127.0.0.1",
+                "listen_ports": [8000, "8001-8002"],
+                "port_bindings": [{"protocol": "TCP", "port": "8003-8004"}],
+                "users": [{"name": "u", "password": "p"}]}],
+                "outbounds": [{"type": "mieru", "tag": "mo", "server": "127.0.0.1",
+                    "server_ports": 8000, "username": "u", "password": "p"}]}),
+            // naive outbound byte-size windows + disabled multiplex
+            json!({"outbounds": [{"type": "naive", "tag": "n", "server": "127.0.0.1",
+                "server_port": 443, "username": "u", "password": "p",
+                "stream_receive_window": "8MB",
+                "multiplex": {"enabled": false}}]}),
+            // anytls outbound idle-session upstream defaults
+            json!({"outbounds": [{"type": "anytls", "tag": "at", "server": "127.0.0.1",
+                "server_port": 443, "password": "pw",
+                "idle_session_check_interval": "30s",
+                "idle_session_timeout": 30,
+                "min_idle_session": 0}]}),
+            // wireguard endpoint numeric udp_timeout + default unwired fields
+            json!({"endpoints": [{"type": "wireguard", "tag": "wg",
+                "address": ["10.0.0.2/32"], "private_key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+                "udp_timeout": 60, "udp_nat_max": 0, "udp_mapping": "",
+                "peers": [{"tag": "", "public_key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+                    "address": "127.0.0.1", "port": 51820,
+                    "allowed_ips": ["0.0.0.0/0"], "reserved": [0, 0, 0]}]}],
+                "outbounds": [{"type": "direct", "tag": "d"}]}),
+            // known-unimplemented fields at their defaults
+            json!({"inbounds": [{"type": "snell", "tag": "s", "listen": "127.0.0.1",
+                "listen_port": 8443, "psk": "k", "userkey": "", "mode": ""},
+                {"type": "mieru", "tag": "m", "listen": "127.0.0.1", "listen_port": 8000,
+                "traffic_pattern": {},
+                "users": [{"name": "u", "password": "p"}]}],
+                "outbounds": [{"type": "vmess", "tag": "v", "server": "127.0.0.1",
+                    "server_port": 443, "uuid": "00000000-0000-0000-0000-000000000001",
+                    "global_padding": false, "packet_encoding": ""}]}),
+        ];
+        for cfg in &ok_configs {
+            validate_config(cfg)
+                .unwrap_or_else(|e| panic!("validate_config mis-rejected {cfg}: {e}"));
+        }
+    }
+
+    #[test]
+    fn unimplemented_non_default_fields_still_rejected() {
+        let bad_configs = [
+            json!({"inbounds": [{"type": "snell", "tag": "s", "listen_port": 8443,
+                "psk": "k", "userkey": "u"}]}),
+            json!({"inbounds": [{"type": "mieru", "tag": "m", "listen_port": 8000,
+                "traffic_pattern": "x", "users": [{"name": "u", "password": "p"}]}]}),
+            json!({"outbounds": [{"type": "vmess", "tag": "v", "server": "127.0.0.1",
+                "server_port": 443, "uuid": "00000000-0000-0000-0000-000000000001",
+                "global_padding": true}]}),
+            json!({"outbounds": [{"type": "vless", "tag": "v", "server": "127.0.0.1",
+                "server_port": 443, "uuid": "00000000-0000-0000-0000-000000000001",
+                "packet_encoding": "xudp"}]}),
+            json!({"outbounds": [{"type": "trojan", "tag": "t", "server": "127.0.0.1",
+                "server_port": 443, "password": "pw", "flow": "xtls-rprx-vision"}]}),
+            json!({"outbounds": [{"type": "anytls", "tag": "at", "server": "127.0.0.1",
+                "server_port": 443, "password": "pw", "idle_session_timeout": "60s"}]}),
+            json!({"outbounds": [{"type": "naive", "tag": "n", "server": "127.0.0.1",
+                "server_port": 443, "multiplex": {"enabled": true}}]}),
+            json!({"outbounds": [{"type": "shadowsocks", "tag": "ss", "server": "127.0.0.1",
+                "server_port": 8388, "method": "aes-128-gcm", "password": "pw",
+                "users": [{"name": "u", "password": "p"}]}]}),
+            json!({"inbounds": [{"type": "anytls", "tag": "at", "listen_port": 8443,
+                "password": "pw", "padding_scheme": "stop=8"}]}),
+            json!({"endpoints": [{"type": "wireguard", "tag": "wg", "udp_nat_max": 5}]}),
+        ];
+        for cfg in &bad_configs {
+            assert!(
+                validate_config(cfg).is_err(),
+                "validate_config must reject {cfg}"
+            );
+        }
+    }
 }
