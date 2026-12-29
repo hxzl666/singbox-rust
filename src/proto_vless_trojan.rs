@@ -371,13 +371,7 @@ pub(crate) fn validate_outbound_semantics(kind: &str, v: &Value) -> Result<()> {
                     ));
                 }
             }
-            if let Some(pe) = s_strict(v, "packet_encoding", "vless outbound")? {
-                if !pe.trim().is_empty() {
-                    return Err(anyhow!(
-                        "vless packet_encoding '{pe}' unsupported (XUDP/PacketAddr not implemented; omit packet_encoding for cmd=2 UDP)"
-                    ));
-                }
-            }
+            let _ = parse_vless_packet_encoding(v, &flow)?;
             let _ = parse_uuid(
                 s_strict(v, "uuid", "vless outbound")?
                     .ok_or_else(|| anyhow!("vless outbound: missing uuid"))?,
@@ -8071,8 +8065,7 @@ mod tests {
             1,
         ]))
         .await
-        .err()
-        .expect("non-zero session_id must error");
+        .expect_err("non-zero session_id must error");
         assert!(
             gm_sid.to_string().contains("general mux not implemented"),
             "unexpected err: {gm_sid}"
@@ -8095,8 +8088,7 @@ mod tests {
             1,
         ]))
         .await
-        .err()
-        .expect("TCP network must error");
+        .expect_err("TCP network must error");
         assert!(
             gm_tcp.to_string().contains("general mux not implemented"),
             "unexpected err: {gm_tcp}"
@@ -8255,8 +8247,7 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap()
-                .err()
-                .expect("Keep before New must error");
+                .expect_err("Keep before New must error");
             assert!(
                 err.to_string().contains("Keep"),
                 "unexpected Keep-before-New error: {err}"

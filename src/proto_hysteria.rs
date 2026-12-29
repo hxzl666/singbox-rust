@@ -19,13 +19,13 @@
 
 use crate::core::{self, Addr, BoxStream, Outbound, OutboundRef, UdpSession};
 use crate::quic_proto::{
-    client_config, evict_cached_conn, evict_if_dead, fresh_open_fail, listen_addr, make_endpoint,
-    open_bi_timed, relay_bidi, router_dialers, server_config, shared_open_fail,
-    spawn_auth_deadline, spawn_conn_watchdog, tls_str, transport_config_for, trim_allocator,
-    udp_route_dispatch, udp_route_register, udp_route_unregister, write_all_timed, BrutalConfig,
-    CachedConnState, ConnActivity, Hy2CcState, Hy2RateLimiter, ObfsKind, RateLimitedWrite,
-    TcpDialer, UdpDialer, UdpRoutes, QUIC_MAX_UDP_SESSIONS, QUIC_STREAM_IO_TIMEOUT, QUIC_UDP_IDLE,
-    QUIC_UDP_REAP_TICK,
+    build_client_config, client_config, evict_cached_conn, evict_if_dead, fresh_open_fail,
+    listen_addr, make_endpoint, open_bi_timed, relay_bidi, router_dialers, server_config,
+    shared_open_fail, spawn_auth_deadline, spawn_conn_watchdog, tls_str, transport_config_for,
+    trim_allocator, udp_route_dispatch, udp_route_register, udp_route_unregister,
+    validate_server_tls_fields, write_all_timed, BrutalConfig, CachedConnState, ConnActivity,
+    Hy2CcState, Hy2RateLimiter, ObfsKind, RateLimitedWrite, TcpDialer, UdpDialer, UdpRoutes,
+    QUIC_MAX_UDP_SESSIONS, QUIC_STREAM_IO_TIMEOUT, QUIC_UDP_IDLE, QUIC_UDP_REAP_TICK,
 };
 use anyhow::{anyhow, bail, Result};
 use async_trait::async_trait;
@@ -379,15 +379,43 @@ pub(crate) fn validate_hysteria_fields(v: &Value, ctx: &str, inbound: bool) -> R
     Ok(())
 }
 
-/// 供 `engine::check()` 调用的入站校验入口。
+/// `validate_config` 出站语义校验入口（与 `build_outbound` 共用，确保
+/// server/server_port/SNI/TLS/CA/reality 与构建路径零漂移）。
+pub(crate) fn validate_outbound_semantics(v: &Value) -> Result<()> {
+    if !v.is_object() {
+        return Err(anyhow!("outbound must be an object, got {v}"));
+    }
+    let tag = core::s_strict(v, "tag", "hysteria outbound")?.unwrap_or("");
+    let ctx = if tag.is_empty() {
+        "outbound (hysteria)".to_string()
+    } else {
+        format!("outbound '{tag}' (hysteria)")
+    };
+    validate_hysteria_fields(v, &ctx, false)?;
+    let server = core::server_addr(v)?;
+    if server.port() == 0 {
+        bail!("{ctx}: server_port must be in 1..=65535, got 0");
+    }
+    let _ = tls_str(v, "server_name", &ctx)?;
+    build_client_config(v, HY1_DEFAULT_ALPN, &ctx, false)?;
+    Ok(())
+}
+
+/// 供 `validate_config` / `Engine::new` / 直接调用方共用的入站校验入口。
 pub fn validate_inbound(v: &Value) -> Result<()> {
-    let tag = core::tag_of(v);
+    if !v.is_object() {
+        return Err(anyhow!("hysteria inbound must be an object, got {v}"));
+    }
+    let tag = core::s_strict(v, "tag", "hysteria inbound")?.unwrap_or("");
     let ctx = if tag.is_empty() {
         "inbound (hysteria)".to_string()
     } else {
         format!("inbound '{tag}' (hysteria)")
     };
-    validate_hysteria_fields(v, &ctx, true)
+    crate::validate::validate_inbound_schema_for_kind("hysteria", v, &ctx)?;
+    let _ = listen_addr(v, &ctx)?;
+    validate_server_tls_fields(v, HY1_DEFAULT_ALPN, &ctx)?;
+    Ok(())
 }
 
 /// 将 Hysteria v1 窗口、并发流、MTU 发现开关与 Brutal-like CC 接线到 quinn `TransportConfig`。
@@ -1311,18 +1339,26 @@ impl Outbound for Hy1Outbound {
 
 /// 构建 Hysteria v1 出站（`type == "hysteria"`）。
 pub fn build_outbound(v: &Value) -> Result<Option<OutboundRef>> {
-    if core::kind_of(v) != "hysteria" {
+    if !v.is_object() {
+        return Err(anyhow!("outbound must be an object, got {v}"));
+    }
+    if core::s_strict(v, "type", "outbound")?.unwrap_or("") != "hysteria" {
         return Ok(None);
     }
-    let tag = core::tag_of(v);
+    let tag = core::s_strict(v, "tag", "outbound")?
+        .unwrap_or("")
+        .to_string();
     let ctx = if tag.is_empty() {
         "outbound (hysteria)".to_string()
     } else {
         format!("outbound '{tag}' (hysteria)")
     };
-    validate_hysteria_fields(v, &ctx, false)?;
+    crate::validate::validate_outbound_schema_for_kind("hysteria", v, &ctx)?;
 
     let server = core::server_addr(v)?;
+    if server.port() == 0 {
+        bail!("{ctx}: server_port must be in 1..=65535, got 0");
+    }
     let sni = tls_str(v, "server_name", &ctx)?
         .filter(|s| !s.is_empty())
         .map(|s| s.to_string())
@@ -1832,13 +1868,18 @@ async fn hy1_serve_conn(
 
 /// 启动 Hysteria v1 入站（`type == "hysteria"`）。
 pub async fn serve_inbound(v: Value, router: Arc<crate::route::Router>) -> Result<()> {
-    let tag = core::tag_of(&v);
+    if !v.is_object() {
+        return Err(anyhow!("hysteria inbound must be an object, got {v}"));
+    }
+    let tag = core::s_strict(&v, "tag", "hysteria inbound")?
+        .unwrap_or("")
+        .to_string();
     let ctx = if tag.is_empty() {
         "inbound (hysteria)".to_string()
     } else {
         format!("inbound '{tag}' (hysteria)")
     };
-    validate_hysteria_fields(&v, &ctx, true)?;
+    crate::validate::validate_inbound_schema_for_kind("hysteria", &v, &ctx)?;
 
     let up_bps = parse_bandwidth_pair(&v, "up", "up_mbps", &ctx)?;
     let down_bps = parse_bandwidth_pair(&v, "down", "down_mbps", &ctx)?;

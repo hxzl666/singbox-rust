@@ -1604,7 +1604,11 @@ pub(crate) fn validate_server_tls_fields(v: &Value, default_alpn: &str, ctx: &st
     Ok(())
 }
 
-pub(crate) fn server_config(v: &Value, default_alpn: &str, ctx: &str) -> Result<quinn::ServerConfig> {
+pub(crate) fn server_config(
+    v: &Value,
+    default_alpn: &str,
+    ctx: &str,
+) -> Result<quinn::ServerConfig> {
     validate_server_tls_fields(v, default_alpn, ctx)?;
     let (cert_pem, key_pem) = if let Some(t) = tls_obj(v, ctx)? {
         (
@@ -9371,7 +9375,7 @@ mod tests {
         let ep = match make_endpoint(
             "127.0.0.1:0".parse().unwrap(),
             None,
-            Some(b"obfs-pw".to_vec()),
+            Some(ObfsKind::Salamander(b"obfs-pw".to_vec())),
         ) {
             Ok(ep) => ep,
             Err(e) => {

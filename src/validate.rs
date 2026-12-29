@@ -835,6 +835,8 @@ fn wired_field_type(kind: &str, k: &str) -> Option<FieldType> {
         ("openvpn", "transport") => return Some(Str),
         // Naive inbound network accepts "tcp"/"udp" or a list of both.
         ("naive", "network") => return Some(StrOrList),
+        // Hysteria v1 obfs is a string (xplus key), unlike hysteria2's object.
+        ("hysteria", "obfs") => return Some(Str),
         _ => {}
     }
     Some(match k {
@@ -844,6 +846,7 @@ fn wired_field_type(kind: &str, k: &str) -> Option<FieldType> {
         | "quic"
         | "ignore_client_bandwidth"
         | "disable_chrome_parrot"
+        | "disable_mtu_discovery"
         | "endpoint_independent_nat"
         | "system" => Bool,
         "listen_port"
@@ -855,6 +858,10 @@ fn wired_field_type(kind: &str, k: &str) -> Option<FieldType> {
         | "insecure_concurrency"
         | "up_mbps"
         | "down_mbps"
+        | "recv_window_conn"
+        | "recv_window"
+        | "recv_window_client"
+        | "max_conn_client"
         | "key_direction"
         | "workers"
         | "persistent_keepalive_interval"
@@ -868,6 +875,7 @@ fn wired_field_type(kind: &str, k: &str) -> Option<FieldType> {
         | "password"
         | "uuid"
         | "flow"
+        | "packet_encoding"
         | "method"
         | "network"
         | "plugin"
@@ -891,6 +899,9 @@ fn wired_field_type(kind: &str, k: &str) -> Option<FieldType> {
         | "ipv6"
         | "cipher"
         | "auth"
+        | "auth_str"
+        | "up"
+        | "down"
         | "server_name"
         | "tls_server_name"
         | "verify_x509_name"
@@ -2422,8 +2433,8 @@ fn validate_users(v: &Value, allowed: &[&str], ctx: &str) -> Result<()> {
                 continue;
             }
             match ks {
-                "username" | "password" | "name" | "uuid" | "flow" | "psk" | "security" | "auth"
-                | "auth_str" => {
+                "username" | "password" | "name" | "uuid" | "flow" | "psk" | "security"
+                | "auth" | "auth_str" => {
                     if !val.is_string() {
                         return Err(anyhow!("{ctx}[{i}].{k} must be a string"));
                     }
@@ -2508,7 +2519,7 @@ fn validate_numeric_ranges(kind: &str, v: &Value, ctx: &str) -> Result<()> {
 }
 
 /// Unwired-specific fields whose runtime parser trims before
-/// deciding "set" (mieru `traffic_pattern`, vmess/vless
+/// deciding "set" (mieru `traffic_pattern`, vmess
 /// `packet_encoding`, vless `encryption_cipher`, trojan `flow`):
 /// a whitespace-only string is the builder's empty default and
 /// must not be rejected by the generic non-default gate, while a
@@ -3422,12 +3433,13 @@ pub(crate) fn validate_outbound_schema_for_kind(kind: &str, item: &Value, ctx: &
                 "server_port",
                 "uuid",
                 "flow",
+                "packet_encoding",
                 "encryption",
                 "tls",
                 "transport",
                 "multiplex",
             ],
-            &["network", "encryption_cipher", "packet_encoding"],
+            &["network", "encryption_cipher"],
             true,
             true,
             true,
@@ -3936,6 +3948,7 @@ fn validate_outbounds(v: &Value, seen_tags: &mut HashSet<String>) -> Result<()> 
             "vless" | "trojan" | "anytls" => {
                 crate::proto_vless_trojan::validate_outbound_semantics(kind, item)?
             }
+            "hysteria" => crate::proto_hysteria::validate_outbound_semantics(item)?,
             "hysteria2" | "tuic" | "masque" => {
                 crate::quic_proto::validate_outbound_semantics(kind, item)?
             }
@@ -4403,6 +4416,22 @@ mod tests {
                     "address": "127.0.0.1", "port": 51820,
                     "allowed_ips": ["0.0.0.0/0"], "reserved": [0, 0, 0]}]}],
                 "outbounds": [{"type": "direct", "tag": "d"}]}),
+            // vless outbound packet_encoding = "xudp" (wired)
+            json!({"outbounds": [{"type": "vless", "tag": "vl", "server": "127.0.0.1",
+                "server_port": 443, "uuid": "00000000-0000-0000-0000-000000000001",
+                "packet_encoding": "xudp"}]}),
+            // hysteria v1 inbound + outbound with string obfs (xplus)
+            json!({"inbounds": [{"type": "hysteria", "tag": "hy1-in", "listen": "127.0.0.1",
+                "listen_port": 4433, "up": "10 Mbps", "down": "10 Mbps", "obfs": "xplus-key",
+                "users": [{"name": "u1", "auth_str": "pw"}],
+                "recv_window_conn": 15728640, "recv_window_client": 67108864,
+                "max_conn_client": 256, "disable_mtu_discovery": true,
+                "tls": {"enabled": true}}],
+                "outbounds": [{"type": "direct", "tag": "d"},
+                {"type": "hysteria", "tag": "hy1-out", "server": "127.0.0.1",
+                "server_port": 4433, "up_mbps": 10, "down_mbps": 10, "obfs": "xplus-key",
+                "auth_str": "pw", "network": "tcp", "recv_window_conn": 0, "recv_window": 0,
+                "disable_mtu_discovery": false, "tls": {"enabled": true, "insecure": true}}]}),
             // known-unimplemented fields at their defaults
             json!({"inbounds": [{"type": "snell", "tag": "s", "listen": "127.0.0.1",
                 "listen_port": 8443, "psk": "k", "userkey": "", "mode": ""},
@@ -4431,7 +4460,10 @@ mod tests {
                 "global_padding": true}]}),
             json!({"outbounds": [{"type": "vless", "tag": "v", "server": "127.0.0.1",
                 "server_port": 443, "uuid": "00000000-0000-0000-0000-000000000001",
-                "packet_encoding": "xudp"}]}),
+                "packet_encoding": "packetaddr"}]}),
+            json!({"outbounds": [{"type": "hysteria", "tag": "hy1", "server": "127.0.0.1",
+                "server_port": 443, "up_mbps": 10, "down_mbps": 10,
+                "server_ports": ["20000:30000"], "tls": {"enabled": true}}]}),
             json!({"outbounds": [{"type": "trojan", "tag": "t", "server": "127.0.0.1",
                 "server_port": 443, "password": "pw", "flow": "xtls-rprx-vision"}]}),
             json!({"outbounds": [{"type": "anytls", "tag": "at", "server": "127.0.0.1",
@@ -5136,8 +5168,47 @@ mod tests {
             ),
             (
                 json!({"packet_encoding": "xudp"}),
-                false,
+                true,
                 "packet_encoding xudp",
+            ),
+            (
+                json!({"packet_encoding": ""}),
+                true,
+                "packet_encoding empty (cmd=2)",
+            ),
+            (
+                json!({"packet_encoding": "packetaddr"}),
+                false,
+                "packet_encoding packetaddr unsupported",
+            ),
+            (
+                json!({"packet_encoding": "bogus"}),
+                false,
+                "packet_encoding unknown",
+            ),
+            (
+                json!({"packet_encoding": "  "}),
+                false,
+                "packet_encoding whitespace rejected",
+            ),
+            (
+                json!({"packet_encoding": 123}),
+                false,
+                "packet_encoding non-string",
+            ),
+            (
+                json!({"flow": "xtls-rprx-vision",
+                       "tls": {"enabled": true, "server_name": "example.com"},
+                       "packet_encoding": ""}),
+                false,
+                "vision forbids packet_encoding empty",
+            ),
+            (
+                json!({"flow": "xtls-rprx-vision",
+                       "tls": {"enabled": true, "server_name": "example.com"},
+                       "packet_encoding": "xudp"}),
+                true,
+                "vision with packet_encoding xudp ok",
             ),
         ] {
             let mut cfg = vless_out.clone();
@@ -7225,5 +7296,131 @@ mod tests {
         }
 
         let _ = std::fs::remove_file(&ca_path);
+    }
+
+    #[test]
+    fn hysteria_v1_validate_builder_parity() {
+        let base_out = json!({
+            "type": "hysteria",
+            "tag": "hy1-out",
+            "server": "127.0.0.1",
+            "server_port": 4433,
+            "up": "50 Mbps",
+            "down": "100 Mbps",
+            "obfs": "xplus-key",
+            "auth_str": "secret",
+            "network": "tcp",
+            "recv_window_conn": 15728640,
+            "recv_window": 67108864,
+            "disable_mtu_discovery": true,
+            "tls": {"enabled": true, "insecure": true}
+        });
+        assert_all_paths_agree(&json!({"outbounds": [&base_out]}), true, "hy1 out base");
+        assert!(crate::proto_hysteria::build_outbound(&base_out)
+            .unwrap()
+            .is_some());
+
+        for (label, mutate) in [
+            ("unknown field", json!({"bogus": 1})),
+            ("unwired detour", json!({"detour": "direct"})),
+            (
+                "unwired server_ports",
+                json!({"server_ports": ["20000:30000"]}),
+            ),
+            (
+                "unwired server_ports wrong type",
+                json!({"server_ports": 0}),
+            ),
+            ("unwired hop_interval", json!({"hop_interval": "30s"})),
+            (
+                "obfs object instead of string",
+                json!({"obfs": {"type": "salamander", "password": "p"}}),
+            ),
+            ("bad server host", json!({"server": "bad/host"})),
+            ("server_port zero", json!({"server_port": 0})),
+            ("network array", json!({"network": ["tcp"]})),
+            ("tls disabled", json!({"tls": {"enabled": false}})),
+            (
+                "tls reality unsupported",
+                json!({"tls": {"enabled": true, "reality": {"enabled": true, "public_key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}}}),
+            ),
+            (
+                "tls bad ca",
+                json!({"tls": {"enabled": true, "certificate": "not-a-pem"}}),
+            ),
+            (
+                "tls missing ca path",
+                json!({"tls": {"enabled": true, "certificate_path": "/nonexistent/hy1-missing-ca.pem"}}),
+            ),
+        ] {
+            let mut ob = base_out.clone();
+            for (k, v) in mutate.as_object().unwrap() {
+                ob[k] = v.clone();
+            }
+            assert_all_paths_agree(
+                &json!({"outbounds": [&ob]}),
+                false,
+                &format!("hy1 out {label}"),
+            );
+            assert!(
+                crate::proto_hysteria::build_outbound(&ob).is_err(),
+                "direct proto_hysteria::build_outbound must reject {label}"
+            );
+        }
+
+        let base_in = json!({
+            "type": "hysteria",
+            "tag": "hy1-in",
+            "listen": "127.0.0.1",
+            "listen_port": 4433,
+            "up_mbps": 50,
+            "down_mbps": 100,
+            "obfs": "xplus-key",
+            "users": [{"name": "u1", "auth_str": "secret"}],
+            "recv_window_conn": 15728640,
+            "recv_window_client": 67108864,
+            "max_conn_client": 256,
+            "disable_mtu_discovery": true,
+            "tls": {"enabled": true}
+        });
+        assert_all_paths_agree(
+            &json!({"inbounds": [&base_in], "outbounds": [{"type": "direct", "tag": "d"}]}),
+            true,
+            "hy1 in base",
+        );
+        assert!(crate::proto_hysteria::validate_inbound(&base_in).is_ok());
+
+        for (label, mutate) in [
+            ("unknown field", json!({"bogus": 1})),
+            ("unwired sniff", json!({"sniff": true})),
+            (
+                "obfs object instead of string",
+                json!({"obfs": {"type": "salamander", "password": "p"}}),
+            ),
+            ("bad listen ip", json!({"listen": "not-an-ip"})),
+            (
+                "users unknown field",
+                json!({"users": [{"name": "u1", "auth_str": "s", "extra": 1}]}),
+            ),
+            ("tls disabled", json!({"tls": {"enabled": false}})),
+            (
+                "tls reality unsupported",
+                json!({"tls": {"enabled": true, "reality": {"enabled": true, "handshake": {"server": "example.com", "server_port": 443}, "private_key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}}}),
+            ),
+        ] {
+            let mut ib = base_in.clone();
+            for (k, v) in mutate.as_object().unwrap() {
+                ib[k] = v.clone();
+            }
+            assert_all_paths_agree(
+                &json!({"inbounds": [&ib], "outbounds": [{"type": "direct", "tag": "d"}]}),
+                false,
+                &format!("hy1 in {label}"),
+            );
+            assert!(
+                crate::proto_hysteria::validate_inbound(&ib).is_err(),
+                "direct proto_hysteria::validate_inbound must reject {label}"
+            );
+        }
     }
 }
