@@ -6938,4 +6938,130 @@ mod tests {
             "validate_config must not fetch remote rule_set"
         );
     }
+
+    #[test]
+    fn quic_custom_ca_agrees_all_paths() {
+        let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let cert_pem = certified.cert.pem();
+        let ca_path = std::env::temp_dir().join(format!(
+            "singbox_validate_quic_ca_{}.pem",
+            std::process::id()
+        ));
+        std::fs::write(&ca_path, &cert_pem).unwrap();
+        let ca_path_str = ca_path.to_str().unwrap().to_string();
+        let missing_path = "/nonexistent/singbox-validate-missing-ca.pem";
+
+        let outbounds: Vec<(&str, Value)> = vec![
+            (
+                "hysteria2",
+                json!({
+                    "type": "hysteria2", "tag": "o",
+                    "server": "127.0.0.1", "server_port": 443,
+                    "password": "pw"
+                }),
+            ),
+            (
+                "tuic",
+                json!({
+                    "type": "tuic", "tag": "o",
+                    "server": "127.0.0.1", "server_port": 443,
+                    "uuid": "123e4567-e89b-12d3-a456-426614174000",
+                    "password": "pw"
+                }),
+            ),
+            (
+                "masque",
+                json!({
+                    "type": "masque", "tag": "o",
+                    "server": "127.0.0.1", "server_port": 443
+                }),
+            ),
+            (
+                "naive-h3",
+                json!({
+                    "type": "naive", "tag": "o",
+                    "server": "127.0.0.1", "server_port": 443,
+                    "quic": true
+                }),
+            ),
+        ];
+
+        for (name, base) in outbounds {
+            for (label, tls_val, expect_ok) in [
+                (
+                    "valid inline PEM",
+                    json!({"enabled": true, "insecure": false, "certificate": &cert_pem}),
+                    true,
+                ),
+                (
+                    "valid certificate_path",
+                    json!({"enabled": true, "insecure": false, "certificate_path": &ca_path_str}),
+                    true,
+                ),
+                (
+                    "invalid inline PEM",
+                    json!({"enabled": true, "insecure": false, "certificate": "not-a-pem"}),
+                    false,
+                ),
+                (
+                    "invalid X.509 DER in PEM",
+                    json!({"enabled": true, "insecure": false, "certificate": "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----"}),
+                    false,
+                ),
+                (
+                    "missing certificate_path",
+                    json!({"enabled": true, "insecure": false, "certificate_path": missing_path}),
+                    false,
+                ),
+            ] {
+                let mut ob = base.clone();
+                ob["tls"] = tls_val;
+                assert_all_paths_agree(
+                    &json!({"outbounds": [ob]}),
+                    expect_ok,
+                    &format!("{name} {label}"),
+                );
+            }
+        }
+
+        // DNS over QUIC (doq) and DNS over HTTP/3 (h3) custom CA parity.
+        for kind in ["quic", "h3"] {
+            for (label, tls_val, expect_ok) in [
+                (
+                    "valid inline PEM",
+                    json!({"enabled": true, "certificate": &cert_pem}),
+                    true,
+                ),
+                (
+                    "valid certificate_path",
+                    json!({"enabled": true, "certificate_path": &ca_path_str}),
+                    true,
+                ),
+                (
+                    "invalid inline PEM",
+                    json!({"enabled": true, "certificate": "not-a-pem"}),
+                    false,
+                ),
+                (
+                    "missing certificate_path",
+                    json!({"enabled": true, "certificate_path": missing_path}),
+                    false,
+                ),
+            ] {
+                let cfg = json!({
+                    "dns": {
+                        "servers": [{
+                            "type": kind,
+                            "tag": "d",
+                            "server": "127.0.0.1",
+                            "tls": tls_val
+                        }]
+                    }
+                });
+                assert_all_paths_agree(&cfg, expect_ok, &format!("dns {kind} {label}"));
+            }
+        }
+
+        let _ = std::fs::remove_file(&ca_path);
+    }
 }

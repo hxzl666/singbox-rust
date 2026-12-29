@@ -1116,6 +1116,97 @@ pub fn parse_pem(data: &str) -> Vec<(String, Vec<u8>)> {
     out
 }
 
+/// Parse one or more `CERTIFICATE` PEM blocks strictly.
+/// Rejects malformed/unclosed PEM blocks, invalid base64 inside a
+/// `CERTIFICATE` block, and PEM text containing no `CERTIFICATE` blocks.
+pub(crate) fn parse_pem_certs_strict(data: &str) -> Result<Vec<CertificateDer<'static>>> {
+    let mut out = Vec::new();
+    let mut label: Option<String> = None;
+    let mut body = String::new();
+    for line in data.lines() {
+        let line = line.trim();
+        if let Some(rest) = line.strip_prefix("-----BEGIN ") {
+            if label.is_some() {
+                return Err(anyhow!("invalid PEM: nested BEGIN without END"));
+            }
+            if !rest.ends_with("-----") {
+                return Err(anyhow!("invalid PEM: malformed BEGIN header"));
+            }
+            label = Some(rest.trim_end_matches('-').trim().to_string());
+            body.clear();
+        } else if let Some(rest) = line.strip_prefix("-----END ") {
+            if !rest.ends_with("-----") {
+                return Err(anyhow!("invalid PEM: malformed END footer"));
+            }
+            let end_label = rest.trim_end_matches('-').trim();
+            let Some(begin_label) = label.take() else {
+                return Err(anyhow!("invalid PEM: END without matching BEGIN"));
+            };
+            if begin_label != end_label {
+                return Err(anyhow!(
+                    "invalid PEM: BEGIN '{begin_label}' does not match END '{end_label}'"
+                ));
+            }
+            if begin_label == "CERTIFICATE" {
+                let der = STANDARD
+                    .decode(body.as_bytes())
+                    .map_err(|e| anyhow!("invalid PEM certificate base64: {e}"))?;
+                out.push(CertificateDer::from(der));
+            }
+            body.clear();
+        } else if label.is_some() && !line.contains(':') {
+            body.extend(line.chars().filter(|c| !c.is_whitespace()));
+        }
+    }
+    if let Some(open) = label {
+        return Err(anyhow!("invalid PEM: unclosed BEGIN '{open}' block"));
+    }
+    if out.is_empty() {
+        return Err(anyhow!("no CERTIFICATE block in PEM"));
+    }
+    Ok(out)
+}
+
+/// Build a `RootCertStore` seeded with `webpki_roots` plus any custom CA
+/// certificates from `pem` (if `Some`).
+/// Errors if `pem` contains invalid PEM or invalid X.509 certificate(s).
+pub(crate) fn root_cert_store_with_pem(pem: Option<&str>) -> Result<RootCertStore> {
+    let mut roots = RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    if let Some(pem) = pem {
+        for cert in parse_pem_certs_strict(pem)? {
+            roots
+                .add(cert)
+                .map_err(|e| anyhow!("custom CA cert: {e}"))?;
+        }
+    }
+    Ok(roots)
+}
+
+/// Build a client `RootCertStore` from a sing-box `tls` JSON object,
+/// combining `webpki_roots` with any custom CA from `tls.certificate` or
+/// `tls.certificate_path`.
+/// Errors if `certificate_path` cannot be read, or if the PEM/cert is invalid.
+pub(crate) fn client_root_cert_store(cfg: &Value) -> Result<RootCertStore> {
+    let pem = pem_from_cfg(cfg, "certificate", "certificate_path")?;
+    root_cert_store_with_pem(pem.as_deref())
+}
+
+/// Validate any configured custom CA PEM (`certificate` / `certificate_path`)
+/// without constructing the full `webpki_roots` store (for `insecure: true`
+/// paths so invalid PEM or missing `certificate_path` still errors consistently).
+pub(crate) fn validate_client_ca(cfg: &Value) -> Result<()> {
+    if let Some(pem) = pem_from_cfg(cfg, "certificate", "certificate_path")? {
+        let mut roots = RootCertStore::empty();
+        for cert in parse_pem_certs_strict(&pem)? {
+            roots
+                .add(cert)
+                .map_err(|e| anyhow!("custom CA cert: {e}"))?;
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn pem_from_cfg(
     cfg: &Value,
     inline_key: &str,
@@ -1147,7 +1238,9 @@ pub(crate) fn pem_from_cfg(
         }
     };
     if let Some(p) = path {
-        return Ok(Some(std::fs::read_to_string(p)?));
+        return Ok(Some(
+            std::fs::read_to_string(p).map_err(|e| anyhow!("tls {path_key} '{p}': {e}"))?,
+        ));
     }
     Ok(inline)
 }
@@ -1251,22 +1344,13 @@ fn plain_client_config(
         (provider, builder, None)
     };
     let mut config = if b_strict(cfg, "insecure", "tls")? {
+        validate_client_ca(cfg)?;
         builder
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(NoVerify(provider)))
             .with_no_client_auth()
     } else {
-        let mut roots = RootCertStore::empty();
-        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        if let Some(pem) = pem_from_cfg(cfg, "certificate", "certificate_path")? {
-            for (label, der) in parse_pem(&pem) {
-                if label == "CERTIFICATE" {
-                    roots
-                        .add(CertificateDer::from(der))
-                        .map_err(|e| anyhow!("custom CA cert: {e}"))?;
-                }
-            }
-        }
+        let roots = client_root_cert_store(cfg)?;
         builder.with_root_certificates(roots).with_no_client_auth()
     };
     let alpn = alpn_list_strict(cfg)?;
@@ -2044,5 +2128,72 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn client_root_cert_store_custom_ca_inline_path_and_errors() {
+        use serde_json::json;
+
+        let base_len = client_root_cert_store(&Value::Null).unwrap().len();
+        assert_eq!(base_len, webpki_roots::TLS_SERVER_ROOTS.len());
+
+        let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let cert_pem = certified.cert.pem();
+
+        // Inline string PEM adds the custom CA to the root store.
+        let inline_store = client_root_cert_store(&json!({
+            "enabled": true,
+            "certificate": cert_pem
+        }))
+        .unwrap();
+        assert_eq!(inline_store.len(), base_len + 1);
+
+        // Inline array-of-lines PEM adds the custom CA to the root store.
+        let pem_lines: Vec<Value> = cert_pem
+            .lines()
+            .map(|l| Value::String(l.to_string()))
+            .collect();
+        let array_store = client_root_cert_store(&json!({
+            "enabled": true,
+            "certificate": pem_lines
+        }))
+        .unwrap();
+        assert_eq!(array_store.len(), base_len + 1);
+
+        // certificate_path reads PEM from disk and adds the custom CA.
+        let ca_path =
+            std::env::temp_dir().join(format!("singbox_tls_util_ca_{}.pem", std::process::id()));
+        std::fs::write(&ca_path, &cert_pem).unwrap();
+        let path_store = client_root_cert_store(&json!({
+            "enabled": true,
+            "certificate_path": ca_path.to_str().unwrap()
+        }))
+        .unwrap();
+        let _ = std::fs::remove_file(&ca_path);
+        assert_eq!(path_store.len(), base_len + 1);
+
+        // Invalid PEM variants must error.
+        for bad_pem in [
+            "not a pem",
+            "-----BEGIN CERTIFICATE-----\n!!!bad-base64!!!\n-----END CERTIFICATE-----",
+            "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----",
+            "-----BEGIN CERTIFICATE-----\nMIIB",
+            "-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----",
+            "-----BEGIN CERTIFICATE-----\nAAAA\n-----END PRIVATE KEY-----",
+        ] {
+            assert!(
+                client_root_cert_store(&json!({"certificate": bad_pem})).is_err(),
+                "expected error for invalid PEM: {bad_pem:?}"
+            );
+            assert!(
+                validate_client_ca(&json!({"certificate": bad_pem})).is_err(),
+                "validate_client_ca expected error for invalid PEM: {bad_pem:?}"
+            );
+        }
+
+        // Missing certificate_path must error.
+        let missing = "/nonexistent/singbox-missing-ca-file.pem";
+        assert!(client_root_cert_store(&json!({"certificate_path": missing})).is_err());
+        assert!(validate_client_ca(&json!({"certificate_path": missing})).is_err());
     }
 }

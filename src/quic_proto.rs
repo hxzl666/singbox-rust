@@ -814,10 +814,11 @@ fn quic_provider() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(provider)
 }
 
-fn client_config(
+fn build_client_config(
     v: &Value,
     default_alpn: &str,
     ctx: &str,
+    warn_utls: bool,
 ) -> Result<(quinn::ClientConfig, Option<Arc<Hy2CcState>>)> {
     let tls = tls_obj(v, ctx)?;
     let insecure = if let Some(t) = tls {
@@ -826,22 +827,24 @@ fn client_config(
         if crate::reality::reality_enabled_strict(t)? {
             bail!("{ctx}: tls.reality is not supported on QUIC outbounds");
         }
-        crate::tls_util::warn_utls_quic_if_enabled(t);
+        if warn_utls {
+            crate::tls_util::warn_utls_quic_if_enabled(t);
+        }
         core::b_strict(t, "insecure", &tctx)?
     } else {
         false
     };
+    let tls_val = tls.unwrap_or(&Value::Null);
     let provider = quic_provider();
     let mut cfg = if insecure {
+        crate::tls_util::validate_client_ca(tls_val)?;
         rustls::ClientConfig::builder_with_provider(provider)
             .with_protocol_versions(&[&rustls::version::TLS13])?
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(InsecureVerifier))
             .with_no_client_auth()
     } else {
-        let roots = rustls::RootCertStore {
-            roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
-        };
+        let roots = crate::tls_util::client_root_cert_store(tls_val)?;
         rustls::ClientConfig::builder_with_provider(provider)
             .with_protocol_versions(&[&rustls::version::TLS13])?
             .with_root_certificates(roots)
@@ -855,6 +858,14 @@ fn client_config(
     let (tc, brutal_rate) = transport_config_for(v, false, None)?;
     cc.transport_config(Arc::new(tc));
     Ok((cc, brutal_rate))
+}
+
+fn client_config(
+    v: &Value,
+    default_alpn: &str,
+    ctx: &str,
+) -> Result<(quinn::ClientConfig, Option<Arc<Hy2CcState>>)> {
+    build_client_config(v, default_alpn, ctx, true)
 }
 
 // ---------- Hysteria2 窗口 / 拥塞控制 ----------
@@ -4864,7 +4875,9 @@ pub(crate) fn validate_outbound_semantics(kind: &str, v: &Value) -> Result<()> {
             if server.port() == 0 {
                 bail!("hysteria2 server_port must be in 1..=65535, got 0");
             }
-            obfs_password(v, "hysteria2").map(|_| ())
+            obfs_password(v, "hysteria2")?;
+            build_client_config(v, "h3", "hysteria2", false)?;
+            Ok(())
         }
         "tuic" => {
             let server = core::server_addr(v)?;
@@ -4874,7 +4887,9 @@ pub(crate) fn validate_outbound_semantics(kind: &str, v: &Value) -> Result<()> {
             let uuid_str =
                 core::s_strict(v, "uuid", "tuic")?.ok_or_else(|| anyhow!("tuic missing uuid"))?;
             uuid::Uuid::parse_str(uuid_str).map_err(|e| anyhow!("tuic bad uuid: {e}"))?;
-            parse_tuic_udp_relay_mode(v).map(|_| ())
+            parse_tuic_udp_relay_mode(v)?;
+            build_client_config(v, "h3", "tuic", false)?;
+            Ok(())
         }
         "masque" => {
             let server = core::server_addr(v)?;
@@ -4883,6 +4898,7 @@ pub(crate) fn validate_outbound_semantics(kind: &str, v: &Value) -> Result<()> {
             }
             parse_masque_protocol(v)?;
             parse_masque_static_addrs(v)?;
+            build_client_config(v, "h3", "masque", false)?;
             Ok(())
         }
         _ => Ok(()),
@@ -7075,5 +7091,286 @@ mod tests {
         let mut in_v = hy2_in;
         in_v["obfs"] = ok_obfs;
         assert!(parse_hy2_inbound_cfg(&in_v).is_ok());
+    }
+
+    #[test]
+    fn quic_client_config_custom_ca_inline_path_and_errors() {
+        let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let cert_pem = certified.cert.pem();
+
+        let ca_path =
+            std::env::temp_dir().join(format!("singbox_quic_client_ca_{}.pem", std::process::id()));
+        std::fs::write(&ca_path, &cert_pem).unwrap();
+        let ca_path_str = ca_path.to_str().unwrap().to_string();
+
+        // Valid inline PEM and certificate_path build cleanly across hy2/tuic/masque.
+        for kind in ["hysteria2", "tuic", "masque"] {
+            let inline_v = serde_json::json!({
+                "type": kind,
+                "tls": {
+                    "enabled": true,
+                    "insecure": false,
+                    "server_name": "localhost",
+                    "certificate": cert_pem
+                }
+            });
+            assert!(
+                client_config(&inline_v, "h3", kind).is_ok(),
+                "{kind} inline custom CA should build"
+            );
+
+            let path_v = serde_json::json!({
+                "type": kind,
+                "tls": {
+                    "enabled": true,
+                    "insecure": false,
+                    "server_name": "localhost",
+                    "certificate_path": ca_path_str
+                }
+            });
+            assert!(
+                client_config(&path_v, "h3", kind).is_ok(),
+                "{kind} certificate_path custom CA should build"
+            );
+        }
+        let _ = std::fs::remove_file(&ca_path);
+
+        // Invalid inline PEM must error for both insecure=false and insecure=true.
+        for insecure in [false, true] {
+            for bad_pem in [
+                "not a valid pem",
+                "-----BEGIN CERTIFICATE-----\n!!!not-base64!!!\n-----END CERTIFICATE-----",
+                "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----",
+                "-----BEGIN CERTIFICATE-----\nMIIB",
+            ] {
+                let v = serde_json::json!({
+                    "type": "hysteria2",
+                    "tls": {
+                        "enabled": true,
+                        "insecure": insecure,
+                        "certificate": bad_pem
+                    }
+                });
+                assert!(
+                    client_config(&v, "h3", "hysteria2").is_err(),
+                    "invalid PEM must error (insecure={insecure}): {bad_pem:?}"
+                );
+            }
+
+            // Missing certificate_path must error.
+            let missing_v = serde_json::json!({
+                "type": "hysteria2",
+                "tls": {
+                    "enabled": true,
+                    "insecure": insecure,
+                    "certificate_path": "/nonexistent/singbox-quic-missing-ca.pem"
+                }
+            });
+            let err = client_config(&missing_v, "h3", "hysteria2")
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("certificate_path"),
+                "expected certificate_path error (insecure={insecure}), got: {err}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn hysteria2_custom_ca_loopback_verification() {
+        let (tcp_echo, _udp_echo) = echo_servers().await;
+        let port = free_udp_port();
+        let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let cert_pem = certified.cert.pem();
+        let key_pem = certified.key_pair.serialize_pem();
+
+        tokio::spawn(serve_inbound(
+            serde_json::json!({
+                "type": "hysteria2",
+                "tag": "hy2-ca-in",
+                "listen": "127.0.0.1",
+                "listen_port": port,
+                "password": "secret",
+                "tls": {
+                    "enabled": true,
+                    "server_name": "localhost",
+                    "certificate": cert_pem,
+                    "key": key_pem
+                }
+            }),
+            test_router(),
+        ));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        // Without custom CA and insecure=false, verification must fail.
+        let untrusted = build_outbound(&serde_json::json!({
+            "type": "hysteria2",
+            "tag": "hy2-untrusted",
+            "server": "127.0.0.1",
+            "server_port": port,
+            "password": "secret",
+            "tls": {"enabled": true, "insecure": false, "server_name": "localhost"}
+        }))
+        .unwrap()
+        .unwrap();
+        assert!(
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                untrusted.dial_tcp(&Addr::Socket(tcp_echo)),
+            )
+            .await
+            .unwrap()
+            .is_err(),
+            "hy2 without custom CA must fail cert verification"
+        );
+
+        // With inline custom CA and insecure=false, handshake + echo succeeds.
+        let inline_client = build_outbound(&serde_json::json!({
+            "type": "hysteria2",
+            "tag": "hy2-inline-ca",
+            "server": "127.0.0.1",
+            "server_port": port,
+            "password": "secret",
+            "tls": {
+                "enabled": true,
+                "insecure": false,
+                "server_name": "localhost",
+                "certificate": cert_pem
+            }
+        }))
+        .unwrap()
+        .unwrap();
+        let mut s1 = tokio::time::timeout(
+            Duration::from_secs(10),
+            inline_client.dial_tcp(&Addr::Socket(tcp_echo)),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        s1.write_all(b"hy2-inline-ca").await.unwrap();
+        let mut buf1 = [0u8; 13];
+        tokio::time::timeout(Duration::from_secs(5), s1.read_exact(&mut buf1))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf1, b"hy2-inline-ca");
+
+        // With certificate_path file and insecure=false, handshake + echo succeeds.
+        let ca_path = std::env::temp_dir().join(format!(
+            "singbox_hy2_loopback_ca_{}.pem",
+            std::process::id()
+        ));
+        std::fs::write(&ca_path, &cert_pem).unwrap();
+        let path_client = build_outbound(&serde_json::json!({
+            "type": "hysteria2",
+            "tag": "hy2-path-ca",
+            "server": "127.0.0.1",
+            "server_port": port,
+            "password": "secret",
+            "tls": {
+                "enabled": true,
+                "insecure": false,
+                "server_name": "localhost",
+                "certificate_path": ca_path.to_str().unwrap()
+            }
+        }))
+        .unwrap()
+        .unwrap();
+        let _ = std::fs::remove_file(&ca_path);
+        let mut s2 = tokio::time::timeout(
+            Duration::from_secs(10),
+            path_client.dial_tcp(&Addr::Socket(tcp_echo)),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        s2.write_all(b"hy2-path-ca").await.unwrap();
+        let mut buf2 = [0u8; 11];
+        tokio::time::timeout(Duration::from_secs(5), s2.read_exact(&mut buf2))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf2, b"hy2-path-ca");
+    }
+
+    #[tokio::test]
+    async fn tuic_custom_ca_loopback_verification() {
+        let (tcp_echo, _udp_echo) = echo_servers().await;
+        let port = free_udp_port();
+        let uuid = "123e4567-e89b-12d3-a456-426614174000";
+        let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let cert_pem = certified.cert.pem();
+        let key_pem = certified.key_pair.serialize_pem();
+
+        tokio::spawn(serve_inbound(
+            serde_json::json!({
+                "type": "tuic",
+                "tag": "tuic-ca-in",
+                "listen": "127.0.0.1",
+                "listen_port": port,
+                "users": [{"uuid": uuid, "password": "secret"}],
+                "tls": {
+                    "enabled": true,
+                    "server_name": "localhost",
+                    "certificate": cert_pem,
+                    "key": key_pem
+                }
+            }),
+            test_router(),
+        ));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        let untrusted = build_outbound(&serde_json::json!({
+            "type": "tuic",
+            "tag": "tuic-untrusted",
+            "server": "127.0.0.1",
+            "server_port": port,
+            "uuid": uuid,
+            "password": "secret",
+            "tls": {"enabled": true, "insecure": false, "server_name": "localhost"}
+        }))
+        .unwrap()
+        .unwrap();
+        assert!(
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                untrusted.dial_tcp(&Addr::Socket(tcp_echo)),
+            )
+            .await
+            .unwrap()
+            .is_err(),
+            "tuic without custom CA must fail cert verification"
+        );
+
+        let trusted = build_outbound(&serde_json::json!({
+            "type": "tuic",
+            "tag": "tuic-inline-ca",
+            "server": "127.0.0.1",
+            "server_port": port,
+            "uuid": uuid,
+            "password": "secret",
+            "tls": {
+                "enabled": true,
+                "insecure": false,
+                "server_name": "localhost",
+                "certificate": cert_pem
+            }
+        }))
+        .unwrap()
+        .unwrap();
+        let mut s = tokio::time::timeout(
+            Duration::from_secs(10),
+            trusted.dial_tcp(&Addr::Socket(tcp_echo)),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        s.write_all(b"tuic-ca-ok").await.unwrap();
+        let mut buf = [0u8; 10];
+        tokio::time::timeout(Duration::from_secs(5), s.read_exact(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf, b"tuic-ca-ok");
     }
 }

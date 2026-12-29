@@ -14,8 +14,9 @@
 //! content-type are validated; chunked framing does not exist in H3.
 //!
 //! TLS options honoured from the server `tls` object: `server_name`
-//! (SNI/verification name override) and `insecure`. Other TLS fields are
-//! rejected by the caller in dns.rs rather than silently ignored.
+//! (SNI/verification name override), `insecure`, `certificate`, and
+//! `certificate_path`. Other TLS fields are rejected by the caller in
+//! dns.rs rather than silently ignored.
 
 use anyhow::{anyhow, Result};
 use std::net::SocketAddr;
@@ -43,6 +44,7 @@ const MAX_PEER_CONTROL_FRAME: u64 = 64 * 1024;
 pub struct DnsTlsOpts {
     pub server_name: Option<String>,
     pub insecure: bool,
+    pub ca_pem: Option<String>,
 }
 
 #[derive(Debug)]
@@ -90,9 +92,12 @@ impl rustls::client::danger::ServerCertVerifier for NoVerify {
     }
 }
 
-fn quic_client_config(alpn: &[u8], insecure: bool) -> Result<quinn::ClientConfig> {
+fn quic_client_config(alpn: &[u8], tls: &DnsTlsOpts) -> Result<quinn::ClientConfig> {
     let provider = Arc::new(crate::tls_util::ring_provider());
-    let mut cfg = if insecure {
+    let mut cfg = if tls.insecure {
+        if let Some(pem) = tls.ca_pem.as_deref() {
+            let _ = crate::tls_util::root_cert_store_with_pem(Some(pem))?;
+        }
         rustls::ClientConfig::builder_with_provider(provider)
             .with_protocol_versions(&[&rustls::version::TLS13])
             .map_err(|e| anyhow!("dns quic tls: {e}"))?
@@ -100,9 +105,7 @@ fn quic_client_config(alpn: &[u8], insecure: bool) -> Result<quinn::ClientConfig
             .with_custom_certificate_verifier(Arc::new(NoVerify))
             .with_no_client_auth()
     } else {
-        let roots = rustls::RootCertStore {
-            roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
-        };
+        let roots = crate::tls_util::root_cert_store_with_pem(tls.ca_pem.as_deref())?;
         rustls::ClientConfig::builder_with_provider(provider)
             .with_protocol_versions(&[&rustls::version::TLS13])
             .map_err(|e| anyhow!("dns quic tls: {e}"))?
@@ -119,7 +122,7 @@ async fn connect(
     target: SocketAddr,
     server_name: &str,
     alpn: &[u8],
-    insecure: bool,
+    tls: &DnsTlsOpts,
 ) -> Result<quinn::Connection> {
     let bind: SocketAddr = if target.is_ipv6() {
         "[::]:0".parse().unwrap()
@@ -127,7 +130,7 @@ async fn connect(
         "0.0.0.0:0".parse().unwrap()
     };
     let mut endpoint = quinn::Endpoint::client(bind)?;
-    endpoint.set_default_client_config(quic_client_config(alpn, insecure)?);
+    endpoint.set_default_client_config(quic_client_config(alpn, tls)?);
     let conn = tokio::time::timeout(TIMEOUT, endpoint.connect(target, server_name)?)
         .await
         .map_err(|_| anyhow!("dns quic connect timeout to {target}"))?
@@ -147,7 +150,7 @@ pub async fn query_doq(
         return Err(anyhow!("doq: query too short"));
     }
     let server_name = tls.server_name.as_deref().unwrap_or(host);
-    let conn = connect(target, server_name, b"doq", tls.insecure).await?;
+    let conn = connect(target, server_name, b"doq", tls).await?;
     let result = tokio::time::timeout(TIMEOUT, async {
         let (mut send, mut recv) = conn
             .open_bi()
@@ -490,7 +493,7 @@ pub async fn query_doh3(
     req: &[u8],
 ) -> Result<Vec<u8>> {
     let server_name = tls.server_name.as_deref().unwrap_or(host);
-    let conn = connect(target, server_name, b"h3", tls.insecure).await?;
+    let conn = connect(target, server_name, b"h3", tls).await?;
     let authority = headers
         .iter()
         .find(|(k, _)| k.eq_ignore_ascii_case("host"))
@@ -775,6 +778,7 @@ mod tests {
         let tls = DnsTlsOpts {
             server_name: None,
             insecure: true,
+            ca_pem: None,
         };
         let resp = query_doq(addr, "localhost", &tls, &dns_query())
             .await
@@ -846,6 +850,7 @@ mod tests {
         let tls = DnsTlsOpts {
             server_name: None,
             insecure: true,
+            ca_pem: None,
         };
         let resp = query_doh3(
             addr,
@@ -918,6 +923,7 @@ mod tests {
         let tls = DnsTlsOpts {
             server_name: None,
             insecure: true,
+            ca_pem: None,
         };
         let err = query_doh3(
             addr,
@@ -965,6 +971,7 @@ mod tests {
         let tls = DnsTlsOpts {
             server_name: None,
             insecure: true,
+            ca_pem: None,
         };
         let err = query_doh3(
             addr,
@@ -987,5 +994,38 @@ mod tests {
                 .is_err(),
             "request stream must not be opened before peer SETTINGS"
         );
+    }
+
+    #[test]
+    fn dns_quic_client_config_custom_ca_and_errors() {
+        let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let cert_pem = certified.cert.pem();
+
+        let ok_tls = DnsTlsOpts {
+            server_name: Some("localhost".to_string()),
+            insecure: false,
+            ca_pem: Some(cert_pem.clone()),
+        };
+        assert!(quic_client_config(b"doq", &ok_tls).is_ok());
+        assert!(quic_client_config(b"h3", &ok_tls).is_ok());
+
+        for bad_pem in [
+            "not a pem",
+            "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----",
+        ] {
+            let bad_tls = DnsTlsOpts {
+                server_name: None,
+                insecure: false,
+                ca_pem: Some(bad_pem.to_string()),
+            };
+            assert!(
+                quic_client_config(b"doq", &bad_tls).is_err(),
+                "doq invalid CA PEM must error: {bad_pem:?}"
+            );
+            assert!(
+                quic_client_config(b"h3", &bad_tls).is_err(),
+                "doh3 invalid CA PEM must error: {bad_pem:?}"
+            );
+        }
     }
 }

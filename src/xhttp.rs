@@ -2965,6 +2965,7 @@ async fn quic_dial(cfg: &XhttpConfig, tls_cfg: &Value, server: &Addr) -> Result<
     let provider = Arc::new(crate::tls_util::ring_provider());
     let insecure = b_strict(tls_cfg, "insecure", "xhttp tls")?;
     let mut config = if insecure {
+        crate::tls_util::validate_client_ca(tls_cfg)?;
         rustls::ClientConfig::builder_with_provider(provider.clone())
             .with_protocol_versions(&[&rustls::version::TLS13])
             .map_err(|e| anyhow!("quic tls versions: {e}"))?
@@ -2972,19 +2973,7 @@ async fn quic_dial(cfg: &XhttpConfig, tls_cfg: &Value, server: &Addr) -> Result<
             .with_custom_certificate_verifier(Arc::new(crate::tls_util::NoVerify(provider)))
             .with_no_client_auth()
     } else {
-        let mut roots = rustls::RootCertStore::empty();
-        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        if let Some(pem) =
-            crate::tls_util::pem_from_cfg(tls_cfg, "certificate", "certificate_path")?
-        {
-            for (label, der) in crate::tls_util::parse_pem(&pem) {
-                if label == "CERTIFICATE" {
-                    roots
-                        .add(rustls::pki_types::CertificateDer::from(der))
-                        .map_err(|e| anyhow!("custom CA cert: {e}"))?;
-                }
-            }
-        }
+        let roots = crate::tls_util::client_root_cert_store(tls_cfg)?;
         rustls::ClientConfig::builder_with_provider(provider)
             .with_protocol_versions(&[&rustls::version::TLS13])
             .map_err(|e| anyhow!("quic tls versions: {e}"))?

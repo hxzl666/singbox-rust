@@ -3252,8 +3252,9 @@ fn parse_predefined_record(line: &str) -> Result<PredefinedRecord> {
     })
 }
 
-/// TLS options for DoQ/DoH3 servers. Only `enabled`, `server_name` and
-/// `insecure` are wired; anything else is an explicit error, not a swallow.
+/// TLS options for DoQ/DoH3 servers. `enabled`, `server_name`, `insecure`,
+/// `certificate`, and `certificate_path` are wired; anything else is an
+/// explicit error, not a swallow.
 fn parse_dns_tls(v: &Value, tag: &str) -> Result<crate::dns_quic::DnsTlsOpts> {
     let mut opts = crate::dns_quic::DnsTlsOpts::default();
     let Some(tls) = v.get("tls").filter(|t| !t.is_null()) else {
@@ -3264,10 +3265,10 @@ fn parse_dns_tls(v: &Value, tag: &str) -> Result<crate::dns_quic::DnsTlsOpts> {
     };
     for k in map.keys() {
         match k.as_str() {
-            "enabled" | "server_name" | "insecure" => {}
+            "enabled" | "server_name" | "insecure" | "certificate" | "certificate_path" => {}
             other => {
                 return Err(anyhow!(
-                    "dns server '{tag}': tls.{other} unsupported for quic/h3 dns in this kernel (only server_name/insecure wired)"
+                    "dns server '{tag}': tls.{other} unsupported for quic/h3 dns in this kernel (only server_name/insecure/certificate/certificate_path wired)"
                 ))
             }
         }
@@ -3287,6 +3288,12 @@ fn parse_dns_tls(v: &Value, tag: &str) -> Result<crate::dns_quic::DnsTlsOpts> {
         crate::core::check_server_name(name, &format!("{tls_ctx}.server_name"))?;
     }
     opts.insecure = crate::core::b_strict(tls, "insecure", &tls_ctx)?;
+    opts.ca_pem = crate::tls_util::pem_from_cfg(tls, "certificate", "certificate_path")
+        .map_err(|e| anyhow!("dns server '{tag}': {e}"))?;
+    if let Some(pem) = opts.ca_pem.as_deref() {
+        crate::tls_util::root_cert_store_with_pem(Some(pem))
+            .map_err(|e| anyhow!("dns server '{tag}': {e}"))?;
+    }
     Ok(opts)
 }
 

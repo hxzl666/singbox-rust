@@ -3784,7 +3784,8 @@ fn validate_outbound_tls(v: &Value) -> Result<(String, Option<String>)> {
     crate::core::check_server_name(&server_name, "naive outbound tls.server_name")?;
     let trusted_ca_pem = pem_from_tls_cfg(tls, "certificate", "certificate_path")?;
     if let Some(pem) = &trusted_ca_pem {
-        let _ = decode_pem_certs(pem)?;
+        let _ = crate::tls_util::root_cert_store_with_pem(Some(pem))
+            .map_err(|e| anyhow!("naive outbound tls: {e}"))?;
     }
     Ok((server_name, trusted_ca_pem))
 }
@@ -4377,15 +4378,8 @@ impl NaiveOutbound {
     }
 
     fn build_h3_client_config(&self) -> Result<quinn::ClientConfig> {
-        let mut roots = rustls::RootCertStore::empty();
-        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        if let Some(ca_pem) = &self.trusted_ca_pem {
-            for cert in decode_pem_certs(ca_pem)? {
-                roots
-                    .add(cert)
-                    .map_err(|e| anyhow!("naive h3 custom CA cert: {e}"))?;
-            }
-        }
+        let roots = crate::tls_util::root_cert_store_with_pem(self.trusted_ca_pem.as_deref())
+            .map_err(|e| anyhow!("naive h3 {e}"))?;
         let provider = quic_crypto_provider();
         let mut tls = rustls::ClientConfig::builder_with_provider(provider)
             .with_protocol_versions(&[&rustls::version::TLS13])?
