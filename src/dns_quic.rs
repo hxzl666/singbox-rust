@@ -348,8 +348,10 @@ fn parse_h3_response(raw: &[u8]) -> Result<Vec<u8>> {
                 for (k, v) in qpack_decode(payload)? {
                     if k == ":status" {
                         status = Some(v);
-                    } else if k.eq_ignore_ascii_case("content-type") {
-                        content_type = Some(v);
+                    } else if k.eq_ignore_ascii_case("content-type")
+                        && content_type.replace(v).is_some()
+                    {
+                        return Err(anyhow!("doh3: duplicate content-type"));
                     }
                 }
             }
@@ -362,13 +364,17 @@ fn parse_h3_response(raw: &[u8]) -> Result<Vec<u8>> {
         Some(other) => return Err(anyhow!("doh3 HTTP status {other}")),
         None => return Err(anyhow!("doh3: no :status in response")),
     }
-    if let Some(ct) = content_type {
-        if !ct
-            .to_ascii_lowercase()
-            .starts_with("application/dns-message")
-        {
-            return Err(anyhow!("doh3: unexpected content-type {ct}"));
-        }
+    // RFC 8484 §4.2.1: the response media type is exactly
+    // `application/dns-message`. A missing header is not a DNS
+    // message, and a prefix match would wrongly accept e.g.
+    // `application/dns-messageevil`; only `;`-parameters (RFC 9110
+    // §8.3) may follow the media type.
+    let Some(ct) = content_type else {
+        return Err(anyhow!("doh3: missing content-type"));
+    };
+    let media_type = ct.split(';').next().unwrap_or("").trim();
+    if !media_type.eq_ignore_ascii_case("application/dns-message") {
+        return Err(anyhow!("doh3: unexpected content-type {ct}"));
     }
     if body.len() < 12 {
         return Err(anyhow!(
@@ -403,6 +409,57 @@ mod tests {
         assert_eq!(parse_h3_response(&raw).unwrap(), dns);
         let bad = h3_frame(0x01, &qpack_encode(&[(":status".into(), "500".into())]));
         assert!(parse_h3_response(&bad).is_err());
+    }
+
+    #[test]
+    fn doh3_content_type_must_be_exact_dns_message() {
+        let dns = vec![0u8; 12];
+        let build = |headers: Vec<(String, String)>| {
+            let mut raw = h3_frame(0x01, &qpack_encode(&headers));
+            raw.extend(h3_frame(0x00, &dns));
+            raw
+        };
+        let status = (":status".to_string(), "200".to_string());
+        // Missing content-type: rejected (previously accepted).
+        assert!(parse_h3_response(&build(vec![status.clone()])).is_err());
+        for ct in [
+            // Prefix lookalikes must not pass.
+            "application/dns-messageevil",
+            "application/dns-message2",
+            "application/dns-message/",
+            "text/html",
+            "",
+        ] {
+            let raw = build(vec![
+                status.clone(),
+                ("content-type".into(), ct.to_string()),
+            ]);
+            assert!(parse_h3_response(&raw).is_err(), "ct {ct:?} must reject");
+        }
+        for ct in [
+            "application/dns-message",
+            "Application/DNS-Message",
+            // RFC 9110 media-type parameters after ';' are allowed.
+            "application/dns-message; charset=binary",
+            "application/dns-message ;foo=bar",
+        ] {
+            let raw = build(vec![
+                status.clone(),
+                ("content-type".into(), ct.to_string()),
+            ]);
+            assert_eq!(
+                parse_h3_response(&raw).unwrap(),
+                dns,
+                "ct {ct:?} must accept"
+            );
+        }
+        // Duplicate content-type is ambiguous: rejected.
+        let dup = build(vec![
+            status,
+            ("content-type".into(), "application/dns-message".into()),
+            ("content-type".into(), "application/dns-message".into()),
+        ]);
+        assert!(parse_h3_response(&dup).is_err());
     }
     fn test_server(alpn: &[u8]) -> (quinn::Endpoint, SocketAddr) {
         let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();

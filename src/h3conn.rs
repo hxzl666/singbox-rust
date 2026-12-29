@@ -9,7 +9,11 @@
 //!   a `SETTINGS` frame (`0x04`) with `QPACK_MAX_TABLE_CAPACITY = 0` and
 //!   `QPACK_BLOCKED_STREAMS = 0`, plus QPACK encoder (`0x02`) and decoder
 //!   (`0x03`) streams. All three critical streams remain open for the lifetime
-//!   of the connection.
+//!   of the connection. Peer `SETTINGS` is enforced (RFC 9114 §6.2.1): it must
+//!   be the first control-stream frame, client `connect` waits for it (bounded)
+//!   before any request can be sent, and the server dispatches no request
+//!   before it arrives; a peer that never sends it is closed with
+//!   `H3_MISSING_SETTINGS` (`0x10a`).
 //! - Request/response framing: `HEADERS` (`0x01`, QPACK static table / literals)
 //!   followed by zero or more `DATA` (`0x00`) frames; stream FIN signals end of
 //!   body. Unknown frame types (including reserved/GREASE types) are skipped up
@@ -105,6 +109,12 @@ const DEFAULT_MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_RESPONSE_HEADER_BYTES: usize = 256 * 1024;
 /// Maximum payload accepted for a `SETTINGS` frame (64 KiB).
 const MAX_SETTINGS_BYTES: u64 = 64 * 1024;
+/// Bounded wait for the peer's control-stream `SETTINGS` (RFC 9114
+/// §6.2.1: each side MUST send SETTINGS as the first frame on its
+/// control stream). Requests are neither sent (client) nor
+/// dispatched (server) before it arrives; on expiry the connection
+/// is closed with `H3_MISSING_SETTINGS`.
+const PEER_SETTINGS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 /// Maximum length of a single skipped unknown or trailer frame (16 MiB).
 const MAX_FRAME_SKIP_BYTES: u64 = 16 * 1024 * 1024;
 /// Maximum `DATA` frame chunk size for outbound writes and inbound channel chunks (16 KiB).
@@ -592,9 +602,105 @@ enum UniRole {
     Server,
 }
 
+#[derive(Clone)]
+enum PeerSettingsState {
+    Pending,
+    Received,
+    Failed(u32, String),
+}
+
+/// Gate on the peer's control-stream `SETTINGS` frame.
+///
+/// RFC 9114 §6.2.1: the first frame on each control stream MUST be
+/// SETTINGS, and §7.2.4: an endpoint that receives a control stream
+/// whose first frame is not SETTINGS MUST treat it as
+/// `H3_MISSING_SETTINGS`. A peer that never opens a control stream
+/// (or delays SETTINGS) must not get requests processed either:
+/// client `connect` waits on this gate before returning, and the
+/// server waits on it before dispatching each request stream, both
+/// with a bounded timeout after which the connection is closed
+/// with `H3_MISSING_SETTINGS`.
+struct PeerSettingsGate {
+    state: std::sync::Mutex<PeerSettingsState>,
+    notify: Notify,
+}
+
+impl PeerSettingsGate {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: std::sync::Mutex::new(PeerSettingsState::Pending),
+            notify: Notify::new(),
+        })
+    }
+
+    fn mark_received(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(*state, PeerSettingsState::Pending) {
+            *state = PeerSettingsState::Received;
+            drop(state);
+            self.notify.notify_waiters();
+        }
+    }
+
+    fn mark_failed(&self, code: u32, msg: String) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(*state, PeerSettingsState::Pending) {
+            *state = PeerSettingsState::Failed(code, msg);
+            drop(state);
+            self.notify.notify_waiters();
+        }
+    }
+
+    fn is_received(&self) -> bool {
+        matches!(
+            *self.state.lock().unwrap_or_else(|e| e.into_inner()),
+            PeerSettingsState::Received
+        )
+    }
+
+    /// Wait until SETTINGS arrives or a protocol error settles the
+    /// gate. Callers apply their own timeout.
+    async fn wait(&self) -> std::result::Result<(), (u32, String)> {
+        loop {
+            // Register for wakeup before checking state so a mark
+            // racing the check cannot be missed.
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            match &*self.state.lock().unwrap_or_else(|e| e.into_inner()) {
+                PeerSettingsState::Received => return Ok(()),
+                PeerSettingsState::Failed(code, msg) => return Err((*code, msg.clone())),
+                PeerSettingsState::Pending => {}
+            }
+            notified.await;
+        }
+    }
+}
+
 enum UniEvent {
     Goaway,
     ProtocolError(u32, String),
+}
+
+/// Shared per-connection state for the peer's critical
+/// unidirectional streams (control + QPACK encoder/decoder).
+#[derive(Clone)]
+struct PeerUniState {
+    seen_control: Arc<AtomicBool>,
+    seen_qpack_enc: Arc<AtomicBool>,
+    seen_qpack_dec: Arc<AtomicBool>,
+    settings_gate: Arc<PeerSettingsGate>,
+}
+
+impl PeerUniState {
+    fn new() -> Self {
+        Self {
+            seen_control: Arc::new(AtomicBool::new(false)),
+            seen_qpack_enc: Arc::new(AtomicBool::new(false)),
+            seen_qpack_dec: Arc::new(AtomicBool::new(false)),
+            settings_gate: PeerSettingsGate::new(),
+        }
+    }
 }
 
 async fn drain_discard(recv: &mut quinn::RecvStream) -> Result<()> {
@@ -621,9 +727,7 @@ async fn handle_peer_uni_stream(
     mut recv: quinn::RecvStream,
     conn: quinn::Connection,
     role: UniRole,
-    seen_control: Arc<AtomicBool>,
-    seen_qpack_enc: Arc<AtomicBool>,
-    seen_qpack_dec: Arc<AtomicBool>,
+    peer: PeerUniState,
     on_event: impl Fn(UniEvent),
 ) {
     let stream_type = match read_varint_opt(&mut recv).await {
@@ -633,7 +737,7 @@ async fn handle_peer_uni_stream(
 
     match stream_type {
         UNI_CONTROL => {
-            if seen_control.swap(true, Ordering::AcqRel) {
+            if peer.seen_control.swap(true, Ordering::AcqRel) {
                 on_event(UniEvent::ProtocolError(
                     H3_STREAM_CREATION_ERROR,
                     "duplicate control stream".into(),
@@ -648,10 +752,17 @@ async fn handle_peer_uni_stream(
                     Ok(Some(ty)) => ty,
                     Ok(None) => {
                         if conn.close_reason().is_none() {
-                            on_event(UniEvent::ProtocolError(
-                                H3_CLOSED_CRITICAL_STREAM,
-                                "peer closed control stream".into(),
-                            ));
+                            // Closed before any SETTINGS frame: the
+                            // mandatory first frame never arrived.
+                            let (code, msg) = if got_settings {
+                                (H3_CLOSED_CRITICAL_STREAM, "peer closed control stream")
+                            } else {
+                                (
+                                    H3_MISSING_SETTINGS,
+                                    "peer closed control stream before SETTINGS",
+                                )
+                            };
+                            on_event(UniEvent::ProtocolError(code, msg.into()));
                         }
                         return;
                     }
@@ -700,6 +811,7 @@ async fn handle_peer_uni_stream(
                         return;
                     }
                     got_settings = true;
+                    peer.settings_gate.mark_received();
                     continue;
                 }
 
@@ -765,7 +877,7 @@ async fn handle_peer_uni_stream(
             }
         }
         UNI_QPACK_ENCODER => {
-            if seen_qpack_enc.swap(true, Ordering::AcqRel) {
+            if peer.seen_qpack_enc.swap(true, Ordering::AcqRel) {
                 on_event(UniEvent::ProtocolError(
                     H3_STREAM_CREATION_ERROR,
                     "duplicate QPACK encoder stream".into(),
@@ -780,7 +892,7 @@ async fn handle_peer_uni_stream(
             }
         }
         UNI_QPACK_DECODER => {
-            if seen_qpack_dec.swap(true, Ordering::AcqRel) {
+            if peer.seen_qpack_dec.swap(true, Ordering::AcqRel) {
                 on_event(UniEvent::ProtocolError(
                     H3_STREAM_CREATION_ERROR,
                     "duplicate QPACK decoder stream".into(),
@@ -1495,9 +1607,7 @@ async fn read_first_headers_block_inner(
 struct ClientInner {
     conn: quinn::Connection,
     closed: AtomicBool,
-    seen_control: Arc<AtomicBool>,
-    seen_qpack_enc: Arc<AtomicBool>,
-    seen_qpack_dec: Arc<AtomicBool>,
+    peer_uni: PeerUniState,
 }
 
 #[derive(Clone)]
@@ -1508,16 +1618,25 @@ pub struct H3ClientConn {
 impl H3ClientConn {
     /// Wrap an established QUIC connection (ALPN `h3` already negotiated by
     /// caller), open H3 control stream + QPACK encoder/decoder streams,
-    /// send `SETTINGS`, and spawn a background task draining server
-    /// unidirectional streams.
+    /// send `SETTINGS`, spawn a background task draining server
+    /// unidirectional streams, and wait (bounded) for the server's own
+    /// control-stream `SETTINGS` before returning: no request may be
+    /// sent to a peer that has not sent SETTINGS (RFC 9114 §6.2.1).
+    /// A peer that never sends it fails `connect` and the connection
+    /// is closed with `H3_MISSING_SETTINGS`.
     pub async fn connect(conn: quinn::Connection) -> Result<Self> {
+        Self::connect_with_settings_timeout(conn, PEER_SETTINGS_TIMEOUT).await
+    }
+
+    async fn connect_with_settings_timeout(
+        conn: quinn::Connection,
+        settings_timeout: std::time::Duration,
+    ) -> Result<Self> {
         let uni_send = open_local_uni_streams(&conn).await?;
         let inner = Arc::new(ClientInner {
             conn: conn.clone(),
             closed: AtomicBool::new(false),
-            seen_control: Arc::new(AtomicBool::new(false)),
-            seen_qpack_enc: Arc::new(AtomicBool::new(false)),
-            seen_qpack_dec: Arc::new(AtomicBool::new(false)),
+            peer_uni: PeerUniState::new(),
         });
 
         let driver_inner = Arc::downgrade(&inner);
@@ -1548,15 +1667,14 @@ impl H3ClientConn {
                                 recv,
                                 inner.conn.clone(),
                                 UniRole::Client,
-                                inner.seen_control.clone(),
-                                inner.seen_qpack_enc.clone(),
-                                inner.seen_qpack_dec.clone(),
+                                inner.peer_uni.clone(),
                                 |ev| match ev {
                                     UniEvent::Goaway => {
                                         // Mark closed for new requests; keep QUIC conn alive for in-flight streams.
                                         inner.closed.store(true, Ordering::Release);
                                     }
                                     UniEvent::ProtocolError(code, msg) => {
+                                        inner.peer_uni.settings_gate.mark_failed(code, msg.clone());
                                         inner.closed.store(true, Ordering::Release);
                                         inner.conn.close(code.into(), msg.as_bytes());
                                     }
@@ -1566,6 +1684,10 @@ impl H3ClientConn {
                         });
                     }
                     Err(_) => {
+                        driver_inner.peer_uni.settings_gate.mark_failed(
+                            H3_MISSING_SETTINGS,
+                            "connection closed before peer SETTINGS".into(),
+                        );
                         driver_inner.closed.store(true, Ordering::Release);
                         break;
                     }
@@ -1573,7 +1695,24 @@ impl H3ClientConn {
             }
         });
 
-        Ok(Self { inner })
+        // Enforce peer SETTINGS before any request can be sent.
+        match tokio::time::timeout(settings_timeout, inner.peer_uni.settings_gate.wait()).await {
+            Ok(Ok(())) => Ok(Self { inner }),
+            Ok(Err((code, msg))) => {
+                inner.closed.store(true, Ordering::Release);
+                inner.conn.close(code.into(), msg.as_bytes());
+                bail!("h3 peer SETTINGS rejected ({code:#x}): {msg}");
+            }
+            Err(_) => {
+                inner.closed.store(true, Ordering::Release);
+                inner
+                    .conn
+                    .close(H3_MISSING_SETTINGS.into(), b"peer did not send SETTINGS");
+                bail!(
+                    "h3 peer did not send SETTINGS within {settings_timeout:?} (H3_MISSING_SETTINGS)"
+                );
+            }
+        }
     }
 
     /// Open a new HTTP/3 request stream, send the request `HEADERS` frame, and
@@ -1583,6 +1722,11 @@ impl H3ClientConn {
     pub async fn request(&self, req: HttpRequest, end_of_stream: bool) -> Result<ClientExchange> {
         if self.is_closed() {
             bail!("h3 client connection is closed");
+        }
+        // Defence in depth: connect() already waited for peer
+        // SETTINGS, but never send a request without it.
+        if !self.inner.peer_uni.settings_gate.is_received() {
+            bail!("h3 peer SETTINGS not received (H3_MISSING_SETTINGS)");
         }
         let header_frame = encode_request_headers(&req)?;
         let (mut send, mut recv) = self
@@ -1792,6 +1936,15 @@ pub async fn serve(
     handler: ServerHandler,
     max_header_bytes: usize,
 ) -> Result<()> {
+    serve_with_settings_timeout(conn, handler, max_header_bytes, PEER_SETTINGS_TIMEOUT).await
+}
+
+async fn serve_with_settings_timeout(
+    conn: quinn::Connection,
+    handler: ServerHandler,
+    max_header_bytes: usize,
+    settings_timeout: std::time::Duration,
+) -> Result<()> {
     let max_headers = if max_header_bytes == 0 {
         DEFAULT_MAX_HEADER_BYTES
     } else {
@@ -1809,14 +1962,26 @@ pub async fn serve(
         }
     };
 
-    let seen_control = Arc::new(AtomicBool::new(false));
-    let seen_qpack_enc = Arc::new(AtomicBool::new(false));
-    let seen_qpack_dec = Arc::new(AtomicBool::new(false));
+    let peer_uni = PeerUniState::new();
+    let settings_gate = peer_uni.settings_gate.clone();
+    let settings_deadline = tokio::time::Instant::now() + settings_timeout;
     let (proto_err_tx, mut proto_err_rx) = watch::channel::<Option<(u32, String)>>(None);
 
     loop {
         tokio::select! {
             biased;
+            // Peer never sent control-stream SETTINGS: close with
+            // H3_MISSING_SETTINGS even if it also never sent a
+            // request (bounded wait, RFC 9114 §6.2.1).
+            _ = tokio::time::sleep_until(settings_deadline), if !settings_gate.is_received() => {
+                conn.close(
+                    H3_MISSING_SETTINGS.into(),
+                    b"peer did not send SETTINGS",
+                );
+                bail!(
+                    "h3 protocol error ({H3_MISSING_SETTINGS:#x}): peer did not send SETTINGS within {settings_timeout:?}"
+                );
+            }
             changed = proto_err_rx.changed() => {
                 if changed.is_ok() {
                     if let Some((code, msg)) = proto_err_rx.borrow().clone() {
@@ -1829,20 +1994,18 @@ pub async fn serve(
                 match uni_res {
                     Ok(recv) => {
                         let conn_c = conn.clone();
-                        let sc = seen_control.clone();
-                        let se = seen_qpack_enc.clone();
-                        let sd = seen_qpack_dec.clone();
+                        let peer = peer_uni.clone();
+                        let gate = settings_gate.clone();
                         let err_tx = proto_err_tx.clone();
                         tokio::spawn(async move {
                             handle_peer_uni_stream(
                                 recv,
                                 conn_c,
                                 UniRole::Server,
-                                sc,
-                                se,
-                                sd,
+                                peer,
                                 |ev| {
                                     if let UniEvent::ProtocolError(code, msg) = ev {
+                                        gate.mark_failed(code, msg.clone());
                                         let _ = err_tx.send(Some((code, msg)));
                                     }
                                 },
@@ -1861,8 +2024,39 @@ pub async fn serve(
             bi_res = conn.accept_bi() => {
                 match bi_res {
                     Ok((send, recv)) => {
+                        // Never dispatch a request before the peer's
+                        // SETTINGS arrives (RFC 9114 §6.2.1). The
+                        // wait runs in the stream task so this loop
+                        // keeps accepting the control stream; on
+                        // timeout the serve loop's deadline branch
+                        // closes the connection with
+                        // H3_MISSING_SETTINGS.
                         let h = handler.clone();
-                        tokio::spawn(handle_server_stream(send, recv, h, max_headers));
+                        let gate = settings_gate.clone();
+                        tokio::spawn(async move {
+                            let wait = tokio::time::timeout_at(
+                                settings_deadline,
+                                gate.wait(),
+                            )
+                            .await;
+                            match wait {
+                                Ok(Ok(())) => {
+                                    handle_server_stream(send, recv, h, max_headers).await;
+                                }
+                                Ok(Err((code, _))) => {
+                                    let mut send = send;
+                                    let mut recv = recv;
+                                    let _ = recv.stop(code.into());
+                                    let _ = send.reset(code.into());
+                                }
+                                Err(_) => {
+                                    let mut send = send;
+                                    let mut recv = recv;
+                                    let _ = recv.stop(H3_MISSING_SETTINGS.into());
+                                    let _ = send.reset(H3_MISSING_SETTINGS.into());
+                                }
+                            }
+                        });
                     }
                     Err(e) => {
                         if let Some((code, msg)) = proto_err_rx.borrow().clone() {
@@ -2603,6 +2797,191 @@ mod tests {
 
             client.close();
             srv_task.await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    // ---------- Peer SETTINGS enforcement (H3-SETTINGS-01) ----------
+
+    /// Gate mechanics without UDP (the wire tests below skip where
+    /// UDP loopback is unavailable): pending blocks, received and
+    /// failed both settle waiters, first settlement wins.
+    #[tokio::test]
+    async fn test_peer_settings_gate_states() {
+        let gate = PeerSettingsGate::new();
+        assert!(!gate.is_received());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), gate.wait())
+                .await
+                .is_err(),
+            "pending gate must block"
+        );
+        let waiter = {
+            let gate = gate.clone();
+            tokio::spawn(async move { gate.wait().await })
+        };
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        gate.mark_received();
+        assert!(gate.is_received());
+        assert!(waiter.await.unwrap().is_ok());
+        // A later failure cannot unsettle a received gate.
+        gate.mark_failed(H3_MISSING_SETTINGS, "late".into());
+        assert!(gate.wait().await.is_ok());
+
+        let gate = PeerSettingsGate::new();
+        gate.mark_failed(H3_MISSING_SETTINGS, "no settings".into());
+        assert_eq!(
+            gate.wait().await,
+            Err((H3_MISSING_SETTINGS, "no settings".to_string()))
+        );
+        gate.mark_received();
+        assert!(!gate.is_received());
+    }
+
+    fn raw_get_headers() -> Vec<u8> {
+        encode_request_headers(&HttpRequest {
+            method: "GET".into(),
+            path: "/settings-gate".into(),
+            authority: "gate.test".into(),
+            headers: vec![],
+        })
+        .unwrap()
+    }
+
+    /// Raw client sends a request without ever opening a control
+    /// stream: the handler must not run and serve() must fail with
+    /// H3_MISSING_SETTINGS once the bounded wait expires.
+    #[tokio::test]
+    async fn test_server_rejects_request_without_peer_settings() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let Some((_se, _ce, srv_conn, cli_conn)) = make_quic_pair().await else {
+                return;
+            };
+            let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let calls_h = calls.clone();
+            let handler: ServerHandler = Arc::new(move |ex| {
+                calls_h.fetch_add(1, Ordering::SeqCst);
+                drop(ex);
+            });
+            let srv_task = tokio::spawn(serve_with_settings_timeout(
+                srv_conn,
+                handler,
+                0,
+                Duration::from_millis(400),
+            ));
+            // No control stream / SETTINGS from the raw client.
+            let (mut send, _recv) = cli_conn.open_bi().await.unwrap();
+            send.write_all(&raw_get_headers()).await.unwrap();
+            send.finish().unwrap();
+
+            let err = srv_task.await.unwrap().unwrap_err().to_string();
+            assert!(
+                err.contains("0x10a"),
+                "expected H3_MISSING_SETTINGS, got: {err}"
+            );
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                0,
+                "handler must not run before peer SETTINGS"
+            );
+            // Client observes the connection close with that code.
+            match cli_conn.closed().await {
+                quinn::ConnectionError::ApplicationClosed(ac) => {
+                    assert_eq!(ac.error_code, H3_MISSING_SETTINGS.into());
+                }
+                other => panic!("expected ApplicationClosed, got {other:?}"),
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    /// Raw client that does send SETTINGS first gets its request
+    /// dispatched normally.
+    #[tokio::test]
+    async fn test_server_dispatches_after_peer_settings() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let Some((_se, _ce, srv_conn, cli_conn)) = make_quic_pair().await else {
+                return;
+            };
+            let srv_task = tokio::spawn(serve_with_settings_timeout(
+                srv_conn,
+                echo_handler(),
+                0,
+                Duration::from_millis(400),
+            ));
+            let mut ctrl = cli_conn.open_uni().await.unwrap();
+            ctrl.write_all(&encode_control_settings_prefix().unwrap())
+                .await
+                .unwrap();
+            let (mut send, mut recv) = cli_conn.open_bi().await.unwrap();
+            send.write_all(&raw_get_headers()).await.unwrap();
+            send.finish().unwrap();
+            let block = read_first_headers_block(&mut recv, DEFAULT_MAX_HEADER_BYTES)
+                .await
+                .unwrap();
+            let head = decode_response_headers(&block, DEFAULT_MAX_HEADER_BYTES).unwrap();
+            assert_eq!(head.status, 201);
+            cli_conn.close(H3_NO_ERROR.into(), b"done");
+            srv_task.await.unwrap().unwrap();
+            drop(ctrl);
+        })
+        .await
+        .unwrap();
+    }
+
+    /// Client connect() must not succeed (so no request can be sent)
+    /// when the server never sends SETTINGS, nor when its control
+    /// stream's first frame is not SETTINGS; both close with
+    /// H3_MISSING_SETTINGS.
+    #[tokio::test]
+    async fn test_client_connect_requires_peer_settings() {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            // Case 1: server sends nothing at all.
+            let Some((_se, _ce, srv_conn, cli_conn)) = make_quic_pair().await else {
+                return;
+            };
+            let srv_wait = tokio::spawn(async move { srv_conn.closed().await });
+            let err =
+                H3ClientConn::connect_with_settings_timeout(cli_conn, Duration::from_millis(400))
+                    .await
+                    .err()
+                    .expect("connect without peer SETTINGS must fail")
+                    .to_string();
+            assert!(err.contains("SETTINGS"), "unexpected error: {err}");
+            match srv_wait.await.unwrap() {
+                quinn::ConnectionError::ApplicationClosed(ac) => {
+                    assert_eq!(ac.error_code, H3_MISSING_SETTINGS.into());
+                }
+                other => panic!("expected ApplicationClosed, got {other:?}"),
+            }
+
+            // Case 2: first control-stream frame is GOAWAY, not SETTINGS.
+            let Some((_se, _ce, srv_conn, cli_conn)) = make_quic_pair().await else {
+                return;
+            };
+            let srv_task = tokio::spawn(async move {
+                let mut ctrl = srv_conn.open_uni().await.unwrap();
+                let mut buf = vec![UNI_CONTROL as u8];
+                buf.extend(encode_frame(FRAME_GOAWAY, &[4]).unwrap());
+                ctrl.write_all(&buf).await.unwrap();
+                let reason = srv_conn.closed().await;
+                drop(ctrl);
+                reason
+            });
+            let err = H3ClientConn::connect_with_settings_timeout(cli_conn, Duration::from_secs(5))
+                .await
+                .err()
+                .expect("connect with non-SETTINGS first frame must fail")
+                .to_string();
+            assert!(err.contains("0x10a"), "unexpected error: {err}");
+            match srv_task.await.unwrap() {
+                quinn::ConnectionError::ApplicationClosed(ac) => {
+                    assert_eq!(ac.error_code, H3_MISSING_SETTINGS.into());
+                }
+                other => panic!("expected ApplicationClosed, got {other:?}"),
+            }
         })
         .await
         .unwrap();

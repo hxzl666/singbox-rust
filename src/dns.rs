@@ -3996,9 +3996,23 @@ fn append_ecs_to_query(query: &[u8], ecs: &ClientSubnet) -> Vec<u8> {
 /// EDNS option (response may depend on it and it is not in the key),
 /// multiple/misplaced OPT, non-zero EDNS version or extended RCODE bits,
 /// any non-OPT record in answer/authority/additional (TSIG, SIG(0), ...),
-/// or malformed sections.
+/// malformed sections, or any header bit outside RD/AD/CD (the three
+/// bits carried in the cache key): QR, opcode, AA, TC, RA, Z and RCODE
+/// must all be zero. Non-QUERY opcodes are already rejected earlier by
+/// `parse_dns_query_details` in `exchange_ctx` (the only caller of the
+/// wire cache), so they can neither read nor populate it; this check
+/// is defence in depth for opcode and additionally keeps AA/TC/RA/Z/
+/// RCODE-bearing queries — which `parse_dns_query_details` lets
+/// through and upstreams may answer differently (e.g. FORMERR) —
+/// from sharing or polluting a normal query's cache entry (DNS-02).
 fn query_wire_cacheable(query: &[u8], qtype: u16) -> Option<Option<(bool, u16)>> {
     if matches!(qtype, QTYPE_OPT | 251 | 252 | 255) || query.len() < 12 {
+        return None;
+    }
+    let flags = u16::from_be_bytes([query[2], query[3]]);
+    // Only RD (0x0100), AD (0x0020) and CD (0x0010) may be set; they
+    // are part of the wire cache key. Everything else bypasses.
+    if flags & !0x0130 != 0 {
         return None;
     }
     let qdcount = u16::from_be_bytes([query[4], query[5]]) as usize;
@@ -5846,6 +5860,113 @@ mod tests {
         qt.truncate(qt.len() - 3);
         assert_eq!(query_wire_cacheable(&qt, QTYPE_A), None);
         assert_eq!(query_wire_cacheable(&[0u8; 5], QTYPE_A), None);
+    }
+
+    /// DNS-02: header bits outside RD/AD/CD (which are in the cache
+    /// key) must bypass the wire cache in both directions — opcode
+    /// above all, plus QR/AA/TC/RA/Z/RCODE, whose upstream answers
+    /// may differ from a normal QUERY's.
+    #[test]
+    fn test_dns02_wire_cacheable_header_bits_bypass() {
+        let q = build_query(0x1003, "example.com", QTYPE_A).unwrap();
+        let with_flags = |flags: u16| {
+            let mut v = q.clone();
+            v[2..4].copy_from_slice(&flags.to_be_bytes());
+            v
+        };
+        // RD/AD/CD in any combination stay cacheable (key carries them).
+        for flags in [0x0000u16, 0x0100, 0x0020, 0x0010, 0x0130] {
+            assert_eq!(
+                query_wire_cacheable(&with_flags(flags), QTYPE_A),
+                Some(None),
+                "flags {flags:#06x} must stay cacheable"
+            );
+        }
+        // QR, every non-zero opcode, AA, TC, RA, Z, RCODE: bypass.
+        let mut bad = vec![0x8000u16, 0x0400, 0x0200, 0x0080, 0x0040];
+        bad.extend((1..=15u16).map(|opcode| opcode << 11));
+        bad.extend(1..=15u16);
+        for flags in bad {
+            assert_eq!(
+                query_wire_cacheable(&with_flags(flags | 0x0100), QTYPE_A),
+                None,
+                "flags {:#06x} must bypass the wire cache",
+                flags | 0x0100
+            );
+        }
+        // The exchange entry point rejects non-QUERY opcodes outright.
+        for opcode in 1..=15u16 {
+            let err = parse_dns_query_details(&with_flags(opcode << 11))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("opcode"), "opcode {opcode}: {err}");
+        }
+    }
+
+    /// DNS-02 regression at the exchange level: an opcode!=0 query
+    /// is rejected before the cache, neither reads a primed entry
+    /// nor populates one a later QUERY could hit.
+    #[tokio::test]
+    async fn test_dns02_exchange_opcode_rejected_and_never_cached() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        #[cfg(unix)]
+        let sock = bind_reuse_udp("127.0.0.1:0".parse().unwrap(), None).unwrap();
+        #[cfg(not(unix))]
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let stub_addr = sock.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = hits.clone();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            loop {
+                let Ok((n, peer)) = sock.recv_from(&mut buf).await else {
+                    break;
+                };
+                let req = &buf[..n];
+                if let Ok((_qname, qtype, _qclass, q_end)) = parse_dns_query_details(req) {
+                    hits_bg.fetch_add(1, Ordering::SeqCst);
+                    let resp = build_synthetic_response_ttl(
+                        req,
+                        q_end,
+                        &[IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2))],
+                        qtype,
+                        300,
+                    );
+                    udp_stub_reply(&sock, stub_addr, &resp, peer).await;
+                }
+            }
+        });
+        let client = DnsClient::new(&json!({
+            "dns": {
+                "servers": [{ "type": "udp", "tag": "s1", "server": "127.0.0.1",
+                              "server_port": stub_addr.port() }],
+                "final": "s1"
+            }
+        }))
+        .unwrap();
+        let q = build_query(0x2002, "opcode02.test", QTYPE_A).unwrap();
+        let mut q_op = q.clone();
+        // opcode=1 (IQUERY) + RD, same qname/qtype/qclass as `q`.
+        q_op[2..4].copy_from_slice(&(0x0100u16 | (1 << 11)).to_be_bytes());
+
+        // Opcode query first: rejected, upstream untouched.
+        let err = client.exchange(&q_op).await.unwrap_err().to_string();
+        assert!(err.contains("opcode"), "unexpected error: {err}");
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+        // Normal QUERY must go upstream (opcode query cached nothing),
+        // then repeat hits the cache.
+        client.exchange(&q).await.unwrap();
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        client.exchange(&q).await.unwrap();
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "repeat QUERY hits cache");
+        // Opcode query against the primed entry: still rejected, not
+        // served the cached QUERY response, upstream untouched.
+        let err = client.exchange(&q_op).await.unwrap_err().to_string();
+        assert!(err.contains("opcode"), "unexpected error: {err}");
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        // Entry unpolluted: normal QUERY still served from cache.
+        client.exchange(&q).await.unwrap();
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
     }
 
     #[test]

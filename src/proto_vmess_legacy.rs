@@ -130,11 +130,83 @@ const AUTH_WINDOW_TS_COUNT: u64 = 2 * AUTH_WINDOW_SECS + 1;
 /// users at alter_id=64) fails closed with a warning instead of
 /// falling back to per-connection scanning.
 const MAX_LEGACY_AUTH_ENTRIES: usize = 1_048_576;
-/// Distinct legacy user sets (inbounds) whose validators are cached.
-/// Evicting a validator drops its consumed-entry state, so a replay
-/// within the window could succeed after eviction or process restart;
-/// in practice the inbound count is far below this cap.
+/// Distinct legacy user sets (inbounds) whose precomputed tables are
+/// cached. Evicting a validator only drops its table (rebuilt on next
+/// use); consumed-auth state lives in the process-global
+/// [`ConsumedAuths`] registry shared by every cached validator, so
+/// eviction can never reopen the replay window.
 const MAX_CACHED_VALIDATORS: usize = 4;
+/// Cap on remembered consumed auth blocks. Entries only ever come
+/// from *successful* authentications and expire with the ±120s
+/// window, so this bounds memory at ~tens of MB worst case. When the
+/// registry is full of unexpired entries, new legacy auths fail
+/// closed instead of evicting an unexpired entry (which would reopen
+/// replay for that block).
+const MAX_CONSUMED_AUTHS: usize = 1_048_576;
+
+/// Process-global set of already-consumed legacy auth blocks,
+/// shared across all cached validators (all legacy user sets).
+///
+/// This is what makes single-use survive validator-cache eviction:
+/// a validator rebuilt after eviction regenerates the full window
+/// table including already-used blocks, but `identify_at` consults
+/// this registry before accepting, so a block consumed under any
+/// user set stays rejected until its timestamp leaves the window.
+/// It also serialises concurrent submissions of the same block
+/// across *different* user sets (same UUID in two inbounds): the
+/// check-and-insert is one critical section, exactly one wins.
+/// A process restart still clears it (upstream has the same
+/// property; the 120s window bounds the exposure).
+struct ConsumedAuths {
+    inner: Mutex<ConsumedAuthsInner>,
+    max_entries: usize,
+}
+
+#[derive(Default)]
+struct ConsumedAuthsInner {
+    /// auth block -> auth timestamp (replayable until ts + window).
+    entries: HashMap<[u8; 16], u64>,
+    last_prune_now: u64,
+}
+
+impl ConsumedAuths {
+    fn new(max_entries: usize) -> Self {
+        Self {
+            inner: Mutex::new(ConsumedAuthsInner::default()),
+            max_entries,
+        }
+    }
+
+    /// Atomically record `auth` (timestamp `ts`) as consumed at wall
+    /// time `now`. Returns false when the block was already consumed
+    /// and is still inside its replay window, or when the registry
+    /// is full of unexpired entries (fail closed, never evict an
+    /// unexpired entry).
+    fn try_consume(&self, auth: &[u8; 16], ts: u64, now: u64) -> bool {
+        let mut inner = self.inner.lock().unwrap();
+        // Expire out-of-window entries at most once per second.
+        if now > inner.last_prune_now {
+            inner.last_prune_now = now;
+            inner
+                .entries
+                .retain(|_, entry_ts| entry_ts.saturating_add(AUTH_WINDOW_SECS) >= now);
+        }
+        if let Some(entry_ts) = inner.entries.get(auth) {
+            if entry_ts.saturating_add(AUTH_WINDOW_SECS) >= now {
+                return false;
+            }
+            // Expired leftover (prune is throttled): replace below.
+        } else if inner.entries.len() >= self.max_entries {
+            tracing::warn!(
+                max_entries = self.max_entries,
+                "vmess legacy: consumed-auth registry full, rejecting legacy auth (fail closed)"
+            );
+            return false;
+        }
+        inner.entries.insert(*auth, ts);
+        true
+    }
+}
 
 /// Precomputed legacy-auth validator for one inbound user set.
 ///
@@ -147,11 +219,13 @@ const MAX_CACHED_VALIDATORS: usize = 4;
 ///   unauthenticated miss is a single hash lookup. The previous
 ///   implementation recomputed up to ~(alter_id+1) x 242 HMACs for
 ///   *every* connection (alter_id=1024: ~248k HMACs per connection).
-/// - A matching entry is consumed (removed) on first use, so the
-///   same auth block cannot be replayed; consumed entries are never
-///   regenerated because generation only adds timestamps beyond
-///   `covered_until`. Entries expire with the window (pruned once
-///   their timestamp leaves ±120s) and the table is capacity-capped
+/// - A matching entry is consumed on first use: removed from the
+///   table *and* recorded in the shared [`ConsumedAuths`] registry,
+///   so the same auth block cannot be replayed even after this
+///   validator is evicted from the cache and its table regenerated,
+///   nor under a different user set containing the same UUID.
+///   Entries expire with the window (pruned once their timestamp
+///   leaves ±120s) and the table is capacity-capped
 ///   (`MAX_LEGACY_AUTH_ENTRIES`, fail closed above it). This is the
 ///   upstream single-use timed-validator semantics: a client whose
 ///   handshake fails after auth must reconnect with a fresh
@@ -165,6 +239,7 @@ struct LegacyAuthValidator {
     chains: Vec<([u8; 16], Vec<[u8; 16]>)>,
     total_ids: usize,
     max_entries: usize,
+    consumed: Arc<ConsumedAuths>,
     inner: Mutex<LegacyAuthInner>,
 }
 
@@ -181,7 +256,21 @@ struct LegacyAuthInner {
 }
 
 impl LegacyAuthValidator {
+    /// Standalone validator with its own consumed registry (tests).
+    #[cfg(test)]
     fn new(users: &[([u8; 16], u32)], max_entries: usize) -> Self {
+        Self::with_consumed(
+            users,
+            max_entries,
+            Arc::new(ConsumedAuths::new(MAX_CONSUMED_AUTHS)),
+        )
+    }
+
+    fn with_consumed(
+        users: &[([u8; 16], u32)],
+        max_entries: usize,
+        consumed: Arc<ConsumedAuths>,
+    ) -> Self {
         let chains: Vec<_> = users
             .iter()
             .filter(|(_, alter_id)| *alter_id > 0)
@@ -192,6 +281,7 @@ impl LegacyAuthValidator {
             chains,
             total_ids,
             max_entries,
+            consumed,
             inner: Mutex::new(LegacyAuthInner::default()),
         }
     }
@@ -274,8 +364,16 @@ impl LegacyAuthValidator {
             // valid, keep the entry for when it enters the window.
             return None;
         }
-        // Consume: single-use, replay of this auth block now fails.
+        // Consume: single-use. The shared registry is the authority
+        // (it survives validator eviction and spans user sets); the
+        // table removal is just the local fast path. Lock order is
+        // always table -> registry, and the registry check-and-insert
+        // is atomic, so concurrent submissions of the same block —
+        // even via different validators — yield exactly one success.
         inner.table.remove(auth);
+        if !self.consumed.try_consume(auth, ts, now) {
+            return None;
+        }
         Some((primary, ts))
     }
 
@@ -290,8 +388,17 @@ impl LegacyAuthValidator {
     }
 }
 
-/// Validators cached per exact legacy user set, LRU-evicted.
+/// Validators cached per exact legacy user set, LRU-evicted. Every
+/// cached validator shares the one process-global consumed registry,
+/// so eviction (table rebuild) never resurrects a consumed block.
 type ValidatorCache = Mutex<Vec<(Vec<([u8; 16], u32)>, Arc<LegacyAuthValidator>)>>;
+
+fn global_consumed() -> Arc<ConsumedAuths> {
+    static CONSUMED: OnceLock<Arc<ConsumedAuths>> = OnceLock::new();
+    CONSUMED
+        .get_or_init(|| Arc::new(ConsumedAuths::new(MAX_CONSUMED_AUTHS)))
+        .clone()
+}
 
 fn validator_for(users: &[([u8; 16], u32)]) -> Arc<LegacyAuthValidator> {
     static CACHE: OnceLock<ValidatorCache> = OnceLock::new();
@@ -303,7 +410,11 @@ fn validator_for(users: &[([u8; 16], u32)]) -> Arc<LegacyAuthValidator> {
         cache.push(entry);
         return validator;
     }
-    let validator = Arc::new(LegacyAuthValidator::new(users, MAX_LEGACY_AUTH_ENTRIES));
+    let validator = Arc::new(LegacyAuthValidator::with_consumed(
+        users,
+        MAX_LEGACY_AUTH_ENTRIES,
+        global_consumed(),
+    ));
     cache.push((users.to_vec(), validator.clone()));
     if cache.len() > MAX_CACHED_VALIDATORS {
         cache.remove(0);
@@ -317,10 +428,18 @@ fn validator_for(users: &[([u8; 16], u32)]) -> Arc<LegacyAuthValidator> {
 /// A successful match consumes the auth block: resubmitting it
 /// (replay) returns None.
 pub fn identify_auth(users: &[([u8; 16], u32)], auth: &[u8; 16]) -> Option<([u8; 16], u64)> {
+    identify_auth_at(users, auth, now_secs())
+}
+
+fn identify_auth_at(
+    users: &[([u8; 16], u32)],
+    auth: &[u8; 16],
+    now: u64,
+) -> Option<([u8; 16], u64)> {
     if users.iter().all(|(_, alter_id)| *alter_id == 0) {
         return None;
     }
-    validator_for(users).identify_at(auth, now_secs())
+    validator_for(users).identify_at(auth, now)
 }
 
 /// AES-128-CFB128 stream.
@@ -1174,6 +1293,89 @@ mod tests {
             .filter_map(|h| h.join().unwrap())
             .count();
         assert_eq!(successes, 1);
+    }
+
+    /// VMESS-01 residual: with >=5 distinct legacy user sets the
+    /// validator LRU (cap 4) evicts the first validator; replaying
+    /// its consumed auth block inside the 120s window must still
+    /// fail because consumed state is process-global, not per
+    /// validator. Uses wall-clock now so the global registry's
+    /// pruning stays consistent with parallel tests.
+    #[test]
+    fn legacy_auth_replay_rejected_after_validator_eviction() {
+        let now = now_secs();
+        let uuid = [0x5au8; 16];
+        let users = [(uuid, 4)];
+        let auth = legacy_auth(&alter_chain(&uuid, 4)[1], now);
+        assert_eq!(identify_auth_at(&users, &auth, now), Some((uuid, now)));
+        // Churn well past the LRU cap with other user sets so the
+        // validator above is evicted and later rebuilt from scratch.
+        for i in 0..(MAX_CACHED_VALIDATORS + 4) {
+            let other = [0x60 + i as u8; 16];
+            let _ = validator_for(&[(other, 4)]);
+        }
+        // Replay inside the window: still rejected after rebuild.
+        assert_eq!(identify_auth_at(&users, &auth, now), None);
+        // A fresh block for the same user still authenticates.
+        let fresh = legacy_auth(&alter_chain(&uuid, 4)[2], now);
+        assert_eq!(identify_auth_at(&users, &fresh, now), Some((uuid, now)));
+        assert_eq!(identify_auth_at(&users, &fresh, now), None);
+    }
+
+    /// Same UUID present in two different user sets (two inbounds):
+    /// concurrent submissions of one auth block via both validators
+    /// yield exactly one success — the shared registry serialises
+    /// check-and-insert across validators.
+    #[test]
+    fn legacy_auth_concurrent_replay_across_user_sets_single_success() {
+        let uuid = [0x77u8; 16];
+        let consumed = Arc::new(ConsumedAuths::new(MAX_CONSUMED_AUTHS));
+        let validators = [
+            Arc::new(LegacyAuthValidator::with_consumed(
+                &[(uuid, 4)],
+                MAX_LEGACY_AUTH_ENTRIES,
+                consumed.clone(),
+            )),
+            Arc::new(LegacyAuthValidator::with_consumed(
+                &[(uuid, 4), ([0x78u8; 16], 4)],
+                MAX_LEGACY_AUTH_ENTRIES,
+                consumed,
+            )),
+        ];
+        let now = 1_800_000_000u64;
+        let auth = legacy_auth(&alter_chain(&uuid, 4)[1], now);
+        let barrier = Arc::new(std::sync::Barrier::new(16));
+        let handles: Vec<_> = (0..16)
+            .map(|i| {
+                let v = validators[i % 2].clone();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    v.identify_at(&auth, now)
+                })
+            })
+            .collect();
+        let successes = handles
+            .into_iter()
+            .filter_map(|h| h.join().unwrap())
+            .count();
+        assert_eq!(successes, 1);
+    }
+
+    #[test]
+    fn consumed_registry_full_fails_closed_and_expires() {
+        let registry = ConsumedAuths::new(2);
+        let now = 1_800_000_000u64;
+        assert!(registry.try_consume(&[1u8; 16], now, now));
+        assert!(registry.try_consume(&[2u8; 16], now, now));
+        // Replay of a remembered block fails.
+        assert!(!registry.try_consume(&[1u8; 16], now, now));
+        // Full of unexpired entries: a new block fails closed
+        // instead of evicting an unexpired entry.
+        assert!(!registry.try_consume(&[3u8; 16], now, now));
+        // After the window passes, entries expire and new blocks pass.
+        let later = now + AUTH_WINDOW_SECS + 1;
+        assert!(registry.try_consume(&[3u8; 16], later, later));
     }
 
     #[test]

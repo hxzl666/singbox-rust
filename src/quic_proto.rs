@@ -2376,7 +2376,7 @@ struct Hy2ConnState {
     conn: quinn::Connection,
     limiter: Arc<Hy2RateLimiter>,
     stream_sem: Arc<tokio::sync::Semaphore>,
-    active: std::sync::atomic::AtomicUsize,
+    gate: Hy2IdleGate,
     last_activity: std::sync::Mutex<std::time::Instant>,
     // H3 control/QPACK uni streams + auth stream must stay open
     // for the connection's lifetime: closing the control stream
@@ -2401,7 +2401,7 @@ impl Hy2ConnState {
             .elapsed()
     }
     fn should_idle_close(&self, limit: Duration) -> bool {
-        idle_close_due(self.active.load(Ordering::Relaxed), self.idle_for(), limit)
+        idle_close_due(self.gate.active(), self.idle_for(), limit)
     }
 }
 
@@ -2409,23 +2409,99 @@ fn idle_close_due(active: usize, idle_for: Duration, limit: Duration) -> bool {
     active == 0 && idle_for >= limit
 }
 
-/// RAII active-stream/session count for the idle-close reaper.
+/// Atomic claim/close coordination between new dials and the idle
+/// reaper (HY2-02).
+///
+/// The race: a dial fetched the cached connection but had not yet
+/// registered activity when the reaper saw `active == 0` past the
+/// idle limit and closed the connection under it, failing that dial.
+/// `touch()` alone cannot fix it — the reaper may already have
+/// passed its check.
+///
+/// Protocol (all SeqCst, so claim and close linearise):
+/// - Dial claims *before* opening any stream: increment `active`,
+///   then check `closing`. If closing, undo and report failure so
+///   the caller evicts and redials on a fresh connection.
+/// - Reaper first CASes `closing` false->true, then rechecks
+///   `active`. If a claim landed first, `active > 0`: abort, clear
+///   `closing`, stay alive. If `active == 0`, no claim can succeed
+///   afterwards (it would observe `closing`), so closing is safe.
+///
+/// Either the claim precedes the reaper's recheck (reaper aborts)
+/// or the reaper's CAS precedes the claim's `closing` check (claim
+/// fails cleanly and the dial retries) — never a close under a
+/// claimed dial.
+#[derive(Default)]
+struct Hy2IdleGate {
+    active: std::sync::atomic::AtomicUsize,
+    closing: std::sync::atomic::AtomicBool,
+}
+
+impl Hy2IdleGate {
+    fn active(&self) -> usize {
+        self.active.load(Ordering::SeqCst)
+    }
+
+    /// Register a new stream/session. False means the reaper has
+    /// begun idle-closing this connection; the caller must not use
+    /// it and should redial fresh.
+    fn try_claim(&self) -> bool {
+        self.active.fetch_add(1, Ordering::SeqCst);
+        if self.closing.load(Ordering::SeqCst) {
+            self.release();
+            return false;
+        }
+        true
+    }
+
+    fn release(&self) {
+        let _ = self
+            .active
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+                Some(n.saturating_sub(1))
+            });
+    }
+
+    /// Reaper side: begin idle close iff still unclaimed. On true,
+    /// no future claim can succeed, so the caller may close the
+    /// connection. On false, a claim won the race and `closing` has
+    /// been cleared again.
+    fn try_begin_close(&self) -> bool {
+        if self
+            .closing
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return false;
+        }
+        if self.active.load(Ordering::SeqCst) == 0 {
+            true
+        } else {
+            self.closing.store(false, Ordering::SeqCst);
+            false
+        }
+    }
+}
+
+/// RAII active-stream/session claim for the idle-close reaper.
+/// Created at dial time (inside `connection()`), before any stream
+/// is opened, and held for the stream/session lifetime.
 struct Hy2ActivityGuard(Arc<Hy2ConnState>);
 impl Hy2ActivityGuard {
-    fn new(state: Arc<Hy2ConnState>) -> Self {
-        state.active.fetch_add(1, Ordering::Relaxed);
-        state.touch();
-        Self(state)
+    /// Claim `state` for a new dial; `None` when the idle reaper is
+    /// already closing it (caller evicts and redials fresh).
+    fn try_new(state: Arc<Hy2ConnState>) -> Option<Self> {
+        if state.gate.try_claim() {
+            state.touch();
+            Some(Self(state))
+        } else {
+            None
+        }
     }
 }
 impl Drop for Hy2ActivityGuard {
     fn drop(&mut self) {
-        let _ = self
-            .0
-            .active
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
-                Some(n.saturating_sub(1))
-            });
+        self.0.gate.release();
         self.0.touch();
     }
 }
@@ -2448,7 +2524,12 @@ fn spawn_hy2_idle_reaper(
             if state.conn.close_reason().is_some() {
                 return;
             }
-            if state.should_idle_close(idle_limit) {
+            // try_begin_close rechecks the claim count under the
+            // gate protocol: a dial that claimed after the idle
+            // check aborts the close; a dial claiming after this
+            // point observes `closing` and redials fresh instead of
+            // being closed under (HY2-02).
+            if state.should_idle_close(idle_limit) && state.gate.try_begin_close() {
                 state.conn.close(0u32.into(), b"idle timeout");
                 evict_cached_conn(&cache, &state.conn).await;
                 drop(state);
@@ -2460,11 +2541,24 @@ fn spawn_hy2_idle_reaper(
 }
 
 impl Hy2Outbound {
-    async fn connection(&self) -> Result<Arc<Hy2ConnState>> {
+    /// Fetch (or establish) the cached connection *and claim it* for
+    /// the new dial in the same step. The returned guard must be
+    /// held for the stream/session lifetime; claiming here, before
+    /// any stream is opened, is what closes the idle-reaper race
+    /// (HY2-02). A cached connection the reaper has begun closing
+    /// fails the claim, is evicted, and a fresh one is established
+    /// instead of failing the dial.
+    async fn connection(&self) -> Result<(Arc<Hy2ConnState>, Hy2ActivityGuard)> {
         // Fast path: cache lock held only for the check/clone.
-        if let Some(c) = self.conn.lock().await.as_ref() {
+        let cached = self.conn.lock().await.clone();
+        if let Some(c) = cached {
             if c.conn.close_reason().is_none() {
-                return Ok(c.clone());
+                if let Some(guard) = Hy2ActivityGuard::try_new(c.clone()) {
+                    return Ok((c, guard));
+                }
+                // Reaper is idle-closing it: evict and fall through
+                // to establish a fresh connection.
+                evict_cached_conn(&self.conn, &c.conn).await;
             }
         }
         // Slow path: one establisher at a time (connecting mutex),
@@ -2472,9 +2566,13 @@ impl Hy2Outbound {
         // eviction and cache reads never block behind it. Waiters
         // re-check the cache after acquiring `connecting`.
         let _connecting = self.connecting.lock().await;
-        if let Some(c) = self.conn.lock().await.as_ref() {
+        let cached = self.conn.lock().await.clone();
+        if let Some(c) = cached {
             if c.conn.close_reason().is_none() {
-                return Ok(c.clone());
+                if let Some(guard) = Hy2ActivityGuard::try_new(c.clone()) {
+                    return Ok((c, guard));
+                }
+                evict_cached_conn(&self.conn, &c.conn).await;
             }
         }
         if let Some(cc) = &self.cc {
@@ -2610,14 +2708,18 @@ impl Hy2Outbound {
             // only disables metering, never panics.
             limiter: Hy2RateLimiter::new(self.cc.clone().unwrap_or_else(|| Hy2CcState::new(0))),
             stream_sem: Arc::new(tokio::sync::Semaphore::new(HY2_MAX_TCP_STREAMS_PER_CONN)),
-            active: std::sync::atomic::AtomicUsize::new(0),
+            gate: Hy2IdleGate::default(),
             last_activity: std::sync::Mutex::new(std::time::Instant::now()),
             _h3_streams: h3_streams,
             udp_routes,
         });
+        // Claim before publishing/spawning the reaper: a fresh
+        // connection cannot be closing, so this cannot fail.
+        let guard = Hy2ActivityGuard::try_new(state.clone())
+            .expect("fresh hy2 connection cannot be idle-closing");
         *self.conn.lock().await = Some(state.clone());
         spawn_hy2_idle_reaper(self.conn.clone(), &state, hy2_client_idle_close());
-        Ok(state)
+        Ok((state, guard))
     }
 }
 
@@ -2703,8 +2805,9 @@ impl Outbound for Hy2Outbound {
         "hysteria2"
     }
     async fn dial_tcp(&self, dest: &Addr) -> Result<BoxStream> {
-        let state = self.connection().await?;
-        state.touch();
+        // Claimed inside connection(): the idle reaper cannot close
+        // this connection under the dial from here on (HY2-02).
+        let (state, activity) = self.connection().await?;
         // Fast-fail past the per-connection stream cap instead of
         // queueing in open_bi for the 10s stream-credit timeout.
         let permit = try_acquire_hy2_stream(&state.stream_sem)?;
@@ -2729,7 +2832,7 @@ impl Outbound for Hy2Outbound {
         // Do not wait for the response head here (see Hy2TcpStream).
         let limiter = state.limiter.clone();
         Ok(Box::pin(Hy2TcpStream {
-            _activity: Hy2ActivityGuard::new(state.clone()),
+            _activity: activity,
             _state: state,
             _permit: permit,
             send: RateLimitedWrite::new(send, limiter),
@@ -2741,7 +2844,7 @@ impl Outbound for Hy2Outbound {
         }))
     }
     async fn dial_udp(&self, _dest: &Addr) -> Result<Box<dyn UdpSession>> {
-        let state = self.connection().await?;
+        let (state, activity) = self.connection().await?;
         // Skip ids still in use after wrap-around instead of
         // overwriting a live session's route.
         let mut attempt = 0;
@@ -2757,9 +2860,8 @@ impl Outbound for Hy2Outbound {
                 }
             }
         };
-        state.touch();
         Ok(Box::new(Hy2UdpSession {
-            _activity: Hy2ActivityGuard::new(state.clone()),
+            _activity: activity,
             state,
             session,
             packet: AtomicU16::new(0),
@@ -5101,6 +5203,77 @@ mod tests {
         assert!(idle_close_due(0, Duration::from_secs(61), limit));
         assert!(!idle_close_due(1, Duration::from_secs(3600), limit));
         assert!(!idle_close_due(0, Duration::from_secs(59), limit));
+    }
+
+    /// HY2-02: both interleavings of dial-claim vs reaper-close.
+    /// Claim first -> reaper aborts and the gate stays usable.
+    /// Reaper first -> claim fails cleanly (dial redials fresh)
+    /// instead of the connection closing under a claimed dial.
+    #[test]
+    fn hy2_idle_gate_claim_vs_close_interleavings() {
+        // Claim wins.
+        let gate = Hy2IdleGate::default();
+        assert!(gate.try_claim());
+        assert!(!gate.try_begin_close(), "claimed conn must not close");
+        // Aborted close cleared `closing`: further claims still work.
+        assert!(gate.try_claim());
+        gate.release();
+        gate.release();
+        assert_eq!(gate.active(), 0);
+        // Now idle and unclaimed: close begins, later claims fail
+        // and do not leak the active count.
+        assert!(gate.try_begin_close());
+        assert!(!gate.try_claim());
+        assert_eq!(gate.active(), 0);
+        // A second begin_close is a no-op failure.
+        assert!(!gate.try_begin_close());
+
+        // Reaper wins from the start.
+        let gate = Hy2IdleGate::default();
+        assert!(gate.try_begin_close());
+        assert!(!gate.try_claim());
+        assert_eq!(gate.active(), 0);
+    }
+
+    /// HY2-02 concurrent invariant: racing claims against
+    /// try_begin_close never yields both a successful close and a
+    /// successful claim on the same gate.
+    #[test]
+    fn hy2_idle_gate_concurrent_claim_never_coexists_with_close() {
+        for _ in 0..200 {
+            let gate = Arc::new(Hy2IdleGate::default());
+            let barrier = Arc::new(std::sync::Barrier::new(9));
+            let mut handles = Vec::new();
+            for _ in 0..8 {
+                let gate = gate.clone();
+                let barrier = barrier.clone();
+                handles.push(std::thread::spawn(move || {
+                    barrier.wait();
+                    gate.try_claim()
+                }));
+            }
+            let reaper = {
+                let gate = gate.clone();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    gate.try_begin_close()
+                })
+            };
+            let claims = handles
+                .into_iter()
+                .map(|h| h.join().unwrap())
+                .filter(|claimed| *claimed)
+                .count();
+            let closed = reaper.join().unwrap();
+            assert!(
+                !(closed && claims > 0),
+                "close succeeded while {claims} claims held the gate"
+            );
+            if closed {
+                assert_eq!(gate.active(), 0);
+            }
+        }
     }
 
     #[tokio::test]
