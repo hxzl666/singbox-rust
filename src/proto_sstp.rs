@@ -3289,4 +3289,1050 @@ mod tests {
         sstp_srv_task.abort();
         tcp_echo_task.abort();
     }
+
+    // =========================================================================
+    // Regression Tests for M3 Verification Findings (P1-1..3, P2-1..4, P3-2)
+    // =========================================================================
+
+    struct TrackingOutbound {
+        active_tcp: Arc<std::sync::atomic::AtomicUsize>,
+        active_udp: Arc<std::sync::atomic::AtomicUsize>,
+        udp_dials: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    struct TrackingTcpStream {
+        inner: tokio::net::TcpStream,
+        active_tcp: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl Drop for TrackingTcpStream {
+        fn drop(&mut self) {
+            self.active_tcp.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    impl tokio::io::AsyncRead for TrackingTcpStream {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+        }
+    }
+
+    impl tokio::io::AsyncWrite for TrackingTcpStream {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
+        }
+
+        fn poll_flush(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+        }
+
+        fn poll_shutdown(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
+    struct TrackingEchoUdp {
+        tx: mpsc::Sender<(Addr, Vec<u8>)>,
+        rx: Mutex<mpsc::Receiver<(Addr, Vec<u8>)>>,
+        active_udp: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl Drop for TrackingEchoUdp {
+        fn drop(&mut self) {
+            self.active_udp.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    #[async_trait]
+    impl UdpSession for TrackingEchoUdp {
+        async fn send(&self, dest: &Addr, data: &[u8]) -> Result<()> {
+            self.tx
+                .send((dest.clone(), data.to_vec()))
+                .await
+                .map_err(|_| anyhow!("tracking echo udp closed"))
+        }
+
+        async fn recv(&self) -> Result<(Addr, Vec<u8>)> {
+            self.rx
+                .lock()
+                .await
+                .recv()
+                .await
+                .ok_or_else(|| anyhow!("tracking echo udp closed"))
+        }
+    }
+
+    #[async_trait]
+    impl Outbound for TrackingOutbound {
+        fn tag(&self) -> &str {
+            "direct"
+        }
+
+        fn kind(&self) -> &str {
+            "direct"
+        }
+
+        async fn dial_tcp(&self, dest: &Addr) -> Result<BoxStream> {
+            let sa = dest.resolve().await?;
+            let s = tokio::net::TcpStream::connect(sa).await?;
+            self.active_tcp.fetch_add(1, Ordering::SeqCst);
+            Ok(Box::pin(TrackingTcpStream {
+                inner: s,
+                active_tcp: self.active_tcp.clone(),
+            }))
+        }
+
+        async fn dial_tcp_ctx(&self, dest: &Addr, _ctx: &DialContext) -> Result<BoxStream> {
+            self.dial_tcp(dest).await
+        }
+
+        async fn dial_udp(&self, _dest: &Addr) -> Result<Box<dyn UdpSession>> {
+            self.udp_dials.fetch_add(1, Ordering::SeqCst);
+            self.active_udp.fetch_add(1, Ordering::SeqCst);
+            let (tx, rx) = mpsc::channel(32);
+            Ok(Box::new(TrackingEchoUdp {
+                tx,
+                rx: Mutex::new(rx),
+                active_udp: self.active_udp.clone(),
+            }))
+        }
+
+        async fn dial_udp_ctx(
+            &self,
+            dest: &Addr,
+            _ctx: &DialContext,
+        ) -> Result<Box<dyn UdpSession>> {
+            self.dial_udp(dest).await
+        }
+    }
+
+    /// P1-1 + P3-2b regression: disconnecting an SSTP client with active TCP and UDP
+    /// flows MUST abort `tun_packet_loop_opts` child tasks and drop upstream sockets/UdpSessions
+    /// deterministically (zero task/socket leak), and small MTU (700B) transfers cleanly.
+    #[tokio::test]
+    async fn p1_1_disconnect_drops_tun_tcp_and_udp_subtasks_and_respects_mtu() {
+        let tcp_echo = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tcp_echo_addr = tcp_echo.local_addr().unwrap();
+        let tcp_echo_task = tokio::spawn(async move {
+            while let Ok((mut s, _)) = tcp_echo.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    loop {
+                        match s.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                if s.write_all(&buf[..n]).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        let active_tcp = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let active_udp = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let udp_dials = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        let (cert_pem, key_pem, _) = test_self_signed_pem();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let sstp_addr = listener.local_addr().unwrap();
+        let inbound_json = json!({
+            "type": "sstp",
+            "tag": "sstp-leak-test",
+            "listen": "127.0.0.1",
+            "listen_port": sstp_addr.port(),
+            "tls": {"enabled": true, "certificate": cert_pem, "key": key_pem},
+            "users": [{"username": "alice", "password": "pw"}],
+            "auth": "mschapv2",
+            "address_pool": ["10.21.0.1/24"],
+            "mtu": 700,
+            "max_sessions": 8
+        });
+        let cfg = Arc::new(parse_inbound_config(&inbound_json, "test-leak").unwrap());
+        let tls_server = Arc::new(
+            crate::tls_util::build_sstp_tls_server(&cfg.tls, "test-leak").unwrap(),
+        );
+        let pool = SessionAddressPool::new(cfg.ipv4_pool, cfg.ipv6_pool, cfg.max_sessions);
+        let mut reg = Registry::default();
+        reg.order.push("direct".into());
+        reg.outbounds.insert(
+            "direct".into(),
+            Arc::new(TrackingOutbound {
+                active_tcp: active_tcp.clone(),
+                active_udp: active_udp.clone(),
+                udp_dials: udp_dials.clone(),
+            }),
+        );
+        let router = Arc::new(
+            Router::new(
+                &json!({"outbounds": [{"type": "direct", "tag": "direct"}]}),
+                reg,
+            )
+            .unwrap(),
+        );
+        let srv_pool = pool.clone();
+        let srv_task = tokio::spawn(async move {
+            let _ = serve_inbound_listener(listener, cfg, tls_server, srv_pool, router).await;
+        });
+
+        let client = build_test_sstp_client(sstp_addr, "sstp-leak-cli", "alice", "pw");
+        let mut tcp_s = client
+            .dial_tcp(&Addr::Socket(tcp_echo_addr))
+            .await
+            .expect("dial tcp");
+        // Exercise multi-segment TCP transfer under small 700B server MTU (P3-2b)
+        let payload = vec![0x5Au8; 2500];
+        tcp_s.write_all(&payload).await.unwrap();
+        let mut got = vec![0u8; payload.len()];
+        tcp_s.read_exact(&mut got).await.unwrap();
+        assert_eq!(got, payload);
+
+        let udp_target: SocketAddr = "198.51.100.77:5555".parse().unwrap();
+        let udp_s = client
+            .dial_udp(&Addr::Socket(udp_target))
+            .await
+            .expect("dial udp");
+        udp_s.send(&Addr::Socket(udp_target), b"ping-leak").await.unwrap();
+        let (_, resp) = tokio::time::timeout(Duration::from_secs(5), udp_s.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(resp, b"ping-leak");
+
+        assert_eq!(active_tcp.load(Ordering::SeqCst), 1);
+        assert_eq!(active_udp.load(Ordering::SeqCst), 1);
+        assert_eq!(pool.active_sessions(), 1);
+
+        // Abruptly disconnect client while both TCP and UDP flows are still open!
+        client.close_session().await;
+        drop(tcp_s);
+        drop(udp_s);
+
+        for _ in 0..80 {
+            if active_tcp.load(Ordering::SeqCst) == 0
+                && active_udp.load(Ordering::SeqCst) == 0
+                && pool.active_sessions() == 0
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(
+            active_tcp.load(Ordering::SeqCst),
+            0,
+            "TCP upstream flow task MUST be aborted and dropped on SSTP disconnect"
+        );
+        assert_eq!(
+            active_udp.load(Ordering::SeqCst),
+            0,
+            "UDP upstream recv/send tasks MUST be aborted and dropped on SSTP disconnect"
+        );
+        assert_eq!(pool.active_sessions(), 0);
+
+        srv_task.abort();
+        tcp_echo_task.abort();
+    }
+
+    /// P1-2 regression: both `run_client_handshake` and `handle_sstp_server_session` MUST
+    /// tolerate RFC 1570 LCP Identification (Code 12) and reply RFC 1661 Code-Reject(7)
+    /// for unknown LCP control codes without aborting handshake.
+    #[tokio::test]
+    async fn p1_2_sstp_handshake_handles_lcp_code12_and_unknown_code_reject() {
+        use crate::ppp::frame::{
+            decode_ctrl, decode_frame, encode_ctrl, encode_frame, CODE_CODE_REJ,
+            CODE_IDENTIFICATION, PROTO_LCP,
+        };
+
+        let (_, _, cert_der) = test_self_signed_pem();
+        let hashes = CertHashes::from_leaf_der(&cert_der).unwrap();
+        let (cli_stream, srv_stream) = tokio::io::duplex(32768);
+
+        let ob_json = json!({
+            "type": "sstp",
+            "tag": "sstp-lcp12-cli",
+            "server": "127.0.0.1",
+            "server_port": 443,
+            "username": "alice",
+            "password": "secret",
+            "auth": "mschapv2"
+        });
+        let ob_cfg = parse_outbound_config(&ob_json, "sstp-lcp12-cli").unwrap();
+        let cert_der_c = cert_der.clone();
+
+        // Mock server that injects LCP Code 12 (Identification) and unknown LCP Code 99
+        // during handshake, asserts client replies Code-Reject(7) for Code 99, then completes handshake.
+        let srv_task = tokio::spawn(async move {
+            let (rd, mut wr) = tokio::io::split(srv_stream);
+            let mut reader = SstpStreamReader::new(rd);
+            let hdr = reader.read_http_header().await.unwrap();
+            validate_server_http_request(&hdr).unwrap();
+            write_all_flushed(&mut wr, format_server_http_response().as_bytes())
+                .await
+                .unwrap();
+
+            let req = reader.read_frame().await.unwrap();
+            assert!(matches!(
+                req,
+                SstpFrame::Control {
+                    msg_type: SSTP_MSG_CALL_CONNECT_REQUEST,
+                    ..
+                }
+            ));
+            let nonce = [0x33u8; 32];
+            write_all_flushed(&mut wr, &build_call_connect_ack(CERT_HASH_PROTOCOL_BOTH, &nonce))
+                .await
+                .unwrap();
+
+            let mut users = HashMap::new();
+            users.insert("alice".to_string(), "secret".to_string());
+            let mut ppp = PppEngine::new(PppConfig {
+                role: PppRole::Server,
+                mru: 1400,
+                auth_policy: LcpAuthPolicy::MsChapV2,
+                credentials: PppCredentials::Server {
+                    users,
+                    server_name: "rras-mock".to_string(),
+                },
+                enable_ipv6: false,
+                ipcp_server: Some(IpcpServerConfig {
+                    server_ip: Ipv4Addr::new(10, 30, 0, 1),
+                    client_ip: Ipv4Addr::new(10, 30, 0, 2),
+                    primary_dns: None,
+                    secondary_dns: None,
+                }),
+                ipv6cp_server: None,
+                ccp_policy: CcpPolicy::ProtocolReject,
+            });
+            for ev in ppp.start() {
+                if let PppEvent::SendFrame(f) = ev {
+                    write_all_flushed(&mut wr, &encode_sstp_data(&f).unwrap())
+                        .await
+                        .unwrap();
+                }
+            }
+
+            // Inject RFC 1570 Code 12 (Identification "MSRASV5.20") + unknown Code 99
+            let mut id_payload = vec![0x01, 0x02, 0x03, 0x04];
+            id_payload.extend_from_slice(b"MSRASV5.20");
+            let code12_frame =
+                encode_frame(PROTO_LCP, &encode_ctrl(CODE_IDENTIFICATION, 1, &id_payload), false, false);
+            write_all_flushed(&mut wr, &encode_sstp_data(&code12_frame).unwrap())
+                .await
+                .unwrap();
+
+            let unk_ctrl = encode_ctrl(99, 77, &[0xAA, 0xBB]);
+            let unk_frame = encode_frame(PROTO_LCP, &unk_ctrl, false, false);
+            write_all_flushed(&mut wr, &encode_sstp_data(&unk_frame).unwrap())
+                .await
+                .unwrap();
+
+            let mut saw_code_reject = false;
+            let mut verified_cb = false;
+            let mut auth_res: Option<PppAuthResult> = None;
+            let mut ipcp_up = false;
+
+            for _ in 0..40 {
+                let frame = reader.read_frame().await.unwrap();
+                match frame {
+                    SstpFrame::Data(raw) => {
+                        if let Ok(dec) = decode_frame(&raw) {
+                            if dec.protocol == PROTO_LCP {
+                                if let Ok(c) = decode_ctrl(&dec.payload) {
+                                    if c.code == CODE_CODE_REJ && c.data == unk_ctrl {
+                                        saw_code_reject = true;
+                                    }
+                                }
+                            }
+                        }
+                        for ev in ppp.handle_frame(&raw).unwrap() {
+                            match ev {
+                                PppEvent::SendFrame(f) => {
+                                    write_all_flushed(&mut wr, &encode_sstp_data(&f).unwrap())
+                                        .await
+                                        .unwrap();
+                                }
+                                PppEvent::Authenticated(r) => auth_res = Some(r),
+                                PppEvent::IpcpUp(_) => ipcp_up = true,
+                                _ => {}
+                            }
+                        }
+                    }
+                    SstpFrame::Control {
+                        msg_type: SSTP_MSG_CALL_CONNECTED,
+                        raw_packet,
+                        ..
+                    } => {
+                        let hlak = derive_hlak(auth_res.as_ref().and_then(|r| r.mppe_keys.as_ref()));
+                        verify_call_connected(
+                            &raw_packet,
+                            &nonce,
+                            CERT_HASH_PROTOCOL_BOTH,
+                            &hashes,
+                            &hlak,
+                        )
+                        .unwrap();
+                        verified_cb = true;
+                    }
+                    _ => {}
+                }
+                if saw_code_reject && verified_cb && ipcp_up {
+                    break;
+                }
+            }
+            assert!(saw_code_reject, "client MUST send LCP Code-Reject(7) for unknown code 99");
+            assert!(verified_cb && ipcp_up);
+            // Keep stream alive briefly until client finishes handshake
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        });
+
+        let (_stack, _dead, local_ips, shutdown_tx) =
+            run_client_handshake(Box::pin(cli_stream), &cert_der_c, &ob_cfg)
+                .await
+                .expect("client handshake MUST succeed despite LCP Code 12 & unknown Code 99");
+        assert_eq!(local_ips, vec![IpAddr::V4(Ipv4Addr::new(10, 30, 0, 2))]);
+        let _ = shutdown_tx.send(());
+        srv_task.await.unwrap();
+    }
+
+    /// P1-3 regression: `SstpOutbound` with `ipv6: true` MUST wait for IPv6CP, populate
+    /// `active_local_ips()` with both IPv4 & IPv6, and forward IPv6 traffic end-to-end;
+    /// against an IPv4-only server it MUST settle cleanly on `Protocol-Reject(0x8057)`.
+    #[tokio::test]
+    async fn p1_3_sstp_outbound_ipv6_true_e2e_and_v4_only_fallback() {
+        let (cert_pem, key_pem, _) = test_self_signed_pem();
+
+        // 1. Dual-stack SSTP inbound (IPv4 + IPv6 pool)
+        let listener_ds = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_ds = listener_ds.local_addr().unwrap();
+        let ds_json = json!({
+            "type": "sstp",
+            "tag": "sstp-ds-in",
+            "listen": "127.0.0.1",
+            "listen_port": addr_ds.port(),
+            "tls": {"enabled": true, "certificate": cert_pem.clone(), "key": key_pem.clone()},
+            "users": [{"username": "alice", "password": "pw"}],
+            "auth": "mschapv2",
+            "address_pool": ["10.22.0.1/24", "fd22::1/64"],
+            "mtu": 1400,
+            "max_sessions": 8
+        });
+        let cfg_ds = Arc::new(parse_inbound_config(&ds_json, "ds-in").unwrap());
+        let tls_ds = Arc::new(crate::tls_util::build_sstp_tls_server(&cfg_ds.tls, "ds-in").unwrap());
+        let pool_ds = SessionAddressPool::new(cfg_ds.ipv4_pool, cfg_ds.ipv6_pool, cfg_ds.max_sessions);
+        let mut reg = Registry::default();
+        reg.order.push("direct".into());
+        reg.outbounds.insert("direct".into(), Arc::new(TestEchoOutbound));
+        let router_ds = Arc::new(
+            Router::new(&json!({"outbounds": [{"type": "direct", "tag": "direct"}]}), reg).unwrap(),
+        );
+        let srv_ds = tokio::spawn(async move {
+            let _ = serve_inbound_listener(listener_ds, cfg_ds, tls_ds, pool_ds, router_ds).await;
+        });
+
+        let ob_ds_json = json!({
+            "type": "sstp",
+            "tag": "sstp-v6-cli",
+            "server": addr_ds.ip().to_string(),
+            "server_port": addr_ds.port(),
+            "username": "alice",
+            "password": "pw",
+            "auth": "mschapv2",
+            "tls": {"enabled": true, "server_name": "sstp.example.test", "insecure": true},
+            "ipv6": true
+        });
+        let cli_ds = Arc::new(SstpOutbound {
+            cfg: parse_outbound_config(&ob_ds_json, "sstp-v6-cli").unwrap(),
+            detour: None,
+            bootstrap_resolver: Arc::new(crate::dns::BootstrapResolver::new(
+                "sstp-v6-cli",
+                std::iter::empty(),
+                None,
+            )),
+            dns: std::sync::Mutex::new(None),
+            session: Mutex::new(None),
+        });
+
+        // Send IPv6 UDP datagram through SSTP tunnel and verify round-trip echo!
+        let v6_dest: SocketAddr = "[2001:db8::53]:5353".parse().unwrap();
+        let udp_v6 = cli_ds
+            .dial_udp(&Addr::Socket(v6_dest))
+            .await
+            .expect("dial IPv6 UDP through dual-stack SSTP");
+        let ips = cli_ds.active_local_ips().await.unwrap();
+        assert!(
+            ips.iter().any(|ip| ip.is_ipv4()) && ips.iter().any(|ip| ip.is_ipv6()),
+            "ipv6:true outbound MUST negotiate both IPv4 and IPv6 addresses, got {ips:?}"
+        );
+        udp_v6
+            .send(&Addr::Socket(v6_dest), b"ipv6-sstp-works")
+            .await
+            .unwrap();
+        let (from, data) = tokio::time::timeout(Duration::from_secs(5), udp_v6.recv())
+            .await
+            .expect("IPv6 UDP recv timeout")
+            .unwrap();
+        assert_eq!(from, Addr::Socket(v6_dest));
+        assert_eq!(data, b"ipv6-sstp-works");
+        cli_ds.close_session().await;
+        srv_ds.abort();
+
+        // 2. IPv4-only SSTP inbound + client `ipv6: true`: server sends Protocol-Reject(0x8057),
+        // client settles immediately without hanging, IPv4 works, and IPv6 target fails loudly.
+        let (addr_v4, _pool_v4, srv_v4) =
+            spawn_local_sstp_test_server(json!([{"username": "alice", "password": "pw"}])).await;
+        let ob_v4_json = json!({
+            "type": "sstp",
+            "tag": "sstp-v6-to-v4",
+            "server": addr_v4.ip().to_string(),
+            "server_port": addr_v4.port(),
+            "username": "alice",
+            "password": "pw",
+            "auth": "mschapv2",
+            "tls": {"enabled": true, "server_name": "sstp.example.test", "insecure": true},
+            "ipv6": true
+        });
+        let cli_v4 = Arc::new(SstpOutbound {
+            cfg: parse_outbound_config(&ob_v4_json, "sstp-v6-to-v4").unwrap(),
+            detour: None,
+            bootstrap_resolver: Arc::new(crate::dns::BootstrapResolver::new(
+                "sstp-v6-to-v4",
+                std::iter::empty(),
+                None,
+            )),
+            dns: std::sync::Mutex::new(None),
+            session: Mutex::new(None),
+        });
+        let t0 = std::time::Instant::now();
+        let udp_v4 = cli_v4
+            .dial_udp(&Addr::Socket("198.51.100.10:5353".parse().unwrap()))
+            .await
+            .expect("IPv4 dial should succeed even when server rejects IPv6CP");
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "should settle immediately on Protocol-Reject(0x8057), took {:?}",
+            t0.elapsed()
+        );
+        let ips_v4 = cli_v4.active_local_ips().await.unwrap();
+        assert_eq!(ips_v4.len(), 1);
+        assert!(ips_v4[0].is_ipv4());
+        // IPv6 target on IPv4-only negotiated session MUST fail loudly
+        assert!(cli_v4.dial_udp(&Addr::Socket(v6_dest)).await.is_err());
+        drop(udp_v4);
+        cli_v4.close_session().await;
+        srv_v4.abort();
+    }
+
+    /// P2-1 regression: O(1) pool sizing for large `/8` prefix, clamping by IPv6 pool host
+    /// count, and loud-fail rejection of `/0` and `< /8` prefixes.
+    #[test]
+    fn p2_1_address_pool_o1_large_prefix_v6_clamp_and_ban_slash_zero() {
+        let (cert_pem, key_pem, _) = test_self_signed_pem();
+        for bad_pool in [
+            json!(["0.0.0.0/0"]),
+            json!(["10.0.0.1/7"]),
+            json!(["10.0.0.1/31"]),
+            json!(["10.0.0.1/32"]),
+            json!(["10.20.0.1/24", "::/0"]),
+            json!(["10.20.0.1/24", "fd00::1/7"]),
+            json!(["10.20.0.1/24", "fd00::1/121"]),
+        ] {
+            let cfg = json!({
+                "inbounds": [{
+                    "type": "sstp",
+                    "tag": "sstp-bad-pool",
+                    "tls": {"enabled": true, "certificate": cert_pem, "key": key_pem},
+                    "users": [{"username": "a", "password": "b"}],
+                    "address_pool": bad_pool
+                }],
+                "outbounds": [{"type": "direct", "tag": "direct"}]
+            });
+            assert!(check(&cfg).is_err(), "pool {bad_pool} MUST fail schema check");
+        }
+
+        // /8 initialization MUST be O(1) (microseconds, not 16.7M loop)
+        let t0 = std::time::Instant::now();
+        let v4_slash8 = parse_ipv4_pool_cidr("10.0.0.1/8", "test").unwrap();
+        let pool8 = SessionAddressPool::new(v4_slash8, None, 1024);
+        assert!(
+            t0.elapsed() < Duration::from_millis(100),
+            "/8 pool init took {:?} (expected O(1))",
+            t0.elapsed()
+        );
+        assert_eq!(pool8.max_sessions(), 1024);
+        let l = pool8.allocate().unwrap();
+        assert_eq!(l.client_v4, Ipv4Addr::new(10, 0, 0, 2));
+
+        // Dual-stack: IPv4 /16 (65533 hosts) + IPv6 /120 (254 hosts), max_sessions=500 -> clamped to 254
+        let v4_16 = parse_ipv4_pool_cidr("10.20.0.1/16", "test").unwrap();
+        let v6_120 = parse_ipv6_pool_cidr("fd20::1/120", "test").unwrap();
+        let pool_clamped = SessionAddressPool::new(v4_16, Some(v6_120), 500);
+        assert_eq!(pool_clamped.max_sessions(), 254);
+    }
+
+    /// P2-2 regression: `check()` on an SSTP inbound configured with `tls.acme` MUST pass
+    /// validation inside a Tokio runtime WITHOUT calling `acme::manager_for` or starting
+    /// any background ACME manager.
+    #[tokio::test]
+    async fn p2_2_sstp_inbound_acme_check_has_no_side_effect() {
+        let domain = "sstp-check-no-side-effect.example.test";
+        let cfg = json!({
+            "inbounds": [{
+                "type": "sstp",
+                "tag": "sstp-acme-in",
+                "listen": "0.0.0.0",
+                "listen_port": 443,
+                "tls": {
+                    "enabled": true,
+                    "acme": {
+                        "domain": [domain]
+                    }
+                },
+                "users": [{"username": "alice", "password": "secret"}],
+                "address_pool": ["10.20.0.1/24"]
+            }],
+            "outbounds": [{"type": "direct", "tag": "direct"}]
+        });
+        assert!(check(&cfg).is_ok(), "acme sstp check failed: {:?}", check(&cfg));
+        assert!(
+            !crate::acme::has_registered_manager_for_domain(domain),
+            "check() MUST NOT register/start an ACME manager in ACME_REGISTRY"
+        );
+    }
+
+    /// P2-3 regression: unauthenticated peers hanging after `CALL_CONNECT_REQUEST` MUST NOT
+    /// hold any IP address lease, so a legitimate user can still connect to a `/30` (1-IP) pool.
+    #[tokio::test]
+    async fn p2_3_unauthenticated_peers_cannot_exhaust_small_address_pool() {
+        let (cert_pem, key_pem, cert_der) = test_self_signed_pem();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let sstp_addr = listener.local_addr().unwrap();
+        let inbound_json = json!({
+            "type": "sstp",
+            "tag": "sstp-tiny-pool",
+            "listen": "127.0.0.1",
+            "listen_port": sstp_addr.port(),
+            "tls": {"enabled": true, "certificate": cert_pem, "key": key_pem},
+            "users": [{"username": "alice", "password": "pw"}],
+            "auth": "mschapv2",
+            "address_pool": ["10.25.0.1/30"],
+            "max_sessions": 4
+        });
+        let cfg = Arc::new(parse_inbound_config(&inbound_json, "tiny").unwrap());
+        let tls_server = Arc::new(
+            crate::tls_util::build_sstp_tls_server(&cfg.tls, "tiny").unwrap(),
+        );
+        let pool = SessionAddressPool::new(cfg.ipv4_pool, cfg.ipv6_pool, cfg.max_sessions);
+        assert_eq!(pool.max_sessions(), 1);
+        let mut reg = Registry::default();
+        reg.order.push("direct".into());
+        reg.outbounds.insert("direct".into(), Arc::new(TestEchoOutbound));
+        let router = Arc::new(
+            Router::new(&json!({"outbounds": [{"type": "direct", "tag": "direct"}]}), reg).unwrap(),
+        );
+
+        // Open 3 unauthenticated connections directly into handle_sstp_server_session and hang after CALL_CONNECT_ACK!
+        let mut hung_clients = Vec::new();
+        let mut hung_tasks = Vec::new();
+        for i in 0..3u16 {
+            let (cli, srv) = tokio::io::duplex(8192);
+            let t = tokio::spawn(handle_sstp_server_session(
+                Box::pin(srv),
+                cert_der.clone(),
+                cfg.clone(),
+                pool.clone(),
+                router.clone(),
+                SocketAddr::from(([127, 0, 0, 1], 20000 + i)),
+            ));
+            let (rd, mut wr) = tokio::io::split(cli);
+            let mut reader = SstpStreamReader::new(rd);
+            write_all_flushed(
+                &mut wr,
+                format_client_http_request("sstp.example.test").as_bytes(),
+            )
+            .await
+            .unwrap();
+            let hdr = reader.read_http_header().await.unwrap();
+            validate_client_http_response(&hdr).unwrap();
+            write_all_flushed(&mut wr, &build_call_connect_request())
+                .await
+                .unwrap();
+            let ack = reader.read_frame().await.unwrap();
+            assert!(matches!(
+                ack,
+                SstpFrame::Control {
+                    msg_type: SSTP_MSG_CALL_CONNECT_ACK,
+                    ..
+                }
+            ));
+            hung_clients.push((reader, wr));
+            hung_tasks.push(t);
+        }
+
+        // Unauthenticated connections MUST occupy 0 pool leases!
+        assert_eq!(
+            pool.active_sessions(),
+            0,
+            "unauthenticated hanging clients MUST NOT allocate IP pool leases"
+        );
+
+        // Now start real TLS listener on same pool and verify legitimate user gets the sole /30 IP!
+        let srv_pool = pool.clone();
+        let srv_task = tokio::spawn(async move {
+            let _ = serve_inbound_listener(listener, cfg, tls_server, srv_pool, router).await;
+        });
+        let legit = build_test_sstp_client(sstp_addr, "sstp-legit", "alice", "pw");
+        let udp = legit
+            .dial_udp(&Addr::Socket("198.51.100.10:5353".parse().unwrap()))
+            .await
+            .expect("legitimate user MUST succeed despite 3 unauthenticated hanging connections");
+        assert_eq!(pool.active_sessions(), 1);
+        assert_eq!(
+            legit.active_local_ips().await.unwrap(),
+            vec![IpAddr::V4(Ipv4Addr::new(10, 25, 0, 2))]
+        );
+
+        drop(udp);
+        legit.close_session().await;
+        drop(hung_clients);
+        for t in hung_tasks {
+            t.abort();
+        }
+        srv_task.abort();
+    }
+
+    fn build_dns_a_query(txid: u16, domain: &str) -> Vec<u8> {
+        let mut q = Vec::new();
+        q.extend_from_slice(&txid.to_be_bytes());
+        q.extend_from_slice(&[0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+        for label in domain.split('.') {
+            q.push(label.len() as u8);
+            q.extend_from_slice(label.as_bytes());
+        }
+        q.push(0);
+        q.extend_from_slice(&[0x00, 0x01, 0x00, 0x01]); // QTYPE=A, QCLASS=IN
+        q
+    }
+
+    /// P2-4 + P3-2a regression:
+    /// 1. `dns_hijack: true` vs `false` semantics end-to-end;
+    /// 2. `SstpOutbound` automatic reconnect after server-side disconnect;
+    /// 3. `EgressConstraint` negative tests (wrong tunnel tag, DirectOnly, fail-closed domain without DNS);
+    /// 4. `connect_tcp_transport` multi-IP retry (unreachable first IP -> succeeds on second IP).
+    #[tokio::test]
+    async fn p2_4_dns_hijack_reconnect_egress_constraints_and_multi_ip_retry() {
+        let (cert_pem, key_pem, _) = test_self_signed_pem();
+
+        // --- 1. dns_hijack: true vs false ---
+        for hijack in [true, false] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let udp_dials = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let in_json = json!({
+                "type": "sstp",
+                "tag": "sstp-dns-in",
+                "listen": "127.0.0.1",
+                "listen_port": addr.port(),
+                "tls": {"enabled": true, "certificate": cert_pem.clone(), "key": key_pem.clone()},
+                "users": [{"username": "alice", "password": "pw"}],
+                "auth": "mschapv2",
+                "address_pool": ["10.26.0.1/24"],
+                "dns": ["198.51.100.53"],
+                "dns_hijack": hijack
+            });
+            let cfg = Arc::new(parse_inbound_config(&in_json, "dns-in").unwrap());
+            let tls_srv =
+                Arc::new(crate::tls_util::build_sstp_tls_server(&cfg.tls, "dns-in").unwrap());
+            let pool = SessionAddressPool::new(cfg.ipv4_pool, cfg.ipv6_pool, cfg.max_sessions);
+            let mut reg = Registry::default();
+            reg.order.push("direct".into());
+            reg.outbounds.insert(
+                "direct".into(),
+                Arc::new(TrackingOutbound {
+                    active_tcp: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                    active_udp: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                    udp_dials: udp_dials.clone(),
+                }),
+            );
+            let router = Arc::new(
+                Router::new(
+                    &json!({
+                        "dns": {
+                            "servers": [{
+                                "type": "hosts",
+                                "tag": "hosts-local",
+                                "predefined": {
+                                    "sstp-hijack.test": ["203.0.113.77"]
+                                }
+                            }]
+                        },
+                        "outbounds": [{"type": "direct", "tag": "direct"}]
+                    }),
+                    reg,
+                )
+                .unwrap(),
+            );
+            let srv = tokio::spawn(async move {
+                let _ = serve_inbound_listener(listener, cfg, tls_srv, pool, router).await;
+            });
+
+            let cli = build_test_sstp_client(addr, "sstp-dns-cli", "alice", "pw");
+            let dns_dest: SocketAddr = "198.51.100.53:53".parse().unwrap();
+            let query = build_dns_a_query(0x1234, "sstp-hijack.test");
+            let udp = cli.dial_udp(&Addr::Socket(dns_dest)).await.unwrap();
+            udp.send(&Addr::Socket(dns_dest), &query).await.unwrap();
+            let (_, reply) = tokio::time::timeout(Duration::from_secs(5), udp.recv())
+                .await
+                .unwrap()
+                .unwrap();
+
+            if hijack {
+                assert!(
+                    reply.len() >= 12 && (reply[2] & 0x80) != 0,
+                    "dns_hijack:true MUST return a DNS response (QR=1)"
+                );
+                assert!(
+                    reply.windows(4).any(|w| w == [203, 0, 113, 77]),
+                    "dns_hijack:true reply MUST contain predefined A record 203.0.113.77"
+                );
+                assert_eq!(
+                    udp_dials.load(Ordering::SeqCst),
+                    0,
+                    "dns_hijack:true MUST NOT dial upstream outbound"
+                );
+            } else {
+                assert_eq!(
+                    reply, query,
+                    "dns_hijack:false MUST forward port-53 datagram to upstream outbound"
+                );
+                assert_eq!(udp_dials.load(Ordering::SeqCst), 1);
+            }
+            drop(udp);
+            cli.close_session().await;
+            srv.abort();
+        }
+
+        // --- 2. Outbound automatic reconnect + 4. Multi-IP retry (P3-2a) ---
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let in_json = json!({
+            "type": "sstp",
+            "tag": "sstp-reconn-in",
+            "listen": "127.0.0.1",
+            "listen_port": addr.port(),
+            "tls": {"enabled": true, "certificate": cert_pem, "key": key_pem},
+            "users": [{"username": "alice", "password": "pw"}],
+            "auth": "mschapv2",
+            "address_pool": ["10.27.0.1/24"]
+        });
+        let cfg = Arc::new(parse_inbound_config(&in_json, "reconn").unwrap());
+        let tls_srv =
+            Arc::new(crate::tls_util::build_sstp_tls_server(&cfg.tls, "reconn").unwrap());
+        let pool = SessionAddressPool::new(cfg.ipv4_pool, cfg.ipv6_pool, cfg.max_sessions);
+        let mut reg = Registry::default();
+        reg.order.push("direct".into());
+        reg.outbounds.insert("direct".into(), Arc::new(TestEchoOutbound));
+        let router = Arc::new(
+            Router::new(&json!({"outbounds": [{"type": "direct", "tag": "direct"}]}), reg).unwrap(),
+        );
+        // Controllable accept loop that exposes a kill channel for connection #1.
+        let (drop_first_tx, drop_first_rx) = oneshot::channel::<()>();
+        let srv_task = tokio::spawn(async move {
+            // Connection #1
+            let (tcp1, peer1) = listener.accept().await.unwrap();
+            let (tls1, der1) = crate::tls_util::accept_sstp_tls(&tls_srv, Box::pin(tcp1))
+                .await
+                .unwrap()
+                .unwrap();
+            let sess1 = tokio::spawn(handle_sstp_server_session(
+                tls1,
+                der1,
+                cfg.clone(),
+                pool.clone(),
+                router.clone(),
+                peer1,
+            ));
+            let _ = drop_first_rx.await;
+            sess1.abort();
+            let _ = sess1.await;
+
+            // Connection #2 (automatic reconnect)
+            let (tcp2, peer2) = listener.accept().await.unwrap();
+            let (tls2, der2) = crate::tls_util::accept_sstp_tls(&tls_srv, Box::pin(tcp2))
+                .await
+                .unwrap()
+                .unwrap();
+            let _ = handle_sstp_server_session(tls2, der2, cfg, pool, router, peer2).await;
+        });
+
+        // Build client pointing at domain "sstp.multi.test" whose bootstrap DNS returns
+        // an unreachable IP (127.0.0.2) FIRST and the real listener IP (127.0.0.1) SECOND!
+        let bootstrap_dns = Arc::new(
+            crate::dns::DnsClient::new(&json!({
+                "dns": {
+                    "servers": [{
+                        "type": "hosts",
+                        "tag": "boot-hosts",
+                        "predefined": {
+                            "sstp.multi.test": ["127.0.0.2", "127.0.0.1"]
+                        }
+                    }]
+                }
+            }))
+            .unwrap(),
+        );
+        let br = Arc::new(crate::dns::BootstrapResolver::with_dns_tag(
+            "sstp-multi",
+            ["sstp.multi.test".to_string()],
+            None,
+            Some("boot-hosts".to_string()),
+        ));
+        br.attach_dns(bootstrap_dns);
+        let ob_multi_json = json!({
+            "type": "sstp",
+            "tag": "sstp-multi",
+            "server": "sstp.multi.test",
+            "server_port": addr.port(),
+            "username": "alice",
+            "password": "pw",
+            "auth": "mschapv2",
+            "tls": {"enabled": true, "server_name": "sstp.example.test", "insecure": true}
+        });
+        let cli = Arc::new(SstpOutbound {
+            cfg: parse_outbound_config(&ob_multi_json, "sstp-multi").unwrap(),
+            detour: None,
+            bootstrap_resolver: br,
+            dns: std::sync::Mutex::new(None),
+            session: Mutex::new(None),
+        });
+
+        let udp1 = cli
+            .dial_udp(&Addr::Socket("198.51.100.10:5353".parse().unwrap()))
+            .await
+            .expect("multi-IP retry MUST fall through 127.0.0.2 to 127.0.0.1");
+        udp1.send(&Addr::Socket("198.51.100.10:5353".parse().unwrap()), b"before-drop")
+            .await
+            .unwrap();
+        let (_, r1) = tokio::time::timeout(Duration::from_secs(5), udp1.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(r1, b"before-drop");
+        drop(udp1);
+
+        // Force server-side drop on connection #1 and wait for client loop to mark session dead
+        let _ = drop_first_tx.send(());
+        for _ in 0..80 {
+            if cli.active_local_ips().await.is_none() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            cli.active_local_ips().await.is_none(),
+            "client MUST detect server disconnect and mark session dead"
+        );
+
+        // Next dial MUST automatically reconnect to connection #2!
+        let udp2 = cli
+            .dial_udp(&Addr::Socket("198.51.100.10:5353".parse().unwrap()))
+            .await
+            .expect("SstpOutbound MUST automatically reconnect after disconnect");
+        udp2.send(&Addr::Socket("198.51.100.10:5353".parse().unwrap()), b"after-reconnect")
+            .await
+            .unwrap();
+        let (_, r2) = tokio::time::timeout(Duration::from_secs(5), udp2.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(r2, b"after-reconnect");
+
+        // --- 3. EgressConstraint negative tests ---
+        let wrong_tunnel_ctx = DialContext {
+            constraint: crate::core::EgressConstraint::TunnelOnly {
+                tag: "other-tunnel".to_string(),
+            },
+            ..Default::default()
+        };
+        assert!(
+            cli.dial_tcp_ctx(
+                &Addr::Socket("198.51.100.10:80".parse().unwrap()),
+                &wrong_tunnel_ctx
+            )
+            .await
+            .is_err(),
+            "TunnelOnly with mismatched tag MUST be rejected"
+        );
+        assert!(
+            cli.dial_udp_ctx(
+                &Addr::Socket("198.51.100.10:53".parse().unwrap()),
+                &wrong_tunnel_ctx
+            )
+            .await
+            .is_err()
+        );
+
+        let direct_only_ctx = DialContext {
+            constraint: crate::core::EgressConstraint::DirectOnly {
+                tag: "direct".to_string(),
+            },
+            ..Default::default()
+        };
+        assert!(
+            cli.dial_tcp_ctx(
+                &Addr::Socket("198.51.100.10:80".parse().unwrap()),
+                &direct_only_ctx
+            )
+            .await
+            .is_err(),
+            "DirectOnly constraint on SSTP outbound MUST be rejected"
+        );
+
+        let matching_tunnel_ctx = DialContext {
+            constraint: crate::core::EgressConstraint::TunnelOnly {
+                tag: "sstp-multi".to_string(),
+            },
+            ..Default::default()
+        };
+        // Domain resolution under TunnelOnly without attached DnsClient MUST fail closed!
+        assert!(
+            cli.dial_tcp_ctx(
+                &Addr::Domain("example.com".to_string(), 443),
+                &matching_tunnel_ctx
+            )
+            .await
+            .is_err(),
+            "Domain dial under constrained DialContext without attached DnsClient MUST fail closed"
+        );
+
+        // IPv6 literal on ipv6:false outbound MUST fail loudly
+        assert!(
+            cli.dial_tcp_ctx(
+                &Addr::Socket("[2001:db8::1]:443".parse().unwrap()),
+                &matching_tunnel_ctx
+            )
+            .await
+            .is_err(),
+            "IPv6 target on ipv6=false outbound MUST fail loudly"
+        );
+
+        drop(udp2);
+        cli.close_session().await;
+        srv_task.abort();
+    }
 }
