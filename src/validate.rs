@@ -378,6 +378,12 @@ const TLS_REALITY_KEYS: &[&str] = &[
     "mldsa65_seed",
     "mldsa65Verify",
     "mldsa65Seed",
+    "limit_fallback_upload",
+    "limit_fallback_download",
+    "limitFallbackUpload",
+    "limitFallbackDownload",
+    "spider_x",
+    "spiderX",
 ];
 
 const MULTIPLEX_KEYS: &[&str] = &[
@@ -643,9 +649,15 @@ fn reality_field_type(k: &str) -> Option<FieldType> {
         | "mldsa65_verify"
         | "mldsa65_seed"
         | "mldsa65Verify"
-        | "mldsa65Seed" => Str,
+        | "mldsa65Seed"
+        | "spider_x"
+        | "spiderX" => Str,
         "short_id" => StrOrList,
-        "handshake" => Object,
+        "handshake"
+        | "limit_fallback_upload"
+        | "limit_fallback_download"
+        | "limitFallbackUpload"
+        | "limitFallbackDownload" => Object,
         _ => return None,
     })
 }
@@ -2002,6 +2014,10 @@ fn validate_route_rule_with_sets(
 }
 
 pub(crate) fn validate_tls(v: &Value, ctx: &str, is_inbound: bool) -> Result<()> {
+    validate_tls_with_side(v, ctx, Some(is_inbound))
+}
+
+pub(crate) fn validate_tls_with_side(v: &Value, ctx: &str, is_inbound: Option<bool>) -> Result<()> {
     let obj = v
         .as_object()
         .ok_or_else(|| anyhow!("{ctx} must be a JSON object"))?;
@@ -2076,7 +2092,7 @@ pub(crate) fn validate_tls(v: &Value, ctx: &str, is_inbound: bool) -> Result<()>
             // eagerly and reject client-only uTLS on inbounds so
             // validate_config, Engine::new, check and tls_acceptor agree.
             crate::tls_util::validate_utls(v)?;
-            if is_inbound && crate::tls_util::utls_enabled(v) {
+            if is_inbound == Some(true) && crate::tls_util::utls_enabled(v) {
                 return Err(anyhow!(
                     "{ctx}: tls.utls is client-only and not supported on inbounds"
                 ));
@@ -2118,6 +2134,44 @@ pub(crate) fn validate_tls(v: &Value, ctx: &str, is_inbound: bool) -> Result<()>
         }
         if let Some(hs) = robj.get("handshake").filter(|x| !x.is_null()) {
             validate_handshake_obj(hs, &format!("{ctx}.reality.handshake"))?;
+        }
+        crate::reality::validate_reality_subfields(reality)?;
+        match is_inbound {
+            Some(true) => {
+                for k in [
+                    "spider_x",
+                    "spiderX",
+                    "public_key",
+                    "mldsa65_verify",
+                    "mldsa65Verify",
+                ] {
+                    if robj.get(k).is_some_and(|x| !x.is_null()) {
+                        return Err(anyhow!(
+                            "{ctx}.reality.{k}: client-only field must not be set on an inbound"
+                        ));
+                    }
+                }
+            }
+            Some(false) => {
+                for k in [
+                    "limit_fallback_upload",
+                    "limit_fallback_download",
+                    "limitFallbackUpload",
+                    "limitFallbackDownload",
+                    "private_key",
+                    "handshake",
+                    "max_time_difference",
+                    "mldsa65_seed",
+                    "mldsa65Seed",
+                ] {
+                    if robj.get(k).is_some_and(|x| !x.is_null()) {
+                        return Err(anyhow!(
+                            "{ctx}.reality.{k}: server-only field must not be set on an outbound"
+                        ));
+                    }
+                }
+            }
+            None => {}
         }
     }
     Ok(())
