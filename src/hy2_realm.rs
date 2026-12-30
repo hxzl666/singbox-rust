@@ -41,6 +41,9 @@ const STUN_ATTR_XOR_MAPPED_ADDRESS: u16 = 0x0020;
 const STUN_DEFAULT_PORT: u16 = 3478;
 const STUN_DEFAULT_TIMEOUT: Duration = Duration::from_secs(4);
 const STUN_FRESH_TIMEOUT: Duration = Duration::from_secs(3);
+const STUN_SEND_TIMEOUT: Duration = Duration::from_secs(1);
+const RAW_UDP_WOULDBLOCK_INITIAL_BACKOFF: Duration = Duration::from_millis(1);
+const RAW_UDP_WOULDBLOCK_MAX_BACKOFF: Duration = Duration::from_millis(25);
 
 const PUNCH_MAGIC: [u8; 8] = [b'H', b'Y', b'R', b'L', b'M', b'v', b'1', 0];
 pub(crate) const PUNCH_NONCE_SIZE: usize = 16;
@@ -751,6 +754,67 @@ fn send_raw_udp(sock: &dyn quinn::AsyncUdpSocket, data: &[u8], dest: SocketAddr)
     sock.try_send(&transmit)
 }
 
+/// Send a single raw UDP datagram via `quinn::AsyncUdpSocket`, awaiting
+/// `UdpPoller::poll_writable` when `try_send` returns `WouldBlock` (as required by
+/// `quinn::AsyncUdpSocket`'s contract, e.g. on a freshly registered
+/// `tokio::net::UdpSocket` before the IO driver delivers initial write readiness,
+/// or under transient send-buffer backpressure).
+async fn send_raw_udp_async(
+    sock: &Arc<dyn quinn::AsyncUdpSocket>,
+    data: &[u8],
+    dest: SocketAddr,
+    deadline: tokio::time::Instant,
+) -> io::Result<()> {
+    match send_raw_udp(sock.as_ref(), data, dest) {
+        Ok(()) => return Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+        Err(e) => return Err(e),
+    }
+
+    let mut poller = sock.clone().create_io_poller();
+    let mut backoff = RAW_UDP_WOULDBLOCK_INITIAL_BACKOFF;
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "UDP socket remained non-writable until deadline",
+            ));
+        }
+        match tokio::time::timeout(
+            remaining,
+            futures::future::poll_fn(|cx| poller.as_mut().poll_writable(cx)),
+        )
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => return Err(e),
+            Err(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "timed out waiting for UDP socket write readiness",
+                ));
+            }
+        }
+
+        match send_raw_udp(sock.as_ref(), data, dest) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                // Guard against a busy-loop if poll_writable resolves immediately
+                // while try_send still reports WouldBlock.
+                let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+                let sleep_dur = backoff.min(rem);
+                if sleep_dur.is_zero() {
+                    return Err(e);
+                }
+                tokio::time::sleep(sleep_dur).await;
+                backoff = (backoff * 2).min(RAW_UDP_WOULDBLOCK_MAX_BACKOFF);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 /// Receive a single raw UDP datagram from an unowned `AsyncUdpSocket` (pre-QUIC client path).
 async fn recv_raw_udp(
     sock: &dyn quinn::AsyncUdpSocket,
@@ -778,7 +842,7 @@ async fn recv_raw_udp(
 
 /// STUN discovery directly on an unowned `AsyncUdpSocket` (used by outbound before handing socket to Quinn).
 pub(crate) async fn discover_stun_raw(
-    sock: &dyn quinn::AsyncUdpSocket,
+    sock: &Arc<dyn quinn::AsyncUdpSocket>,
     servers: &[StunServer],
     family: IpVersion,
     timeout: Duration,
@@ -787,26 +851,36 @@ pub(crate) async fn discover_stun_raw(
     let eff_family = family.effective(local);
     let stun_addrs = resolve_stun_servers(servers, eff_family).await?;
 
+    let deadline = tokio::time::Instant::now() + timeout;
+    let send_deadline = (tokio::time::Instant::now() + STUN_SEND_TIMEOUT).min(deadline);
     let mut pending: HashSet<[u8; 12]> = HashSet::with_capacity(stun_addrs.len());
+    let mut send_errors: Vec<String> = Vec::new();
     for target in stun_addrs {
         let (pkt, txid) = build_stun_binding_request();
-        if send_raw_udp(sock, &pkt, target).is_ok() {
-            pending.insert(txid);
+        match send_raw_udp_async(sock, &pkt, target, send_deadline).await {
+            Ok(()) => {
+                pending.insert(txid);
+            }
+            Err(e) => {
+                send_errors.push(format!("{target} ({:?}: {e})", e.kind()));
+            }
         }
     }
     if pending.is_empty() {
-        bail!("failed to send any STUN binding requests");
+        bail!(
+            "failed to send any STUN binding requests (local={local}, errors: [{}])",
+            send_errors.join("; ")
+        );
     }
 
     let mut results = HashSet::new();
-    let deadline = tokio::time::Instant::now() + timeout;
     let mut buf = [0u8; 1500];
     while !pending.is_empty() {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
             break;
         }
-        match tokio::time::timeout(remaining, recv_raw_udp(sock, &mut buf)).await {
+        match tokio::time::timeout(remaining, recv_raw_udp(sock.as_ref(), &mut buf)).await {
             Ok(Ok((n, _from))) => {
                 if let Some((txid, mapped)) = parse_stun_binding_response(&buf[..n]) {
                     if pending.remove(&txid) && eff_family.allows(mapped.ip()) {
@@ -832,26 +906,37 @@ pub(crate) async fn discover_stun_via_realm_socket(
     let eff_family = family.effective(local);
     let stun_addrs = resolve_stun_servers(servers, eff_family).await?;
 
+    let deadline = tokio::time::Instant::now() + timeout;
+    let send_deadline = (tokio::time::Instant::now() + STUN_SEND_TIMEOUT).min(deadline);
     let mut guards: Vec<StunWaiterGuard> = Vec::with_capacity(stun_addrs.len());
     let mut receivers: Vec<([u8; 12], oneshot::Receiver<SocketAddr>)> =
         Vec::with_capacity(stun_addrs.len());
+    let mut send_errors: Vec<String> = Vec::new();
 
     for target in stun_addrs {
         let (pkt, txid) = build_stun_binding_request();
         let Some((rx, guard)) = sock.register_stun_waiter(txid) else {
+            send_errors.push(format!("{target} (waiter capacity reached)"));
             continue;
         };
-        if sock.send_raw(&pkt, target).is_ok() {
-            guards.push(guard);
-            receivers.push((txid, rx));
+        match sock.send_raw(&pkt, target, send_deadline).await {
+            Ok(()) => {
+                guards.push(guard);
+                receivers.push((txid, rx));
+            }
+            Err(e) => {
+                send_errors.push(format!("{target} ({:?}: {e})", e.kind()));
+            }
         }
     }
     if receivers.is_empty() {
-        bail!("failed to send any STUN binding requests");
+        bail!(
+            "failed to send any STUN binding requests (local={local}, errors: [{}])",
+            send_errors.join("; ")
+        );
     }
 
     let mut results = HashSet::new();
-    let deadline = tokio::time::Instant::now() + timeout;
     let mut join_set = tokio::task::JoinSet::new();
     for (_txid, rx) in receivers {
         join_set.spawn(async move { rx.await.ok() });
@@ -1086,7 +1171,7 @@ pub(crate) struct PunchResult {
 
 /// Pre-QUIC client hole-punch directly on an unowned `AsyncUdpSocket`.
 pub(crate) async fn punch_client_raw(
-    sock: &dyn quinn::AsyncUdpSocket,
+    sock: &Arc<dyn quinn::AsyncUdpSocket>,
     local_addrs: &[SocketAddr],
     peer_addrs: &[SocketAddr],
     meta: &DecodedPunchMetadata,
@@ -1111,21 +1196,23 @@ pub(crate) async fn punch_client_raw(
             bail!("realm hole-punch timed out");
         }
         if now >= next_send {
+            let send_deadline = (now + interval).min(deadline);
             for &target in &candidates {
                 let pkt = encode_punch_packet(PunchPacketType::Hello, meta);
-                let _ = send_raw_udp(sock, &pkt, target);
+                let _ = send_raw_udp_async(sock, &pkt, target, send_deadline).await;
             }
-            next_send = now + interval;
+            next_send = tokio::time::Instant::now() + interval;
         }
 
         let wait_until = next_send.min(deadline);
         let wait = wait_until.saturating_duration_since(tokio::time::Instant::now());
-        match tokio::time::timeout(wait, recv_raw_udp(sock, &mut buf)).await {
+        match tokio::time::timeout(wait, recv_raw_udp(sock.as_ref(), &mut buf)).await {
             Ok(Ok((n, from))) => {
                 if let Some(pkt) = decode_punch_packet(&buf[..n], meta) {
                     if pkt.packet_type == PunchPacketType::Hello {
                         let ack = encode_punch_packet(PunchPacketType::Ack, meta);
-                        let _ = send_raw_udp(sock, &ack, from);
+                        let ack_deadline = (tokio::time::Instant::now() + interval).min(deadline);
+                        let _ = send_raw_udp_async(sock, &ack, from, ack_deadline).await;
                     }
                     return Ok(PunchResult {
                         peer_addr: from,
@@ -1201,8 +1288,13 @@ impl RealmSocket {
         })
     }
 
-    pub(crate) fn send_raw(&self, data: &[u8], dest: SocketAddr) -> io::Result<()> {
-        send_raw_udp(self.inner.as_ref(), data, dest)
+    pub(crate) async fn send_raw(
+        &self,
+        data: &[u8],
+        dest: SocketAddr,
+        deadline: tokio::time::Instant,
+    ) -> io::Result<()> {
+        send_raw_udp_async(&self.inner, data, dest, deadline).await
     }
 
     pub(crate) fn local_addr(&self) -> io::Result<SocketAddr> {
@@ -2303,7 +2395,7 @@ pub(crate) async fn choose_outbound_realm_bind(cfg: &Hy2RealmConfig) -> SocketAd
 /// `base_sock` to `quinn::Endpoint::new_with_abstract_socket`.
 pub(crate) async fn dial_outbound_realm(
     cfg: &Hy2RealmConfig,
-    base_sock: &dyn quinn::AsyncUdpSocket,
+    base_sock: &Arc<dyn quinn::AsyncUdpSocket>,
 ) -> Result<SocketAddr> {
     let local = base_sock.local_addr()?;
     let eff_family = cfg.ip_version.effective(local);
@@ -2438,16 +2530,18 @@ async fn run_server_punch_attempt(
                 return;
             }
             _ = ticker.tick() => {
+                let send_deadline = (tokio::time::Instant::now() + DEFAULT_PUNCH_INTERVAL).min(deadline);
                 for &target in &candidates {
                     let pkt = encode_punch_packet(PunchPacketType::Hello, &decoded);
-                    let _ = sock.send_raw(&pkt, target);
+                    let _ = sock.send_raw(&pkt, target, send_deadline).await;
                 }
             }
             ev = rx.recv() => {
                 let Some(ev) = ev else { return };
                 if ev.packet.packet_type == PunchPacketType::Hello {
                     let ack = encode_punch_packet(PunchPacketType::Ack, &decoded);
-                    let _ = sock.send_raw(&ack, ev.from);
+                    let ack_deadline = (tokio::time::Instant::now() + DEFAULT_PUNCH_INTERVAL).min(deadline);
+                    let _ = sock.send_raw(&ack, ev.from, ack_deadline).await;
                 }
                 tracing::debug!(
                     "hy2 realm '{}': server punch succeeded with peer {}",
@@ -2998,5 +3092,286 @@ mod tests {
             let expected: SocketAddr = format!("203.0.113.10:{p}").parse().unwrap();
             assert!(cands.contains(&expected), "missing expanded port {p}");
         }
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    enum MockSendMode {
+        WouldBlockUntilPolled,
+        AlwaysWouldBlock,
+        AlwaysErr(io::ErrorKind),
+    }
+
+    #[derive(Debug)]
+    struct MockStunUdpSocket {
+        local: SocketAddr,
+        mapped_reply: SocketAddr,
+        mode: MockSendMode,
+        writable: std::sync::atomic::AtomicBool,
+        poll_writable_calls: std::sync::atomic::AtomicUsize,
+        rx_queue: StdMutex<std::collections::VecDeque<(Vec<u8>, SocketAddr)>>,
+        rx_waker: StdMutex<Option<std::task::Waker>>,
+    }
+
+    #[derive(Debug)]
+    struct MockUdpPoller {
+        sock: Arc<MockStunUdpSocket>,
+        yielded_once: bool,
+    }
+
+    impl quinn::UdpPoller for MockUdpPoller {
+        fn poll_writable(mut self: Pin<&mut Self>, cx: &mut Context) -> Poll<io::Result<()>> {
+            self.sock
+                .poll_writable_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if !self.yielded_once {
+                self.yielded_once = true;
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            if matches!(self.sock.mode, MockSendMode::WouldBlockUntilPolled) {
+                self.sock
+                    .writable
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl MockStunUdpSocket {
+        fn new(mode: MockSendMode) -> Arc<Self> {
+            Arc::new(Self {
+                local: "127.0.0.1:41000".parse().unwrap(),
+                mapped_reply: "127.0.0.1:41000".parse().unwrap(),
+                mode,
+                writable: std::sync::atomic::AtomicBool::new(false),
+                poll_writable_calls: std::sync::atomic::AtomicUsize::new(0),
+                rx_queue: StdMutex::new(std::collections::VecDeque::new()),
+                rx_waker: StdMutex::new(None),
+            })
+        }
+
+        fn build_v4_stun_resp(&self, txid: &[u8]) -> Vec<u8> {
+            let SocketAddr::V4(v4) = self.mapped_reply else {
+                unreachable!()
+            };
+            let mut resp = Vec::with_capacity(32);
+            resp.extend_from_slice(&STUN_BINDING_SUCCESS.to_be_bytes());
+            resp.extend_from_slice(&12u16.to_be_bytes());
+            resp.extend_from_slice(&STUN_MAGIC_COOKIE);
+            resp.extend_from_slice(txid);
+            resp.extend_from_slice(&STUN_ATTR_XOR_MAPPED_ADDRESS.to_be_bytes());
+            resp.extend_from_slice(&8u16.to_be_bytes());
+            resp.push(0);
+            resp.push(0x01);
+            resp.extend_from_slice(&(v4.port() ^ 0x2112).to_be_bytes());
+            let octs = v4.ip().octets();
+            for i in 0..4 {
+                resp.push(octs[i] ^ STUN_MAGIC_COOKIE[i]);
+            }
+            resp
+        }
+    }
+
+    impl quinn::AsyncUdpSocket for MockStunUdpSocket {
+        fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn quinn::UdpPoller>> {
+            Box::pin(MockUdpPoller {
+                sock: self,
+                yielded_once: false,
+            })
+        }
+
+        fn try_send(&self, transmit: &quinn::udp::Transmit) -> io::Result<()> {
+            match self.mode {
+                MockSendMode::AlwaysErr(kind) => {
+                    return Err(io::Error::new(kind, "mock send error"));
+                }
+                MockSendMode::AlwaysWouldBlock => {
+                    return Err(io::ErrorKind::WouldBlock.into());
+                }
+                MockSendMode::WouldBlockUntilPolled => {
+                    if !self.writable.load(std::sync::atomic::Ordering::SeqCst) {
+                        return Err(io::ErrorKind::WouldBlock.into());
+                    }
+                }
+            }
+            if is_stun_message(transmit.contents) {
+                let resp = self.build_v4_stun_resp(&transmit.contents[8..20]);
+                self.rx_queue
+                    .lock()
+                    .unwrap()
+                    .push_back((resp, transmit.destination));
+                if let Some(w) = self.rx_waker.lock().unwrap().take() {
+                    w.wake();
+                }
+            }
+            Ok(())
+        }
+
+        fn poll_recv(
+            &self,
+            cx: &mut Context,
+            bufs: &mut [IoSliceMut<'_>],
+            meta: &mut [quinn::udp::RecvMeta],
+        ) -> Poll<io::Result<usize>> {
+            if let Some((pkt, from)) = self.rx_queue.lock().unwrap().pop_front() {
+                let n = pkt.len().min(bufs[0].len());
+                bufs[0][..n].copy_from_slice(&pkt[..n]);
+                meta[0] = quinn::udp::RecvMeta {
+                    addr: from,
+                    len: n,
+                    stride: n,
+                    ecn: None,
+                    dst_ip: None,
+                };
+                return Poll::Ready(Ok(1));
+            }
+            *self.rx_waker.lock().unwrap() = Some(cx.waker().clone());
+            Poll::Pending
+        }
+
+        fn local_addr(&self) -> io::Result<SocketAddr> {
+            Ok(self.local)
+        }
+    }
+
+    #[tokio::test]
+    async fn stun_discovery_awaits_poll_writable_on_wouldblock() {
+        let stun_servers = vec![parse_stun_server("127.0.0.1:3478").unwrap()];
+
+        // 1. Outbound path: discover_stun_raw must wait for poll_writable when try_send returns WouldBlock.
+        let mock_raw = MockStunUdpSocket::new(MockSendMode::WouldBlockUntilPolled);
+        let sock_raw: Arc<dyn quinn::AsyncUdpSocket> = mock_raw.clone();
+        let addrs = discover_stun_raw(
+            &sock_raw,
+            &stun_servers,
+            IpVersion::V4,
+            Duration::from_secs(2),
+        )
+        .await
+        .expect("discover_stun_raw should recover after poll_writable");
+        assert_eq!(
+            addrs,
+            vec!["127.0.0.1:41000".parse::<SocketAddr>().unwrap()]
+        );
+        assert!(
+            mock_raw
+                .poll_writable_calls
+                .load(std::sync::atomic::Ordering::SeqCst)
+                >= 2,
+            "expected poll_writable to be polled until ready"
+        );
+
+        // 2. Inbound path: discover_stun_via_realm_socket must also await poll_writable.
+        let mock_in = MockStunUdpSocket::new(MockSendMode::WouldBlockUntilPolled);
+        let realm_sock = RealmSocket::new(mock_in.clone());
+        let driver_sock = realm_sock.clone();
+        let driver = tokio::spawn(async move {
+            use quinn::AsyncUdpSocket as _;
+            let mut buf = [0u8; 1500];
+            loop {
+                let _ = futures::future::poll_fn(|cx| {
+                    let mut slices = [IoSliceMut::new(&mut buf)];
+                    let mut meta = [quinn::udp::RecvMeta::default()];
+                    driver_sock.poll_recv(cx, &mut slices, &mut meta)
+                })
+                .await;
+            }
+        });
+        let addrs_in = discover_stun_via_realm_socket(
+            &realm_sock,
+            &stun_servers,
+            IpVersion::V4,
+            Duration::from_secs(2),
+        )
+        .await
+        .expect("discover_stun_via_realm_socket should recover after poll_writable");
+        driver.abort();
+        assert_eq!(
+            addrs_in,
+            vec!["127.0.0.1:41000".parse::<SocketAddr>().unwrap()]
+        );
+        assert!(
+            mock_in
+                .poll_writable_calls
+                .load(std::sync::atomic::Ordering::SeqCst)
+                >= 2
+        );
+
+        // 3. Real freshly-wrapped quinn TokioRuntime socket: send_raw_udp_async must succeed
+        // without prior yields even though tokio::net::UdpSocket::from_std starts unready.
+        let std_sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        std_sock.set_nonblocking(true).unwrap();
+        let wrapped = quinn::default_runtime()
+            .expect("tokio quinn runtime")
+            .wrap_udp_socket(std_sock)
+            .unwrap();
+        let (pkt, _) = build_stun_binding_request();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        send_raw_udp_async(&wrapped, &pkt, "127.0.0.1:9".parse().unwrap(), deadline)
+            .await
+            .expect("send_raw_udp_async should wait for initial tokio write readiness");
+    }
+
+    #[tokio::test]
+    async fn stun_send_failure_reports_target_and_io_error_kind() {
+        let stun_servers = vec![parse_stun_server("127.0.0.1:3478").unwrap()];
+
+        // Non-WouldBlock error fails immediately with target and ErrorKind.
+        let mock_err: Arc<dyn quinn::AsyncUdpSocket> =
+            MockStunUdpSocket::new(MockSendMode::AlwaysErr(io::ErrorKind::PermissionDenied));
+        let err = discover_stun_raw(
+            &mock_err,
+            &stun_servers,
+            IpVersion::V4,
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("failed to send any STUN binding requests")
+                && msg.contains("127.0.0.1:3478")
+                && msg.contains("PermissionDenied"),
+            "unexpected error message: {msg}"
+        );
+
+        // Persistent WouldBlock terminates within timeout and reports WouldBlock + target.
+        let mock_wb: Arc<dyn quinn::AsyncUdpSocket> =
+            MockStunUdpSocket::new(MockSendMode::AlwaysWouldBlock);
+        let err_wb = discover_stun_raw(
+            &mock_wb,
+            &stun_servers,
+            IpVersion::V4,
+            Duration::from_millis(60),
+        )
+        .await
+        .unwrap_err();
+        let msg_wb = format!("{err_wb:#}");
+        assert!(
+            msg_wb.contains("failed to send any STUN binding requests")
+                && msg_wb.contains("127.0.0.1:3478")
+                && msg_wb.contains("WouldBlock"),
+            "unexpected WouldBlock error message: {msg_wb}"
+        );
+
+        // Inbound path also includes target and ErrorKind on failure.
+        let realm_err = RealmSocket::new(MockStunUdpSocket::new(MockSendMode::AlwaysErr(
+            io::ErrorKind::NetworkUnreachable,
+        )));
+        let err_in = discover_stun_via_realm_socket(
+            &realm_err,
+            &stun_servers,
+            IpVersion::V4,
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap_err();
+        let msg_in = format!("{err_in:#}");
+        assert!(
+            msg_in.contains("failed to send any STUN binding requests")
+                && msg_in.contains("127.0.0.1:3478")
+                && msg_in.contains("NetworkUnreachable"),
+            "unexpected inbound error message: {msg_in}"
+        );
     }
 }

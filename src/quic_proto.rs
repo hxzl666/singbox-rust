@@ -3440,8 +3440,7 @@ impl Hy2Outbound {
                 }
                 Err(e) => return Err(e),
             };
-            let punched_peer =
-                crate::hy2_realm::dial_outbound_realm(realm_cfg, base_sock.as_ref()).await?;
+            let punched_peer = crate::hy2_realm::dial_outbound_realm(realm_cfg, &base_sock).await?;
             let endpoint =
                 make_endpoint_from_socket_with_config(base_sock, None, self.obfs.clone(), ep_cfg)?;
             (endpoint, punched_peer)
