@@ -491,8 +491,7 @@ fn validate_vmess_common_cfg(v: &Value, inbound: bool) -> Result<()> {
         return Err(anyhow!("vmess config must be an object, got {v}"));
     }
     if let Some(tls) = obj_strict(v, "tls", "vmess")? {
-        crate::tls_util::validate_tls_fields(tls)?;
-        crate::tls_util::check_unsupported(tls)?;
+        crate::tls_util::validate_tls_fields_for_side(tls, inbound)?;
         crate::tls_util::validate_utls(tls)?;
         if inbound && crate::tls_util::utls_enabled(tls) {
             return Err(anyhow!(

@@ -881,8 +881,8 @@ pub(crate) fn build_client_config(
     warn_utls: bool,
 ) -> Result<(quinn::ClientConfig, Option<Arc<Hy2CcState>>)> {
     let tls = tls_obj(v, ctx)?;
+    let tctx = format!("{ctx} tls");
     let insecure = if let Some(t) = tls {
-        let tctx = format!("{ctx} tls");
         crate::validate::validate_tls(t, &tctx, false)?;
         if crate::reality::reality_enabled_strict(t)? {
             bail!("{ctx}: tls.reality is not supported on QUIC outbounds");
@@ -896,19 +896,21 @@ pub(crate) fn build_client_config(
     };
     let tls_val = tls.unwrap_or(&Value::Null);
     let provider = quic_provider();
+    let builder = crate::ech::client_builder_with_ech_or_versions(
+        provider,
+        tls_val,
+        &tctx,
+        Some(&[&rustls::version::TLS13]),
+    )?;
     let mut cfg = if insecure {
         crate::tls_util::validate_client_ca(tls_val)?;
-        rustls::ClientConfig::builder_with_provider(provider)
-            .with_protocol_versions(&[&rustls::version::TLS13])?
+        builder
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(InsecureVerifier))
             .with_no_client_auth()
     } else {
         let roots = crate::tls_util::client_root_cert_store(tls_val)?;
-        rustls::ClientConfig::builder_with_provider(provider)
-            .with_protocol_versions(&[&rustls::version::TLS13])?
-            .with_root_certificates(roots)
-            .with_no_client_auth()
+        builder.with_root_certificates(roots).with_no_client_auth()
     };
     cfg.alpn_protocols = alpn_list(v, default_alpn, ctx)?;
     cfg.enable_early_data = true;

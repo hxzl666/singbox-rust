@@ -2131,6 +2131,7 @@ pub fn validate(transport_cfg: &Value, tls_cfg: &Value) -> Result<XhttpConfig> {
 /// Validate an xhttp inbound transport + tls combination eagerly.
 /// Rejects client-only fields (`downloadSettings`).
 pub fn validate_inbound(transport_cfg: &Value, tls_cfg: &Value) -> Result<XhttpConfig> {
+    crate::tls_util::validate_server_tls_fields(tls_cfg)?;
     let cfg = validate(transport_cfg, tls_cfg)?;
     if cfg.download_settings.is_some() {
         return Err(anyhow!(
@@ -3283,21 +3284,21 @@ async fn quic_dial(cfg: &XhttpConfig, tls_cfg: &Value, server: &Addr) -> Result<
     crate::tls_util::validate_tls_fields(tls_cfg)?;
     let provider = Arc::new(crate::tls_util::ring_provider());
     let insecure = b_strict(tls_cfg, "insecure", "xhttp tls")?;
+    let builder = crate::ech::client_builder_with_ech_or_versions(
+        provider.clone(),
+        tls_cfg,
+        "xhttp tls",
+        Some(&[&rustls::version::TLS13]),
+    )?;
     let mut config = if insecure {
         crate::tls_util::validate_client_ca(tls_cfg)?;
-        rustls::ClientConfig::builder_with_provider(provider.clone())
-            .with_protocol_versions(&[&rustls::version::TLS13])
-            .map_err(|e| anyhow!("quic tls versions: {e}"))?
+        builder
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(crate::tls_util::NoVerify(provider)))
             .with_no_client_auth()
     } else {
         let roots = crate::tls_util::client_root_cert_store(tls_cfg)?;
-        rustls::ClientConfig::builder_with_provider(provider)
-            .with_protocol_versions(&[&rustls::version::TLS13])
-            .map_err(|e| anyhow!("quic tls versions: {e}"))?
-            .with_root_certificates(roots)
-            .with_no_client_auth()
+        builder.with_root_certificates(roots).with_no_client_auth()
     };
     config.alpn_protocols = vec![b"h3".to_vec()];
     let quic_cfg = quinn::crypto::rustls::QuicClientConfig::try_from(config)
@@ -3339,7 +3340,7 @@ async fn quic_dial(cfg: &XhttpConfig, tls_cfg: &Value, server: &Addr) -> Result<
 }
 
 fn quic_server_config(cfg: &XhttpConfig, tls_cfg: &Value) -> Result<quinn::ServerConfig> {
-    crate::tls_util::validate_tls_fields(tls_cfg)?;
+    crate::tls_util::validate_server_tls_fields(tls_cfg)?;
     let cert_pem = crate::tls_util::pem_from_cfg(tls_cfg, "certificate", "certificate_path")?;
     let key_pem = crate::tls_util::pem_from_cfg(tls_cfg, "key", "key_path")?;
     let (certs, key) = match (cert_pem, key_pem) {

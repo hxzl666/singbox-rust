@@ -551,12 +551,10 @@ fn parse_client_tls(v: &Value, default_sni: &str) -> Result<ClientTlsCfg> {
                     ));
                 }
             }
-            if let Some(e) = tls.get("ech").filter(|x| !x.is_null()) {
-                if b_strict(e, "enabled", "shadowtls tls.ech")? {
-                    return Err(anyhow!(
-                        "shadowtls outbound: tls.ech unsupported in this kernel"
-                    ));
-                }
+            if crate::ech::validate_and_parse_ech(tls, "shadowtls outbound tls", false)?.is_some() {
+                return Err(anyhow!(
+                    "shadowtls outbound: tls.ech is not supported on shadowtls (camouflage handshake uses custom TLS framing)"
+                ));
             }
             crate::tls_util::validate_utls(tls)?;
             let server_name = s_strict(tls, "server_name", "shadowtls tls")?

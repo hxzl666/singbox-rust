@@ -4,6 +4,7 @@ pub mod config_util;
 pub mod core;
 pub mod dns;
 pub mod dns_quic;
+pub mod ech;
 pub mod engine;
 pub mod generate;
 pub mod h2conn;
