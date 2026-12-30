@@ -781,7 +781,8 @@ fn specific_unwired_field_type(k: &str) -> Option<FieldType> {
         | "exclude_mptcp"
         | "multi_queue"
         | "global_padding"
-        | "authenticated_length" => Bool,
+        | "authenticated_length"
+        | "multi_user_authentication" => Bool,
         "override_port"
         | "proxy_protocol"
         | "min_idle_session"
@@ -906,6 +907,8 @@ fn wired_field_type(kind: &str, k: &str) -> Option<FieldType> {
         | "obfs_mode"
         | "obfs_host"
         | "psk"
+        | "userkey"
+        | "mode"
         | "security"
         | "decryption"
         | "encryption"
@@ -2462,8 +2465,8 @@ fn validate_users(v: &Value, allowed: &[&str], ctx: &str) -> Result<()> {
                 continue;
             }
             match ks {
-                "username" | "password" | "name" | "uuid" | "flow" | "psk" | "security"
-                | "auth" | "auth_str" => {
+                "username" | "password" | "name" | "uuid" | "flow" | "psk" | "userkey"
+                | "security" | "auth" | "auth_str" => {
                     if !val.is_string() {
                         return Err(anyhow!("{ctx}[{i}].{k} must be a string"));
                     }
@@ -2529,7 +2532,7 @@ fn validate_numeric_ranges(kind: &str, v: &Value, ctx: &str) -> Result<()> {
         "tun" | "wireguard" | "openvpn" => &[("mtu", 576, 65535)],
         "masque" => &[("mtu", 68, 65535)],
         "shadowtls" => &[("version", 1, 3)],
-        "snell" => &[("version", 1, 5)],
+        "snell" => &[("version", 1, 6)],
         "vmess" => &[("alter_id", 0, 1024), ("alterId", 0, 1024)],
         "urltest" => &[("tolerance", 0, 65535)],
         "hysteria2" => &[
@@ -2770,12 +2773,13 @@ pub(crate) fn validate_inbound_schema_for_kind(kind: &str, item: &Value, ctx: &s
                     "version",
                     "psk",
                     "users",
+                    "mode",
                     "obfs_mode",
                     "obfs_host",
                     "network",
                 ],
-                &["userkey", "mode"],
-                Some(&["name", "psk"]),
+                &["userkey", "multi_user_authentication"],
+                Some(&["name", "psk", "userkey"]),
                 false,
                 false,
                 false,
@@ -3421,13 +3425,15 @@ pub(crate) fn validate_outbound_schema_for_kind(kind: &str, item: &Value, ctx: &
                 "server_port",
                 "version",
                 "psk",
+                "userkey",
+                "mode",
                 "obfs_mode",
                 "obfs_host",
                 "network",
                 "reuse",
                 "detour",
             ],
-            &["userkey", "mode"],
+            &[],
             true,
             false,
             false,
@@ -5189,6 +5195,60 @@ mod tests {
             cfg[section][0]["version"] = json!(3);
             cfg[section][0]["obfs_mode"] = json!("tls");
             assert_all_paths_agree(&cfg, true, "snell v3 obfs tls ok");
+        }
+
+        // ---- #3b snell v6 semantics, both directions ----
+        let snell6_out = json!({"outbounds": [{"type": "snell", "tag": "s6",
+            "server": "127.0.0.1", "server_port": 443, "version": 6,
+            "psk": "0123456789ab"}]});
+        let snell6_in = json!({"inbounds": [{"type": "snell", "tag": "s6",
+                "listen": "127.0.0.1", "listen_port": 8443, "version": 6,
+                "psk": "0123456789ab"}],
+            "outbounds": [{"type": "direct", "tag": "d"}]});
+        for (base, section) in [(&snell6_out, "outbounds"), (&snell6_in, "inbounds")] {
+            assert_all_paths_agree(base, true, "snell v6 base");
+            for (field, value) in [
+                ("mode", json!("default")),
+                ("mode", json!("unshaped")),
+                ("mode", json!("unsafe-raw")),
+                ("obfs_mode", json!("none")),
+                ("psk", json!("a".repeat(255))),
+            ] {
+                let mut cfg = base.clone();
+                cfg[section][0][field] = value;
+                assert_all_paths_agree(&cfg, true, &format!("snell v6 ok {field}"));
+            }
+            for (field, value) in [
+                ("mode", json!("bogus")),
+                ("obfs_mode", json!("http")),
+                ("obfs_mode", json!("tls")),
+                ("obfs_host", json!("bing.com")),
+                ("psk", json!("a".repeat(11))),
+                ("psk", json!("a".repeat(256))),
+            ] {
+                let mut cfg = base.clone();
+                cfg[section][0][field] = value;
+                assert_all_paths_agree(&cfg, false, &format!("snell v6 bad {field}"));
+            }
+        }
+        // v6 outbound userkey & inbound users[].userkey / multi_user_authentication
+        {
+            let mut cfg = snell6_out.clone();
+            cfg["outbounds"][0]["userkey"] = json!("alice-uk");
+            assert_all_paths_agree(&cfg, true, "snell v6 out userkey ok");
+            cfg["outbounds"][0]["userkey"] = json!("u".repeat(256));
+            assert_all_paths_agree(&cfg, false, "snell v6 out userkey too long");
+        }
+        {
+            let mut cfg = snell6_in.clone();
+            cfg["inbounds"][0]["users"] = json!([{"name": "alice", "userkey": "alice-uk"}]);
+            assert_all_paths_agree(&cfg, true, "snell v6 in users userkey ok");
+            cfg["inbounds"][0]["users"] =
+                json!([{"name": "alice", "psk": "0123456789ab", "userkey": "alice-uk"}]);
+            assert_all_paths_agree(&cfg, false, "snell v6 in users psk+userkey mutex");
+            cfg["inbounds"][0]["users"] = json!([]);
+            cfg["inbounds"][0]["multi_user_authentication"] = json!(true);
+            assert_all_paths_agree(&cfg, false, "snell v6 in multi_user_authentication err");
         }
 
         // ---- #4 vmess security, incl. legacy branch + inbound ----
@@ -7891,7 +7951,11 @@ mod tests {
             ("server_port conflict", "server_port", json!(443)),
             ("server_ports conflict", "server_ports", json!(["443-444"])),
             ("hop_interval conflict", "hop_interval", json!("10s")),
-            ("hop_interval_max conflict", "hop_interval_max", json!("60s")),
+            (
+                "hop_interval_max conflict",
+                "hop_interval_max",
+                json!("60s"),
+            ),
         ] {
             let mut ob = base_out.clone();
             ob[key] = val;
