@@ -1,3 +1,4 @@
+pub mod acme;
 pub mod clash_api;
 pub mod compat;
 pub mod config_util;

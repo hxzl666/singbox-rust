@@ -1998,7 +1998,11 @@ pub fn tls_alpn(tls_cfg: &Value) -> Vec<String> {
 
 /// Client-side version decision from the sing-box `tls` object.
 pub fn decide_version(tls_cfg: &Value) -> Result<HttpVersion> {
-    crate::tls_util::validate_tls_fields(tls_cfg)?;
+    decide_version_for(tls_cfg, false)
+}
+
+fn decide_version_for(tls_cfg: &Value, is_inbound: bool) -> Result<HttpVersion> {
+    crate::tls_util::validate_tls_fields_for(tls_cfg, is_inbound)?;
     let alpn: Vec<String> = crate::tls_util::alpn_list_strict(tls_cfg)?
         .into_iter()
         .map(|a| String::from_utf8_lossy(&a).into_owned())
@@ -2131,7 +2135,8 @@ pub fn validate(transport_cfg: &Value, tls_cfg: &Value) -> Result<XhttpConfig> {
 /// Validate an xhttp inbound transport + tls combination eagerly.
 /// Rejects client-only fields (`downloadSettings`).
 pub fn validate_inbound(transport_cfg: &Value, tls_cfg: &Value) -> Result<XhttpConfig> {
-    let cfg = validate(transport_cfg, tls_cfg)?;
+    let cfg = parse_config(transport_cfg)?;
+    let _ = decide_version_for(tls_cfg, true)?;
     if cfg.download_settings.is_some() {
         return Err(anyhow!(
             "xhttp inbound: downloadSettings is client-only and not supported on inbounds"
@@ -3339,49 +3344,63 @@ async fn quic_dial(cfg: &XhttpConfig, tls_cfg: &Value, server: &Addr) -> Result<
 }
 
 fn quic_server_config(cfg: &XhttpConfig, tls_cfg: &Value) -> Result<quinn::ServerConfig> {
-    crate::tls_util::validate_tls_fields(tls_cfg)?;
-    let cert_pem = crate::tls_util::pem_from_cfg(tls_cfg, "certificate", "certificate_path")?;
-    let key_pem = crate::tls_util::pem_from_cfg(tls_cfg, "key", "key_path")?;
-    let (certs, key) = match (cert_pem, key_pem) {
-        (Some(cp), Some(kp)) => {
-            let certs: Vec<_> = crate::tls_util::parse_pem(&cp)
-                .into_iter()
-                .filter(|(l, _)| l == "CERTIFICATE")
-                .map(|(_, der)| rustls::pki_types::CertificateDer::from(der))
-                .collect();
-            if certs.is_empty() {
-                return Err(anyhow!("tls: no CERTIFICATE block in certificate PEM"));
-            }
-            let key = crate::tls_util::parse_pem(&kp)
-                .into_iter()
-                .find_map(|(l, der)| match l.as_str() {
-                    "PRIVATE KEY" => Some(rustls::pki_types::PrivateKeyDer::Pkcs8(
-                        rustls::pki_types::PrivatePkcs8KeyDer::from(der),
-                    )),
-                    "EC PRIVATE KEY" => Some(rustls::pki_types::PrivateKeyDer::Sec1(
-                        rustls::pki_types::PrivateSec1KeyDer::from(der),
-                    )),
-                    "RSA PRIVATE KEY" => Some(rustls::pki_types::PrivateKeyDer::Pkcs1(
-                        rustls::pki_types::PrivatePkcs1KeyDer::from(der),
-                    )),
-                    _ => None,
-                })
-                .ok_or_else(|| anyhow!("tls: no private key block in key PEM"))?;
-            (certs, key)
-        }
-        _ => {
-            return Err(anyhow!(
-                "tls: certificate and key are required for xhttp h3 inbound (no silent self-signed fallback)"
-            ));
-        }
-    };
+    crate::tls_util::validate_tls_fields_for(tls_cfg, true)?;
     let provider = Arc::new(crate::tls_util::ring_provider());
-    let mut config = rustls::ServerConfig::builder_with_provider(provider)
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .map_err(|e| anyhow!("quic tls versions: {e}"))?
-        .with_no_client_auth()
-        .with_single_cert(certs, key)
-        .map_err(|e| anyhow!("tls server cert: {e}"))?;
+    let mut config = if let Some(acme_cfg) = crate::acme::AcmeConfig::parse(tls_cfg)? {
+        if acme_cfg.disable_http_challenge && acme_cfg.alternative_tls_port == 0 {
+            tracing::warn!(
+                "xhttp h3 inbound: tls.acme has HTTP-01 disabled and no alternative_tls_port; TLS-ALPN-01 cannot run over UDP QUIC"
+            );
+        }
+        let mgr = crate::acme::manager_for(acme_cfg)?;
+        rustls::ServerConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .map_err(|e| anyhow!("quic tls versions: {e}"))?
+            .with_no_client_auth()
+            .with_cert_resolver(mgr.resolver())
+    } else {
+        let cert_pem = crate::tls_util::pem_from_cfg(tls_cfg, "certificate", "certificate_path")?;
+        let key_pem = crate::tls_util::pem_from_cfg(tls_cfg, "key", "key_path")?;
+        let (certs, key) = match (cert_pem, key_pem) {
+            (Some(cp), Some(kp)) => {
+                let certs: Vec<_> = crate::tls_util::parse_pem(&cp)
+                    .into_iter()
+                    .filter(|(l, _)| l == "CERTIFICATE")
+                    .map(|(_, der)| rustls::pki_types::CertificateDer::from(der))
+                    .collect();
+                if certs.is_empty() {
+                    return Err(anyhow!("tls: no CERTIFICATE block in certificate PEM"));
+                }
+                let key = crate::tls_util::parse_pem(&kp)
+                    .into_iter()
+                    .find_map(|(l, der)| match l.as_str() {
+                        "PRIVATE KEY" => Some(rustls::pki_types::PrivateKeyDer::Pkcs8(
+                            rustls::pki_types::PrivatePkcs8KeyDer::from(der),
+                        )),
+                        "EC PRIVATE KEY" => Some(rustls::pki_types::PrivateKeyDer::Sec1(
+                            rustls::pki_types::PrivateSec1KeyDer::from(der),
+                        )),
+                        "RSA PRIVATE KEY" => Some(rustls::pki_types::PrivateKeyDer::Pkcs1(
+                            rustls::pki_types::PrivatePkcs1KeyDer::from(der),
+                        )),
+                        _ => None,
+                    })
+                    .ok_or_else(|| anyhow!("tls: no private key block in key PEM"))?;
+                (certs, key)
+            }
+            _ => {
+                return Err(anyhow!(
+                    "tls: certificate and key are required for xhttp h3 inbound (no silent self-signed fallback)"
+                ));
+            }
+        };
+        rustls::ServerConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .map_err(|e| anyhow!("quic tls versions: {e}"))?
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .map_err(|e| anyhow!("tls server cert: {e}"))?
+    };
     config.alpn_protocols = vec![b"h3".to_vec()];
     // No 0-RTT: replayed early data would duplicate stream-up bytes.
     config.max_early_data_size = 0;

@@ -91,7 +91,75 @@ fn reject_08_certificate_providers_non_empty() {
 }
 
 #[test]
-fn reject_09_tls_acme_on_inbound() {
+fn accept_09_tls_acme_on_inbound() {
+    let cfg = json!({
+        "inbounds": [
+            {
+                "type": "vless",
+                "tag": "vless-in",
+                "listen": "127.0.0.1",
+                "listen_port": 1443,
+                "users": [{ "uuid": "11111111-1111-1111-1111-111111111111" }],
+                "tls": {
+                    "enabled": true,
+                    "acme": { "domain": ["example.com"] }
+                }
+            },
+            {
+                "type": "vmess",
+                "tag": "vmess-in",
+                "listen": "127.0.0.1",
+                "listen_port": 1444,
+                "users": [{ "uuid": "11111111-1111-1111-1111-111111111111" }],
+                "tls": {
+                    "enabled": true,
+                    "acme": { "domain": "vmess.example.com" }
+                }
+            },
+            {
+                "type": "trojan",
+                "tag": "trojan-in",
+                "listen": "127.0.0.1",
+                "listen_port": 1445,
+                "users": [{ "password": "pw" }],
+                "transport": { "type": "xhttp", "path": "/xh" },
+                "tls": {
+                    "enabled": true,
+                    "acme": { "domain": ["xhttp.example.com"] }
+                }
+            },
+            {
+                "type": "hysteria2",
+                "tag": "hy2-in",
+                "listen": "127.0.0.1",
+                "listen_port": 1446,
+                "users": [{ "password": "pw" }],
+                "tls": {
+                    "enabled": true,
+                    "acme": { "domain": ["hy2.example.com"] }
+                }
+            },
+            {
+                "type": "naive",
+                "tag": "naive-in",
+                "listen": "127.0.0.1",
+                "listen_port": 1447,
+                "users": [{ "username": "u", "password": "p" }],
+                "tls": {
+                    "enabled": true,
+                    "acme": { "domain": ["naive.example.com"] }
+                }
+            }
+        ],
+        "outbounds": [{ "type": "direct", "tag": "direct" }]
+    });
+    if let Err(e) = singbox_native::validate::validate_config(&cfg) {
+        panic!("valid inbound tls.acme across protocols should be accepted, got: {e}");
+    }
+}
+
+#[test]
+fn reject_09b_tls_acme_dns01_unimplemented() {
     let cfg = json!({
         "inbounds": [{
             "type": "vless",
@@ -101,14 +169,146 @@ fn reject_09_tls_acme_on_inbound() {
             "users": [{ "uuid": "11111111-1111-1111-1111-111111111111" }],
             "tls": {
                 "enabled": true,
+                "acme": {
+                    "domain": ["example.com"],
+                    "dns01_challenge": { "provider": "cloudflare" }
+                }
+            }
+        }],
+        "outbounds": [{ "type": "direct", "tag": "direct" }]
+    });
+    assert_reject(&cfg, "dns01_challenge not implemented");
+}
+
+#[test]
+fn accept_09c_tls_acme_profile() {
+    for profile_val in ["shortlived", "tlsserver", ""] {
+        let cfg = json!({
+            "inbounds": [{
+                "type": "vless",
+                "tag": "vless-in",
+                "listen": "127.0.0.1",
+                "listen_port": 1443,
+                "users": [{ "uuid": "11111111-1111-1111-1111-111111111111" }],
+                "tls": {
+                    "enabled": true,
+                    "acme": {
+                        "domain": ["example.com"],
+                        "profile": profile_val
+                    }
+                }
+            }],
+            "outbounds": [{ "type": "direct", "tag": "direct" }]
+        });
+        if let Err(e) = singbox_native::validate::validate_config(&cfg) {
+            panic!("valid inbound tls.acme.profile={profile_val:?} should be accepted, got: {e}");
+        }
+    }
+
+    // Non-string profile still rejected by strict type check
+    let bad_cfg = json!({
+        "inbounds": [{
+            "type": "vless",
+            "tag": "vless-in",
+            "listen": "127.0.0.1",
+            "listen_port": 1443,
+            "users": [{ "uuid": "11111111-1111-1111-1111-111111111111" }],
+            "tls": {
+                "enabled": true,
+                "acme": {
+                    "domain": ["example.com"],
+                    "profile": 123
+                }
+            }
+        }],
+        "outbounds": [{ "type": "direct", "tag": "direct" }]
+    });
+    assert_reject(&bad_cfg, "profile");
+}
+
+#[test]
+fn reject_09d_tls_acme_key_type_unknown_and_conflicts() {
+    // key_type belongs to certificate_providers[type=acme] in 1.14.11, not inline tls.acme
+    let cfg_key_type = json!({
+        "inbounds": [{
+            "type": "vless",
+            "tag": "vless-in",
+            "listen": "127.0.0.1",
+            "listen_port": 1443,
+            "users": [{ "uuid": "11111111-1111-1111-1111-111111111111" }],
+            "tls": {
+                "enabled": true,
+                "acme": {
+                    "domain": ["example.com"],
+                    "key_type": "p256"
+                }
+            }
+        }],
+        "outbounds": [{ "type": "direct", "tag": "direct" }]
+    });
+    assert_reject(&cfg_key_type, "unknown field 'key_type'");
+
+    // wildcard domain loud-fails
+    let cfg_wildcard = json!({
+        "inbounds": [{
+            "type": "vless",
+            "tag": "vless-in",
+            "listen": "127.0.0.1",
+            "listen_port": 1443,
+            "users": [{ "uuid": "11111111-1111-1111-1111-111111111111" }],
+            "tls": {
+                "enabled": true,
+                "acme": { "domain": ["*.example.com"] }
+            }
+        }],
+        "outbounds": [{ "type": "direct", "tag": "direct" }]
+    });
+    assert_reject(&cfg_wildcard, "wildcard domain");
+
+    // static cert/key + active tls.acme loud-fails
+    let cfg_static_conflict = json!({
+        "inbounds": [{
+            "type": "vless",
+            "tag": "vless-in",
+            "listen": "127.0.0.1",
+            "listen_port": 1443,
+            "users": [{ "uuid": "11111111-1111-1111-1111-111111111111" }],
+            "tls": {
+                "enabled": true,
+                "certificate_path": "/tmp/cert.pem",
+                "key_path": "/tmp/key.pem",
                 "acme": { "domain": ["example.com"] }
             }
         }],
         "outbounds": [{ "type": "direct", "tag": "direct" }]
     });
+    assert_reject(&cfg_static_conflict, "static tls certificate/key");
+
+    // tls.acme + tls.reality loud-fails
+    let cfg_reality_conflict = json!({
+        "inbounds": [{
+            "type": "vless",
+            "tag": "vless-in",
+            "listen": "127.0.0.1",
+            "listen_port": 1443,
+            "users": [{ "uuid": "11111111-1111-1111-1111-111111111111" }],
+            "tls": {
+                "enabled": true,
+                "server_name": "example.com",
+                "acme": { "domain": ["example.com"] },
+                "reality": {
+                    "enabled": true,
+                    "handshake": { "server": "example.com", "server_port": 443 },
+                    "private_key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                    "short_id": [""]
+                }
+            }
+        }],
+        "outbounds": [{ "type": "direct", "tag": "direct" }]
+    });
     assert_reject(
-        &cfg,
-        "tls.acme not implemented (use certificate_path/key_path)",
+        &cfg_reality_conflict,
+        "must not be combined with tls.reality",
     );
 }
 
@@ -130,7 +330,7 @@ fn reject_10_tls_acme_enabled_true_on_outbound() {
     });
     assert_reject(
         &cfg,
-        "tls.acme not implemented (use certificate_path/key_path)",
+        "tls.acme is inbound-only and not supported on outbounds",
     );
 }
 

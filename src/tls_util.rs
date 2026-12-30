@@ -1309,13 +1309,17 @@ pub(crate) fn check_unsupported(cfg: &Value) -> Result<()> {
 /// so direct TLS callers and `validate_config` never drift on unknown or
 /// unwired TLS fields.
 pub(crate) fn validate_tls_fields(cfg: &Value) -> Result<()> {
+    validate_tls_fields_for(cfg, false)
+}
+
+pub(crate) fn validate_tls_fields_for(cfg: &Value, is_inbound: bool) -> Result<()> {
     if cfg.is_null() {
         return Ok(());
     }
     if !cfg.is_object() {
         return Err(anyhow!("tls must be an object, got {cfg}"));
     }
-    crate::validate::validate_tls(cfg, "tls", false)?;
+    crate::validate::validate_tls(cfg, "tls", is_inbound)?;
     Ok(())
 }
 
@@ -1434,13 +1438,26 @@ pub async fn tls_accept_alpn(
     stream: BoxStream,
     cfg: &Value,
 ) -> Result<(Option<BoxStream>, Option<Vec<u8>>)> {
-    validate_tls_fields(cfg)?;
+    validate_tls_fields_for(cfg, true)?;
     validate_server_utls(cfg)?;
     if crate::reality::reality_enabled_strict(cfg)? {
         return Ok(match crate::reality::server(stream, cfg).await? {
             crate::reality::ServerOutcome::Stream(s) => (Some(s), None),
             crate::reality::ServerOutcome::Proxied => (None, None),
         });
+    }
+    if !cfg.is_null() && tls_enabled_strict(cfg)? {
+        if let Some(acme_cfg) = crate::acme::AcmeConfig::parse(cfg)? {
+            let mgr = crate::acme::manager_for(acme_cfg)?;
+            let alpn = alpn_list_strict(cfg)?;
+            return match crate::acme::accept_tls(stream, &mgr, alpn).await? {
+                None => Ok((None, None)),
+                Some(tls) => {
+                    let negotiated = tls.get_ref().1.alpn_protocol().map(|a| a.to_vec());
+                    Ok((Some(Box::pin(tls)), negotiated))
+                }
+            };
+        }
     }
     match tls_acceptor(cfg)? {
         None => Ok((Some(stream), None)),
@@ -1486,9 +1503,10 @@ pub async fn tls_client_vision(
 }
 
 /// Server TLS acceptor from the sing-box `tls` object. `Ok(None)` when TLS
-/// disabled. Self-signed (rcgen) when no cert/key supplied.
+/// disabled. Uses ACME dynamic cert resolver when `tls.acme` is active; otherwise
+/// static PEM or self-signed (rcgen) fallback.
 pub fn tls_acceptor(cfg: &Value) -> Result<Option<tokio_rustls::TlsAcceptor>> {
-    validate_tls_fields(cfg)?;
+    validate_tls_fields_for(cfg, true)?;
     validate_server_utls(cfg)?;
     if crate::reality::reality_enabled_strict(cfg)? {
         return Err(anyhow!(
@@ -1497,6 +1515,24 @@ pub fn tls_acceptor(cfg: &Value) -> Result<Option<tokio_rustls::TlsAcceptor>> {
     }
     if cfg.is_null() || !tls_enabled_strict(cfg)? {
         return Ok(None);
+    }
+    if let Some(acme_cfg) = crate::acme::AcmeConfig::parse(cfg)? {
+        let mgr = crate::acme::manager_for(acme_cfg)?;
+        let provider = Arc::new(ring_provider());
+        let mut config = ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|e| anyhow!("tls versions: {e}"))?
+            .with_no_client_auth()
+            .with_cert_resolver(mgr.resolver());
+        let alpn = alpn_list_strict(cfg)?;
+        // Keep only user-configured ALPN here; `acme-tls/1` challenge probes are
+        // dispatched via `acme::accept_tls` (`LazyConfigAcceptor`) so empty
+        // `alpn_protocols` is never polluted (which would trigger rustls
+        // `NoApplicationProtocol` for normal clients offering e.g. h2/http1.1).
+        if !alpn.is_empty() {
+            config.alpn_protocols = alpn;
+        }
+        return Ok(Some(tokio_rustls::TlsAcceptor::from(Arc::new(config))));
     }
     let cert_pem = pem_from_cfg(cfg, "certificate", "certificate_path")?;
     let key_pem = pem_from_cfg(cfg, "key", "key_path")?;
@@ -1561,13 +1597,23 @@ pub enum TlsAccept {
 
 /// Accept-side TLS wrap, REALITY-aware.
 pub async fn tls_accept(stream: BoxStream, cfg: &Value) -> Result<TlsAccept> {
-    validate_tls_fields(cfg)?;
+    validate_tls_fields_for(cfg, true)?;
     validate_server_utls(cfg)?;
     if crate::reality::reality_enabled_strict(cfg)? {
         return Ok(match crate::reality::server(stream, cfg).await? {
             crate::reality::ServerOutcome::Stream(s) => TlsAccept::Stream(s),
             crate::reality::ServerOutcome::Proxied => TlsAccept::Proxied,
         });
+    }
+    if !cfg.is_null() && tls_enabled_strict(cfg)? {
+        if let Some(acme_cfg) = crate::acme::AcmeConfig::parse(cfg)? {
+            let mgr = crate::acme::manager_for(acme_cfg)?;
+            let alpn = alpn_list_strict(cfg)?;
+            return Ok(match crate::acme::accept_tls(stream, &mgr, alpn).await? {
+                None => TlsAccept::Proxied,
+                Some(tls) => TlsAccept::Stream(Box::pin(tls)),
+            });
+        }
     }
     match tls_acceptor(cfg)? {
         None => Ok(TlsAccept::Stream(stream)),
@@ -1589,13 +1635,25 @@ pub enum TlsAcceptVision {
 /// rustls stream sits on a [`RecordGatedStream`] and stays extractable for
 /// `CommandPaddingDirect (0x02)` raw splice.
 pub async fn tls_accept_vision(stream: BoxStream, cfg: &Value) -> Result<TlsAcceptVision> {
-    validate_tls_fields(cfg)?;
+    validate_tls_fields_for(cfg, true)?;
     validate_server_utls(cfg)?;
     if crate::reality::reality_enabled_strict(cfg)? {
         return Ok(match crate::reality::server_vision(stream, cfg).await? {
             crate::reality::ServerOutcomeVision::Stream(s) => TlsAcceptVision::Stream(s),
             crate::reality::ServerOutcomeVision::Proxied => TlsAcceptVision::Proxied,
         });
+    }
+    if !cfg.is_null() && tls_enabled_strict(cfg)? {
+        if let Some(acme_cfg) = crate::acme::AcmeConfig::parse(cfg)? {
+            let mgr = crate::acme::manager_for(acme_cfg)?;
+            let alpn = alpn_list_strict(cfg)?;
+            return Ok(
+                match crate::acme::accept_tls(RecordGatedStream::new(stream), &mgr, alpn).await? {
+                    None => TlsAcceptVision::Proxied,
+                    Some(tls) => TlsAcceptVision::Stream(Box::new(VisionWire::Server(tls))),
+                },
+            );
+        }
     }
     match tls_acceptor(cfg)? {
         None => Ok(TlsAcceptVision::Stream(Box::new(VisionWire::boxed(stream)))),

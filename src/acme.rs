@@ -1,0 +1,3557 @@
+//! Native ACME (RFC 8555) client and certificate manager for sing-box `tls.acme`.
+//!
+//! Hand-rolled directly over existing workspace dependencies (`rcgen`, `rustls` ring
+//! provider, `tokio-rustls`, `webpki-roots`, `sha2`, `hmac`, `base64`) with zero
+//! additional crates so binary size and dependency footprint remain minimal.
+//!
+//! Supported scope:
+//! - Providers: `letsencrypt` (default), `zerossl` (including auto-EAB via email),
+//!   or custom `https://...` directory URL (plus loopback `http://127.0.0.1` /
+//!   `http://localhost` / `http://[::1]` for local Pebble / mock-CA testing).
+//! - Challenges: HTTP-01 (preferred when enabled) and TLS-ALPN-01 (fallback, or
+//!   primary when HTTP-01 is disabled; supports both inbound listener resolver and
+//!   dedicated `alternative_tls_port`).
+//! - External Account Binding (`external_account: { key_id, mac_key }`).
+//! - Existing P-256 account key PEM (`account_key`, borrowed from sing-box 1.14
+//!   `certificate_providers[type=acme]`; upstream inline `tls.acme` does not have it).
+//! - ACME certificate profile (`profile`, sing-box 1.14 inline field /
+//!   draft-ietf-acme-profiles): passed in `newOrder` payload when non-empty
+//!   (omitted when unset/empty). Upstream automatic `shortlived` profile
+//!   selection for IP identifiers is unreachable because IP identifiers loud-fail.
+//! - Persistent account & certificate cache in `data_directory` (0700 dirs, 0600 keys),
+//!   automatic background renewal at 2/3 of certificate lifetime (remaining < 1/3).
+//!
+//! Intentional divergences / labeled gaps:
+//! - `dns01_challenge`: loud validation error when non-empty (not implemented).
+//! - `key_type`: exists only on sing-box 1.14 `certificate_providers[type=acme]`, not
+//!   on inline `tls.acme` (rejected as unknown field on `tls.acme`, matching upstream).
+//! - Wildcard domains (`*.example.com`) and IP identifiers: loud validation error.
+//! - Combining active `tls.acme` with static `tls.certificate`/`key`/`*_path`: loud
+//!   validation error instead of silently ignoring static certs (sing-box lets ACME
+//!   take over).
+//! - `tls.acme` on outbound/client TLS: loud error (ACME is inbound-only).
+//! - On-disk storage layout under `data_directory` uses custom `singbox-acme/`
+//!   JSON+PEM files rather than certmagic's native directory structure.
+
+use anyhow::{anyhow, bail, Result};
+use base64::engine::general_purpose::{STANDARD as B64_STD, URL_SAFE_NO_PAD as B64_URL};
+use base64::Engine;
+use hmac::{Hmac, Mac};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
+use rustls::server::{ClientHello, ResolvesServerCert};
+use rustls::sign::CertifiedKey;
+use rustls::{ClientConfig, RootCertStore, ServerConfig, SignatureScheme};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Notify;
+use tracing::{error, info, warn};
+
+use crate::core::{b_strict, s_strict, u16_strict};
+use crate::tls_util::{parse_pem, ring_provider};
+
+pub const LETSENCRYPT_DIRECTORY: &str = "https://acme-v02.api.letsencrypt.org/directory";
+pub const ZEROSSL_DIRECTORY: &str = "https://acme.zerossl.com/v2/DV90";
+const ZEROSSL_EAB_ENDPOINT: &str = "https://api.zerossl.com/acme/eab-credentials-email";
+pub const ACME_TLS_ALPN: &[u8] = b"acme-tls/1";
+/// OID 1.3.6.1.5.5.7.1.31 (`id-pe-acmeIdentifier`, RFC 8737).
+pub const ACME_IDENTIFIER_OID: &[u64] = &[1, 3, 6, 1, 5, 5, 7, 1, 31];
+/// DER-encoded OID bytes for 1.3.6.1.5.5.7.1.31 (value portion, without tag/len).
+const ACME_IDENTIFIER_OID_DER: &[u8] = &[0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x01, 0x1f];
+/// DER-encoded OID bytes for 2.5.29.17 (`id-ce-subjectAltName`).
+const SAN_OID_DER: &[u8] = &[0x55, 0x1d, 0x11];
+
+const MAX_HTTP_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+const HTTP_IO_TIMEOUT: Duration = Duration::from_secs(30);
+const DEFAULT_WAIT_READY_TIMEOUT: Duration = Duration::from_secs(120);
+const RENEWAL_CHECK_MAX_SLEEP: Duration = Duration::from_secs(3600);
+const INITIAL_RETRY_BACKOFF: Duration = Duration::from_secs(15);
+const MAX_RETRY_BACKOFF: Duration = Duration::from_secs(3600);
+
+pub const ACME_EXTERNAL_ACCOUNT_KEYS: &[&str] = &["key_id", "mac_key"];
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AcmeProvider {
+    LetsEncrypt,
+    ZeroSsl,
+    Custom(String),
+}
+
+impl AcmeProvider {
+    pub fn directory_url(&self) -> &str {
+        match self {
+            AcmeProvider::LetsEncrypt => LETSENCRYPT_DIRECTORY,
+            AcmeProvider::ZeroSsl => ZEROSSL_DIRECTORY,
+            AcmeProvider::Custom(u) => u.as_str(),
+        }
+    }
+
+    pub fn slug(&self) -> String {
+        match self {
+            AcmeProvider::LetsEncrypt => "letsencrypt".to_string(),
+            AcmeProvider::ZeroSsl => "zerossl".to_string(),
+            AcmeProvider::Custom(u) => {
+                let mut h = Sha256::new();
+                h.update(u.as_bytes());
+                let digest = hex::encode(&h.finalize()[..8]);
+                format!("custom-{digest}")
+            }
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct ExternalAccount {
+    pub key_id: String,
+    pub mac_key: String,
+}
+
+impl std::fmt::Debug for ExternalAccount {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExternalAccount")
+            .field("key_id", &self.key_id)
+            .field("mac_key", &"<redacted>")
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct AcmeConfig {
+    pub domains: Vec<String>,
+    pub data_directory: PathBuf,
+    pub default_server_name: Option<String>,
+    pub email: Option<String>,
+    pub provider: AcmeProvider,
+    pub disable_http_challenge: bool,
+    pub disable_tls_alpn_challenge: bool,
+    pub alternative_http_port: u16,
+    pub alternative_tls_port: u16,
+    pub external_account: Option<ExternalAccount>,
+    pub account_key: Option<String>,
+    pub profile: Option<String>,
+}
+
+impl std::fmt::Debug for AcmeConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AcmeConfig")
+            .field("domains", &self.domains)
+            .field("data_directory", &self.data_directory)
+            .field("default_server_name", &self.default_server_name)
+            .field("email", &self.email)
+            .field("provider", &self.provider)
+            .field("disable_http_challenge", &self.disable_http_challenge)
+            .field(
+                "disable_tls_alpn_challenge",
+                &self.disable_tls_alpn_challenge,
+            )
+            .field("alternative_http_port", &self.alternative_http_port)
+            .field("alternative_tls_port", &self.alternative_tls_port)
+            .field("external_account", &self.external_account)
+            .field(
+                "account_key",
+                &self.account_key.as_ref().map(|_| "<redacted>"),
+            )
+            .field("profile", &self.profile)
+            .finish()
+    }
+}
+
+impl AcmeConfig {
+    /// Resolve the default certmagic data directory (`$XDG_DATA_HOME/certmagic` or
+    /// `$HOME/.local/share/certmagic`, matching upstream sing-box/certmagic).
+    pub fn default_data_directory() -> PathBuf {
+        resolve_default_data_directory(std::env::var_os("XDG_DATA_HOME"), std::env::var_os("HOME"))
+    }
+
+    /// Parse and semantically validate `tls.acme` from a sing-box `tls` JSON object.
+    ///
+    /// Returns `Ok(None)` when `acme` is absent/null, explicitly disabled
+    /// (`enabled == false`), or `domain` is absent/empty (matching sing-box semantics:
+    /// empty/absent domain disables ACME even if `enabled` is true).
+    pub fn parse(tls_cfg: &Value) -> Result<Option<Self>> {
+        Self::parse_with_ctx(tls_cfg, "tls")
+    }
+
+    pub fn parse_with_ctx(tls_cfg: &Value, ctx: &str) -> Result<Option<Self>> {
+        if tls_cfg.is_null() {
+            return Ok(None);
+        }
+        let Some(tls_obj) = tls_cfg.as_object() else {
+            bail!("{ctx} must be a JSON object");
+        };
+        let Some(acme_val) = tls_obj.get("acme").filter(|v| !v.is_null()) else {
+            return Ok(None);
+        };
+        let Some(acme_obj) = acme_val.as_object() else {
+            bail!("{ctx}.acme must be a JSON object");
+        };
+        let actx = format!("{ctx}.acme");
+
+        // Validate enabled flag strictly.
+        let enabled_opt = match acme_obj.get("enabled") {
+            None | Some(Value::Null) => None,
+            Some(Value::Bool(b)) => Some(*b),
+            Some(other) => bail!("{actx}.enabled must be a boolean, got {other}"),
+        };
+
+        // Parse and validate ports strictly regardless of active state.
+        let alternative_http_port =
+            u16_strict(acme_val, "alternative_http_port", &actx)?.unwrap_or(0);
+        let alternative_tls_port =
+            u16_strict(acme_val, "alternative_tls_port", &actx)?.unwrap_or(0);
+        let disable_http_challenge = b_strict(acme_val, "disable_http_challenge", &actx)?;
+        let disable_tls_alpn_challenge = b_strict(acme_val, "disable_tls_alpn_challenge", &actx)?;
+
+        // Validate dns01_challenge loudly whenever non-empty object is provided.
+        if let Some(dns01) = acme_obj.get("dns01_challenge").filter(|v| !v.is_null()) {
+            let Some(dobj) = dns01.as_object() else {
+                bail!("{actx}.dns01_challenge must be a JSON object");
+            };
+            if !dobj.is_empty() {
+                bail!(
+                    "{actx}.dns01_challenge not implemented (use HTTP-01 or TLS-ALPN-01 challenges)"
+                );
+            }
+        }
+
+        // Parse profile strictly (upstream 1.14 inline field; empty/whitespace = unset).
+        let profile = s_strict(acme_val, "profile", &actx)?
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        // Parse external_account strictly whenever provided.
+        let external_account = parse_external_account(acme_obj.get("external_account"), &actx)?;
+
+        // Parse string fields strictly.
+        let data_directory_str = s_strict(acme_val, "data_directory", &actx)?
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty());
+        let default_server_name = s_strict(acme_val, "default_server_name", &actx)?
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        if let Some(ref dsn) = default_server_name {
+            validate_acme_domain(dsn, &format!("{actx}.default_server_name"))?;
+        }
+        let email = s_strict(acme_val, "email", &actx)?
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let provider_raw = s_strict(acme_val, "provider", &actx)?
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty());
+        let provider = parse_provider(provider_raw, &actx)?;
+
+        let account_key = s_strict(acme_val, "account_key", &actx)?
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        // Parse domain (string or list of strings).
+        let domains = parse_domains(acme_obj.get("domain"), &actx)?;
+
+        // Disabled if enabled == false or domain is absent/empty.
+        if enabled_opt == Some(false) || domains.is_empty() {
+            return Ok(None);
+        }
+
+        // Active ACME semantic checks:
+        if disable_http_challenge && disable_tls_alpn_challenge {
+            bail!(
+                "{actx}: disable_http_challenge and disable_tls_alpn_challenge cannot both be true (no challenge method left)"
+            );
+        }
+
+        // Intentional divergence from upstream sing-box (which lets ACME override static cert):
+        // reject conflicting static cert/key configuration loudly instead of silently ignoring it.
+        if has_static_cert_fields(tls_obj) {
+            bail!("{ctx}: tls.acme cannot be combined with static tls certificate/key fields");
+        }
+
+        if provider == AcmeProvider::ZeroSsl
+            && external_account.is_none()
+            && email.is_none()
+            && account_key.is_none()
+        {
+            bail!("{actx}: zerossl provider requires external_account, email, or account_key");
+        }
+
+        // Validate account_key PEM eagerly if provided.
+        if let Some(ref ak_pem) = account_key {
+            let _ = AccountKey::from_pem(ak_pem).map_err(|e| anyhow!("{actx}.account_key: {e}"))?;
+        }
+
+        let data_directory = match data_directory_str {
+            Some(p) => PathBuf::from(p),
+            None => Self::default_data_directory(),
+        };
+
+        Ok(Some(AcmeConfig {
+            domains,
+            data_directory,
+            default_server_name,
+            email,
+            provider,
+            disable_http_challenge,
+            disable_tls_alpn_challenge,
+            alternative_http_port,
+            alternative_tls_port,
+            external_account,
+            account_key,
+            profile,
+        }))
+    }
+
+    /// Canonical cache key for the global `AcmeManager` registry.
+    pub fn canonical_key(&self) -> String {
+        let mut h = Sha256::new();
+        for d in &self.domains {
+            h.update(d.as_bytes());
+            h.update(b"\x00");
+        }
+        h.update(b"|");
+        h.update(self.provider.directory_url().as_bytes());
+        h.update(b"|");
+        h.update(self.data_directory.to_string_lossy().as_bytes());
+        h.update(b"|");
+        if let Some(ref e) = self.email {
+            h.update(e.as_bytes());
+        }
+        h.update(b"|");
+        if let Some(ref dsn) = self.default_server_name {
+            h.update(dsn.as_bytes());
+        }
+        h.update(b"|");
+        h.update([
+            self.disable_http_challenge as u8,
+            self.disable_tls_alpn_challenge as u8,
+        ]);
+        h.update(self.alternative_http_port.to_be_bytes());
+        h.update(self.alternative_tls_port.to_be_bytes());
+        if let Some(ref eab) = self.external_account {
+            h.update(b"|eab:");
+            h.update(eab.key_id.as_bytes());
+            h.update(b":");
+            h.update(eab.mac_key.as_bytes());
+        }
+        if let Some(ref ak) = self.account_key {
+            h.update(b"|ak:");
+            h.update(ak.as_bytes());
+        }
+        if let Some(ref p) = self.profile {
+            h.update(b"|profile:");
+            h.update(p.as_bytes());
+        }
+        hex::encode(h.finalize())
+    }
+
+    pub fn http_challenge_port(&self) -> u16 {
+        if self.alternative_http_port != 0 {
+            self.alternative_http_port
+        } else {
+            80
+        }
+    }
+
+    pub fn tls_alpn_challenge_enabled(&self) -> bool {
+        !self.disable_tls_alpn_challenge
+    }
+}
+
+/// Check whether a `tls` config explicitly enables `acme` (`acme.enabled == true`) or
+/// activates it (non-empty `domain` with `enabled != false`). Used to reject `tls.acme`
+/// on client/outbound paths and with `tls.reality`.
+pub fn acme_requested_or_active(tls_cfg: &Value, ctx: &str) -> Result<bool> {
+    if tls_cfg.is_null() {
+        return Ok(false);
+    }
+    let Some(obj) = tls_cfg.as_object() else {
+        return Ok(false);
+    };
+    let Some(acme) = obj.get("acme").filter(|v| !v.is_null()) else {
+        return Ok(false);
+    };
+    let Some(aobj) = acme.as_object() else {
+        bail!("{ctx}.acme must be a JSON object");
+    };
+    if b_strict(acme, "enabled", &format!("{ctx}.acme"))? {
+        return Ok(true);
+    }
+    let disabled = aobj.get("enabled") == Some(&Value::Bool(false));
+    if disabled {
+        return Ok(false);
+    }
+    let domains = parse_domains(aobj.get("domain"), &format!("{ctx}.acme"))?;
+    Ok(!domains.is_empty())
+}
+
+fn has_static_cert_fields(tls_obj: &serde_json::Map<String, Value>) -> bool {
+    for k in ["certificate", "certificate_path", "key", "key_path"] {
+        if let Some(v) = tls_obj.get(k) {
+            match v {
+                Value::Null => {}
+                Value::String(s) if s.trim().is_empty() => {}
+                Value::Array(a) if a.is_empty() => {}
+                _ => return true,
+            }
+        }
+    }
+    false
+}
+
+pub(crate) fn resolve_default_data_directory(
+    xdg_data_home: Option<std::ffi::OsString>,
+    home: Option<std::ffi::OsString>,
+) -> PathBuf {
+    if let Some(xdg) = xdg_data_home.filter(|s| !s.is_empty()) {
+        return PathBuf::from(xdg).join("certmagic");
+    }
+    if let Some(h) = home.filter(|s| !s.is_empty()) {
+        return PathBuf::from(h)
+            .join(".local")
+            .join("share")
+            .join("certmagic");
+    }
+    PathBuf::from("certmagic")
+}
+
+fn parse_domains(val: Option<&Value>, ctx: &str) -> Result<Vec<String>> {
+    let raw: Vec<String> = match val {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                Vec::new()
+            } else {
+                vec![trimmed.to_ascii_lowercase()]
+            }
+        }
+        Some(Value::Array(arr)) => {
+            let mut out = Vec::with_capacity(arr.len());
+            for (i, item) in arr.iter().enumerate() {
+                let s = item
+                    .as_str()
+                    .ok_or_else(|| anyhow!("{ctx}.domain[{i}] must be a string"))?;
+                let trimmed = s.trim();
+                if trimmed.is_empty() {
+                    bail!("{ctx}.domain[{i}] must not be empty");
+                }
+                out.push(trimmed.to_ascii_lowercase());
+            }
+            out
+        }
+        Some(other) => bail!("{ctx}.domain must be a string or list of strings, got {other}"),
+    };
+    let mut deduped = Vec::with_capacity(raw.len());
+    for d in raw {
+        validate_acme_domain(&d, &format!("{ctx}.domain"))?;
+        if !deduped.contains(&d) {
+            deduped.push(d);
+        }
+    }
+    Ok(deduped)
+}
+
+fn validate_acme_domain(domain: &str, ctx: &str) -> Result<()> {
+    if domain.is_empty() {
+        bail!("{ctx}: domain must not be empty");
+    }
+    if domain.starts_with("*.") {
+        bail!(
+            "{ctx}: wildcard domain '{domain}' requires dns01_challenge, which is not implemented"
+        );
+    }
+    if domain.parse::<IpAddr>().is_ok() {
+        bail!("{ctx}: IP address '{domain}' is not supported for ACME DNS identifiers");
+    }
+    crate::core::check_server_name(domain, ctx)?;
+    Ok(())
+}
+
+fn parse_external_account(val: Option<&Value>, ctx: &str) -> Result<Option<ExternalAccount>> {
+    let Some(v) = val.filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let Some(obj) = v.as_object() else {
+        bail!("{ctx}.external_account must be a JSON object");
+    };
+    for k in obj.keys() {
+        if !ACME_EXTERNAL_ACCOUNT_KEYS.contains(&k.as_str()) {
+            bail!("{ctx}.external_account: unknown field '{k}'");
+        }
+    }
+    let ectx = format!("{ctx}.external_account");
+    let key_id = s_strict(v, "key_id", &ectx)?
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let mac_key = s_strict(v, "mac_key", &ectx)?
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    match (key_id, mac_key) {
+        (None, None) => Ok(None),
+        (Some(kid), Some(mk)) => {
+            decode_b64url_flexible(&mk)
+                .map_err(|e| anyhow!("{ectx}.mac_key: invalid base64url: {e}"))?;
+            Ok(Some(ExternalAccount {
+                key_id: kid,
+                mac_key: mk,
+            }))
+        }
+        (Some(_), None) => bail!("{ectx}: mac_key is required when key_id is set"),
+        (None, Some(_)) => bail!("{ectx}: key_id is required when mac_key is set"),
+    }
+}
+
+fn parse_provider(raw: Option<&str>, ctx: &str) -> Result<AcmeProvider> {
+    let Some(p) = raw else {
+        return Ok(AcmeProvider::LetsEncrypt);
+    };
+    match p {
+        "" | "letsencrypt" => Ok(AcmeProvider::LetsEncrypt),
+        "zerossl" => Ok(AcmeProvider::ZeroSsl),
+        url if url.starts_with("https://") => {
+            let parsed = ParsedUrl::parse(url)
+                .map_err(|e| anyhow!("{ctx}.provider: invalid URL: {e}"))?;
+            if parsed.host.is_empty() {
+                bail!("{ctx}.provider: URL host must not be empty");
+            }
+            Ok(AcmeProvider::Custom(url.to_string()))
+        }
+        // sing-box docs specify https:// for custom providers; we additionally allow
+        // plain http:// strictly on loopback (127.0.0.1 / localhost / [::1]) to enable
+        // local Pebble / mock-CA testing without weakening production transport security.
+        url if url.starts_with("http://") => {
+            let parsed = ParsedUrl::parse(url)
+                .map_err(|e| anyhow!("{ctx}.provider: invalid URL: {e}"))?;
+            if !is_loopback_host(&parsed.host) {
+                bail!(
+                    "{ctx}.provider: http:// ACME directory is only allowed on loopback hosts (use https://)"
+                );
+            }
+            Ok(AcmeProvider::Custom(url.to_string()))
+        }
+        other => bail!(
+            "{ctx}.provider: unsupported provider '{other}' (expected 'letsencrypt', 'zerossl', or 'https://...' URL)"
+        ),
+    }
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let h = host.trim_matches(['[', ']']);
+    if h.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    h.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+fn decode_b64url_flexible(s: &str) -> Result<Vec<u8>> {
+    let stripped = s.trim().trim_end_matches('=');
+    B64_URL
+        .decode(stripped)
+        .or_else(|_| B64_STD.decode(s.trim()))
+        .map_err(|e| anyhow!("{e}"))
+}
+
+// ---------------------------------------------------------------------------
+// Minimal URL parser + HTTP/1.1 client over tokio-rustls / loopback TCP
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ParsedUrl {
+    https: bool,
+    host: String,
+    port: u16,
+    path_and_query: String,
+}
+
+impl ParsedUrl {
+    fn parse(url: &str) -> Result<Self> {
+        let (https, rest) = if let Some(r) = url.strip_prefix("https://") {
+            (true, r)
+        } else if let Some(r) = url.strip_prefix("http://") {
+            (false, r)
+        } else {
+            bail!("unsupported URL scheme (expected https:// or loopback http://)");
+        };
+        let (authority, path_and_query) = match rest.find('/') {
+            Some(idx) => (&rest[..idx], rest[idx..].to_string()),
+            None => (rest, "/".to_string()),
+        };
+        if authority.is_empty() || authority.contains('@') {
+            bail!("invalid URL authority");
+        }
+        let default_port = if https { 443 } else { 80 };
+        let (host, port) = if let Some(after_open) = authority.strip_prefix('[') {
+            let close = after_open
+                .find(']')
+                .ok_or_else(|| anyhow!("unclosed IPv6 bracket in URL"))?;
+            let host = after_open[..close].to_string();
+            let rem = &after_open[close + 1..];
+            let port = if rem.is_empty() {
+                default_port
+            } else if let Some(pstr) = rem.strip_prefix(':') {
+                pstr.parse::<u16>()
+                    .map_err(|_| anyhow!("invalid port in URL"))?
+            } else {
+                bail!("unexpected characters after IPv6 host in URL");
+            };
+            (host, port)
+        } else if let Some(colon) = authority.rfind(':') {
+            let host = authority[..colon].to_string();
+            let port = authority[colon + 1..]
+                .parse::<u16>()
+                .map_err(|_| anyhow!("invalid port in URL"))?;
+            (host, port)
+        } else {
+            (authority.to_string(), default_port)
+        };
+        if host.is_empty() || host.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            bail!("invalid host in URL");
+        }
+        Ok(ParsedUrl {
+            https,
+            host,
+            port,
+            path_and_query,
+        })
+    }
+
+    fn host_header(&self) -> String {
+        let default_port = if self.https { 443 } else { 80 };
+        let formatted_host = if self.host.contains(':') {
+            format!("[{}]", self.host)
+        } else {
+            self.host.clone()
+        };
+        if self.port == default_port {
+            formatted_host
+        } else {
+            format!("{formatted_host}:{}", self.port)
+        }
+    }
+}
+
+#[derive(Debug)]
+struct HttpResponse {
+    status: u16,
+    headers: HashMap<String, String>,
+    body: Vec<u8>,
+}
+
+impl HttpResponse {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .get(&name.to_ascii_lowercase())
+            .map(|s| s.as_str())
+    }
+}
+
+#[derive(Clone)]
+struct AcmeHttpClient {
+    tls_config: Arc<ClientConfig>,
+}
+
+impl AcmeHttpClient {
+    fn new() -> Result<Self> {
+        let mut roots = RootCertStore::empty();
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let provider = Arc::new(ring_provider());
+        let mut tls_config = ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|e| anyhow!("acme tls versions: {e}"))?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        tls_config.alpn_protocols = vec![b"http/1.1".to_vec()];
+        Ok(Self {
+            tls_config: Arc::new(tls_config),
+        })
+    }
+
+    async fn request(
+        &self,
+        method: &str,
+        url: &str,
+        content_type: Option<&str>,
+        body: Option<&[u8]>,
+    ) -> Result<HttpResponse> {
+        let parsed = ParsedUrl::parse(url)?;
+        if !parsed.https && !is_loopback_host(&parsed.host) {
+            bail!(
+                "refusing plain HTTP ACME request to non-loopback host {}",
+                parsed.host
+            );
+        }
+        let addr = format!("{}:{}", parsed.host, parsed.port);
+        let tcp = tokio::time::timeout(HTTP_IO_TIMEOUT, TcpStream::connect(&addr))
+            .await
+            .map_err(|_| anyhow!("acme http connect timeout to {addr}"))?
+            .map_err(|e| anyhow!("acme http connect {addr}: {e}"))?;
+
+        if parsed.https {
+            let sni = ServerName::try_from(parsed.host.clone())
+                .map_err(|_| anyhow!("acme invalid SNI host: {}", parsed.host))?;
+            let connector = tokio_rustls::TlsConnector::from(self.tls_config.clone());
+            let mut tls = tokio::time::timeout(HTTP_IO_TIMEOUT, connector.connect(sni, tcp))
+                .await
+                .map_err(|_| anyhow!("acme tls handshake timeout"))?
+                .map_err(|e| anyhow!("acme tls handshake: {e}"))?;
+            tokio::time::timeout(
+                HTTP_IO_TIMEOUT,
+                send_and_read_http(&mut tls, method, &parsed, content_type, body),
+            )
+            .await
+            .map_err(|_| anyhow!("acme http I/O timeout"))?
+        } else {
+            let mut tcp = tcp;
+            tokio::time::timeout(
+                HTTP_IO_TIMEOUT,
+                send_and_read_http(&mut tcp, method, &parsed, content_type, body),
+            )
+            .await
+            .map_err(|_| anyhow!("acme http I/O timeout"))?
+        }
+    }
+}
+
+async fn send_and_read_http<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    method: &str,
+    url: &ParsedUrl,
+    content_type: Option<&str>,
+    body: Option<&[u8]>,
+) -> Result<HttpResponse> {
+    let mut req = format!(
+        "{method} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: singbox-native-acme/0.4\r\nAccept: application/json, application/pem-certificate-chain, */*\r\nConnection: close\r\n",
+        url.path_and_query,
+        url.host_header()
+    );
+    if let Some(ct) = content_type {
+        req.push_str(&format!("Content-Type: {ct}\r\n"));
+    }
+    if let Some(b) = body {
+        req.push_str(&format!("Content-Length: {}\r\n", b.len()));
+    }
+    req.push_str("\r\n");
+
+    stream.write_all(req.as_bytes()).await?;
+    if let Some(b) = body {
+        stream.write_all(b).await?;
+    }
+    stream.flush().await?;
+
+    // Read response header + body (up to MAX_HTTP_RESPONSE_BYTES).
+    let mut raw = Vec::new();
+    let mut buf = [0u8; 8192];
+    let header_end;
+    loop {
+        let n = stream.read(&mut buf).await?;
+        if n == 0 {
+            bail!("unexpected EOF reading HTTP response headers");
+        }
+        raw.extend_from_slice(&buf[..n]);
+        if let Some(pos) = find_header_end(&raw) {
+            header_end = pos;
+            break;
+        }
+        if raw.len() > 64 * 1024 {
+            bail!("HTTP response headers exceed 64 KiB");
+        }
+    }
+
+    let header_str = std::str::from_utf8(&raw[..header_end])
+        .map_err(|_| anyhow!("non-UTF-8 HTTP response headers"))?;
+    let mut lines = header_str.split("\r\n");
+    let status_line = lines.next().ok_or_else(|| anyhow!("empty HTTP response"))?;
+    let status = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .ok_or_else(|| anyhow!("malformed HTTP status line: {status_line}"))?;
+
+    let mut headers = HashMap::new();
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+        }
+    }
+
+    let mut body_bytes = raw[header_end + 4..].to_vec();
+    if method.eq_ignore_ascii_case("HEAD") || status == 204 || status == 304 {
+        body_bytes.clear();
+        return Ok(HttpResponse {
+            status,
+            headers,
+            body: body_bytes,
+        });
+    }
+
+    let is_chunked = headers
+        .get("transfer-encoding")
+        .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
+    let content_length = headers
+        .get("content-length")
+        .and_then(|v| v.parse::<usize>().ok());
+
+    if let Some(cl) = content_length {
+        if cl > MAX_HTTP_RESPONSE_BYTES {
+            bail!("HTTP response exceeds {MAX_HTTP_RESPONSE_BYTES} bytes");
+        }
+        while body_bytes.len() < cl {
+            let n = stream.read(&mut buf).await?;
+            if n == 0 {
+                break;
+            }
+            body_bytes.extend_from_slice(&buf[..n]);
+        }
+        body_bytes.truncate(cl);
+    } else if is_chunked {
+        while !is_chunked_complete(&body_bytes) {
+            let n = stream.read(&mut buf).await?;
+            if n == 0 {
+                break;
+            }
+            if body_bytes.len() + n > MAX_HTTP_RESPONSE_BYTES {
+                bail!("HTTP response exceeds {MAX_HTTP_RESPONSE_BYTES} bytes");
+            }
+            body_bytes.extend_from_slice(&buf[..n]);
+        }
+    } else {
+        loop {
+            let n = stream.read(&mut buf).await?;
+            if n == 0 {
+                break;
+            }
+            if body_bytes.len() + n > MAX_HTTP_RESPONSE_BYTES {
+                bail!("HTTP response exceeds {MAX_HTTP_RESPONSE_BYTES} bytes");
+            }
+            body_bytes.extend_from_slice(&buf[..n]);
+        }
+    }
+
+    let decoded_body = if is_chunked {
+        decode_chunked(&body_bytes)?
+    } else {
+        body_bytes
+    };
+
+    Ok(HttpResponse {
+        status,
+        headers,
+        body: decoded_body,
+    })
+}
+
+fn find_header_end(buf: &[u8]) -> Option<usize> {
+    buf.windows(4).position(|w| w == b"\r\n\r\n")
+}
+
+fn is_chunked_complete(mut input: &[u8]) -> bool {
+    loop {
+        let Some(crlf) = input.windows(2).position(|w| w == b"\r\n") else {
+            return false;
+        };
+        let Ok(size_line) = std::str::from_utf8(&input[..crlf]) else {
+            return false;
+        };
+        let size_hex = size_line.split(';').next().unwrap_or("").trim();
+        let Ok(size) = usize::from_str_radix(size_hex, 16) else {
+            return false;
+        };
+        input = &input[crlf + 2..];
+        if size == 0 {
+            return input == b"\r\n"
+                || input.starts_with(b"\r\n")
+                || input.windows(4).any(|w| w == b"\r\n\r\n");
+        }
+        if input.len() < size + 2 {
+            return false;
+        }
+        input = &input[size + 2..];
+    }
+}
+
+fn decode_chunked(mut input: &[u8]) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    loop {
+        let crlf = input
+            .windows(2)
+            .position(|w| w == b"\r\n")
+            .ok_or_else(|| anyhow!("malformed chunked encoding: missing size CRLF"))?;
+        let size_line =
+            std::str::from_utf8(&input[..crlf]).map_err(|_| anyhow!("malformed chunked size"))?;
+        let size_hex = size_line.split(';').next().unwrap_or("").trim();
+        let size = usize::from_str_radix(size_hex, 16)
+            .map_err(|_| anyhow!("invalid chunk size '{size_hex}'"))?;
+        input = &input[crlf + 2..];
+        if size == 0 {
+            break;
+        }
+        if input.len() < size + 2 {
+            bail!("truncated HTTP chunk");
+        }
+        out.extend_from_slice(&input[..size]);
+        input = &input[size + 2..];
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// ES256 Account Key + JWS + EAB (RFC 7515 / RFC 7638 / RFC 8555)
+// ---------------------------------------------------------------------------
+
+struct AccountKey {
+    pem: String,
+    pkcs8_der: Vec<u8>,
+    x: [u8; 32],
+    y: [u8; 32],
+}
+
+impl AccountKey {
+    fn generate() -> Result<Self> {
+        let kp = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
+            .map_err(|e| anyhow!("generate ACME P-256 account key: {e}"))?;
+        Self::from_rcgen(kp)
+    }
+
+    fn from_pem(pem: &str) -> Result<Self> {
+        let kp = rcgen::KeyPair::from_pem(pem)
+            .map_err(|e| anyhow!("parse ACME account key PEM: {e}"))?;
+        Self::from_rcgen(kp)
+    }
+
+    fn from_rcgen(kp: rcgen::KeyPair) -> Result<Self> {
+        let raw_pub = kp.public_key_raw();
+        if raw_pub.len() != 65 || raw_pub[0] != 0x04 {
+            bail!(
+                "ACME account key must be an ECDSA P-256 key (got {} byte public key)",
+                raw_pub.len()
+            );
+        }
+        let mut x = [0u8; 32];
+        let mut y = [0u8; 32];
+        x.copy_from_slice(&raw_pub[1..33]);
+        y.copy_from_slice(&raw_pub[33..65]);
+        let pkcs8_der = kp.serialize_der();
+        let pem = kp.serialize_pem();
+        // Smoke-check that rustls ring provider can load and sign with this key.
+        let _ = ring_ecdsa_signer(&pkcs8_der)?;
+        Ok(Self {
+            pem,
+            pkcs8_der,
+            x,
+            y,
+        })
+    }
+
+    fn jwk_value(&self) -> Value {
+        json!({
+            "crv": "P-256",
+            "kty": "EC",
+            "x": B64_URL.encode(self.x),
+            "y": B64_URL.encode(self.y),
+        })
+    }
+
+    /// RFC 7638 canonical JSON JWK thumbprint (base64url-encoded SHA-256).
+    fn thumbprint(&self) -> String {
+        let canonical = format!(
+            r#"{{"crv":"P-256","kty":"EC","x":"{}","y":"{}"}}"#,
+            B64_URL.encode(self.x),
+            B64_URL.encode(self.y)
+        );
+        let digest = Sha256::digest(canonical.as_bytes());
+        B64_URL.encode(digest)
+    }
+
+    fn key_authorization(&self, token: &str) -> String {
+        format!("{token}.{}", self.thumbprint())
+    }
+
+    fn sign_es256(&self, message: &[u8]) -> Result<[u8; 64]> {
+        let signer = ring_ecdsa_signer(&self.pkcs8_der)?;
+        let der_sig = signer
+            .sign(message)
+            .map_err(|e| anyhow!("ES256 sign failed: {e}"))?;
+        ecdsa_der_to_raw_p256(&der_sig)
+    }
+
+    fn sign_jws(
+        &self,
+        url: &str,
+        nonce: &str,
+        kid: Option<&str>,
+        payload: Option<&Value>,
+    ) -> Result<Vec<u8>> {
+        let protected = match kid {
+            Some(k) => json!({
+                "alg": "ES256",
+                "kid": k,
+                "nonce": nonce,
+                "url": url,
+            }),
+            None => json!({
+                "alg": "ES256",
+                "jwk": self.jwk_value(),
+                "nonce": nonce,
+                "url": url,
+            }),
+        };
+        let protected_b64 = B64_URL.encode(serde_json::to_vec(&protected)?);
+        let payload_b64 = match payload {
+            Some(p) => B64_URL.encode(serde_json::to_vec(p)?),
+            // RFC 8555 §6.3 POST-as-GET uses an empty string payload.
+            None => String::new(),
+        };
+        let signing_input = format!("{protected_b64}.{payload_b64}");
+        let sig = self.sign_es256(signing_input.as_bytes())?;
+        let jws = json!({
+            "protected": protected_b64,
+            "payload": payload_b64,
+            "signature": B64_URL.encode(sig),
+        });
+        Ok(serde_json::to_vec(&jws)?)
+    }
+
+    fn make_eab(&self, new_account_url: &str, eab: &ExternalAccount) -> Result<Value> {
+        let mac_bytes = decode_b64url_flexible(&eab.mac_key)?;
+        let protected = json!({
+            "alg": "HS256",
+            "kid": eab.key_id,
+            "url": new_account_url,
+        });
+        let protected_b64 = B64_URL.encode(serde_json::to_vec(&protected)?);
+        let payload_b64 = B64_URL.encode(serde_json::to_vec(&self.jwk_value())?);
+        let signing_input = format!("{protected_b64}.{payload_b64}");
+        type HmacSha256 = Hmac<Sha256>;
+        let mut mac = HmacSha256::new_from_slice(&mac_bytes)
+            .map_err(|e| anyhow!("invalid EAB mac_key: {e}"))?;
+        mac.update(signing_input.as_bytes());
+        let sig = mac.finalize().into_bytes();
+        Ok(json!({
+            "protected": protected_b64,
+            "payload": payload_b64,
+            "signature": B64_URL.encode(sig),
+        }))
+    }
+}
+
+fn ring_ecdsa_signer(pkcs8_der: &[u8]) -> Result<Box<dyn rustls::sign::Signer>> {
+    let provider = ring_provider();
+    let key = provider
+        .key_provider
+        .load_private_key(PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+            pkcs8_der.to_vec(),
+        )))
+        .map_err(|e| anyhow!("load ECDSA private key: {e}"))?;
+    key.choose_scheme(&[SignatureScheme::ECDSA_NISTP256_SHA256])
+        .ok_or_else(|| anyhow!("account key does not support ECDSA_NISTP256_SHA256"))
+}
+
+/// Convert ASN.1 DER-encoded ECDSA signature (`SEQUENCE { INTEGER r, INTEGER s }`)
+/// to fixed-width 64-byte `r || s` format required by JWS ES256 (RFC 7515).
+pub(crate) fn ecdsa_der_to_raw_p256(der: &[u8]) -> Result<[u8; 64]> {
+    let (tag, seq_body, rest) = parse_der_tlv(der)?;
+    if tag != 0x30 || !rest.is_empty() {
+        bail!("invalid ECDSA DER signature SEQUENCE");
+    }
+    let (r_tag, r_bytes, after_r) = parse_der_tlv(seq_body)?;
+    let (s_tag, s_bytes, after_s) = parse_der_tlv(after_r)?;
+    if r_tag != 0x02 || s_tag != 0x02 || !after_s.is_empty() {
+        bail!("invalid ECDSA DER signature INTEGERs");
+    }
+    let mut out = [0u8; 64];
+    write_be_32(r_bytes, &mut out[..32])?;
+    write_be_32(s_bytes, &mut out[32..64])?;
+    Ok(out)
+}
+
+fn write_be_32(mut int_bytes: &[u8], dst: &mut [u8]) -> Result<()> {
+    while int_bytes.len() > 32 && int_bytes[0] == 0 {
+        int_bytes = &int_bytes[1..];
+    }
+    if int_bytes.len() > 32 {
+        bail!("ECDSA integer exceeds 32 bytes ({})", int_bytes.len());
+    }
+    let pad = 32 - int_bytes.len();
+    dst[..pad].fill(0);
+    dst[pad..].copy_from_slice(int_bytes);
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Minimal ASN.1 DER + X.509 Validity & SAN / Extension Parser
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ParsedCertInfo {
+    pub not_before_unix: i64,
+    pub not_after_unix: i64,
+    pub dns_sans: Vec<String>,
+    pub acme_identifier: Option<Vec<u8>>,
+}
+
+pub(crate) fn parse_der_tlv(input: &[u8]) -> Result<(u8, &[u8], &[u8])> {
+    if input.len() < 2 {
+        bail!("DER truncated");
+    }
+    let tag = input[0];
+    let len_byte = input[1];
+    let (len, header_len) = if len_byte & 0x80 == 0 {
+        (len_byte as usize, 2usize)
+    } else {
+        let count = (len_byte & 0x7f) as usize;
+        if count == 0 || count > 4 || input.len() < 2 + count {
+            bail!("invalid DER length");
+        }
+        let mut len = 0usize;
+        for &b in &input[2..2 + count] {
+            len = (len << 8) | (b as usize);
+        }
+        (len, 2 + count)
+    };
+    if input.len() < header_len + len {
+        bail!(
+            "DER value truncated (need {}, have {})",
+            header_len + len,
+            input.len()
+        );
+    }
+    Ok((
+        tag,
+        &input[header_len..header_len + len],
+        &input[header_len + len..],
+    ))
+}
+
+pub(crate) fn parse_x509_cert_info(cert_der: &[u8]) -> Result<ParsedCertInfo> {
+    let (tag, cert_seq, _) = parse_der_tlv(cert_der)?;
+    if tag != 0x30 {
+        bail!("X.509 cert: expected SEQUENCE");
+    }
+    let (tbs_tag, mut tbs, _) = parse_der_tlv(cert_seq)?;
+    if tbs_tag != 0x30 {
+        bail!("X.509 TBSCertificate: expected SEQUENCE");
+    }
+    // Optional [0] EXPLICIT version
+    if tbs.first() == Some(&0xa0) {
+        let (_, _, rest) = parse_der_tlv(tbs)?;
+        tbs = rest;
+    }
+    // serialNumber, signature, issuer
+    for _ in 0..3 {
+        let (_, _, rest) = parse_der_tlv(tbs)?;
+        tbs = rest;
+    }
+    // validity: SEQUENCE { notBefore, notAfter }
+    let (val_tag, val_body, rest) = parse_der_tlv(tbs)?;
+    if val_tag != 0x30 {
+        bail!("X.509 validity: expected SEQUENCE");
+    }
+    tbs = rest;
+    let (nb_tag, nb_bytes, after_nb) = parse_der_tlv(val_body)?;
+    let (na_tag, na_bytes, _) = parse_der_tlv(after_nb)?;
+    let not_before_unix = parse_asn1_time(nb_tag, nb_bytes)?;
+    let not_after_unix = parse_asn1_time(na_tag, na_bytes)?;
+
+    // subject, subjectPublicKeyInfo
+    for _ in 0..2 {
+        let (_, _, r) = parse_der_tlv(tbs)?;
+        tbs = r;
+    }
+
+    let mut dns_sans = Vec::new();
+    let mut acme_identifier = None;
+
+    // Optional [1] issuerUniqueID, [2] subjectUniqueID, [3] extensions
+    while !tbs.is_empty() {
+        let (ftag, fbody, r) = parse_der_tlv(tbs)?;
+        tbs = r;
+        if ftag == 0xa3 {
+            let (ext_seq_tag, mut ext_seq, _) = parse_der_tlv(fbody)?;
+            if ext_seq_tag != 0x30 {
+                bail!("X.509 extensions: expected SEQUENCE");
+            }
+            while !ext_seq.is_empty() {
+                let (etag, ebody, erest) = parse_der_tlv(ext_seq)?;
+                ext_seq = erest;
+                if etag != 0x30 {
+                    continue;
+                }
+                let (oid_tag, oid_bytes, mut after_oid) = parse_der_tlv(ebody)?;
+                if oid_tag != 0x06 {
+                    continue;
+                }
+                // Optional BOOLEAN critical (0x01)
+                if after_oid.first() == Some(&0x01) {
+                    let (_, _, r2) = parse_der_tlv(after_oid)?;
+                    after_oid = r2;
+                }
+                let (val_tag, ext_octet, _) = parse_der_tlv(after_oid)?;
+                if val_tag != 0x04 {
+                    continue;
+                }
+                if oid_bytes == SAN_OID_DER {
+                    if let Ok((0x30, mut gnames, _)) = parse_der_tlv(ext_octet) {
+                        while !gnames.is_empty() {
+                            if let Ok((gtag, gval, grest)) = parse_der_tlv(gnames) {
+                                gnames = grest;
+                                if gtag == 0x82 {
+                                    if let Ok(name) = std::str::from_utf8(gval) {
+                                        dns_sans.push(name.to_ascii_lowercase());
+                                    }
+                                }
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                } else if oid_bytes == ACME_IDENTIFIER_OID_DER {
+                    if let Ok((0x04, digest_bytes, _)) = parse_der_tlv(ext_octet) {
+                        acme_identifier = Some(digest_bytes.to_vec());
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(ParsedCertInfo {
+        not_before_unix,
+        not_after_unix,
+        dns_sans,
+        acme_identifier,
+    })
+}
+
+fn parse_asn1_time(tag: u8, bytes: &[u8]) -> Result<i64> {
+    let s = std::str::from_utf8(bytes).map_err(|_| anyhow!("non-UTF-8 ASN.1 time"))?;
+    let s = s
+        .strip_suffix('Z')
+        .ok_or_else(|| anyhow!("ASN.1 time missing trailing 'Z': {s}"))?;
+    let (year, rest) = match tag {
+        // UTCTime: YYMMDDHHMMSS
+        0x17 => {
+            if s.len() != 12 {
+                bail!("invalid UTCTime length: {s}");
+            }
+            let yy: i32 = s[0..2].parse()?;
+            // RFC 5280 §4.1.2.5.1: 50..=99 -> 1950..=1999, 00..=49 -> 2000..=2049
+            let y = if yy >= 50 { 1900 + yy } else { 2000 + yy };
+            (y, &s[2..])
+        }
+        // GeneralizedTime: YYYYMMDDHHMMSS
+        0x18 => {
+            if s.len() < 14 {
+                bail!("invalid GeneralizedTime length: {s}");
+            }
+            let y: i32 = s[0..4].parse()?;
+            (y, &s[4..14])
+        }
+        other => bail!("unexpected ASN.1 time tag 0x{other:02x}"),
+    };
+    let month: u32 = rest[0..2].parse()?;
+    let day: u32 = rest[2..4].parse()?;
+    let hour: u32 = rest[4..6].parse()?;
+    let min: u32 = rest[6..8].parse()?;
+    let sec: u32 = rest[8..10].parse()?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || min > 59 || sec > 60 {
+        bail!("invalid date/time components in ASN.1 time: {s}");
+    }
+    let days = days_from_civil(year, month, day);
+    Ok(days * 86400 + (hour as i64) * 3600 + (min as i64) * 60 + (sec as i64))
+}
+
+/// Howard Hinnant's civil-to-days algorithm (days since 1970-01-01).
+fn days_from_civil(y: i32, m: u32, d: u32) -> i64 {
+    let y = (y as i64) - if m <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let m = m as u64;
+    let d = d as u64;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + (doe as i64) - 719468
+}
+
+fn now_unix() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64
+}
+
+/// Returns `true` if the certificate is within the renewal window (remaining < 1/3
+/// of total lifetime, i.e., elapsed >= 2/3 of lifetime, or already expired).
+pub(crate) fn needs_renewal(not_before: i64, not_after: i64, now: i64) -> bool {
+    if now >= not_after {
+        return true;
+    }
+    let lifetime = (not_after - not_before).max(1);
+    let remaining = not_after - now;
+    remaining * 3 <= lifetime
+}
+
+fn cert_covers_domains(info: &ParsedCertInfo, required_domains: &[String]) -> bool {
+    required_domains
+        .iter()
+        .all(|d| info.dns_sans.iter().any(|san| san.eq_ignore_ascii_case(d)))
+}
+
+// ---------------------------------------------------------------------------
+// TLS-ALPN-01 Challenge Certificate Generation (RFC 8737)
+// ---------------------------------------------------------------------------
+
+pub(crate) fn generate_tls_alpn01_cert(
+    domain: &str,
+    key_authorization: &str,
+) -> Result<(Vec<u8>, Arc<CertifiedKey>)> {
+    let digest = Sha256::digest(key_authorization.as_bytes());
+    let mut octet_string = Vec::with_capacity(34);
+    octet_string.push(0x04); // ASN.1 OCTET STRING
+    octet_string.push(0x20); // length = 32
+    octet_string.extend_from_slice(&digest);
+
+    let mut ext = rcgen::CustomExtension::from_oid_content(ACME_IDENTIFIER_OID, octet_string);
+    ext.set_criticality(true);
+
+    let mut params = rcgen::CertificateParams::new(vec![domain.to_string()])
+        .map_err(|e| anyhow!("tls-alpn-01 cert params: {e}"))?;
+    params.custom_extensions.push(ext);
+
+    let key_pair = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
+        .map_err(|e| anyhow!("tls-alpn-01 keypair: {e}"))?;
+    let cert = params
+        .self_signed(&key_pair)
+        .map_err(|e| anyhow!("tls-alpn-01 self_signed: {e}"))?;
+
+    let cert_der = cert.der().to_vec();
+    let certified_key = build_certified_key(
+        vec![CertificateDer::from(cert_der.clone())],
+        PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_pair.serialize_der())),
+    )?;
+    Ok((cert_der, certified_key))
+}
+
+fn build_certified_key(
+    certs: Vec<CertificateDer<'static>>,
+    key: PrivateKeyDer<'static>,
+) -> Result<Arc<CertifiedKey>> {
+    let provider = ring_provider();
+    let signing_key = provider
+        .key_provider
+        .load_private_key(key)
+        .map_err(|e| anyhow!("load cert private key: {e}"))?;
+    Ok(Arc::new(CertifiedKey::new(certs, signing_key)))
+}
+
+fn certified_key_from_pem(
+    cert_pem: &str,
+    key_pem: &str,
+) -> Result<(Vec<CertificateDer<'static>>, Arc<CertifiedKey>)> {
+    let certs: Vec<CertificateDer<'static>> = parse_pem(cert_pem)
+        .into_iter()
+        .filter(|(label, _)| label == "CERTIFICATE")
+        .map(|(_, der)| CertificateDer::from(der))
+        .collect();
+    if certs.is_empty() {
+        bail!("no CERTIFICATE block in ACME certificate PEM");
+    }
+    let key = parse_pem(key_pem)
+        .into_iter()
+        .find_map(|(label, der)| match label.as_str() {
+            "PRIVATE KEY" => Some(PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(der))),
+            "EC PRIVATE KEY" => Some(PrivateKeyDer::Sec1(
+                rustls::pki_types::PrivateSec1KeyDer::from(der),
+            )),
+            "RSA PRIVATE KEY" => Some(PrivateKeyDer::Pkcs1(
+                rustls::pki_types::PrivatePkcs1KeyDer::from(der),
+            )),
+            _ => None,
+        })
+        .ok_or_else(|| anyhow!("no private key block in ACME key PEM"))?;
+    let ck = build_certified_key(certs.clone(), key)?;
+    Ok((certs, ck))
+}
+
+// ---------------------------------------------------------------------------
+// Storage (0700 dirs, 0600 keys & account credentials)
+// ---------------------------------------------------------------------------
+
+#[derive(Serialize, Deserialize)]
+struct StoredAccount {
+    directory: String,
+    account_url: String,
+    private_key_pem: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct StoredCertMeta {
+    domains: Vec<String>,
+    not_before: i64,
+    not_after: i64,
+}
+
+fn ensure_dir_0700(path: &Path) -> Result<()> {
+    std::fs::create_dir_all(path)
+        .map_err(|e| anyhow!("create ACME directory {}: {e}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
+    }
+    Ok(())
+}
+
+static TMP_FILE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn write_file_atomic(path: &Path, content: &[u8], secret: bool) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        ensure_dir_0700(parent)?;
+    }
+    let seq = TMP_FILE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mode = if secret { 0o600 } else { 0o644 };
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(mode)
+            .open(&tmp)
+            .map_err(|e| anyhow!("open {}: {e}", tmp.display()))?;
+        f.write_all(content)?;
+        f.sync_all()?;
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode));
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = secret;
+        std::fs::write(&tmp, content)?;
+    }
+    std::fs::rename(&tmp, path)
+        .map_err(|e| anyhow!("rename {} -> {}: {e}", tmp.display(), path.display()))?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// ACME Protocol Client (RFC 8555)
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Directory {
+    new_nonce: String,
+    new_account: String,
+    new_order: String,
+}
+
+struct AcmeSession {
+    http: AcmeHttpClient,
+    directory: Directory,
+    nonce: Option<String>,
+    account_key: AccountKey,
+    account_url: Option<String>,
+}
+
+impl AcmeSession {
+    async fn connect(
+        directory_url: &str,
+        account_key: AccountKey,
+        account_url: Option<String>,
+    ) -> Result<Self> {
+        let http = AcmeHttpClient::new()?;
+        let resp = http.request("GET", directory_url, None, None).await?;
+        if resp.status != 200 {
+            bail!(
+                "ACME directory GET {directory_url} failed with HTTP {}: {}",
+                resp.status,
+                String::from_utf8_lossy(&resp.body)
+            );
+        }
+        let directory: Directory = serde_json::from_slice(&resp.body)
+            .map_err(|e| anyhow!("parse ACME directory JSON: {e}"))?;
+        let nonce = resp.header("replay-nonce").map(|s| s.to_string());
+        Ok(Self {
+            http,
+            directory,
+            nonce,
+            account_key,
+            account_url,
+        })
+    }
+
+    async fn take_nonce(&mut self) -> Result<String> {
+        if let Some(n) = self.nonce.take() {
+            return Ok(n);
+        }
+        let resp = self
+            .http
+            .request("HEAD", &self.directory.new_nonce, None, None)
+            .await?;
+        if let Some(n) = resp.header("replay-nonce") {
+            return Ok(n.to_string());
+        }
+        // Fallback GET in case a non-compliant server omits nonce on HEAD.
+        let resp = self
+            .http
+            .request("GET", &self.directory.new_nonce, None, None)
+            .await?;
+        resp.header("replay-nonce")
+            .map(|s| s.to_string())
+            .ok_or_else(|| anyhow!("ACME newNonce response missing Replay-Nonce header"))
+    }
+
+    async fn signed_post(
+        &mut self,
+        url: &str,
+        payload: Option<&Value>,
+        use_jwk: bool,
+    ) -> Result<HttpResponse> {
+        for attempt in 0..4 {
+            let nonce = self.take_nonce().await?;
+            let kid = if use_jwk {
+                None
+            } else {
+                Some(
+                    self.account_url
+                        .as_deref()
+                        .ok_or_else(|| anyhow!("ACME account URL not established"))?,
+                )
+            };
+            let jws = self.account_key.sign_jws(url, &nonce, kid, payload)?;
+            let resp = self
+                .http
+                .request("POST", url, Some("application/jose+json"), Some(&jws))
+                .await?;
+            if let Some(n) = resp.header("replay-nonce") {
+                self.nonce = Some(n.to_string());
+            }
+            if resp.status == 400 && attempt < 3 && is_bad_nonce(&resp.body) {
+                warn!(
+                    "acme: received badNonce from CA, retrying (attempt {})",
+                    attempt + 1
+                );
+                continue;
+            }
+            return Ok(resp);
+        }
+        bail!("ACME request to {url} failed after badNonce retries")
+    }
+
+    async fn register_account(
+        &mut self,
+        email: Option<&str>,
+        eab: Option<&ExternalAccount>,
+    ) -> Result<String> {
+        let mut payload = json!({
+            "termsOfServiceAgreed": true,
+        });
+        if let Some(em) = email {
+            payload["contact"] = json!([format!("mailto:{em}")]);
+        }
+        if let Some(e) = eab {
+            let eab_jws = self.account_key.make_eab(&self.directory.new_account, e)?;
+            payload["externalAccountBinding"] = eab_jws;
+        }
+        let new_account_url = self.directory.new_account.clone();
+        let resp = self
+            .signed_post(&new_account_url, Some(&payload), true)
+            .await?;
+        if resp.status != 200 && resp.status != 201 {
+            bail!(
+                "ACME newAccount failed (HTTP {}): {}",
+                resp.status,
+                summarize_acme_error(&resp.body)
+            );
+        }
+        let location = resp
+            .header("location")
+            .ok_or_else(|| anyhow!("ACME newAccount response missing Location header"))?
+            .to_string();
+        self.account_url = Some(location.clone());
+        Ok(location)
+    }
+}
+
+fn is_bad_nonce(body: &[u8]) -> bool {
+    serde_json::from_slice::<Value>(body)
+        .ok()
+        .and_then(|v| {
+            v.get("type")
+                .and_then(|t| t.as_str())
+                .map(|s| s.to_string())
+        })
+        .is_some_and(|t| t.ends_with(":badNonce"))
+}
+
+fn summarize_acme_error(body: &[u8]) -> String {
+    if let Ok(v) = serde_json::from_slice::<Value>(body) {
+        let ty = v.get("type").and_then(|x| x.as_str()).unwrap_or("");
+        let detail = v.get("detail").and_then(|x| x.as_str()).unwrap_or("");
+        if !ty.is_empty() || !detail.is_empty() {
+            return format!("{ty}: {detail}");
+        }
+    }
+    let s = String::from_utf8_lossy(body);
+    s.chars().take(256).collect()
+}
+
+/// Request ZeroSSL EAB credentials via email (matching upstream sing-box behavior).
+async fn fetch_zerossl_eab(email: &str) -> Result<ExternalAccount> {
+    let http = AcmeHttpClient::new()?;
+    let encoded_email = url_encode_form(email);
+    let body = format!("email={encoded_email}");
+    let resp = http
+        .request(
+            "POST",
+            ZEROSSL_EAB_ENDPOINT,
+            Some("application/x-www-form-urlencoded"),
+            Some(body.as_bytes()),
+        )
+        .await?;
+    if resp.status != 200 {
+        bail!(
+            "ZeroSSL auto-EAB request failed (HTTP {}): {}",
+            resp.status,
+            summarize_acme_error(&resp.body)
+        );
+    }
+    let v: Value = serde_json::from_slice(&resp.body)
+        .map_err(|e| anyhow!("ZeroSSL auto-EAB invalid JSON: {e}"))?;
+    let kid = v
+        .get("eab_kid")
+        .and_then(|x| x.as_str())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow!("ZeroSSL auto-EAB response missing eab_kid"))?;
+    let mac = v
+        .get("eab_hmac_key")
+        .and_then(|x| x.as_str())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow!("ZeroSSL auto-EAB response missing eab_hmac_key"))?;
+    Ok(ExternalAccount {
+        key_id: kid.to_string(),
+        mac_key: mac.to_string(),
+    })
+}
+
+fn url_encode_form(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char);
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// HTTP-01 & TLS-ALPN-01 Challenge Listeners
+// ---------------------------------------------------------------------------
+
+pub(crate) async fn start_http01_listener_on(
+    addr: SocketAddr,
+    tokens: Arc<RwLock<HashMap<String, String>>>,
+) -> Result<(SocketAddr, tokio::task::JoinHandle<()>)> {
+    let listener = TcpListener::bind(addr)
+        .await
+        .map_err(|e| anyhow!("acme http-01 bind {addr}: {e}"))?;
+    let local_addr = listener.local_addr()?;
+    let handle = tokio::spawn(async move {
+        loop {
+            match listener.accept().await {
+                Ok((stream, _)) => {
+                    let tokens = tokens.clone();
+                    tokio::spawn(async move {
+                        let _ = handle_http01_conn(stream, tokens).await;
+                    });
+                }
+                Err(e) => {
+                    warn!("acme http-01 accept error on {local_addr}: {e}");
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+            }
+        }
+    });
+    Ok((local_addr, handle))
+}
+
+async fn handle_http01_conn(
+    mut stream: TcpStream,
+    tokens: Arc<RwLock<HashMap<String, String>>>,
+) -> Result<()> {
+    let mut buf = vec![0u8; 8192];
+    let n = tokio::time::timeout(Duration::from_secs(10), stream.read(&mut buf))
+        .await
+        .map_err(|_| anyhow!("http-01 read timeout"))??;
+    if n == 0 {
+        return Ok(());
+    }
+    let req = std::str::from_utf8(&buf[..n]).unwrap_or("");
+    let first_line = req.lines().next().unwrap_or("");
+    let mut parts = first_line.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let target = parts.next().unwrap_or("");
+    let path = target.split('?').next().unwrap_or(target);
+
+    let challenge_token = path.strip_prefix("/.well-known/acme-challenge/");
+    if (method == "GET" || method == "HEAD")
+        && challenge_token.is_some_and(|t| !t.is_empty() && !t.contains('/') && !t.contains(".."))
+    {
+        let Some(token) = challenge_token else {
+            unreachable!()
+        };
+        let key_auth = tokens.read().ok().and_then(|map| map.get(token).cloned());
+        if let Some(ka) = key_auth {
+            let body = if method == "HEAD" { "" } else { ka.as_str() };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                ka.len(),
+                body
+            );
+            stream.write_all(resp.as_bytes()).await?;
+            let _ = stream.shutdown().await;
+            return Ok(());
+        }
+    }
+
+    let resp = "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\nContent-Length: 9\r\nConnection: close\r\n\r\nnot found";
+    stream.write_all(resp.as_bytes()).await?;
+    let _ = stream.shutdown().await;
+    Ok(())
+}
+
+pub(crate) async fn start_tls_alpn01_listener_on(
+    addr: SocketAddr,
+    resolver: Arc<dyn ResolvesServerCert>,
+) -> Result<(SocketAddr, tokio::task::JoinHandle<()>)> {
+    let provider = Arc::new(ring_provider());
+    let mut sc = ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| anyhow!("acme tls-alpn-01 versions: {e}"))?
+        .with_no_client_auth()
+        .with_cert_resolver(resolver);
+    sc.alpn_protocols = vec![ACME_TLS_ALPN.to_vec()];
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(sc));
+
+    let listener = TcpListener::bind(addr)
+        .await
+        .map_err(|e| anyhow!("acme tls-alpn-01 bind {addr}: {e}"))?;
+    let local_addr = listener.local_addr()?;
+    let handle = tokio::spawn(async move {
+        loop {
+            match listener.accept().await {
+                Ok((stream, _)) => {
+                    let acceptor = acceptor.clone();
+                    tokio::spawn(async move {
+                        let _ =
+                            tokio::time::timeout(Duration::from_secs(15), acceptor.accept(stream))
+                                .await;
+                    });
+                }
+                Err(e) => {
+                    warn!("acme tls-alpn-01 accept error on {local_addr}: {e}");
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+            }
+        }
+    });
+    Ok((local_addr, handle))
+}
+
+// ---------------------------------------------------------------------------
+// AcmeCertResolver (rustls ResolvesServerCert)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug)]
+pub struct AcmeCertResolver {
+    domains: Vec<String>,
+    default_server_name: Option<String>,
+    current_cert: Arc<RwLock<Option<Arc<CertifiedKey>>>>,
+    alpn_certs: Arc<RwLock<HashMap<String, Arc<CertifiedKey>>>>,
+}
+
+impl AcmeCertResolver {
+    fn matches_domain(&self, name: &str) -> bool {
+        self.domains.iter().any(|d| d.eq_ignore_ascii_case(name))
+    }
+
+    pub(crate) fn resolve_for(
+        &self,
+        server_name: Option<&str>,
+        is_acme_tls_alpn: bool,
+    ) -> Option<Arc<CertifiedKey>> {
+        if is_acme_tls_alpn {
+            let sni = server_name?.to_ascii_lowercase();
+            return self.alpn_certs.read().ok()?.get(&sni).cloned();
+        }
+        let cert = self.current_cert.read().ok()?.clone()?;
+        match server_name {
+            Some(sni) => {
+                if self.matches_domain(sni) {
+                    Some(cert)
+                } else {
+                    None
+                }
+            }
+            None => match self.default_server_name.as_deref() {
+                Some(dsn) => {
+                    if self.matches_domain(dsn) {
+                        Some(cert)
+                    } else {
+                        None
+                    }
+                }
+                None => Some(cert),
+            },
+        }
+    }
+}
+
+impl ResolvesServerCert for AcmeCertResolver {
+    fn resolve(&self, client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        let is_acme_alpn = client_hello
+            .alpn()
+            .is_some_and(|mut iter| iter.any(|p| p == ACME_TLS_ALPN));
+        self.resolve_for(client_hello.server_name(), is_acme_alpn)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// AcmeManager & Global Registry
+// ---------------------------------------------------------------------------
+
+pub struct AcmeManager {
+    config: AcmeConfig,
+    current_cert: Arc<RwLock<Option<Arc<CertifiedKey>>>>,
+    current_cert_info: Arc<RwLock<Option<ParsedCertInfo>>>,
+    alpn_certs: Arc<RwLock<HashMap<String, Arc<CertifiedKey>>>>,
+    http_tokens: Arc<RwLock<HashMap<String, String>>>,
+    ready_notify: Arc<Notify>,
+    last_error: Arc<RwLock<Option<String>>>,
+    started: Mutex<bool>,
+    http_listener_started: tokio::sync::Mutex<bool>,
+    tls_listener_started: tokio::sync::Mutex<bool>,
+}
+
+impl AcmeManager {
+    pub fn new(config: AcmeConfig) -> Arc<Self> {
+        let mgr = Arc::new(Self {
+            config,
+            current_cert: Arc::new(RwLock::new(None)),
+            current_cert_info: Arc::new(RwLock::new(None)),
+            alpn_certs: Arc::new(RwLock::new(HashMap::new())),
+            http_tokens: Arc::new(RwLock::new(HashMap::new())),
+            ready_notify: Arc::new(Notify::new()),
+            last_error: Arc::new(RwLock::new(None)),
+            started: Mutex::new(false),
+            http_listener_started: tokio::sync::Mutex::new(false),
+            tls_listener_started: tokio::sync::Mutex::new(false),
+        });
+        // Eagerly load any valid cached cert from disk so immediate connections don't block.
+        let _ = mgr.try_load_cached_cert();
+        mgr
+    }
+
+    pub fn config(&self) -> &AcmeConfig {
+        &self.config
+    }
+
+    pub fn resolver(&self) -> Arc<dyn ResolvesServerCert> {
+        Arc::new(AcmeCertResolver {
+            domains: self.config.domains.clone(),
+            default_server_name: self.config.default_server_name.clone(),
+            current_cert: self.current_cert.clone(),
+            alpn_certs: self.alpn_certs.clone(),
+        })
+    }
+
+    pub fn has_cert(&self) -> bool {
+        self.current_cert.read().ok().is_some_and(|g| g.is_some())
+    }
+
+    pub fn has_active_inbound_alpn_challenge(&self) -> bool {
+        self.config.alternative_tls_port == 0
+            && self.alpn_certs.read().ok().is_some_and(|m| !m.is_empty())
+    }
+
+    pub fn last_error(&self) -> Option<String> {
+        self.last_error.read().ok().and_then(|g| g.clone())
+    }
+
+    fn set_error(&self, msg: String) {
+        if let Ok(mut g) = self.last_error.write() {
+            *g = Some(msg);
+        }
+    }
+
+    fn clear_error(&self) {
+        if let Ok(mut g) = self.last_error.write() {
+            *g = None;
+        }
+    }
+
+    /// Start the background ACME obtain/renewal loop if a Tokio runtime is available
+    /// and it has not already been started. Safe to call from sync or async contexts.
+    pub fn ensure_started(self: &Arc<Self>) {
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let mut started = self.started.lock().unwrap_or_else(|e| e.into_inner());
+            if !*started {
+                *started = true;
+                let mgr = Arc::clone(self);
+                handle.spawn(async move {
+                    mgr.background_loop().await;
+                });
+            }
+        }
+    }
+
+    /// Wait until a certificate is available or `timeout` elapses.
+    /// Ensures the background task is running before awaiting.
+    pub async fn wait_ready(self: &Arc<Self>, timeout: Duration) -> Result<()> {
+        self.ensure_started();
+        if self.has_cert() {
+            return Ok(());
+        }
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let notified = self.ready_notify.notified();
+            if self.has_cert() {
+                return Ok(());
+            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                let err_detail = self
+                    .last_error()
+                    .unwrap_or_else(|| "certificate issuance still in progress".to_string());
+                bail!(
+                    "acme: timed out waiting for certificate for {:?}: {err_detail}",
+                    self.config.domains
+                );
+            }
+            let _ = tokio::time::timeout(remaining, notified).await;
+            if self.has_cert() {
+                return Ok(());
+            }
+        }
+    }
+
+    fn provider_dir(&self) -> PathBuf {
+        self.config
+            .data_directory
+            .join("singbox-acme")
+            .join(self.config.provider.slug())
+    }
+
+    fn account_path(&self) -> PathBuf {
+        let mut h = Sha256::new();
+        h.update(self.config.provider.directory_url().as_bytes());
+        h.update(b"|");
+        if let Some(ref e) = self.config.email {
+            h.update(e.as_bytes());
+        }
+        if let Some(ref ak) = self.config.account_key {
+            h.update(b"|ak:");
+            h.update(ak.as_bytes());
+        }
+        let id = hex::encode(&h.finalize()[..8]);
+        self.provider_dir().join(format!("account-{id}.json"))
+    }
+
+    fn cert_dir(&self) -> PathBuf {
+        let mut h = Sha256::new();
+        for d in &self.config.domains {
+            h.update(d.as_bytes());
+            h.update(b"\x00");
+        }
+        if let Some(ref p) = self.config.profile {
+            h.update(b"|profile:");
+            h.update(p.as_bytes());
+        }
+        let id = hex::encode(&h.finalize()[..8]);
+        let primary = self
+            .config
+            .domains
+            .first()
+            .map(|s| {
+                s.replace(
+                    |c: char| !c.is_ascii_alphanumeric() && c != '.' && c != '-',
+                    "_",
+                )
+            })
+            .unwrap_or_else(|| "cert".to_string());
+        self.provider_dir()
+            .join("certs")
+            .join(format!("{primary}-{id}"))
+    }
+
+    /// Try to load a cached certificate from disk. Returns `true` if a valid cert
+    /// covering all configured domains was loaded (even if it is due for renewal,
+    /// as long as it is not yet expired).
+    fn try_load_cached_cert(&self) -> bool {
+        let dir = self.cert_dir();
+        let cert_path = dir.join("cert.pem");
+        let key_path = dir.join("key.pem");
+        let Ok(cert_pem) = std::fs::read_to_string(&cert_path) else {
+            return false;
+        };
+        let Ok(key_pem) = std::fs::read_to_string(&key_path) else {
+            return false;
+        };
+        let Ok((certs, ck)) = certified_key_from_pem(&cert_pem, &key_pem) else {
+            return false;
+        };
+        let Some(leaf) = certs.first() else {
+            return false;
+        };
+        let Ok(info) = parse_x509_cert_info(leaf.as_ref()) else {
+            return false;
+        };
+        let now = now_unix();
+        if now >= info.not_after_unix {
+            return false;
+        }
+        if !cert_covers_domains(&info, &self.config.domains) {
+            return false;
+        }
+        if let Ok(mut g) = self.current_cert.write() {
+            *g = Some(ck);
+        }
+        if let Ok(mut g) = self.current_cert_info.write() {
+            *g = Some(info);
+        }
+        self.ready_notify.notify_waiters();
+        true
+    }
+
+    async fn ensure_http01_listener(&self) -> Result<()> {
+        let mut guard = self.http_listener_started.lock().await;
+        if *guard {
+            return Ok(());
+        }
+        let port = self.config.http_challenge_port();
+        let v4_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port);
+        let (bound_v4, _) = start_http01_listener_on(v4_addr, self.http_tokens.clone()).await?;
+        info!("acme: HTTP-01 challenge listener bound on {bound_v4}");
+        // Best-effort IPv6 listener too (ignore AddrInUse/EAFNOSUPPORT if dual-stack or no IPv6).
+        let v6_addr = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), port);
+        if let Ok((bound_v6, _)) = start_http01_listener_on(v6_addr, self.http_tokens.clone()).await
+        {
+            info!("acme: HTTP-01 challenge listener also bound on {bound_v6}");
+        }
+        *guard = true;
+        Ok(())
+    }
+
+    async fn ensure_tls_alpn01_listener(&self) -> Result<()> {
+        if self.config.alternative_tls_port == 0 {
+            return Ok(());
+        }
+        let mut guard = self.tls_listener_started.lock().await;
+        if *guard {
+            return Ok(());
+        }
+        let port = self.config.alternative_tls_port;
+        let v4_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port);
+        let (bound_v4, _) = start_tls_alpn01_listener_on(v4_addr, self.resolver()).await?;
+        info!("acme: TLS-ALPN-01 challenge listener bound on {bound_v4}");
+        let v6_addr = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), port);
+        if let Ok((bound_v6, _)) = start_tls_alpn01_listener_on(v6_addr, self.resolver()).await {
+            info!("acme: TLS-ALPN-01 challenge listener also bound on {bound_v6}");
+        }
+        *guard = true;
+        Ok(())
+    }
+
+    async fn background_loop(self: Arc<Self>) {
+        let mut backoff = INITIAL_RETRY_BACKOFF;
+        loop {
+            let needs_obtain = {
+                let info_guard = self.current_cert_info.read().ok();
+                match info_guard.as_deref().and_then(|o| o.as_ref()) {
+                    Some(info) => {
+                        !cert_covers_domains(info, &self.config.domains)
+                            || needs_renewal(info.not_before_unix, info.not_after_unix, now_unix())
+                    }
+                    None => true,
+                }
+            };
+
+            if needs_obtain {
+                info!(
+                    "acme: obtaining certificate for {:?} via {}",
+                    self.config.domains,
+                    self.config.provider.directory_url()
+                );
+                match self.obtain_once().await {
+                    Ok(()) => {
+                        self.clear_error();
+                        backoff = INITIAL_RETRY_BACKOFF;
+                        info!("acme: obtained certificate for {:?}", self.config.domains);
+                    }
+                    Err(e) => {
+                        let msg = format!("{e}");
+                        error!(
+                            "acme: failed to obtain certificate for {:?}: {msg} (retrying in {}s)",
+                            self.config.domains,
+                            backoff.as_secs()
+                        );
+                        self.set_error(msg);
+                        tokio::time::sleep(backoff).await;
+                        backoff = (backoff * 2).min(MAX_RETRY_BACKOFF);
+                        continue;
+                    }
+                }
+            }
+
+            // Sleep until renewal time (capped at 1h so clock jumps or early expiry are caught).
+            let sleep_dur = {
+                let info_guard = self.current_cert_info.read().ok();
+                match info_guard.as_deref().and_then(|o| o.as_ref()) {
+                    Some(info) => {
+                        let lifetime = (info.not_after_unix - info.not_before_unix).max(60);
+                        let renew_at = info.not_after_unix - (lifetime / 3);
+                        let wait_secs = (renew_at - now_unix()).max(10) as u64;
+                        Duration::from_secs(wait_secs).min(RENEWAL_CHECK_MAX_SLEEP)
+                    }
+                    None => INITIAL_RETRY_BACKOFF,
+                }
+            };
+            tokio::time::sleep(sleep_dur).await;
+        }
+    }
+
+    /// Run one full ACME obtain cycle: account setup -> order -> challenges -> finalize -> persist.
+    pub(crate) async fn obtain_once(&self) -> Result<()> {
+        ensure_dir_0700(&self.provider_dir())?;
+
+        // 1. Load or create account key + account URL.
+        let acc_path = self.account_path();
+        let loaded_account: Option<StoredAccount> = std::fs::read_to_string(&acc_path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .filter(|a: &StoredAccount| a.directory == self.config.provider.directory_url());
+
+        let (account_key, cached_account_url) = if let Some(ref ak_pem) = self.config.account_key {
+            let key = AccountKey::from_pem(ak_pem)?;
+            let url = loaded_account
+                .filter(|a| a.private_key_pem.trim() == key.pem.trim())
+                .map(|a| a.account_url);
+            (key, url)
+        } else if let Some(stored) = loaded_account {
+            match AccountKey::from_pem(&stored.private_key_pem) {
+                Ok(key) => (key, Some(stored.account_url)),
+                Err(_) => (AccountKey::generate()?, None),
+            }
+        } else {
+            (AccountKey::generate()?, None)
+        };
+
+        let mut session = AcmeSession::connect(
+            self.config.provider.directory_url(),
+            account_key,
+            cached_account_url.clone(),
+        )
+        .await?;
+
+        if session.account_url.is_none() {
+            let eab = match (&self.config.external_account, &self.config.provider) {
+                (Some(e), _) => Some(e.clone()),
+                (None, AcmeProvider::ZeroSsl) => {
+                    if let Some(ref email) = self.config.email {
+                        info!("acme: requesting ZeroSSL EAB credentials via email");
+                        Some(fetch_zerossl_eab(email).await?)
+                    } else {
+                        None
+                    }
+                }
+                (None, _) => None,
+            };
+            let acc_url = session
+                .register_account(self.config.email.as_deref(), eab.as_ref())
+                .await?;
+            let stored = StoredAccount {
+                directory: self.config.provider.directory_url().to_string(),
+                account_url: acc_url,
+                private_key_pem: session.account_key.pem.clone(),
+            };
+            write_file_atomic(&acc_path, &serde_json::to_vec_pretty(&stored)?, true)?;
+        }
+
+        // 2. Create order.
+        let order_payload =
+            build_new_order_payload(&self.config.domains, self.config.profile.as_deref());
+        let new_order_url = session.directory.new_order.clone();
+        let order_resp = session
+            .signed_post(&new_order_url, Some(&order_payload), false)
+            .await?;
+        if order_resp.status != 201 && order_resp.status != 200 {
+            bail!(
+                "ACME newOrder failed (HTTP {}): {}",
+                order_resp.status,
+                summarize_acme_error(&order_resp.body)
+            );
+        }
+        let order_url = order_resp
+            .header("location")
+            .ok_or_else(|| anyhow!("ACME newOrder response missing Location header"))?
+            .to_string();
+        let order_json: Value = serde_json::from_slice(&order_resp.body)
+            .map_err(|e| anyhow!("parse ACME order JSON: {e}"))?;
+        let finalize_url = order_json
+            .get("finalize")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| anyhow!("ACME order missing finalize URL"))?
+            .to_string();
+        let authz_urls: Vec<String> = order_json
+            .get("authorizations")
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| anyhow!("ACME order missing authorizations"))?
+            .iter()
+            .filter_map(|v| v.as_str().map(|s| s.to_string()))
+            .collect();
+
+        // 3. Fulfill each authorization challenge.
+        for authz_url in &authz_urls {
+            self.fulfill_authorization(&mut session, authz_url).await?;
+        }
+
+        // 4. Generate CSR + P-256 cert keypair and finalize order (unless already valid).
+        let cert_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
+            .map_err(|e| anyhow!("generate cert P-256 keypair: {e}"))?;
+        let mut order_state: Value = if order_json.get("status").and_then(|v| v.as_str())
+            == Some("valid")
+            && order_json
+                .get("certificate")
+                .and_then(|v| v.as_str())
+                .is_some()
+        {
+            order_json
+        } else {
+            let cert_params = rcgen::CertificateParams::new(self.config.domains.clone())
+                .map_err(|e| anyhow!("build CSR params: {e}"))?;
+            let csr = cert_params
+                .serialize_request(&cert_key)
+                .map_err(|e| anyhow!("serialize CSR: {e}"))?;
+            let finalize_payload = json!({ "csr": B64_URL.encode(csr.der()) });
+            let fin_resp = session
+                .signed_post(&finalize_url, Some(&finalize_payload), false)
+                .await?;
+            if fin_resp.status != 200 && fin_resp.status != 201 {
+                bail!(
+                    "ACME finalize failed (HTTP {}): {}",
+                    fin_resp.status,
+                    summarize_acme_error(&fin_resp.body)
+                );
+            }
+            serde_json::from_slice(&fin_resp.body).unwrap_or_else(|_| json!({}))
+        };
+
+        // 5. Poll order until valid and certificate URL is ready (bounded retries).
+        let mut cert_url_opt = None;
+        for _ in 0..60 {
+            let status = order_state
+                .get("status")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if status == "valid" {
+                if let Some(url) = order_state.get("certificate").and_then(|v| v.as_str()) {
+                    cert_url_opt = Some(url.to_string());
+                    break;
+                }
+            }
+            if status == "invalid" {
+                bail!(
+                    "ACME order became invalid: {}",
+                    summarize_acme_error(&serde_json::to_vec(&order_state).unwrap_or_default())
+                );
+            }
+            let poll_resp = session.signed_post(&order_url, None, false).await?;
+            if poll_resp.status != 200 {
+                bail!(
+                    "ACME order poll failed (HTTP {}): {}",
+                    poll_resp.status,
+                    summarize_acme_error(&poll_resp.body)
+                );
+            }
+            let wait = poll_resp
+                .header("retry-after")
+                .and_then(|s| s.parse::<u64>().ok())
+                .map(|s| s.clamp(1, 10))
+                .unwrap_or(2);
+            order_state = serde_json::from_slice(&poll_resp.body)
+                .map_err(|e| anyhow!("parse ACME order poll JSON: {e}"))?;
+            if order_state.get("status").and_then(|v| v.as_str()) == Some("valid") {
+                if let Some(url) = order_state.get("certificate").and_then(|v| v.as_str()) {
+                    cert_url_opt = Some(url.to_string());
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(wait)).await;
+        }
+        let cert_url = cert_url_opt
+            .ok_or_else(|| anyhow!("ACME order timed out waiting for certificate URL"))?;
+
+        // 6. Download certificate chain PEM.
+        let cert_resp = session.signed_post(&cert_url, None, false).await?;
+        if cert_resp.status != 200 {
+            bail!(
+                "ACME certificate download failed (HTTP {}): {}",
+                cert_resp.status,
+                summarize_acme_error(&cert_resp.body)
+            );
+        }
+        let cert_pem = std::str::from_utf8(&cert_resp.body)
+            .map_err(|_| anyhow!("ACME certificate chain is not UTF-8 PEM"))?;
+        let key_pem = cert_key.serialize_pem();
+        let (certs, ck) = certified_key_from_pem(cert_pem, &key_pem)?;
+        let leaf = certs
+            .first()
+            .ok_or_else(|| anyhow!("empty ACME certificate chain"))?;
+        let info = parse_x509_cert_info(leaf.as_ref())?;
+
+        // 7. Persist cert.pem, key.pem (0600), and meta.json, then swap live cert.
+        let cdir = self.cert_dir();
+        write_file_atomic(&cdir.join("cert.pem"), cert_pem.as_bytes(), false)?;
+        write_file_atomic(&cdir.join("key.pem"), key_pem.as_bytes(), true)?;
+        let meta = StoredCertMeta {
+            domains: self.config.domains.clone(),
+            not_before: info.not_before_unix,
+            not_after: info.not_after_unix,
+        };
+        write_file_atomic(
+            &cdir.join("meta.json"),
+            &serde_json::to_vec_pretty(&meta)?,
+            false,
+        )?;
+
+        if let Ok(mut g) = self.current_cert.write() {
+            *g = Some(ck);
+        }
+        if let Ok(mut g) = self.current_cert_info.write() {
+            *g = Some(info);
+        }
+        self.ready_notify.notify_waiters();
+        Ok(())
+    }
+
+    async fn fulfill_authorization(
+        &self,
+        session: &mut AcmeSession,
+        authz_url: &str,
+    ) -> Result<()> {
+        let resp = session.signed_post(authz_url, None, false).await?;
+        if resp.status != 200 {
+            bail!(
+                "ACME authz fetch {authz_url} failed (HTTP {}): {}",
+                resp.status,
+                summarize_acme_error(&resp.body)
+            );
+        }
+        let authz: Value = serde_json::from_slice(&resp.body)
+            .map_err(|e| anyhow!("parse ACME authz JSON: {e}"))?;
+        if authz.get("status").and_then(|v| v.as_str()) == Some("valid") {
+            return Ok(());
+        }
+        let domain = authz
+            .get("identifier")
+            .and_then(|i| i.get("value"))
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| anyhow!("ACME authz missing identifier.value"))?
+            .to_ascii_lowercase();
+        let challenges = authz
+            .get("challenges")
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| anyhow!("ACME authz missing challenges"))?;
+
+        // Deterministic challenge preference: HTTP-01 first when enabled, then TLS-ALPN-01.
+        let find_chal = |kind: &str| {
+            challenges
+                .iter()
+                .find(|c| c.get("type").and_then(|t| t.as_str()) == Some(kind))
+        };
+        let chosen = if !self.config.disable_http_challenge {
+            find_chal("http-01").or_else(|| {
+                if !self.config.disable_tls_alpn_challenge {
+                    find_chal("tls-alpn-01")
+                } else {
+                    None
+                }
+            })
+        } else if !self.config.disable_tls_alpn_challenge {
+            find_chal("tls-alpn-01")
+        } else {
+            None
+        }
+        .ok_or_else(|| {
+            anyhow!(
+                "ACME authz for '{domain}' offered no enabled challenge type (http_disabled={}, tls_alpn_disabled={})",
+                self.config.disable_http_challenge,
+                self.config.disable_tls_alpn_challenge
+            )
+        })?;
+
+        let chal_type = chosen.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        let chal_url = chosen
+            .get("url")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| anyhow!("ACME challenge missing url"))?
+            .to_string();
+        let token = chosen
+            .get("token")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| anyhow!("ACME challenge missing token"))?
+            .to_string();
+
+        let key_auth = session.account_key.key_authorization(&token);
+
+        match chal_type {
+            "http-01" => {
+                self.ensure_http01_listener().await?;
+                if let Ok(mut map) = self.http_tokens.write() {
+                    map.insert(token.clone(), key_auth);
+                }
+            }
+            "tls-alpn-01" => {
+                let (_, chal_ck) = generate_tls_alpn01_cert(&domain, &key_auth)?;
+                if let Ok(mut map) = self.alpn_certs.write() {
+                    map.insert(domain.clone(), chal_ck);
+                }
+                self.ensure_tls_alpn01_listener().await?;
+            }
+            other => bail!("unsupported ACME challenge type '{other}'"),
+        }
+
+        // Trigger challenge validation and poll authorization until valid/invalid.
+        let result = async {
+            let empty_obj = json!({});
+            let trig = session
+                .signed_post(&chal_url, Some(&empty_obj), false)
+                .await?;
+            if trig.status != 200 && trig.status != 201 {
+                bail!(
+                    "ACME challenge trigger {chal_url} failed (HTTP {}): {}",
+                    trig.status,
+                    summarize_acme_error(&trig.body)
+                );
+            }
+            for _ in 0..60 {
+                let poll = session.signed_post(authz_url, None, false).await?;
+                if poll.status != 200 {
+                    bail!(
+                        "ACME authz poll failed (HTTP {}): {}",
+                        poll.status,
+                        summarize_acme_error(&poll.body)
+                    );
+                }
+                let state: Value = serde_json::from_slice(&poll.body)
+                    .map_err(|e| anyhow!("parse ACME authz poll: {e}"))?;
+                match state.get("status").and_then(|v| v.as_str()).unwrap_or("") {
+                    "valid" => return Ok(()),
+                    "invalid" | "revoked" | "expired" | "deactivated" => {
+                        let detail = state
+                            .get("challenges")
+                            .and_then(|c| c.as_array())
+                            .and_then(|arr| {
+                                arr.iter()
+                                    .find_map(|c| c.get("error"))
+                                    .map(|e| e.to_string())
+                            })
+                            .unwrap_or_else(|| state.to_string());
+                        bail!("ACME {chal_type} challenge failed for '{domain}': {detail}");
+                    }
+                    _ => {
+                        let wait = poll
+                            .header("retry-after")
+                            .and_then(|s| s.parse::<u64>().ok())
+                            .map(|s| s.clamp(1, 10))
+                            .unwrap_or(2);
+                        tokio::time::sleep(Duration::from_secs(wait)).await;
+                    }
+                }
+            }
+            bail!("ACME {chal_type} authorization timed out for '{domain}'")
+        }
+        .await;
+
+        // Clean up challenge response regardless of outcome.
+        match chal_type {
+            "http-01" => {
+                if let Ok(mut map) = self.http_tokens.write() {
+                    map.remove(&token);
+                }
+            }
+            "tls-alpn-01" => {
+                if let Ok(mut map) = self.alpn_certs.write() {
+                    map.remove(&domain);
+                }
+            }
+            _ => {}
+        }
+
+        result
+    }
+}
+
+fn build_new_order_payload(domains: &[String], profile: Option<&str>) -> Value {
+    let identifiers: Vec<Value> = domains
+        .iter()
+        .map(|d| json!({"type": "dns", "value": d}))
+        .collect();
+    let mut map = serde_json::Map::new();
+    map.insert("identifiers".to_string(), Value::Array(identifiers));
+    if let Some(p) = profile.map(str::trim).filter(|s| !s.is_empty()) {
+        map.insert("profile".to_string(), Value::String(p.to_string()));
+    }
+    Value::Object(map)
+}
+
+static ACME_REGISTRY: OnceLock<Mutex<HashMap<String, Arc<AcmeManager>>>> = OnceLock::new();
+
+/// Look up or create the process-wide `AcmeManager` for `cfg`, starting its
+/// background obtain/renewal loop when called inside a Tokio runtime.
+pub fn manager_for(cfg: AcmeConfig) -> Result<Arc<AcmeManager>> {
+    let key = cfg.canonical_key();
+    let reg = ACME_REGISTRY.get_or_init(|| Mutex::new(HashMap::new()));
+    let mgr = {
+        let mut map = reg.lock().unwrap_or_else(|e| e.into_inner());
+        map.entry(key)
+            .or_insert_with(|| AcmeManager::new(cfg))
+            .clone()
+    };
+    mgr.ensure_started();
+    Ok(mgr)
+}
+
+/// Accept a server TLS stream with ACME awareness via `LazyConfigAcceptor`:
+/// - Reads and parses the real TLS ClientHello.
+/// - If the client offers ALPN `acme-tls/1` and TLS-ALPN-01 is enabled on the
+///   ACME config, completes the TLS-ALPN-01 challenge handshake immediately
+///   (bypassing `wait_ready`, so both initial issuance and renewal work without
+///   deadlocking) using a dedicated `ServerConfig` with `alpn_protocols = [b"acme-tls/1"]`,
+///   then returns `Ok(None)` so callers do not run proxy protocol parsing on the probe.
+/// - Otherwise waits up to `DEFAULT_WAIT_READY_TIMEOUT` (120s) for a certificate if
+///   none is loaded yet, then completes the handshake with a normal `ServerConfig`
+///   whose `alpn_protocols` contains ONLY the user's configured `tls.alpn` (empty
+///   if unset, so clients offering e.g. `h2`/`http/1.1` never hit
+///   `NoApplicationProtocol`).
+pub async fn accept_tls<IO>(
+    io: IO,
+    mgr: &Arc<AcmeManager>,
+    user_alpn: Vec<Vec<u8>>,
+) -> Result<Option<tokio_rustls::server::TlsStream<IO>>>
+where
+    IO: AsyncRead + AsyncWrite + Unpin,
+{
+    let lazy = tokio_rustls::LazyConfigAcceptor::new(rustls::server::Acceptor::default(), io);
+    let start = tokio::time::timeout(Duration::from_secs(30), lazy)
+        .await
+        .map_err(|_| anyhow!("tls server handshake timeout"))??;
+
+    let is_acme_alpn = start
+        .client_hello()
+        .alpn()
+        .is_some_and(|mut iter| iter.any(|p| p == ACME_TLS_ALPN));
+
+    if is_acme_alpn && mgr.config().tls_alpn_challenge_enabled() {
+        let provider = Arc::new(ring_provider());
+        let mut alpn_cfg = ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|e| anyhow!("acme tls-alpn-01 versions: {e}"))?
+            .with_no_client_auth()
+            .with_cert_resolver(mgr.resolver());
+        alpn_cfg.alpn_protocols = vec![ACME_TLS_ALPN.to_vec()];
+        // RFC 8737 §3: CA may close immediately after verifying the challenge cert.
+        let _ = tokio::time::timeout(
+            Duration::from_secs(15),
+            start.into_stream(Arc::new(alpn_cfg)),
+        )
+        .await;
+        return Ok(None);
+    }
+
+    if !mgr.has_cert() {
+        mgr.wait_ready(DEFAULT_WAIT_READY_TIMEOUT).await?;
+    }
+
+    let provider = Arc::new(ring_provider());
+    let mut normal_cfg = ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| anyhow!("tls versions: {e}"))?
+        .with_no_client_auth()
+        .with_cert_resolver(mgr.resolver());
+    if !user_alpn.is_empty() {
+        normal_cfg.alpn_protocols = user_alpn;
+    }
+    let tls = tokio::time::timeout(
+        Duration::from_secs(30),
+        start.into_stream(Arc::new(normal_cfg)),
+    )
+    .await
+    .map_err(|_| anyhow!("tls server handshake timeout"))??;
+    Ok(Some(tls))
+}
+
+// ---------------------------------------------------------------------------
+// Unit & Mock-CA Integration Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsString;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn parse_disabled_and_empty_domain() {
+        // Absent acme -> None
+        assert!(AcmeConfig::parse(&json!({"enabled": true}))
+            .unwrap()
+            .is_none());
+        // Empty domain -> disabled even if enabled: true (sing-box semantics)
+        assert!(AcmeConfig::parse(&json!({
+            "enabled": true,
+            "acme": { "enabled": true, "domain": [] }
+        }))
+        .unwrap()
+        .is_none());
+        assert!(AcmeConfig::parse(&json!({
+            "enabled": true,
+            "acme": { "enabled": true }
+        }))
+        .unwrap()
+        .is_none());
+        // enabled: false -> disabled even if domain set
+        assert!(AcmeConfig::parse(&json!({
+            "enabled": true,
+            "acme": { "enabled": false, "domain": ["example.com"] }
+        }))
+        .unwrap()
+        .is_none());
+    }
+
+    #[test]
+    fn parse_domain_string_and_list() {
+        let c1 = AcmeConfig::parse(&json!({
+            "enabled": true,
+            "acme": { "domain": "Example.COM" }
+        }))
+        .unwrap()
+        .unwrap();
+        assert_eq!(c1.domains, vec!["example.com"]);
+        assert_eq!(c1.provider, AcmeProvider::LetsEncrypt);
+        assert_eq!(c1.http_challenge_port(), 80);
+
+        let c2 = AcmeConfig::parse(&json!({
+            "enabled": true,
+            "acme": {
+                "domain": ["a.example.com", "B.example.com", "a.example.com"],
+                "email": "admin@example.com",
+                "default_server_name": "a.example.com",
+                "alternative_http_port": 8080,
+                "alternative_tls_port": 8443
+            }
+        }))
+        .unwrap()
+        .unwrap();
+        assert_eq!(c2.domains, vec!["a.example.com", "b.example.com"]);
+        assert_eq!(c2.http_challenge_port(), 8080);
+        assert_eq!(c2.alternative_tls_port, 8443);
+        assert_eq!(c2.default_server_name.as_deref(), Some("a.example.com"));
+    }
+
+    #[test]
+    fn parse_provider_validation() {
+        let le = AcmeConfig::parse(&json!({
+            "acme": { "domain": "example.com", "provider": "letsencrypt" }
+        }))
+        .unwrap()
+        .unwrap();
+        assert_eq!(le.provider, AcmeProvider::LetsEncrypt);
+
+        let zssl = AcmeConfig::parse(&json!({
+            "acme": {
+                "domain": "example.com",
+                "provider": "zerossl",
+                "email": "ops@example.com"
+            }
+        }))
+        .unwrap()
+        .unwrap();
+        assert_eq!(zssl.provider, AcmeProvider::ZeroSsl);
+
+        // ZeroSSL without email/eab/account_key must loud-fail
+        let err = AcmeConfig::parse(&json!({
+            "acme": { "domain": "example.com", "provider": "zerossl" }
+        }))
+        .unwrap_err();
+        assert!(err.to_string().contains("zerossl"));
+
+        // Custom https URL accepted
+        let custom = AcmeConfig::parse(&json!({
+            "acme": { "domain": "example.com", "provider": "https://ca.example.com/dir" }
+        }))
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            custom.provider,
+            AcmeProvider::Custom("https://ca.example.com/dir".to_string())
+        );
+
+        // Loopback http allowed for local Pebble/mock CA testing
+        assert!(AcmeConfig::parse(&json!({
+            "acme": { "domain": "example.com", "provider": "http://127.0.0.1:14000/dir" }
+        }))
+        .unwrap()
+        .is_some());
+
+        // Non-loopback http rejected
+        let err = AcmeConfig::parse(&json!({
+            "acme": { "domain": "example.com", "provider": "http://ca.example.com/dir" }
+        }))
+        .unwrap_err();
+        assert!(err.to_string().contains("loopback"));
+
+        // Garbage provider rejected
+        assert!(AcmeConfig::parse(&json!({
+            "acme": { "domain": "example.com", "provider": "buypass" }
+        }))
+        .is_err());
+    }
+
+    #[test]
+    fn parse_errors_ports_challenges_eab_dns01_static_conflict() {
+        // Port out of range
+        assert!(AcmeConfig::parse(&json!({
+            "acme": { "domain": "example.com", "alternative_http_port": 70000 }
+        }))
+        .is_err());
+        assert!(AcmeConfig::parse(&json!({
+            "acme": { "domain": "example.com", "alternative_tls_port": 65536 }
+        }))
+        .is_err());
+
+        // Both challenges disabled
+        let err = AcmeConfig::parse(&json!({
+            "acme": {
+                "domain": "example.com",
+                "disable_http_challenge": true,
+                "disable_tls_alpn_challenge": true
+            }
+        }))
+        .unwrap_err();
+        assert!(err.to_string().contains("no challenge method left"));
+
+        // dns01_challenge loud-fail
+        let err = AcmeConfig::parse(&json!({
+            "acme": {
+                "domain": "example.com",
+                "dns01_challenge": { "provider": "cloudflare", "api_token": "tok" }
+            }
+        }))
+        .unwrap_err();
+        assert!(err.to_string().contains("dns01_challenge not implemented"));
+
+        // profile non-string rejected
+        assert!(AcmeConfig::parse(&json!({
+            "acme": {
+                "domain": "example.com",
+                "profile": 123
+            }
+        }))
+        .is_err());
+
+        // Wildcard domain & IP identifier loud-fail
+        let err = AcmeConfig::parse(&json!({
+            "acme": { "domain": ["*.example.com"] }
+        }))
+        .unwrap_err();
+        assert!(err.to_string().contains("wildcard domain"));
+        let err = AcmeConfig::parse(&json!({
+            "acme": { "domain": ["1.2.3.4"] }
+        }))
+        .unwrap_err();
+        assert!(err.to_string().contains("IP address"));
+
+        // external_account unknown field / incomplete pair
+        assert!(AcmeConfig::parse(&json!({
+            "acme": {
+                "domain": "example.com",
+                "external_account": { "key_id": "k", "mac_key": "YWJj", "extra": 1 }
+            }
+        }))
+        .is_err());
+        assert!(AcmeConfig::parse(&json!({
+            "acme": {
+                "domain": "example.com",
+                "external_account": { "key_id": "k" }
+            }
+        }))
+        .is_err());
+
+        // Conflict with static cert/key
+        let err = AcmeConfig::parse(&json!({
+            "enabled": true,
+            "certificate_path": "/tmp/cert.pem",
+            "key_path": "/tmp/key.pem",
+            "acme": { "domain": "example.com" }
+        }))
+        .unwrap_err();
+        assert!(err.to_string().contains("static tls certificate/key"));
+    }
+
+    #[test]
+    fn parse_and_build_order_payload_with_profile() {
+        // Non-empty profile is trimmed and stored; empty / whitespace / absent -> None
+        let with_profile = AcmeConfig::parse(&json!({
+            "acme": {
+                "domain": ["a.example.com", "b.example.com"],
+                "profile": " shortlived "
+            }
+        }))
+        .unwrap()
+        .unwrap();
+        assert_eq!(with_profile.profile.as_deref(), Some("shortlived"));
+
+        let empty_profile = AcmeConfig::parse(&json!({
+            "acme": {
+                "domain": ["a.example.com", "b.example.com"],
+                "profile": ""
+            }
+        }))
+        .unwrap()
+        .unwrap();
+        assert_eq!(empty_profile.profile, None);
+
+        let ws_profile = AcmeConfig::parse(&json!({
+            "acme": {
+                "domain": ["a.example.com", "b.example.com"],
+                "profile": "   "
+            }
+        }))
+        .unwrap()
+        .unwrap();
+        assert_eq!(ws_profile.profile, None);
+
+        let absent_profile = AcmeConfig::parse(&json!({
+            "acme": {
+                "domain": ["a.example.com", "b.example.com"]
+            }
+        }))
+        .unwrap()
+        .unwrap();
+        assert_eq!(absent_profile.profile, None);
+
+        // canonical_key differentiates profile vs unset
+        assert_ne!(with_profile.canonical_key(), absent_profile.canonical_key());
+        assert_eq!(
+            empty_profile.canonical_key(),
+            absent_profile.canonical_key()
+        );
+
+        // newOrder payload includes "profile" when non-empty and omits it when None/empty
+        let p_set = build_new_order_payload(&with_profile.domains, with_profile.profile.as_deref());
+        assert_eq!(
+            p_set,
+            json!({
+                "identifiers": [
+                    { "type": "dns", "value": "a.example.com" },
+                    { "type": "dns", "value": "b.example.com" }
+                ],
+                "profile": "shortlived"
+            })
+        );
+
+        let p_none = build_new_order_payload(&absent_profile.domains, None);
+        assert!(p_none.get("profile").is_none());
+        assert_eq!(
+            p_none,
+            json!({
+                "identifiers": [
+                    { "type": "dns", "value": "a.example.com" },
+                    { "type": "dns", "value": "b.example.com" }
+                ]
+            })
+        );
+
+        let p_empty = build_new_order_payload(&absent_profile.domains, Some(""));
+        assert!(p_empty.get("profile").is_none());
+    }
+
+    #[test]
+    fn default_data_directory_resolution() {
+        assert_eq!(
+            resolve_default_data_directory(
+                Some(OsString::from("/var/lib/xdg")),
+                Some(OsString::from("/home/u"))
+            ),
+            PathBuf::from("/var/lib/xdg/certmagic")
+        );
+        assert_eq!(
+            resolve_default_data_directory(None, Some(OsString::from("/home/u"))),
+            PathBuf::from("/home/u/.local/share/certmagic")
+        );
+        assert_eq!(
+            resolve_default_data_directory(
+                Some(OsString::from("")),
+                Some(OsString::from("/home/u"))
+            ),
+            PathBuf::from("/home/u/.local/share/certmagic")
+        );
+        assert_eq!(
+            resolve_default_data_directory(None, None),
+            PathBuf::from("certmagic")
+        );
+    }
+
+    #[test]
+    fn x509_validity_and_san_and_acme_extension_parsing() {
+        // Regular multi-SAN cert via rcgen
+        let cert = rcgen::generate_simple_self_signed(vec![
+            "alpha.example.com".to_string(),
+            "beta.example.com".to_string(),
+        ])
+        .unwrap();
+        let info = parse_x509_cert_info(cert.cert.der()).unwrap();
+        assert!(info.not_after_unix > info.not_before_unix);
+        assert!(cert_covers_domains(
+            &info,
+            &[
+                "alpha.example.com".to_string(),
+                "beta.example.com".to_string()
+            ]
+        ));
+        assert!(!cert_covers_domains(
+            &info,
+            &["gamma.example.com".to_string()]
+        ));
+        assert!(info.acme_identifier.is_none());
+
+        // Renewal window checks (2/3 lifetime rule)
+        assert!(!needs_renewal(1000, 4000, 2500)); // 50% elapsed
+        assert!(needs_renewal(1000, 4000, 3000)); // 66.7% elapsed -> renew
+        assert!(needs_renewal(1000, 4000, 4001)); // expired -> renew
+
+        // TLS-ALPN-01 challenge cert contains critical acmeIdentifier OID with SHA-256(key_auth)
+        let key_auth = "tok123.thumb456";
+        let expected_digest = Sha256::digest(key_auth.as_bytes()).to_vec();
+        let (chal_der, _ck) = generate_tls_alpn01_cert("chal.example.com", key_auth).unwrap();
+        let chal_info = parse_x509_cert_info(&chal_der).unwrap();
+        assert_eq!(chal_info.dns_sans, vec!["chal.example.com".to_string()]);
+        assert_eq!(chal_info.acme_identifier, Some(expected_digest));
+    }
+
+    #[test]
+    fn account_key_jws_and_eab_signing() {
+        let ak = AccountKey::generate().unwrap();
+        let ak2 = AccountKey::from_pem(&ak.pem).unwrap();
+        assert_eq!(ak.thumbprint(), ak2.thumbprint());
+
+        let jws_bytes = ak
+            .sign_jws(
+                "https://acme.test/new-acct",
+                "nonce-123",
+                None,
+                Some(&json!({"termsOfServiceAgreed": true})),
+            )
+            .unwrap();
+        let jws: Value = serde_json::from_slice(&jws_bytes).unwrap();
+        let sig_raw = B64_URL.decode(jws["signature"].as_str().unwrap()).unwrap();
+        assert_eq!(sig_raw.len(), 64);
+
+        let eab = ExternalAccount {
+            key_id: "test-kid".to_string(),
+            mac_key: B64_URL.encode(b"super-secret-mac-key-for-unit-test"),
+        };
+        let eab_val = ak.make_eab("https://acme.test/new-acct", &eab).unwrap();
+        assert!(eab_val["protected"].as_str().is_some());
+        assert!(eab_val["payload"].as_str().is_some());
+        assert_eq!(
+            B64_URL
+                .decode(eab_val["signature"].as_str().unwrap())
+                .unwrap()
+                .len(),
+            32
+        );
+    }
+
+    #[test]
+    fn resolver_sni_default_server_name_and_alpn_challenge() {
+        let cert_main =
+            rcgen::generate_simple_self_signed(vec!["a.example.com".to_string()]).unwrap();
+        let ck_main = build_certified_key(
+            vec![CertificateDer::from(cert_main.cert.der().to_vec())],
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(cert_main.key_pair.serialize_der())),
+        )
+        .unwrap();
+        let (_, ck_chal) = generate_tls_alpn01_cert("a.example.com", "token.thumb").unwrap();
+
+        let current_cert = Arc::new(RwLock::new(Some(ck_main.clone())));
+        let mut alpn_map = HashMap::new();
+        alpn_map.insert("a.example.com".to_string(), ck_chal.clone());
+        let alpn_certs = Arc::new(RwLock::new(alpn_map));
+
+        let resolver = AcmeCertResolver {
+            domains: vec!["a.example.com".to_string()],
+            default_server_name: Some("a.example.com".to_string()),
+            current_cert: current_cert.clone(),
+            alpn_certs: alpn_certs.clone(),
+        };
+
+        // Matching SNI -> main cert
+        let got = resolver.resolve_for(Some("A.EXAMPLE.COM"), false).unwrap();
+        assert_eq!(got.cert[0].as_ref(), ck_main.cert[0].as_ref());
+
+        // Non-matching SNI -> None
+        assert!(resolver
+            .resolve_for(Some("other.example.com"), false)
+            .is_none());
+
+        // Empty SNI with matching default_server_name -> main cert
+        let got_default = resolver.resolve_for(None, false).unwrap();
+        assert_eq!(got_default.cert[0].as_ref(), ck_main.cert[0].as_ref());
+
+        // acme-tls/1 ALPN -> challenge cert, never main cert
+        let got_chal = resolver.resolve_for(Some("a.example.com"), true).unwrap();
+        assert_eq!(got_chal.cert[0].as_ref(), ck_chal.cert[0].as_ref());
+        assert!(resolver
+            .resolve_for(Some("unknown.example.com"), true)
+            .is_none());
+
+        // No cert yet -> None for normal TLS, still serves challenge cert for acme-tls/1
+        *current_cert.write().unwrap() = None;
+        assert!(resolver.resolve_for(Some("a.example.com"), false).is_none());
+        assert!(resolver.resolve_for(Some("a.example.com"), true).is_some());
+    }
+
+    #[tokio::test]
+    async fn http01_listener_serves_token_and_404() {
+        let tokens = Arc::new(RwLock::new(HashMap::new()));
+        tokens
+            .write()
+            .unwrap()
+            .insert("tok_abc".to_string(), "tok_abc.thumb_xyz".to_string());
+        let (addr, handle) =
+            start_http01_listener_on(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0), tokens)
+                .await
+                .unwrap();
+
+        let client = AcmeHttpClient::new().unwrap();
+        let ok_resp = client
+            .request(
+                "GET",
+                &format!(
+                    "http://127.0.0.1:{}/.well-known/acme-challenge/tok_abc",
+                    addr.port()
+                ),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_resp.status, 200);
+        assert_eq!(ok_resp.body, b"tok_abc.thumb_xyz");
+
+        let miss_resp = client
+            .request(
+                "GET",
+                &format!(
+                    "http://127.0.0.1:{}/.well-known/acme-challenge/missing",
+                    addr.port()
+                ),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(miss_resp.status, 404);
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn full_obtain_flow_against_local_mock_acme_ca() {
+        // Reserve an ephemeral port for the HTTP-01 listener by binding/dropping, or
+        // pick a free local port cleanly.
+        let tmp_probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http01_port = tmp_probe.local_addr().unwrap().port();
+        drop(tmp_probe);
+
+        let ca_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ca_port = ca_listener.local_addr().unwrap().port();
+        let ca_base = format!("http://127.0.0.1:{ca_port}");
+
+        // Generate a real PEM cert that the mock CA will issue on download.
+        let issued =
+            rcgen::generate_simple_self_signed(vec!["mock.example.test".to_string()]).unwrap();
+        let issued_pem = issued.cert.pem();
+
+        let http01_verified = Arc::new(AtomicUsize::new(0));
+        let http01_verified_bg = http01_verified.clone();
+        let seen_order_profile = Arc::new(Mutex::new(None::<String>));
+        let seen_order_profile_bg = seen_order_profile.clone();
+        let ca_base_bg = ca_base.clone();
+        let issued_pem_bg = issued_pem.clone();
+
+        // Minimal RFC 8555 mock CA server that actually verifies the HTTP-01 challenge
+        // against our manager's HTTP-01 listener!
+        let ca_task = tokio::spawn(async move {
+            let mut nonce_counter = 0u64;
+            let mut authz_valid = false;
+            let mut order_valid = false;
+            let http_client = AcmeHttpClient::new().unwrap();
+
+            loop {
+                let Ok((mut s, _)) = ca_listener.accept().await else {
+                    break;
+                };
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 8192];
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                while let Ok(n) = s.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                    if header_end.is_none() {
+                        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let he = pos + 4;
+                            header_end = Some(he);
+                            let hdrs = String::from_utf8_lossy(&raw[..he]);
+                            for line in hdrs.lines().skip(1) {
+                                if let Some((k, v)) = line.split_once(':') {
+                                    if k.trim().eq_ignore_ascii_case("content-length") {
+                                        content_len = v.trim().parse().unwrap_or(0);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(he) = header_end {
+                        if raw.len() >= he + content_len {
+                            break;
+                        }
+                    }
+                }
+                if raw.is_empty() {
+                    continue;
+                }
+                let req_str = String::from_utf8_lossy(&raw);
+                let first = req_str.lines().next().unwrap_or("");
+                let mut parts = first.split_whitespace();
+                let method = parts.next().unwrap_or("");
+                let path = parts.next().unwrap_or("/");
+                let req_body = header_end
+                    .map(|he| &raw[he..raw.len().min(he + content_len)])
+                    .unwrap_or(&[]);
+
+                nonce_counter += 1;
+                let nonce = format!("mock-nonce-{nonce_counter}");
+
+                let (status, ct, extra_hdr, body) = match (method, path) {
+                    ("GET", "/dir") => (
+                        "200 OK",
+                        "application/json",
+                        String::new(),
+                        json!({
+                            "newNonce": format!("{ca_base_bg}/nonce"),
+                            "newAccount": format!("{ca_base_bg}/acct"),
+                            "newOrder": format!("{ca_base_bg}/order"),
+                        })
+                        .to_string(),
+                    ),
+                    ("HEAD", "/nonce") | ("GET", "/nonce") => {
+                        ("200 OK", "text/plain", String::new(), String::new())
+                    }
+                    ("POST", "/acct") => (
+                        "201 Created",
+                        "application/json",
+                        format!("Location: {ca_base_bg}/acct/1\r\n"),
+                        json!({"status": "valid"}).to_string(),
+                    ),
+                    ("POST", "/order") => {
+                        if let Ok(jws) = serde_json::from_slice::<Value>(req_body) {
+                            if let Some(p_b64) = jws.get("payload").and_then(|v| v.as_str()) {
+                                if let Ok(p_bytes) = B64_URL.decode(p_b64) {
+                                    if let Ok(p_json) = serde_json::from_slice::<Value>(&p_bytes) {
+                                        if let Some(prof) =
+                                            p_json.get("profile").and_then(|v| v.as_str())
+                                        {
+                                            *seen_order_profile_bg.lock().unwrap() =
+                                                Some(prof.to_string());
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        (
+                            "201 Created",
+                            "application/json",
+                            format!("Location: {ca_base_bg}/order/1\r\n"),
+                            json!({
+                                "status": "pending",
+                                "authorizations": [format!("{ca_base_bg}/authz/1")],
+                                "finalize": format!("{ca_base_bg}/finalize/1"),
+                            })
+                            .to_string(),
+                        )
+                    }
+                    ("POST", "/authz/1") => {
+                        let st = if authz_valid { "valid" } else { "pending" };
+                        (
+                            "200 OK",
+                            "application/json",
+                            String::new(),
+                            json!({
+                                "status": st,
+                                "identifier": {"type": "dns", "value": "mock.example.test"},
+                                "challenges": [{
+                                    "type": "http-01",
+                                    "url": format!("{ca_base_bg}/chal/1"),
+                                    "token": "mock-token-999",
+                                    "status": st
+                                }]
+                            })
+                            .to_string(),
+                        )
+                    }
+                    ("POST", "/chal/1") => {
+                        // Mock CA fetches HTTP-01 token from our manager's listener!
+                        let check = http_client
+                            .request(
+                                "GET",
+                                &format!(
+                                    "http://127.0.0.1:{http01_port}/.well-known/acme-challenge/mock-token-999"
+                                ),
+                                None,
+                                None,
+                            )
+                            .await
+                            .unwrap();
+                        assert_eq!(check.status, 200);
+                        let ka = String::from_utf8(check.body).unwrap();
+                        assert!(ka.starts_with("mock-token-999."));
+                        http01_verified_bg.fetch_add(1, Ordering::SeqCst);
+                        authz_valid = true;
+                        (
+                            "200 OK",
+                            "application/json",
+                            String::new(),
+                            json!({"status": "valid"}).to_string(),
+                        )
+                    }
+                    ("POST", "/finalize/1") => {
+                        order_valid = true;
+                        (
+                            "200 OK",
+                            "application/json",
+                            String::new(),
+                            json!({
+                                "status": "valid",
+                                "certificate": format!("{ca_base_bg}/cert/1")
+                            })
+                            .to_string(),
+                        )
+                    }
+                    ("POST", "/order/1") => {
+                        let st = if order_valid { "valid" } else { "pending" };
+                        (
+                            "200 OK",
+                            "application/json",
+                            String::new(),
+                            json!({
+                                "status": st,
+                                "certificate": format!("{ca_base_bg}/cert/1")
+                            })
+                            .to_string(),
+                        )
+                    }
+                    ("POST", "/cert/1") => (
+                        "200 OK",
+                        "application/pem-certificate-chain",
+                        String::new(),
+                        issued_pem_bg.clone(),
+                    ),
+                    _ => (
+                        "404 Not Found",
+                        "text/plain",
+                        String::new(),
+                        "not found".to_string(),
+                    ),
+                };
+
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nReplay-Nonce: {nonce}\r\nContent-Type: {ct}\r\n{extra_hdr}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+                let _ = s.shutdown().await;
+            }
+        });
+
+        let data_dir = std::env::temp_dir().join(format!(
+            "singbox-acme-test-{}-{}",
+            std::process::id(),
+            now_unix()
+        ));
+        let cfg = AcmeConfig::parse(&json!({
+            "enabled": true,
+            "acme": {
+                "domain": ["mock.example.test"],
+                "email": "test@example.test",
+                "provider": format!("{ca_base}/dir"),
+                "data_directory": data_dir.to_string_lossy(),
+                "alternative_http_port": http01_port,
+                "profile": "tlsserver"
+            }
+        }))
+        .unwrap()
+        .unwrap();
+
+        let mgr = AcmeManager::new(cfg.clone());
+        assert!(!mgr.has_cert());
+        mgr.obtain_once().await.unwrap();
+        assert!(mgr.has_cert());
+        assert_eq!(http01_verified.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            seen_order_profile.lock().unwrap().as_deref(),
+            Some("tlsserver")
+        );
+
+        // Verify disk cache reload works on a fresh manager without touching the CA.
+        let mgr2 = AcmeManager::new(cfg);
+        assert!(mgr2.has_cert());
+
+        ca_task.abort();
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn account_key_pem_validation_and_non_p256_rejection() {
+        let p256 = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let cfg = AcmeConfig::parse(&json!({
+            "enabled": true,
+            "acme": {
+                "domain": "example.com",
+                "account_key": p256.serialize_pem()
+            }
+        }))
+        .unwrap()
+        .unwrap();
+        assert!(cfg.account_key.is_some());
+
+        // Ed25519 key is not P-256 -> loud fail
+        let ed = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519).unwrap();
+        let err = AcmeConfig::parse(&json!({
+            "enabled": true,
+            "acme": {
+                "domain": "example.com",
+                "account_key": ed.serialize_pem()
+            }
+        }))
+        .unwrap_err();
+        assert!(err.to_string().contains("P-256"));
+
+        // Invalid PEM -> loud fail
+        assert!(AcmeConfig::parse(&json!({
+            "enabled": true,
+            "acme": {
+                "domain": "example.com",
+                "account_key": "not-a-pem"
+            }
+        }))
+        .is_err());
+
+        // Debug must redact secrets (account_key + mac_key)
+        let cfg_eab = AcmeConfig::parse(&json!({
+            "enabled": true,
+            "acme": {
+                "domain": "example.com",
+                "account_key": p256.serialize_pem(),
+                "external_account": {
+                    "key_id": "kid-visible",
+                    "mac_key": B64_URL.encode(b"top-secret-mac-value")
+                }
+            }
+        }))
+        .unwrap()
+        .unwrap();
+        let dbg = format!("{cfg_eab:?}");
+        assert!(dbg.contains("<redacted>"));
+        assert!(!dbg.contains("BEGIN PRIVATE KEY"));
+        assert!(!dbg.contains(&B64_URL.encode(b"top-secret-mac-value")));
+    }
+
+    #[test]
+    fn chunked_transfer_encoding_helpers() {
+        assert!(!is_chunked_complete(b"5\r\nhello\r\n"));
+        assert!(is_chunked_complete(b"5\r\nhello\r\n0\r\n\r\n"));
+        let decoded = decode_chunked(b"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n").unwrap();
+        assert_eq!(decoded, b"hello world");
+    }
+
+    #[tokio::test]
+    async fn accept_tls_handles_normal_alpn_and_acme_tls_alpn01_probes() {
+        let cfg = AcmeConfig::parse(&json!({
+            "enabled": true,
+            "acme": {
+                "domain": ["alpn.example.test"],
+                "data_directory": "/tmp/singbox-acme-unused-alpn-test"
+            }
+        }))
+        .unwrap()
+        .unwrap();
+        let mgr = AcmeManager::new(cfg);
+
+        // Insert a TLS-ALPN-01 challenge cert while main cert is NOT yet ready.
+        let key_auth = "probe-token.probe-thumb";
+        let expected_digest = Sha256::digest(key_auth.as_bytes()).to_vec();
+        let (_, chal_ck) = generate_tls_alpn01_cert("alpn.example.test", key_auth).unwrap();
+        mgr.alpn_certs
+            .write()
+            .unwrap()
+            .insert("alpn.example.test".to_string(), chal_ck);
+
+        // Test-only verifier: rustls' signature check parses the peer cert
+        // with webpki, which rejects the RFC 8737 critical acmeIdentifier
+        // extension (UnsupportedCriticalExtension) even under NoVerify.
+        // The real TLS-ALPN-01 validator is the CA, which expects that
+        // critical extension; here we assert its digest separately below.
+        #[derive(Debug)]
+        struct AcmeProbeVerifier;
+        impl rustls::client::danger::ServerCertVerifier for AcmeProbeVerifier {
+            fn verify_server_cert(
+                &self,
+                _end_entity: &CertificateDer<'_>,
+                _intermediates: &[CertificateDer<'_>],
+                _server_name: &ServerName<'_>,
+                _ocsp: &[u8],
+                _now: rustls::pki_types::UnixTime,
+            ) -> std::result::Result<rustls::client::danger::ServerCertVerified, rustls::Error>
+            {
+                Ok(rustls::client::danger::ServerCertVerified::assertion())
+            }
+            fn verify_tls12_signature(
+                &self,
+                _message: &[u8],
+                _cert: &CertificateDer<'_>,
+                _dss: &rustls::DigitallySignedStruct,
+            ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error>
+            {
+                Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+            }
+            fn verify_tls13_signature(
+                &self,
+                _message: &[u8],
+                _cert: &CertificateDer<'_>,
+                _dss: &rustls::DigitallySignedStruct,
+            ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error>
+            {
+                Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+            }
+            fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+                vec![SignatureScheme::ECDSA_NISTP256_SHA256]
+            }
+        }
+
+        let build_insecure_client = |alpns: Vec<Vec<u8>>| {
+            let provider = Arc::new(ring_provider());
+            let mut cc = ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(AcmeProbeVerifier))
+                .with_no_client_auth();
+            cc.alpn_protocols = alpns;
+            tokio_rustls::TlsConnector::from(Arc::new(cc))
+        };
+
+        // 1. Initial issuance: acme-tls/1 probe succeeds immediately (no wait_ready deadlock)
+        //    and returns Ok(None) on the server side.
+        {
+            let (client_io, server_io) = tokio::io::duplex(16384);
+            let mgr_srv = mgr.clone();
+            let srv = tokio::spawn(async move { accept_tls(server_io, &mgr_srv, vec![]).await });
+
+            let conn = build_insecure_client(vec![ACME_TLS_ALPN.to_vec()]);
+            let sni = ServerName::try_from("alpn.example.test".to_string()).unwrap();
+            let tls_cli = conn.connect(sni, client_io).await.unwrap();
+            assert_eq!(tls_cli.get_ref().1.alpn_protocol(), Some(ACME_TLS_ALPN));
+            let peer_certs = tls_cli.get_ref().1.peer_certificates().unwrap();
+            let info = parse_x509_cert_info(peer_certs[0].as_ref()).unwrap();
+            assert_eq!(info.acme_identifier, Some(expected_digest.clone()));
+            drop(tls_cli);
+
+            assert!(srv.await.unwrap().unwrap().is_none());
+        }
+
+        // Now install a normal cert (simulating obtained cert / renewal state).
+        let main =
+            rcgen::generate_simple_self_signed(vec!["alpn.example.test".to_string()]).unwrap();
+        let main_ck = build_certified_key(
+            vec![CertificateDer::from(main.cert.der().to_vec())],
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(main.key_pair.serialize_der())),
+        )
+        .unwrap();
+        *mgr.current_cert.write().unwrap() = Some(main_ck);
+
+        // 2. Normal client offering ["h2", "http/1.1"] with empty user_alpn must SUCCEED
+        //    (regression test: must NOT fail with NoApplicationProtocol!).
+        {
+            let (client_io, server_io) = tokio::io::duplex(16384);
+            let mgr_srv = mgr.clone();
+            let srv = tokio::spawn(async move {
+                let mut tls = accept_tls(server_io, &mgr_srv, vec![])
+                    .await
+                    .unwrap()
+                    .expect("normal client should return Some(TlsStream)");
+                let mut buf = [0u8; 4];
+                tls.read_exact(&mut buf).await.unwrap();
+                assert_eq!(&buf, b"ping");
+                tls.write_all(b"pong").await.unwrap();
+                tls.flush().await.unwrap();
+            });
+
+            let conn = build_insecure_client(vec![b"h2".to_vec(), b"http/1.1".to_vec()]);
+            let sni = ServerName::try_from("alpn.example.test".to_string()).unwrap();
+            let mut tls_cli = conn.connect(sni, client_io).await.unwrap();
+            assert_eq!(tls_cli.get_ref().1.alpn_protocol(), None);
+            let peer_certs = tls_cli.get_ref().1.peer_certificates().unwrap();
+            let info = parse_x509_cert_info(peer_certs[0].as_ref()).unwrap();
+            assert!(info.acme_identifier.is_none());
+            tls_cli.write_all(b"ping").await.unwrap();
+            tls_cli.flush().await.unwrap();
+            let mut reply = [0u8; 4];
+            tls_cli.read_exact(&mut reply).await.unwrap();
+            assert_eq!(&reply, b"pong");
+            srv.await.unwrap();
+        }
+
+        // 3. Renewal: while main cert IS present, acme-tls/1 probe STILL gets the challenge cert!
+        {
+            let (client_io, server_io) = tokio::io::duplex(16384);
+            let mgr_srv = mgr.clone();
+            let srv = tokio::spawn(async move { accept_tls(server_io, &mgr_srv, vec![]).await });
+
+            let conn = build_insecure_client(vec![ACME_TLS_ALPN.to_vec()]);
+            let sni = ServerName::try_from("alpn.example.test".to_string()).unwrap();
+            let tls_cli = conn.connect(sni, client_io).await.unwrap();
+            assert_eq!(tls_cli.get_ref().1.alpn_protocol(), Some(ACME_TLS_ALPN));
+            let peer_certs = tls_cli.get_ref().1.peer_certificates().unwrap();
+            let info = parse_x509_cert_info(peer_certs[0].as_ref()).unwrap();
+            assert_eq!(info.acme_identifier, Some(expected_digest));
+            drop(tls_cli);
+
+            assert!(srv.await.unwrap().unwrap().is_none());
+        }
+    }
+}

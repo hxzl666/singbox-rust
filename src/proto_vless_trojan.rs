@@ -176,7 +176,7 @@ fn validate_tls_and_transport_objects(v: &Value, ctx: &str, inbound: bool) -> Re
             return Err(anyhow!("{ctx} tls must be an object, got {tls}"));
         }
         let _ = b_strict(tls, "enabled", &format!("{ctx} tls"))?;
-        crate::tls_util::validate_tls_fields(tls)?;
+        crate::tls_util::validate_tls_fields_for(tls, inbound)?;
         crate::tls_util::check_unsupported(tls)?;
         crate::tls_util::validate_utls(tls)?;
         if inbound && crate::tls_util::utls_enabled(tls) {

@@ -288,7 +288,7 @@ pub struct ServerCfg {
 }
 
 pub fn parse_server_cfg(tls_cfg: &Value) -> Result<ServerCfg> {
-    crate::tls_util::validate_tls_fields(tls_cfg)?;
+    crate::tls_util::validate_tls_fields_for(tls_cfg, true)?;
     crate::tls_util::validate_server_utls(tls_cfg)?;
     let r = reality_cfg(tls_cfg)?;
     for k in ["certificate_path", "key_path"] {
@@ -320,7 +320,7 @@ pub fn parse_server_cfg(tls_cfg: &Value) -> Result<ServerCfg> {
         if !a.is_object() {
             return Err(anyhow!("tls.acme must be an object, got {a}"));
         }
-        if b_strict(a, "enabled", "tls.acme")? {
+        if crate::acme::acme_requested_or_active(tls_cfg, "tls")? {
             return Err(anyhow!(
                 "tls.acme must not be combined with tls.reality (server)"
             ));
