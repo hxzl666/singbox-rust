@@ -4,9 +4,10 @@
 //! 复用 `quic_proto` 的 QUIC/TLS/obfs/CC/配额基础能力，不重写 QUIC/TLS。
 //!
 //! 近似与边界说明（不冒充严格等价）：
-//! - **拥塞控制**：复用 `quic_proto::{Hy2CcState, BrutalConfig, Hy2RateLimiter}`，
-//!   为自研 Brutal-like 固定速率近似，非官方 Hysteria Brutal 等价（口径见
-//!   `docs/hysteria2-brutal.md`）；协商速率按 `HY1_MIN_SPEED_BPS = 16384`（字节/秒）做下限 clamp。
+//! - **拥塞控制**：复用 `quic_proto::{Hy2CcState, BrutalConfig}`（按上游
+//!   `apernet/hysteria` / `sing-quic` 逐状态移植的 Brutal，由 vendored
+//!   `quinn-proto` 独立传输层 pacer 控速，详见 `docs/hysteria2-brutal.md`）；
+//!   协商速率按 `HY1_MIN_SPEED_BPS = 16384`（字节/秒）做下限 clamp。
 //! - **带宽协商近似**：若客户端在 `ClientHello` 中通告 `SendBPS == 0` 或 `RecvBPS == 0`，
 //!   服务端回退取本端对应 `down` / `up` 配置值。
 //! - **空 users**：入站 `users` 缺失或为空数组时接受任意 auth（与上游开放模式一致）。
@@ -24,8 +25,7 @@ use crate::quic_proto::{
     server_config, shared_open_fail, spawn_auth_deadline, spawn_conn_watchdog, tls_str,
     transport_config_for, trim_allocator, udp_route_dispatch, udp_route_register,
     udp_route_unregister, validate_server_tls_fields, write_all_timed, BrutalConfig,
-    CachedConnState, ConnActivity, Hy2CcState, Hy2RateLimiter, ObfsKind, RateLimitedWrite,
-    TcpDialer, UdpDialer, UdpRoutes, QUIC_MAX_UDP_SESSIONS, QUIC_STREAM_IO_TIMEOUT, QUIC_UDP_IDLE,
+    CachedConnState, ConnActivity, Hy2CcState, ObfsKind, TcpDialer, UdpDialer, UdpRoutes, QUIC_MAX_UDP_SESSIONS, QUIC_STREAM_IO_TIMEOUT, QUIC_UDP_IDLE,
     QUIC_UDP_REAP_TICK,
 };
 use anyhow::{anyhow, bail, Result};
@@ -57,7 +57,7 @@ pub(crate) const HY1_DEFAULT_MAX_CONN_CLIENT: u32 = 1024;
 pub(crate) const HY1_MBPS_TO_BPS: u64 = 125_000;
 
 /// 官方 Hysteria v1 最低限速下限（字节/秒，16 KiB/s = 131,072 bit/s）。
-/// 协商后写入 Brutal-like CC 时按此下限 clamp，防止极小速率饿死连接。
+/// 协商后写入 Brutal CC 时按此下限 clamp，防止极小速率饿死连接。
 pub(crate) const HY1_MIN_SPEED_BPS: u64 = 16_384;
 
 /// 线协议长度字段安全上限（防恶意超大长度分配 DoS）。
@@ -419,7 +419,7 @@ pub fn validate_inbound(v: &Value) -> Result<()> {
     Ok(())
 }
 
-/// 将 Hysteria v1 窗口、并发流、MTU 发现开关与 Brutal-like CC 接线到 quinn `TransportConfig`。
+/// 将 Hysteria v1 窗口、并发流、MTU 发现开关与 Brutal CC 接线到 quinn `TransportConfig`。
 ///
 /// 窗口是 QUIC 流控上限而非预分配内存：quinn 按数据到达才物化接收 buffer，
 /// 不会因默认 15MiB/64MiB 窗口立即分配对应 RSS。
@@ -461,7 +461,7 @@ pub(crate) fn apply_transport_config(
         t.mtu_discovery_config(None);
     }
 
-    // Brutal-like 近似委托控制器（非官方 Brutal 等价，见 docs/hysteria2-brutal.md）。
+    // Brutal 委托控制器（按上游逐状态移植，见 docs/hysteria2-brutal.md）。
     // 客户端初始速率 = max(up, HY1_MIN_SPEED_BPS) * 8 bit/s，收到 ServerHello 后调整为
     // 服务端 RecvBPS * 8；服务端在 auth 成功前以 0（BBR）启动，避免未认证连接获固定速率。
     let initial_bits_per_sec = if server {
@@ -971,7 +971,6 @@ fn auth_matches_any(candidate: &[u8], allowed: &[Vec<u8>]) -> bool {
 
 struct Hy1ConnState {
     conn: quinn::Connection,
-    limiter: Arc<Hy2RateLimiter>,
     /// 保持控制流在连接存活期内不关闭。
     _ctrl_send: quinn::SendStream,
     _ctrl_recv: quinn::RecvStream,
@@ -986,7 +985,7 @@ impl CachedConnState for Hy1ConnState {
 
 struct Hy1TcpStream {
     _state: Arc<Hy1ConnState>,
-    send: RateLimitedWrite<quinn::SendStream>,
+    send: quinn::SendStream,
     recv: quinn::RecvStream,
 }
 
@@ -1006,13 +1005,13 @@ impl AsyncWrite for Hy1TcpStream {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.send).poll_write(cx, buf)
+        tokio::io::AsyncWrite::poll_write(Pin::new(&mut self.send), cx, buf)
     }
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.send).poll_flush(cx)
+        tokio::io::AsyncWrite::poll_flush(Pin::new(&mut self.send), cx)
     }
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.send).poll_shutdown(cx)
+        tokio::io::AsyncWrite::poll_shutdown(Pin::new(&mut self.send), cx)
     }
 }
 
@@ -1051,7 +1050,6 @@ impl UdpSession for Hy1UdpSession {
         let max_dgram = self.state.conn.max_datagram_size().unwrap_or(1200);
         let pkts = fragment_udp_packets(self.session_id, dest, data, max_dgram, &self.next_msg_id)?;
         for pkt in pkts {
-            self.state.limiter.acquire(pkt.len()).await;
             self.state
                 .conn
                 .send_datagram(bytes::Bytes::from(pkt))
@@ -1102,9 +1100,10 @@ impl Hy1Outbound {
             }
             evict_cached_conn(&self.conn, &c.conn).await;
         }
-        // 每次重建连接前把 CC 重置为本地初始上行速率，避免上次连接的低限速泄漏
+        // 每次重建连接前把 CC 重置为本地初始上行速率，避免上次连接的低限速与丢包历史泄漏
         if let Some(cc) = &self.cc {
             cc.set(self.up_bps.max(HY1_MIN_SPEED_BPS).saturating_mul(8));
+            cc.reset_estimator();
         }
 
         let addr = self.server.resolve().await?;
@@ -1192,7 +1191,6 @@ impl Hy1Outbound {
 
         let state = Arc::new(Hy1ConnState {
             conn,
-            limiter: Hy2RateLimiter::new(self.cc.clone().unwrap_or_else(|| Hy2CcState::new(0))),
             _ctrl_send: ctrl_send,
             _ctrl_recv: ctrl_recv,
             udp_routes,
@@ -1255,10 +1253,9 @@ impl Outbound for Hy1Outbound {
             let _ = send.finish();
             bail!("hysteria tcp rejected: {}", resp.msg);
         }
-        let limiter = state.limiter.clone();
         Ok(Box::pin(Hy1TcpStream {
             _state: state,
-            send: RateLimitedWrite::new(send, limiter),
+            send,
             recv,
         }))
     }
@@ -1432,7 +1429,6 @@ async fn hy1_serve_conn(
     let activity = ConnActivity::new();
     spawn_auth_deadline(&conn, &authed, None, pending);
     spawn_conn_watchdog(tag.clone(), &conn, &authed, None, &activity);
-    let limiter = Hy2RateLimiter::new(cc.clone());
 
     // 1. 第一条 bidi 流 = 控制流（ClientHello / ServerHello）
     let (mut ctrl_send, mut ctrl_recv) =
@@ -1551,7 +1547,6 @@ async fn hy1_serve_conn(
         let udp_sessions = udp_sessions.clone();
         let udp_dial = udp_dial.clone();
         let activity = activity.clone();
-        let limiter = limiter.clone();
         let next_msg_id = next_udp_msg_id.clone();
         tokio::spawn(async move {
             let mut defrag = Hy1Defragmenter::new();
@@ -1584,7 +1579,6 @@ async fn hy1_serve_conn(
                     let dial = udp_dial.clone();
                     let reply_conn = conn_dg.clone();
                     let reply_conn_activity = activity.clone();
-                    let reply_limiter = limiter.clone();
                     let reply_msg_id = next_msg_id.clone();
                     tokio::spawn(async move {
                         let sess: Arc<dyn UdpSession> = match dial(dest).await {
@@ -1628,7 +1622,6 @@ async fn hy1_serve_conn(
                                 };
                                 let mut failed = false;
                                 for pkt in pkts {
-                                    reply_limiter.acquire(pkt.len()).await;
                                     if reply_conn.send_datagram(bytes::Bytes::from(pkt)).is_err() {
                                         failed = true;
                                         break;
@@ -1664,7 +1657,6 @@ async fn hy1_serve_conn(
         activity.touch();
         let tcp_dial = tcp_dial.clone();
         let activity = activity.clone();
-        let limiter = limiter.clone();
         let udp_sessions = udp_sessions.clone();
         let next_udp_sid = next_udp_sid.clone();
         tokio::spawn(async move {
@@ -1727,7 +1719,7 @@ async fn hy1_serve_conn(
                             return;
                         }
                         activity.stream_started();
-                        relay_bidi(RateLimitedWrite::new(send, limiter), recv, upstream).await;
+                        relay_bidi(send, recv, upstream).await;
                         activity.stream_ended();
                     }
                     Err(e) => {

@@ -3,9 +3,15 @@ on:
   workflow_dispatch:
   push:
     branches:
+      - main
+      - 'p0/*'
       - merge/naive-utls-20261228
       - fix/naive-utls-20261229
       - feat/interop-ss2022-openvpn-20261229
+  pull_request:
+    branches:
+      - main
+      - 'p0/*'
 jobs:
   interop:
     runs-on: ubuntu-latest
@@ -74,4 +80,104 @@ jobs:
           path: |
             /tmp/openvpn-interop.log
             /tmp/singbox-openvpn-interop/*.log
+          if-no-files-found: ignore
+
+  vision-reality-interop:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      SINGBOX_UPSTREAM_VERSION: v1.14.11
+      SINGBOX_UPSTREAM_SHA256: 4ee312005becc6cdb9315508f42238d2908eac62cde895d2000aa278ec7feeec
+      XRAY_VERSION: v26.12.22
+      XRAY_SHA256: 70d9c5eaee8950b117c1a00ee118ae1e65d3bfd4217c7447a4b37b0cb9d7d34e
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install tools (tcpdump, unzip)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y tcpdump unzip
+      - name: Build release
+        run: cargo build --release -j2
+      - name: Download pinned upstream sing-box 1.14.11
+        run: |
+          set -euo pipefail
+          curl -fsSL -o /tmp/up.tar.gz "https://github.com/SagerNet/sing-box/releases/download/${SINGBOX_UPSTREAM_VERSION}/sing-box-${SINGBOX_UPSTREAM_VERSION#v}-linux-amd64.tar.gz"
+          echo "${SINGBOX_UPSTREAM_SHA256}  /tmp/up.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/up.tar.gz -C /tmp
+          /tmp/sing-box-${SINGBOX_UPSTREAM_VERSION#v}-linux-amd64/sing-box version
+      - name: Download pinned Xray-core and verify SHA-256
+        run: |
+          set -euo pipefail
+          curl -fsSL -o /tmp/xray.zip "https://github.com/XTLS/Xray-core/releases/download/${XRAY_VERSION}/Xray-linux-64.zip"
+          echo "${XRAY_SHA256}  /tmp/xray.zip" | sha256sum -c -
+          curl -fsSL -o /tmp/xray.zip.dgst "https://github.com/XTLS/Xray-core/releases/download/${XRAY_VERSION}/Xray-linux-64.zip.dgst"
+          expected_sha="$(grep -Eo '(SHA2-256|SHA256|sha256)[=: ]+[0-9a-fA-F]{64}' /tmp/xray.zip.dgst | head -n1 | grep -Eo '[0-9a-fA-F]{64}')"
+          test -n "${expected_sha}"
+          echo "${expected_sha}  /tmp/xray.zip" | sha256sum -c -
+          mkdir -p /tmp/xray
+          unzip -qo /tmp/xray.zip -d /tmp/xray
+          chmod +x /tmp/xray/xray
+          /tmp/xray/xray version
+      - name: Vision 0x02 + REALITY interop matrix (M1-M4 x T1-T9, strict)
+        env:
+          RUST_BIN: ./target/release/sing-box
+          UPSTREAM_BIN: /tmp/sing-box-1.14.11-linux-amd64/sing-box
+          XRAY_BIN: /tmp/xray/xray
+          INTEROP_WORKDIR: /tmp/singbox-vision-reality-interop
+        run: |
+          set -o pipefail
+          python3 tests/interop/vision_reality_interop.py --strict --pcap 2>&1 | tee /tmp/vision-reality-interop.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: vision-reality-interop-logs
+          path: |
+            /tmp/vision-reality-interop.log
+            /tmp/singbox-vision-reality-interop/report.json
+            /tmp/singbox-vision-reality-interop/*.log
+            /tmp/singbox-vision-reality-interop/*.pcap
+          if-no-files-found: ignore
+
+  hy2-brutal-netem:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      SINGBOX_UPSTREAM_VERSION: v1.14.11
+      SINGBOX_UPSTREAM_SHA256: 4ee312005becc6cdb9315508f42238d2908eac62cde895d2000aa278ec7feeec
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install netem tools (iproute2, tcpdump, ethtool)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y iproute2 tcpdump ethtool
+          tc -V
+      - name: Build release
+        run: cargo build --release -j2
+      - name: Download pinned upstream sing-box 1.14.11
+        run: |
+          set -euo pipefail
+          curl -fsSL -o /tmp/up.tar.gz "https://github.com/SagerNet/sing-box/releases/download/${SINGBOX_UPSTREAM_VERSION}/sing-box-${SINGBOX_UPSTREAM_VERSION#v}-linux-amd64.tar.gz"
+          echo "${SINGBOX_UPSTREAM_SHA256}  /tmp/up.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/up.tar.gz -C /tmp
+          /tmp/sing-box-${SINGBOX_UPSTREAM_VERSION#v}-linux-amd64/sing-box version
+      - name: Hysteria2 Brutal tc netem benchmark & interop vs upstream (strict)
+        env:
+          RUST_BIN: ./target/release/sing-box
+          UPSTREAM_BIN: /tmp/sing-box-1.14.11-linux-amd64/sing-box
+          INTEROP_WORKDIR: /tmp/singbox-hy2-brutal-netem
+        run: |
+          set -o pipefail
+          sudo -E python3 tests/interop/hy2_brutal_netem.py --strict 2>&1 | tee /tmp/hy2-brutal-netem.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: hy2-brutal-netem-logs
+          path: |
+            /tmp/hy2-brutal-netem.log
+            /tmp/singbox-hy2-brutal-netem/report.json
+            /tmp/singbox-hy2-brutal-netem/report.csv
+            /tmp/singbox-hy2-brutal-netem/*.log
+            /tmp/singbox-hy2-brutal-netem/*_cc_stats.jsonl
           if-no-files-found: ignore
