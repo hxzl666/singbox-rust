@@ -4530,4 +4530,208 @@ mod tests {
             })
         );
     }
+
+    #[tokio::test]
+    async fn r_p2_2_urltest_cross_kind_switch_first_connection_and_guards() {
+        let target = Addr::Socket("1.1.1.1:443".parse().unwrap());
+
+        // 1. direct -> warp switch on the very FIRST connection via Router::route_with_ctx
+        let direct_bad = MockOutbound::new("direct-bad", "direct", true, Duration::ZERO);
+        let warp_good = MockOutbound::new("warp-good", "warp", false, Duration::ZERO);
+        let mut reg1 = Registry::default();
+        reg1.order.push("direct-bad".into());
+        reg1.outbounds.insert("direct-bad".into(), direct_bad.clone());
+        reg1.order.push("warp-good".into());
+        reg1.outbounds.insert("warp-good".into(), warp_good.clone());
+        let auto_d2w = crate::outbound_basic::build(
+            &json!({
+                "type": "urltest",
+                "tag": "auto-d2w",
+                "outbounds": ["direct-bad", "warp-good"],
+                "url": "http://127.0.0.1:80/"
+            }),
+            &reg1,
+        )
+        .unwrap()
+        .unwrap();
+        reg1.order.push("auto-d2w".into());
+        reg1.outbounds.insert("auto-d2w".into(), auto_d2w.clone());
+        // Pre-probe group_now() is members[0] ("direct-bad")
+        assert_eq!(auto_d2w.group_now().as_deref(), Some("direct-bad"));
+
+        let router1 = crate::route::Router::new(
+            &json!({ "route": { "final": "auto-d2w" } }),
+            reg1.clone(),
+        )
+        .unwrap();
+        let (ob1, dest1, ctx1) = router1.route_with_ctx("in-test", &target, "tcp").await.unwrap();
+        assert_eq!(ob1.tag(), "auto-d2w");
+        assert_eq!(ctx1.constraint, EgressConstraint::Unconstrained);
+        // First connection probes, switches direct-bad -> warp-good, and MUST succeed!
+        ob1.dial_tcp_ctx(&dest1, &ctx1)
+            .await
+            .expect("first connection on urltest direct->warp switch must succeed");
+        assert_eq!(auto_d2w.group_now().as_deref(), Some("warp-good"));
+        assert_eq!(
+            *warp_good.last_constraint.lock().unwrap(),
+            Some(EgressConstraint::TunnelOnly {
+                tag: "warp-good".into()
+            })
+        );
+        // UDP path also derives TunnelOnly("warp-good")
+        let (ob1_u, dest1_u, ctx1_u) = router1.route_with_ctx("in-test", &target, "udp").await.unwrap();
+        ob1_u
+            .dial_udp_ctx(&dest1_u, &ctx1_u)
+            .await
+            .expect("udp connection on urltest warp-good must succeed");
+        assert_eq!(
+            *warp_good.last_constraint.lock().unwrap(),
+            Some(EgressConstraint::TunnelOnly {
+                tag: "warp-good".into()
+            })
+        );
+
+        // 2. warp -> direct switch on the very FIRST connection via Router::route_with_ctx
+        let warp_bad = MockOutbound::new("warp-bad", "warp", true, Duration::ZERO);
+        let direct_good = MockOutbound::new("direct-good", "direct", false, Duration::ZERO);
+        let mut reg2 = Registry::default();
+        reg2.order.push("warp-bad".into());
+        reg2.outbounds.insert("warp-bad".into(), warp_bad.clone());
+        reg2.order.push("direct-good".into());
+        reg2.outbounds.insert("direct-good".into(), direct_good.clone());
+        let auto_w2d = crate::outbound_basic::build(
+            &json!({
+                "type": "urltest",
+                "tag": "auto-w2d",
+                "outbounds": ["warp-bad", "direct-good"],
+                "url": "http://127.0.0.1:80/"
+            }),
+            &reg2,
+        )
+        .unwrap()
+        .unwrap();
+        reg2.order.push("auto-w2d".into());
+        reg2.outbounds.insert("auto-w2d".into(), auto_w2d.clone());
+        assert_eq!(auto_w2d.group_now().as_deref(), Some("warp-bad"));
+
+        let router2 = crate::route::Router::new(
+            &json!({ "route": { "final": "auto-w2d" } }),
+            reg2.clone(),
+        )
+        .unwrap();
+        let (ob2, dest2, ctx2) = router2.route_with_ctx("in-test", &target, "tcp").await.unwrap();
+        assert_eq!(ctx2.constraint, EgressConstraint::Unconstrained);
+        ob2.dial_tcp_ctx(&dest2, &ctx2)
+            .await
+            .expect("first connection on urltest warp->direct switch must succeed");
+        assert_eq!(auto_w2d.group_now().as_deref(), Some("direct-good"));
+        assert_eq!(
+            *direct_good.last_constraint.lock().unwrap(),
+            Some(EgressConstraint::DirectOnly {
+                tag: "direct-good".into()
+            })
+        );
+
+        // 3. Nested selector -> urltest([direct-bad, warp-good]) switches on first connection
+        let warp_good_nested = MockOutbound::new("warp-nested", "warp", false, Duration::ZERO);
+        let direct_bad_nested = MockOutbound::new("direct-nested", "direct", true, Duration::ZERO);
+        let mut reg3 = Registry::default();
+        reg3.order.push("direct-nested".into());
+        reg3.outbounds.insert("direct-nested".into(), direct_bad_nested.clone());
+        reg3.order.push("warp-nested".into());
+        reg3.outbounds.insert("warp-nested".into(), warp_good_nested.clone());
+        let nested_ut = crate::outbound_basic::build(
+            &json!({
+                "type": "urltest",
+                "tag": "auto-nested",
+                "outbounds": ["direct-nested", "warp-nested"],
+                "url": "http://127.0.0.1:80/"
+            }),
+            &reg3,
+        )
+        .unwrap()
+        .unwrap();
+        reg3.order.push("auto-nested".into());
+        reg3.outbounds.insert("auto-nested".into(), nested_ut);
+        let outer_sel = crate::outbound_basic::build(
+            &json!({
+                "type": "selector",
+                "tag": "sel-outer",
+                "outbounds": ["auto-nested"],
+                "default": "auto-nested"
+            }),
+            &reg3,
+        )
+        .unwrap()
+        .unwrap();
+        reg3.order.push("sel-outer".into());
+        reg3.outbounds.insert("sel-outer".into(), outer_sel);
+        let router3 = crate::route::Router::new(
+            &json!({ "route": { "final": "sel-outer" } }),
+            reg3,
+        )
+        .unwrap();
+        let (ob3, dest3, ctx3) = router3.route_with_ctx("in-test", &target, "tcp").await.unwrap();
+        assert_eq!(ctx3.constraint, EgressConstraint::Unconstrained);
+        ob3.dial_tcp_ctx(&dest3, &ctx3)
+            .await
+            .expect("selector->urltest direct->warp switch must succeed on first connection");
+        assert_eq!(
+            *warp_good_nested.last_constraint.lock().unwrap(),
+            Some(EgressConstraint::TunnelOnly {
+                tag: "warp-nested".into()
+            })
+        );
+
+        // 4. Explicit TunnelOnly (e.g. DNS forbid_direct) on urltest([warp-bad, direct-good])
+        //    MUST still fail closed when urltest picks direct-good!
+        let tunnel_only_ctx = DialContext {
+            constraint: EgressConstraint::TunnelOnly {
+                tag: "auto-w2d".into(),
+            },
+            ..Default::default()
+        };
+        let err_forbid = auto_w2d
+            .dial_tcp_ctx(&target, &tunnel_only_ctx)
+            .await
+            .err()
+            .expect("TunnelOnly on urltest selecting direct must fail closed")
+            .to_string();
+        assert!(
+            err_forbid.contains("forbids direct"),
+            "unexpected TunnelOnly urltest error: {err_forbid}"
+        );
+
+        // 5. Router resolve_server_error fail-closed guard is STILL preserved for urltest
+        //    containing a tunnel member (via group_contains_tunnel).
+        let router_resolve = crate::route::Router::new(
+            &json!({
+                "dns": {
+                    "servers": [{
+                        "type": "hosts",
+                        "tag": "empty-hosts",
+                        "predefined": {}
+                    }]
+                },
+                "route": {
+                    "rules": [
+                        { "action": "resolve", "server": "empty-hosts" }
+                    ],
+                    "final": "auto-w2d"
+                }
+            }),
+            reg2,
+        )
+        .unwrap();
+        let err_resolve = router_resolve
+            .route_with_ctx("in-test", &Addr::Domain("missing.example".into(), 443), "tcp")
+            .await
+            .err()
+            .expect("resolve error on urltest containing tunnel must still fail closed")
+            .to_string();
+        assert!(
+            err_resolve.contains("fail-closed for tunnel outbound"),
+            "unexpected resolve fail-closed error: {err_resolve}"
+        );
+    }
 }

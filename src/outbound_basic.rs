@@ -389,11 +389,12 @@ impl Selector {
     }
 }
 
+fn is_concrete_tunnel_kind(kind: &str) -> bool {
+    matches!(kind, "warp" | "wireguard" | "openvpn" | "psiphon" | "tor")
+}
+
 fn is_constrained_tunnel_kind(kind: &str) -> bool {
-    matches!(
-        kind,
-        "warp" | "wireguard" | "openvpn" | "psiphon" | "tor" | "selector" | "urltest"
-    )
+    is_concrete_tunnel_kind(kind) || matches!(kind, "selector" | "urltest")
 }
 
 fn remap_group_constraint(
@@ -407,11 +408,13 @@ fn remap_group_constraint(
                 Ok(EgressConstraint::DirectOnly {
                     tag: selected.tag().to_string(),
                 })
-            } else if is_constrained_tunnel_kind(selected.kind()) {
+            } else if is_concrete_tunnel_kind(selected.kind()) {
                 Ok(EgressConstraint::TunnelOnly {
                     tag: selected.tag().to_string(),
                 })
             } else {
+                // Nested selector/urltest keeps Unconstrained so it derives its own
+                // DirectOnly / TunnelOnly constraint once its leaf member is selected.
                 Ok(EgressConstraint::Unconstrained)
             }
         }

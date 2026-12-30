@@ -300,7 +300,12 @@ fn resolve_active_group_leaf(
     outbound: &OutboundRef,
     visited: &mut HashSet<String>,
 ) -> Option<OutboundRef> {
-    if !matches!(outbound.kind(), "selector" | "urltest") {
+    // UrlTest switches members dynamically inside `pick()` (first probe and periodic
+    // re-probes), so never lock its pre-probe `group_now()` into a static constraint.
+    if outbound.kind() == "urltest" {
+        return None;
+    }
+    if outbound.kind() != "selector" {
         return Some(outbound.clone());
     }
     if !visited.insert(outbound.tag().to_string()) {
@@ -350,7 +355,11 @@ fn build_dial_context(
         k if is_tunnel_outbound_kind(k) => EgressConstraint::TunnelOnly {
             tag: outbound.tag().to_string(),
         },
-        "selector" | "urltest" => {
+        // UrlTest selects dynamically inside `pick()`; leave Unconstrained here so
+        // `UrlTest::dial_*_ctx` derives the exact `DirectOnly` / `TunnelOnly` constraint
+        // for the actually chosen member after probing via `delegate_group_ctx`.
+        "urltest" => EgressConstraint::Unconstrained,
+        "selector" => {
             let mut visited = HashSet::new();
             match resolve_active_group_leaf(reg, outbound, &mut visited) {
                 Some(leaf) if leaf.kind() == "direct" => EgressConstraint::DirectOnly {
