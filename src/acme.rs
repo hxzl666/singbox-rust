@@ -867,10 +867,13 @@ fn is_chunked_complete(mut input: &[u8]) -> bool {
                 || input.starts_with(b"\r\n")
                 || input.windows(4).any(|w| w == b"\r\n\r\n");
         }
-        if input.len() < size + 2 {
+        let Some(chunk_total) = size.checked_add(2) else {
+            return false;
+        };
+        if input.len() < chunk_total {
             return false;
         }
-        input = &input[size + 2..];
+        input = &input[chunk_total..];
     }
 }
 
@@ -890,11 +893,14 @@ fn decode_chunked(mut input: &[u8]) -> Result<Vec<u8>> {
         if size == 0 {
             break;
         }
-        if input.len() < size + 2 {
+        let chunk_total = size
+            .checked_add(2)
+            .ok_or_else(|| anyhow!("invalid chunk size '{size_hex}': overflow"))?;
+        if input.len() < chunk_total {
             bail!("truncated HTTP chunk");
         }
         out.extend_from_slice(&input[..size]);
-        input = &input[size + 2..];
+        input = &input[chunk_total..];
     }
     Ok(out)
 }
@@ -1113,18 +1119,13 @@ pub(crate) fn parse_der_tlv(input: &[u8]) -> Result<(u8, &[u8], &[u8])> {
         }
         (len, 2 + count)
     };
-    if input.len() < header_len + len {
-        bail!(
-            "DER value truncated (need {}, have {})",
-            header_len + len,
-            input.len()
-        );
+    let end = header_len
+        .checked_add(len)
+        .ok_or_else(|| anyhow!("DER length overflow"))?;
+    if input.len() < end {
+        bail!("DER value truncated (need {end}, have {})", input.len());
     }
-    Ok((
-        tag,
-        &input[header_len..header_len + len],
-        &input[header_len + len..],
-    ))
+    Ok((tag, &input[header_len..end], &input[end..]))
 }
 
 pub(crate) fn parse_x509_cert_info(cert_der: &[u8]) -> Result<ParsedCertInfo> {
@@ -3562,6 +3563,23 @@ mod tests {
         assert!(is_chunked_complete(b"5\r\nhello\r\n0\r\n\r\n"));
         let decoded = decode_chunked(b"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n").unwrap();
         assert_eq!(decoded, b"hello world");
+    }
+
+    #[test]
+    fn chunked_transfer_encoding_rejects_overflowing_chunk_size() {
+        for payload in [
+            b"ffffffffffffffff\r\nhello\r\n0\r\n\r\n".as_slice(),
+            b"fffffffffffffffe\r\nhello\r\n0\r\n\r\n".as_slice(),
+        ] {
+            assert!(!is_chunked_complete(payload));
+            assert!(decode_chunked(payload).is_err());
+        }
+        for size in [usize::MAX, usize::MAX - 1] {
+            let payload = format!("{size:x}\r\nhello\r\n0\r\n\r\n");
+            assert!(!is_chunked_complete(payload.as_bytes()));
+            assert!(decode_chunked(payload.as_bytes()).is_err());
+        }
+        assert!(parse_der_tlv(&[0x30, 0x84, 0xff, 0xff, 0xff, 0xff]).is_err());
     }
 
     #[tokio::test]
