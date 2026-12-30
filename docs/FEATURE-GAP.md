@@ -54,7 +54,7 @@ branch (named), not duplicated here.
 
 | Item | Pri | Status |
 |---|---|---|
-| SSH outbound | P1 | TODO (ERR as unknown outbound type today) |
+| SSH outbound | P1 | WIRED (interop pending): `src/proto_ssh.rs` (`russh` 0.66.2 with `ring` + `flate2`), TCP-only (`dial_udp` returns explicit error), sing-box 1.14 fields (`server`, `server_port` default 22, `user` default `root`, `password`, `private_key` string/array, `private_key_path` with `~/` & `$HOME` expansion, `private_key_passphrase`, `host_key`, `host_key_algorithms`, `client_version`, `cipher`, `mac`, `key_exchange`, `detour`), single cached SSH session reused across dials with retry-once reconnect on dead session, unsupported algorithm/key/field loud-fail. Approximation labelled: empty `cipher`/`mac`/`key_exchange`/`host_key_algorithms` use `russh::Preferred::DEFAULT` rather than Go `x/crypto/ssh` defaults. Unit + in-process `russh::server` loopback tested only; interop vs OpenSSH `sshd` and upstream sing-box 1.14.11 NOT yet tested (no `sshd` in sandbox) — not DONE. |
 | DHCP / mDNS DNS | P1 | TODO/OTHER (group3 DNS scope); ERR as unsupported dns type |
 | TLS ECH | P1 | Partial pre-existing (see merge branch); QUIC ECH unverified |
 | ACME (`tls.acme`, certificate providers) | P1 | TODO/OTHER (group3); must ERR, not swallow |
