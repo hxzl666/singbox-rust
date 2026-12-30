@@ -1474,10 +1474,66 @@ impl DnsClient {
     }
 
     /// True if the default DNS server is `local` (plaintext system resolver).
+    #[allow(dead_code)]
     pub(crate) fn is_default_local(&self) -> bool {
         self.servers
             .get(self.default_idx)
             .is_some_and(|sv| matches!(sv.kind, ServerKind::Local))
+    }
+
+    fn is_direct_detour(&self, det_tag: &str) -> bool {
+        if let Ok(guard) = self.registry.read() {
+            if let Some(ref reg) = *guard {
+                if let Ok(ob) = reg.get(det_tag) {
+                    return ob.kind() == "direct";
+                }
+            }
+        }
+        det_tag == "direct"
+    }
+
+    /// True if the default DNS server is safe for `warp-dual` without physical NIC leakage:
+    /// either pure in-memory (`hosts`/`fakeip`/`rcode`) or explicitly detoured through
+    /// this WARP outbound (`warp_tag` or its inner `wg_tag`).
+    pub(crate) fn is_default_tunnel_safe_for(&self, warp_tag: &str, wg_tag: &str) -> bool {
+        let Some(sv) = self.servers.get(self.default_idx) else {
+            return false;
+        };
+        match sv.kind {
+            ServerKind::Hosts(_) | ServerKind::FakeIp { .. } => true,
+            ServerKind::Local => false,
+            _ => sv
+                .detour
+                .as_deref()
+                .is_some_and(|d| d == warp_tag || d == wg_tag),
+        }
+    }
+
+    /// Enforce tunnel-only DNS isolation (Leak Surfaces 4 & 6):
+    /// when `forbid_local_fallback` is true (`EgressConstraint::TunnelOnly`), forbid
+    /// `ServerKind::Local` and any network DNS server lacking a non-direct `detour`.
+    fn check_tunnel_dns_server(&self, sv: &DnsServer, forbid_local_fallback: bool) -> Result<()> {
+        if !forbid_local_fallback {
+            return Ok(());
+        }
+        match sv.kind {
+            ServerKind::Local => Err(anyhow!(
+                "dns server '{}' (type=local) is forbidden under TunnelOnly egress constraint (plaintext DNS leak blocked)",
+                sv.tag
+            )),
+            ServerKind::Hosts(_) | ServerKind::FakeIp { .. } => Ok(()),
+            _ => match sv.detour.as_deref() {
+                Some(det) if !self.is_direct_detour(det) => Ok(()),
+                Some(det) => Err(anyhow!(
+                    "dns server '{}' detours via direct outbound '{det}' which is forbidden under TunnelOnly egress constraint",
+                    sv.tag
+                )),
+                None => Err(anyhow!(
+                    "dns server '{}' has no detour and is forbidden under TunnelOnly egress constraint (physical NIC DNS leak blocked)",
+                    sv.tag
+                )),
+            },
+        }
     }
 
     /// Resolve a `DnsServer`'s configured `detour` outbound from the attached registry.
@@ -1730,6 +1786,7 @@ impl DnsClient {
                 .iter()
                 .find(|sv| sv.tag == tag)
                 .ok_or_else(|| anyhow!("dns server '{tag}' not found"))?;
+            self.check_tunnel_dns_server(sv, forbid_local_fallback)?;
             let eff_strat = caller_strat
                 .or(sv.strategy.as_deref())
                 .unwrap_or(self.default_strategy.as_str());
@@ -1820,6 +1877,7 @@ impl DnsClient {
                     caller_strat,
                     caller_disable_cache,
                     egress_scope,
+                    forbid_local_fallback,
                 )
                 .await;
         }
@@ -1870,6 +1928,7 @@ impl DnsClient {
                     Some(family_strat),
                     caller_disable_cache,
                     egress_scope,
+                    forbid_local_fallback,
                 )
                 .await;
         }
@@ -1893,6 +1952,7 @@ impl DnsClient {
         caller_strat: Option<&str>,
         caller_disable_cache: bool,
         egress_scope: &str,
+        forbid_local_fallback: bool,
     ) -> Result<Vec<IpAddr>> {
         match action {
             DnsRuleAction::Reject {
@@ -1935,6 +1995,7 @@ impl DnsClient {
                 client_subnet,
             } => {
                 let sv = &self.servers[*server_idx];
+                self.check_tunnel_dns_server(sv, forbid_local_fallback)?;
                 // Caller family-specific strategy (e.g. ipv4_only/ipv6_only) applies
                 // unless rule overrides; for bare `lookup()` caller_strat is None so
                 // rule_strat -> server strategy -> default strategy takes effect.
@@ -1973,6 +2034,7 @@ impl DnsClient {
         forbid_local_fallback: bool,
     ) -> Result<Vec<IpAddr>> {
         let primary = &self.servers[self.default_idx];
+        self.check_tunnel_dns_server(primary, forbid_local_fallback)?;
         let primary_strat = caller_strat
             .or(primary.strategy.as_deref())
             .unwrap_or(self.default_strategy.as_str());

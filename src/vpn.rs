@@ -205,9 +205,19 @@ struct TcpConnState {
     pending_to_stack: VecDeque<u8>,
     pending_to_app: VecDeque<u8>,
     app_closed: bool,
+    ready_tx: Option<tokio::sync::oneshot::Sender<Result<()>>>,
+    connect_started: StdInstant,
+    connect_timeout: Duration,
 }
 impl TcpConnState {
     fn new() -> (Self, ChannelStream) {
+        Self::new_with_ready(None, Duration::from_secs(15))
+    }
+
+    fn new_with_ready(
+        ready_tx: Option<tokio::sync::oneshot::Sender<Result<()>>>,
+        connect_timeout: Duration,
+    ) -> (Self, ChannelStream) {
         // 8 x <=16KiB chunks = 128KiB/conn queued to app (was 64 =
         // 1MiB/conn x 512 conns); backpressure via pending_to_app +
         // smoltcp window when the app consumer is slow.
@@ -220,6 +230,9 @@ impl TcpConnState {
                 pending_to_stack: VecDeque::new(),
                 pending_to_app: VecDeque::new(),
                 app_closed: false,
+                ready_tx,
+                connect_started: StdInstant::now(),
+                connect_timeout,
             },
             ChannelStream {
                 rx: to_app_rx,
@@ -261,12 +274,25 @@ pub(crate) struct StackHandle {
 }
 impl StackHandle {
     pub(crate) async fn dial_tcp(&self, dest: SocketAddr) -> Result<BoxStream> {
-        let (state, client) = TcpConnState::new();
+        self.dial_tcp_timeout(dest, Duration::from_secs(15)).await
+    }
+    pub(crate) async fn dial_tcp_timeout(
+        &self,
+        dest: SocketAddr,
+        timeout: Duration,
+    ) -> Result<BoxStream> {
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let (state, client) = TcpConnState::new_with_ready(Some(ready_tx), timeout);
         self.cmd_tx
             .send(StackCmd::Tcp { dest, state })
             .await
             .map_err(|_| anyhow!("ip stack closed"))?;
-        Ok(Box::pin(client))
+        match tokio::time::timeout(timeout, ready_rx).await {
+            Ok(Ok(Ok(()))) => Ok(Box::pin(client)),
+            Ok(Ok(Err(e))) => Err(e),
+            Ok(Err(_)) => Err(anyhow!("tcp connect to {dest} closed before established")),
+            Err(_) => Err(anyhow!("tcp connect to {dest} timed out after {timeout:?}")),
+        }
     }
     pub(crate) async fn dial_udp(&self) -> Result<StackUdpSession> {
         let id = self.next_udp.fetch_add(1, Ordering::Relaxed) as u64;
@@ -419,18 +445,30 @@ pub(crate) fn spawn_stack_udp_timeout(
             // 收命令
             while let Ok(cmd) = cmd_rx.try_recv() {
                 match cmd {
-                    StackCmd::Tcp { dest, state } => {
+                    StackCmd::Tcp { dest, mut state } => {
                         if tcp_conns.len() >= 512 {
-                            continue; // drop state: client sees EOF
+                            if let Some(tx) = state.ready_tx.take() {
+                                let _ = tx.send(Err(anyhow!("ip stack tcp connection limit reached")));
+                            }
+                            continue;
                         }
                         let rx_buf = tcp::SocketBuffer::new(vec![0u8; 64 * 1024]);
                         let tx_buf = tcp::SocketBuffer::new(vec![0u8; 64 * 1024]);
                         let mut sock = tcp::Socket::new(rx_buf, tx_buf);
                         let port = alloc_port();
                         let remote = IpEndpoint::new(to_smol_ip(dest.ip()), dest.port());
-                        if sock.connect(iface.context(), remote, port).is_ok() {
-                            let h = sockets.add(sock);
-                            tcp_conns.insert(h, state);
+                        match sock.connect(iface.context(), remote, port) {
+                            Ok(()) => {
+                                let h = sockets.add(sock);
+                                tcp_conns.insert(h, state);
+                            }
+                            Err(e) => {
+                                if let Some(tx) = state.ready_tx.take() {
+                                    let _ = tx.send(Err(anyhow!(
+                                        "ip stack tcp connect to {dest} failed: {e:?}"
+                                    )));
+                                }
+                            }
                         }
                     }
                     StackCmd::UdpOpen { id, port, rx_tx } => {
@@ -510,6 +548,43 @@ pub(crate) fn spawn_stack_udp_timeout(
             // TCP 连接数据桥接
             let mut dead = Vec::new();
             for (h, state) in tcp_conns.iter_mut() {
+                let sock = sockets.get_mut::<tcp::Socket>(*h);
+                if let Some(ref tx) = state.ready_tx {
+                    if tx.is_closed() {
+                        // Caller cancelled/dropped dial future (e.g. Happy Eyeballs loser):
+                        // immediately abort the smoltcp socket and reclaim resources.
+                        state.ready_tx = None;
+                        sock.abort();
+                        dead.push(*h);
+                        continue;
+                    }
+                    match sock.state() {
+                        tcp::State::Closed => {
+                            if let Some(tx) = state.ready_tx.take() {
+                                let _ = tx.send(Err(anyhow!("ip stack tcp connect refused or reset")));
+                            }
+                            dead.push(*h);
+                            continue;
+                        }
+                        tcp::State::SynSent | tcp::State::SynReceived => {
+                            if state.connect_started.elapsed() >= state.connect_timeout {
+                                if let Some(tx) = state.ready_tx.take() {
+                                    let _ = tx.send(Err(anyhow!("ip stack tcp connect timed out")));
+                                }
+                                sock.abort();
+                                dead.push(*h);
+                            }
+                            continue;
+                        }
+                        _ => {
+                            // Reached Established (or CloseWait/FinWait if peer immediately closed):
+                            // handshake succeeded!
+                            if let Some(tx) = state.ready_tx.take() {
+                                let _ = tx.send(Ok(()));
+                            }
+                        }
+                    }
+                }
                 // app -> pending
                 while state.pending_to_stack.len() < 64 * 1024 {
                     match state.from_app.try_recv() {
@@ -521,7 +596,6 @@ pub(crate) fn spawn_stack_udp_timeout(
                         }
                     }
                 }
-                let sock = sockets.get_mut::<tcp::Socket>(*h);
                 // pending -> stack
                 if sock.can_send() && !state.pending_to_stack.is_empty() {
                     let buf: Vec<u8> = state

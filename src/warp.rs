@@ -925,69 +925,20 @@ impl WarpOutbound {
         forced_family: Option<IpFamily>,
         ctx: &DialContext,
     ) -> Result<(Vec<IpAddr>, Vec<IpAddr>, IpFamily)> {
-        let strat = match forced_family {
-            Some(IpFamily::V4) => "ipv4_only",
-            Some(IpFamily::V6) => "ipv6_only",
-            None => "",
-        };
         let dns_opt = self.dns.lock().unwrap().clone();
-        let dns_ctx = DialContext {
-            constraint: match self.mode {
-                WarpMode::WarpDual => EgressConstraint::TunnelOnly {
-                    tag: self.wg_tag.clone(),
-                },
-                _ => EgressConstraint::TunnelOnly {
-                    tag: self.tag.clone(),
-                },
-            },
-            inbound_tag: ctx.inbound_tag.clone(),
-            original_domain: Some(host.to_string()),
-            is_bootstrap: false,
-        };
-        let ips = if self.mode == WarpMode::WarpDual
-            && self.dns_server.is_none()
-            && dns_opt.as_ref().map_or(true, |d| d.is_default_local())
-        {
-            // Leak surface 4: in warp-dual mode without an explicit non-local dns_server,
-            // query Cloudflare IP-literal DNS strictly through the WG tunnel (zero physical NIC DNS).
-            let v4_dns: SocketAddr = "1.1.1.1:53".parse().unwrap();
-            let v6_dns: SocketAddr = "[2606:4700:4700::1111]:53".parse().unwrap();
-            match crate::dns::query_udp_via_outbound(&self.wg_ob, &self.wg_tag, v4_dns, host, strat)
-                .await
-            {
-                Ok(v) if !v.is_empty() => v,
-                Err(e1) => crate::dns::query_udp_via_outbound(
-                    &self.wg_ob,
-                    &self.wg_tag,
-                    v6_dns,
-                    host,
-                    strat,
-                )
-                .await
-                .map_err(|e2| {
-                    anyhow!(
-                        "warp-dual '{}' tunnel DNS failed for '{host}': v4={e1}; v6={e2}",
-                        self.tag
-                    )
-                })?,
-                Ok(_) => crate::dns::query_udp_via_outbound(
-                    &self.wg_ob,
-                    &self.wg_tag,
-                    v6_dns,
-                    host,
-                    strat,
-                )
-                .await?,
-            }
-        } else if let Some(dns) = dns_opt {
-            dns.lookup_with_constraint(host, self.dns_server.as_deref(), strat, &dns_ctx)
-                .await?
-        } else {
-            return Err(anyhow!(
-                "warp outbound '{}': no DNS client attached to resolve '{host}' (fail-closed)",
-                self.tag
-            ));
-        };
+        let ips = resolve_warp_domain_ips(
+            &self.tag,
+            self.mode,
+            self.direct_tag.as_deref(),
+            &self.wg_tag,
+            &self.wg_ob,
+            dns_opt.as_ref(),
+            self.dns_server.as_deref(),
+            host,
+            forced_family,
+            ctx.inbound_tag.as_deref(),
+        )
+        .await?;
 
         let mut v4_list = Vec::new();
         let mut v6_list = Vec::new();
@@ -1063,6 +1014,78 @@ impl WarpOutbound {
     }
 }
 
+/// Unified domain resolution for both `WarpOutbound` TCP and `WarpUdpSession` UDP.
+/// Guarantees zero physical-NIC DNS leakage in `warp-dual` mode:
+/// - If `dns_server` is unset and the default DNS server is NOT pure in-memory or detoured
+///   through this WARP tunnel (`tag` / `wg_tag`), forces IP-literal UDP DNS (`1.1.1.1:53` /
+///   `[2606:4700:4700::1111]:53`) strictly over `wg_ob`.
+/// - When using `DnsClient` in `warp-dual`, carries `TunnelOnly { tag: wg_tag }` so `DnsClient`
+///   enforces fail-closed refusal of `local` or non-detour/direct-detour servers.
+/// - In split-stack (`native4-warp6` / `warp4-native6`), carries `DirectOnly { tag: direct_tag }`
+///   for clean cache isolation without ambiguous outer-tag `TunnelOnly` semantics.
+#[allow(clippy::too_many_arguments)]
+async fn resolve_warp_domain_ips(
+    tag: &str,
+    mode: WarpMode,
+    direct_tag: Option<&str>,
+    wg_tag: &str,
+    wg_ob: &OutboundRef,
+    dns_opt: Option<&Arc<crate::dns::DnsClient>>,
+    dns_server: Option<&str>,
+    host: &str,
+    forced_family: Option<IpFamily>,
+    inbound_tag: Option<&str>,
+) -> Result<Vec<IpAddr>> {
+    let strat = match forced_family {
+        Some(IpFamily::V4) => "ipv4_only",
+        Some(IpFamily::V6) => "ipv6_only",
+        None => "",
+    };
+    let dns_ctx = DialContext {
+        constraint: match mode {
+            WarpMode::WarpDual => EgressConstraint::TunnelOnly {
+                tag: wg_tag.to_string(),
+            },
+            WarpMode::Native4Warp6 | WarpMode::Warp4Native6 => EgressConstraint::DirectOnly {
+                tag: direct_tag.unwrap_or("direct").to_string(),
+            },
+        },
+        inbound_tag: inbound_tag.map(str::to_string),
+        original_domain: Some(host.to_string()),
+        is_bootstrap: false,
+    };
+
+    if mode == WarpMode::WarpDual
+        && dns_server.is_none()
+        && !dns_opt.is_some_and(|d| d.is_default_tunnel_safe_for(tag, wg_tag))
+    {
+        // Leak surface 4: in warp-dual mode without an explicit tunnel-safe dns_server,
+        // query Cloudflare IP-literal DNS strictly through the WG tunnel (zero physical NIC DNS).
+        let v4_dns: SocketAddr = "1.1.1.1:53".parse().unwrap();
+        let v6_dns: SocketAddr = "[2606:4700:4700::1111]:53".parse().unwrap();
+        return match crate::dns::query_udp_via_outbound(wg_ob, wg_tag, v4_dns, host, strat).await {
+            Ok(v) if !v.is_empty() => Ok(v),
+            Err(e1) => crate::dns::query_udp_via_outbound(wg_ob, wg_tag, v6_dns, host, strat)
+                .await
+                .map_err(|e2| {
+                    anyhow!(
+                        "warp-dual '{tag}' tunnel DNS failed for '{host}': v4={e1}; v6={e2}"
+                    )
+                }),
+            Ok(_) => crate::dns::query_udp_via_outbound(wg_ob, wg_tag, v6_dns, host, strat).await,
+        };
+    }
+
+    if let Some(dns) = dns_opt {
+        dns.lookup_with_constraint(host, dns_server, strat, &dns_ctx)
+            .await
+    } else {
+        Err(anyhow!(
+            "warp outbound '{tag}': no DNS client attached to resolve '{host}' (fail-closed)"
+        ))
+    }
+}
+
 struct WarpUdpSession {
     tag: String,
     v4_policy: Option<(OutboundRef, EgressConstraint)>,
@@ -1074,7 +1097,9 @@ struct WarpUdpSession {
     dns: Option<Arc<crate::dns::DnsClient>>,
     dns_server: Option<String>,
     mode: WarpMode,
+    direct_tag: Option<String>,
     wg_tag: String,
+    wg_ob: OutboundRef,
     notify_ready: tokio::sync::Notify,
 }
 
@@ -1094,33 +1119,19 @@ impl WarpUdpSession {
                 Ok(*sa)
             }
             Addr::Domain(host, port) => {
-                let dns = self.dns.as_ref().ok_or_else(|| {
-                    anyhow!(
-                        "warp udp '{}': no DNS client attached to resolve '{host}'",
-                        self.tag
-                    )
-                })?;
-                let strat = match self.forced_family {
-                    Some(IpFamily::V4) => "ipv4_only",
-                    Some(IpFamily::V6) => "ipv6_only",
-                    None => "",
-                };
-                let dns_ctx = DialContext {
-                    constraint: match self.mode {
-                        WarpMode::WarpDual => EgressConstraint::TunnelOnly {
-                            tag: self.wg_tag.clone(),
-                        },
-                        _ => EgressConstraint::TunnelOnly {
-                            tag: self.tag.clone(),
-                        },
-                    },
-                    inbound_tag: self.inbound_tag.clone(),
-                    original_domain: Some(host.clone()),
-                    is_bootstrap: false,
-                };
-                let ips = dns
-                    .lookup_with_constraint(host, self.dns_server.as_deref(), strat, &dns_ctx)
-                    .await?;
+                let ips = resolve_warp_domain_ips(
+                    &self.tag,
+                    self.mode,
+                    self.direct_tag.as_deref(),
+                    &self.wg_tag,
+                    &self.wg_ob,
+                    self.dns.as_ref(),
+                    self.dns_server.as_deref(),
+                    host,
+                    self.forced_family,
+                    self.inbound_tag.as_deref(),
+                )
+                .await?;
                 let ip = ips
                     .into_iter()
                     .find(|ip| {
@@ -1377,7 +1388,9 @@ impl Outbound for WarpOutbound {
             dns: self.dns.lock().unwrap().clone(),
             dns_server: self.dns_server.clone(),
             mode: self.mode,
+            direct_tag: self.direct_tag.clone(),
             wg_tag: self.wg_tag.clone(),
+            wg_ob: self.wg_ob.clone(),
             notify_ready: tokio::sync::Notify::new(),
         };
         // Eagerly resolve & initialize the target family session so handshake/tunnel failures
@@ -1795,6 +1808,13 @@ async fn register_single_device(
 }
 
 async fn probe_warp_state_handshake(state: &WarpAccountState) -> Result<()> {
+    probe_warp_state_handshake_with_timeout(state, Duration::from_secs(10)).await
+}
+
+async fn probe_warp_state_handshake_with_timeout(
+    state: &WarpAccountState,
+    timeout: Duration,
+) -> Result<()> {
     let priv_key = b64_key(&state.private_key)?;
     let peer_pub = b64_key(&state.peer_public_key)?;
     let ep = parse_wg_endpoint(&state.endpoint)?;
@@ -1826,13 +1846,15 @@ async fn probe_warp_state_handshake(state: &WarpAccountState) -> Result<()> {
         local_ips,
         1280,
         0,
-        Duration::from_secs(10),
+        timeout,
         true,
     );
-    let probe_target: Addr = if state.addresses.v4.is_some() {
-        Addr::Socket("1.1.1.1:443".parse().unwrap())
+    let (probe_target, probe_ip): (Addr, IpAddr) = if state.addresses.v4.is_some() {
+        let sa: SocketAddr = "1.1.1.1:443".parse().unwrap();
+        (Addr::Socket(sa), sa.ip())
     } else {
-        Addr::Socket("[2606:4700:4700::1111]:443".parse().unwrap())
+        let sa: SocketAddr = "[2606:4700:4700::1111]:443".parse().unwrap();
+        (Addr::Socket(sa), sa.ip())
     };
     let ctx = DialContext {
         constraint: EgressConstraint::TunnelOnly {
@@ -1840,9 +1862,28 @@ async fn probe_warp_state_handshake(state: &WarpAccountState) -> Result<()> {
         },
         ..Default::default()
     };
-    tokio::time::timeout(Duration::from_secs(10), wg.dial_tcp_ctx(&probe_target, &ctx))
-        .await
-        .map_err(|_| anyhow!("warp rotate probe timed out after 10s"))??;
+    tokio::time::timeout(timeout, async {
+        // 1. Wait for real WG Noise handshake + smoltcp TCP Established (SYN-ACK).
+        let stream = wg.dial_tcp_ctx(&probe_target, &ctx).await?;
+        // 2. Verify real TLS handshake (ClientHello -> ServerHello + cert verify) over the tunnel.
+        let mut roots = rustls::RootCertStore::empty();
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let tls_cfg =
+            rustls::ClientConfig::builder_with_provider(Arc::new(crate::tls_util::ring_provider()))
+                .with_safe_default_protocol_versions()
+            .map_err(|e| anyhow!("tls config: {e}"))?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(tls_cfg));
+        let sni = rustls::pki_types::ServerName::from(probe_ip);
+        let _tls = connector
+            .connect(sni, stream)
+            .await
+            .map_err(|e| anyhow!("warp rotate probe TLS handshake failed: {e}"))?;
+        Ok::<(), anyhow::Error>(())
+    })
+    .await
+    .map_err(|_| anyhow!("warp rotate probe timed out after {timeout:?}"))??;
     Ok(())
 }
 
@@ -2914,5 +2955,239 @@ mod tests {
         .to_string();
         assert!(err.contains("already exists"), "{err}");
         let _ = std::fs::remove_file(&file);
+    }
+
+    #[tokio::test]
+    async fn p0_1_wg_dial_tcp_and_rotate_probe_fail_on_dead_endpoint() {
+        // Bind a UDP socket on loopback that never speaks WireGuard, ensuring dead peer.
+        let blackhole = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let dead_ep = blackhole.local_addr().unwrap();
+        let kp = crate::generate::generate_wg_keypair();
+        let peer_kp = crate::generate::generate_wg_keypair();
+        let dead_state = WarpAccountState {
+            schema_version: 1,
+            api_version: "v0a2158".into(),
+            device_id: "dead-dev".into(),
+            access_token: "dead-tok".into(),
+            private_key: kp.private_key.clone(),
+            public_key: kp.public_key.clone(),
+            peer_public_key: peer_kp.public_key.clone(),
+            client_id: "AAAA".into(),
+            reserved: [0, 0, 0],
+            endpoint: dead_ep.to_string(),
+            addresses: WarpAccountAddresses {
+                v4: Some("172.16.0.2/32".into()),
+                v6: None,
+            },
+            registered_at: "2026-12-30T00:00:00Z".into(),
+        };
+        let res = probe_warp_state_handshake_with_timeout(
+            &dead_state,
+            Duration::from_millis(350),
+        )
+        .await;
+        assert!(
+            res.is_err(),
+            "probe_warp_state_handshake must fail against a dead/unreachable WG endpoint"
+        );
+    }
+
+    #[tokio::test]
+    async fn p0_2_warp_dual_tcp_and_udp_force_tunnel_dns_and_block_local_or_undetoured() {
+        use std::sync::atomic::AtomicUsize;
+
+        // Mock WG outbound that intercepts 1.1.1.1:53 UDP DNS queries and answers 198.51.100.7.
+        struct TunnelDnsWgMock {
+            tag: String,
+            dns_queries: AtomicUsize,
+            tcp_dials: AtomicUsize,
+            udp_dials: AtomicUsize,
+        }
+        struct MockTunnelDnsUdp {
+            reply: tokio::sync::Mutex<Option<Vec<u8>>>,
+        }
+        fn build_a_reply(req: &[u8], ip: [u8; 4]) -> Vec<u8> {
+            let mut out = Vec::new();
+            out.extend_from_slice(&req[0..2]);
+            out.extend_from_slice(&0x8180u16.to_be_bytes());
+            out.extend_from_slice(&1u16.to_be_bytes());
+            out.extend_from_slice(&1u16.to_be_bytes());
+            out.extend_from_slice(&0u16.to_be_bytes());
+            out.extend_from_slice(&0u16.to_be_bytes());
+            let mut pos = 12;
+            while pos < req.len() && req[pos] != 0 {
+                pos += 1 + req[pos] as usize;
+            }
+            let q_end = (pos + 5).min(req.len());
+            out.extend_from_slice(&req[12..q_end]);
+            out.extend_from_slice(&[0xC0, 0x0C]);
+            out.extend_from_slice(&1u16.to_be_bytes());
+            out.extend_from_slice(&1u16.to_be_bytes());
+            out.extend_from_slice(&60u32.to_be_bytes());
+            out.extend_from_slice(&4u16.to_be_bytes());
+            out.extend_from_slice(&ip);
+            out
+        }
+        #[async_trait]
+        impl UdpSession for MockTunnelDnsUdp {
+            async fn send(&self, _dest: &Addr, data: &[u8]) -> Result<()> {
+                let resp = build_a_reply(data, [198, 51, 100, 7]);
+                *self.reply.lock().await = Some(resp);
+                Ok(())
+            }
+            async fn recv(&self) -> Result<(Addr, Vec<u8>)> {
+                let resp = self
+                    .reply
+                    .lock()
+                    .await
+                    .take()
+                    .ok_or_else(|| anyhow!("no dns reply"))?;
+                Ok((Addr::Socket("1.1.1.1:53".parse().unwrap()), resp))
+            }
+        }
+        struct DummyAppUdp;
+        #[async_trait]
+        impl UdpSession for DummyAppUdp {
+            async fn send(&self, _dest: &Addr, _data: &[u8]) -> Result<()> {
+                Ok(())
+            }
+            async fn recv(&self) -> Result<(Addr, Vec<u8>)> {
+                Err(anyhow!("closed"))
+            }
+        }
+        #[async_trait]
+        impl Outbound for TunnelDnsWgMock {
+            fn tag(&self) -> &str {
+                &self.tag
+            }
+            fn kind(&self) -> &str {
+                "wireguard"
+            }
+            async fn dial_tcp(&self, _dest: &Addr) -> Result<BoxStream> {
+                bail!("unexpected non-ctx dial_tcp")
+            }
+            async fn dial_tcp_ctx(&self, dest: &Addr, ctx: &DialContext) -> Result<BoxStream> {
+                ctx.constraint.check_tunnel(&self.tag)?;
+                assert_eq!(dest.to_string(), "198.51.100.7:443");
+                self.tcp_dials.fetch_add(1, Ordering::SeqCst);
+                let (c, _s) = tokio::io::duplex(64);
+                Ok(Box::pin(c))
+            }
+            async fn dial_udp(&self, _dest: &Addr) -> Result<Box<dyn UdpSession>> {
+                bail!("unexpected non-ctx dial_udp")
+            }
+            async fn dial_udp_ctx(
+                &self,
+                dest: &Addr,
+                ctx: &DialContext,
+            ) -> Result<Box<dyn UdpSession>> {
+                ctx.constraint.check_tunnel(&self.tag)?;
+                if let Addr::Socket(sa) = dest {
+                    if sa.port() == 53 {
+                        self.dns_queries.fetch_add(1, Ordering::SeqCst);
+                        return Ok(Box::new(MockTunnelDnsUdp {
+                            reply: tokio::sync::Mutex::new(None),
+                        }));
+                    }
+                    assert_eq!(sa.ip(), IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7)));
+                }
+                self.udp_dials.fetch_add(1, Ordering::SeqCst);
+                Ok(Box::new(DummyAppUdp))
+            }
+        }
+
+        // Case 1: dns.final is an undetoured UDP server (e.g. 223.5.5.5) -> warp-dual MUST ignore it
+        // and force tunnel DNS over wg_ob for BOTH TCP and UDP!
+        let dns_undetoured = Arc::new(
+            crate::dns::DnsClient::new(&json!({
+                "dns": {
+                    "servers": [
+                        { "type": "udp", "tag": "ali", "server": "223.5.5.5", "server_port": 53 },
+                        { "type": "local", "tag": "sys" }
+                    ],
+                    "rules": [
+                        { "domain": ["leak-rule.test"], "server": "sys" }
+                    ],
+                    "final": "ali"
+                }
+            }))
+            .unwrap(),
+        );
+        let wg_mock = Arc::new(TunnelDnsWgMock {
+            tag: "warp-out#wg".into(),
+            dns_queries: AtomicUsize::new(0),
+            tcp_dials: AtomicUsize::new(0),
+            udp_dials: AtomicUsize::new(0),
+        });
+        let w = WarpOutbound {
+            tag: "warp-out".into(),
+            mode: WarpMode::WarpDual,
+            direct_tag: None,
+            direct_ob: None,
+            wg_ob: wg_mock.clone(),
+            inner_wg: None,
+            wg_tag: "warp-out#wg".into(),
+            dns_server: None,
+            bootstrap_dns: None,
+            happy_eyeballs_delay: Duration::from_millis(25),
+            dns: std::sync::Mutex::new(Some(dns_undetoured.clone())),
+            endpoint_raw: "162.159.192.1:2408".into(),
+            allowed_ips_summary: String::new(),
+            local_summary: String::new(),
+        };
+
+        let ctx_v4 = DialContext {
+            constraint: EgressConstraint::FamilyBound {
+                family: IpFamily::V4,
+                target: Box::new(EgressConstraint::TunnelOnly {
+                    tag: "warp-out".into(),
+                }),
+            },
+            ..Default::default()
+        };
+        // TCP domain dial -> forces tunnel DNS through wg_mock!
+        w.dial_tcp_ctx(&Addr::Domain("dual-tcp.test".into(), 443), &ctx_v4)
+            .await
+            .unwrap();
+        assert_eq!(wg_mock.dns_queries.load(Ordering::SeqCst), 1);
+        assert_eq!(wg_mock.tcp_dials.load(Ordering::SeqCst), 1);
+
+        // UDP domain dial -> ALSO forces tunnel DNS through wg_mock!
+        let _udp = w
+            .dial_udp_ctx(&Addr::Domain("dual-udp.test".into(), 5353), &ctx_v4)
+            .await
+            .unwrap();
+        assert_eq!(wg_mock.dns_queries.load(Ordering::SeqCst), 2);
+        assert_eq!(wg_mock.udp_dials.load(Ordering::SeqCst), 1);
+
+        // Case 2: DnsClient directly called with TunnelOnly rejects local primary,
+        // undetoured UDP primary, and dns.rules[] pointing to local!
+        let tunnel_ctx = DialContext {
+            constraint: EgressConstraint::TunnelOnly {
+                tag: "warp-out#wg".into(),
+            },
+            ..Default::default()
+        };
+        let err_udp = dns_undetoured
+            .lookup_with_constraint("any.test", None, "ipv4_only", &tunnel_ctx)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err_udp.contains("no detour"), "expected undetoured refusal: {err_udp}");
+        let err_rule = dns_undetoured
+            .lookup_with_constraint("leak-rule.test", None, "ipv4_only", &tunnel_ctx)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err_rule.contains("type=local"), "expected rule local refusal: {err_rule}");
+        let err_explicit = dns_undetoured
+            .lookup_with_constraint("any.test", Some("sys"), "ipv4_only", &tunnel_ctx)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err_explicit.contains("type=local"),
+            "expected explicit local refusal: {err_explicit}"
+        );
     }
 }
