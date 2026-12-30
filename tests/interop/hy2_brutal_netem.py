@@ -40,6 +40,7 @@ import socket
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from typing import Any, Optional
@@ -116,6 +117,8 @@ def check_environment(rust_bin: str, upstream_bin: str) -> dict[str, Any]:
         reasons.append("missing `ip` (iproute2)")
     if not tc_bin:
         reasons.append("missing `tc` (iproute2)")
+    if not tcpdump_bin:
+        reasons.append("missing `tcpdump` (required for pcap pacing/burst/cwnd verification)")
     if not udp_ok:
         reasons.append(f"unconnected UDP sendto blocked ({udp_msg})")
     if not os.path.isfile(rust_bin):
@@ -158,19 +161,41 @@ def ensure_cert(workdir: str) -> tuple[str, str]:
 # ---------------------------------------------------------------------------
 
 
+def compute_max_10ms_burst_limit_bytes(mbps: float, loss_pct: float, mtu: int = MTU) -> int:
+    """Upper bound on bytes emitted in any 10ms steady-state window by a compliant Brutal pacer.
+
+    Matches vendored `quinn-proto` Pacer capacity `clamp(rate * 2ms, 2*mtu, 256*mtu)` plus
+    10ms steady refill (`rate * 10ms`) with a small scheduling-jitter quantum (`0.25 * 10ms + 2*mtu`).
+    """
+    ack_rate = max(0.8, 1.0 - (loss_pct / 100.0))
+    rate_bps_eff = (mbps * 1e6 / 8.0) / ack_rate
+    pacer_cap = max(2 * mtu, min(256 * mtu, int(rate_bps_eff * 0.002)))
+    return int(pacer_cap + rate_bps_eff * 0.010 * 1.25 + 2 * mtu)
+
+
 def parse_pcap_udp_stats(
     pcap_path: str,
     src_ip_filter: str,
     rtt_ms: float,
     warmup_sec: float = 1.0,
     trim_tail_sec: float = 0.4,
+    phase_start: Optional[float] = None,
+    phase_end: Optional[float] = None,
 ) -> dict[str, Any]:
-    """Parse libpcap file captured on veth-srv and compute pacing & burst metrics."""
+    """Parse libpcap file captured on veth-srv and compute phase-isolated pacing & burst metrics.
+
+    When `phase_start` / `phase_end` (Unix epoch seconds) are given, packets outside
+    `[phase_start, phase_end]` are excluded so upload ACK windows and idle probes cannot
+    dilute download steady-state pacing or pollute wire overhead / RTT flight estimates.
+    Measures QUIC UDP payload bytes (matching what `quinn-proto`'s `Pacer` meters) and
+    aggregates only complete 100ms / 10ms / RTT bins.
+    """
     if not os.path.isfile(pcap_path) or os.path.getsize(pcap_path) < 24:
-        return {"packets": 0, "wire_bytes": 0}
+        return {"packets": 0, "wire_bytes": 0, "l2_wire_bytes": 0}
     target_ip_bytes = socket.inet_aton(src_ip_filter)
     pkts: list[tuple[float, int]] = []
-    total_wire_bytes = 0
+    total_quic_bytes = 0
+    total_l2_bytes = 0
 
     with open(pcap_path, "rb") as f:
         ghdr = f.read(24)
@@ -184,7 +209,7 @@ def parse_pcap_udp_stats(
         elif magic == 0x4D3CB2A1:
             endian, ts_div = ">", 1e9
         else:
-            return {"packets": 0, "wire_bytes": 0, "error": f"unknown pcap magic {hex(magic)}"}
+            return {"packets": 0, "wire_bytes": 0, "l2_wire_bytes": 0, "error": f"unknown pcap magic {hex(magic)}"}
         linktype = struct.unpack(endian + "I", ghdr[20:24])[0]
         ip_off = 14 if linktype == 1 else (16 if linktype == 113 else 0)
 
@@ -201,55 +226,85 @@ def parse_pcap_udp_stats(
             ver = data[ip_off] >> 4
             if ver != 4:
                 continue
+            proto = data[ip_off + 9]
+            if proto != 17:  # UDP only
+                continue
             src_ip = data[ip_off + 12 : ip_off + 16]
             if src_ip != target_ip_bytes:
                 continue
             ts = ts_sec + ts_sub / ts_div
-            pkts.append((ts, orig_len))
-            total_wire_bytes += orig_len
+            if phase_start is not None and ts < phase_start:
+                continue
+            if phase_end is not None and ts > phase_end:
+                continue
+            ihl = (data[ip_off] & 0x0F) * 4
+            if len(data) >= ip_off + ihl + 8:
+                udp_len = struct.unpack_from(">H", data, ip_off + ihl + 4)[0]
+                quic_len = max(0, udp_len - 8)
+            else:
+                quic_len = max(0, orig_len - ip_off - ihl - 8)
+            pkts.append((ts, quic_len))
+            total_quic_bytes += quic_len
+            total_l2_bytes += orig_len
 
     if len(pkts) < 2:
-        return {"packets": len(pkts), "wire_bytes": total_wire_bytes}
+        return {"packets": len(pkts), "wire_bytes": total_quic_bytes, "l2_wire_bytes": total_l2_bytes}
 
     t_start = pkts[0][0]
     t_end = pkts[-1][0]
-    steady_lo = t_start + warmup_sec
-    steady_hi = t_end - trim_tail_sec
-    if steady_hi <= steady_lo + 0.3:
-        steady_lo = t_start + (t_end - t_start) * 0.25
-        steady_hi = t_end - (t_end - t_start) * 0.15
+    dur = max(t_end - t_start, 0.0)
+    if dur <= warmup_sec + trim_tail_sec + 0.5:
+        steady_lo = t_start + dur * 0.20
+        steady_hi = t_end - dur * 0.15
+    else:
+        steady_lo = t_start + warmup_sec
+        steady_hi = t_end - trim_tail_sec
 
     steady = [(t, b) for t, b in pkts if steady_lo <= t <= steady_hi]
     if not steady:
         steady = pkts
+        steady_lo, steady_hi = t_start, t_end
+    steady_dur = max(steady_hi - steady_lo, 0.0)
 
-    # 100ms window wire send rate (Mbps)
-    bins_100ms: dict[int, int] = {}
-    bins_10ms: dict[int, int] = {}
+    # Complete 100ms windows (include zero-byte bins within [0, n_100) so idle pauses are honest,
+    # exclude partial trailing bin so edge truncation cannot skew mean/p95).
+    n_100 = int(steady_dur / 0.1)
+    bins_100ms: dict[int, int] = {k: 0 for k in range(n_100)}
+    n_10 = int(steady_dur / 0.01)
+    bins_10ms: dict[int, int] = {k: 0 for k in range(n_10)}
     for t, b in steady:
         k100 = int((t - steady_lo) / 0.1)
-        bins_100ms[k100] = bins_100ms.get(k100, 0) + b
+        if 0 <= k100 < n_100:
+            bins_100ms[k100] += b
         k10 = int((t - steady_lo) / 0.01)
-        bins_10ms[k10] = bins_10ms.get(k10, 0) + b
+        if 0 <= k10 < n_10:
+            bins_10ms[k10] += b
 
-    rates_100ms = sorted((b * 8.0 / 0.1 / 1e6) for b in bins_100ms.values())
+    if n_100 == 0 and steady_dur > 0:
+        total_b = sum(b for _, b in steady)
+        rates_100ms = [total_b * 8.0 / steady_dur / 1e6]
+    else:
+        rates_100ms = sorted((b * 8.0 / 0.1 / 1e6) for b in bins_100ms.values())
     mean_100ms = sum(rates_100ms) / len(rates_100ms) if rates_100ms else 0.0
     p95_100ms = rates_100ms[min(len(rates_100ms) - 1, int(len(rates_100ms) * 0.95))] if rates_100ms else 0.0
     max_100ms = rates_100ms[-1] if rates_100ms else 0.0
-    max_10ms_burst_bytes = max(bins_10ms.values()) if bins_10ms else 0
+    max_10ms_burst_bytes = max(bins_10ms.values()) if bins_10ms else sum(b for _, b in steady)
 
-    # Estimate effective bytes sent per RTT window in steady state (upper bound on active flight).
+    # Complete RTT windows in steady state -> median bytes transmitted per RTT (steady flight = BDP * comp).
     rtt_win = max(0.01, rtt_ms / 1000.0)
-    bins_rtt: dict[int, int] = {}
+    n_rtt = int(steady_dur / rtt_win)
+    bins_rtt: dict[int, int] = {k: 0 for k in range(n_rtt)}
     for t, b in steady:
         kr = int((t - steady_lo) / rtt_win)
-        bins_rtt[kr] = bins_rtt.get(kr, 0) + b
+        if 0 <= kr < n_rtt:
+            bins_rtt[kr] += b
     rtt_bytes_sorted = sorted(bins_rtt.values())
     median_rtt_flight = rtt_bytes_sorted[len(rtt_bytes_sorted) // 2] if rtt_bytes_sorted else 0
 
     return {
         "packets": len(pkts),
-        "wire_bytes": total_wire_bytes,
+        "wire_bytes": total_quic_bytes,
+        "l2_wire_bytes": total_l2_bytes,
         "steady_windows_100ms": len(rates_100ms),
         "mean_100ms_wire_mbps": round(mean_100ms, 3),
         "p95_100ms_wire_mbps": round(p95_100ms, 3),
@@ -426,7 +481,8 @@ def ping_rtt(count=5):
             assert s.recv(1) == b"p"
             vals.append((time.monotonic() - t0) * 1000.0)
         s.close()
-        return sum(vals) / len(vals)
+        vals.sort()
+        return vals[len(vals) // 2]
     except Exception:
         return None
 
@@ -440,20 +496,25 @@ for _ in range(150):
         time.sleep(0.1)
 time.sleep(0.3)
 
-idle_rtt = ping_rtt(4)
+idle_rtt = ping_rtt(5)
+time.sleep(0.15)
 
 loaded = {}
 def loaded_probe():
     time.sleep(0.8)
-    loaded["rtt"] = ping_rtt(3)
+    loaded["rtt"] = ping_rtt(5)
 
 dl_mbps = 0.0
 dl_got = 0
 dl_dt = 0.0
 dl_sha_ok = True
+dl_t0 = None
+dl_t1 = None
 if dl_bytes > 0:
-    threading.Thread(target=loaded_probe, daemon=True).start()
+    loaded_thread = threading.Thread(target=loaded_probe, daemon=True)
+    loaded_thread.start()
     s = socks_connect()
+    dl_t0 = time.time()
     t0 = time.monotonic()
     s.sendall(b"D" + struct.pack(">Q", dl_bytes))
     h_got = hashlib.sha256()
@@ -463,7 +524,9 @@ if dl_bytes > 0:
         h_got.update(d)
         dl_got += len(d)
     dl_dt = max(time.monotonic() - t0, 1e-6)
+    dl_t1 = time.time()
     s.close()
+    loaded_thread.join(timeout=8.0)
     dl_mbps = dl_got * 8.0 / dl_dt / 1e6
     # Expected hash of repeating 65536B pattern
     chunk = bytes((i * 29 + 13) % 256 for i in range(65536))
@@ -475,14 +538,19 @@ if dl_bytes > 0:
         rem -= n
     dl_sha_ok = (dl_got == dl_bytes and h_got.digest() == h_exp.digest())
 
+time.sleep(0.2)
+
 ul_mbps = 0.0
 ul_got = 0
 ul_dt = 0.0
 ul_sha_ok = True
+ul_t0 = None
+ul_t1 = None
 if ul_bytes > 0:
     chunk = bytes((i * 17 + 3) % 256 for i in range(65536))
     h_exp = hashlib.sha256()
     s = socks_connect()
+    ul_t0 = time.time()
     t0 = time.monotonic()
     s.sendall(b"U" + struct.pack(">Q", ul_bytes))
     sent = 0
@@ -497,6 +565,7 @@ if ul_bytes > 0:
         if not r: break
         resp += r
     ul_dt = max(time.monotonic() - t0, 1e-6)
+    ul_t1 = time.time()
     s.close()
     if len(resp) == 40:
         ul_got = struct.unpack(">Q", resp[:8])[0]
@@ -510,10 +579,14 @@ print(json.dumps({
     "dl_sec": round(dl_dt, 3),
     "dl_mbps": round(dl_mbps, 3),
     "dl_sha_ok": dl_sha_ok,
+    "dl_t0": dl_t0,
+    "dl_t1": dl_t1,
     "ul_bytes": ul_got,
     "ul_sec": round(ul_dt, 3),
     "ul_mbps": round(ul_mbps, 3),
     "ul_sha_ok": ul_sha_ok,
+    "ul_t0": ul_t0,
+    "ul_t1": ul_t1,
     "idle_rtt_ms": None if idle_rtt is None else round(idle_rtt, 2),
     "loaded_rtt_ms": None if loaded.get("rtt") is None else round(loaded["rtt"], 2),
 }))
@@ -626,14 +699,15 @@ def run_netem_cell(
         netns.ns_srv, [sys.executable, "-c", BULK_SERVER_CODE, str(bulk_port)],
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
-    tcpdump_proc: Optional[subprocess.Popen[Any]] = None
-    if shutil.which("tcpdump"):
-        tcpdump_proc = netns.exec_popen(
-            netns.ns_srv,
-            ["tcpdump", "-i", netns.veth_srv, "-n", "-s", "96", "-w", pcap_path, "udp", "port", str(srv_port)],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
+    tcpdump_bin = shutil.which("tcpdump")
+    if not tcpdump_bin:
+        raise RuntimeError("tcpdump is required for phase-isolated pcap pacing/burst/cwnd verification")
+    tcpdump_proc = netns.exec_popen(
+        netns.ns_srv,
+        [tcpdump_bin, "-i", netns.veth_srv, "-n", "-s", "96", "-w", pcap_path, "udp", "port", str(srv_port)],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
 
     srv_proc = netns.exec_popen(netns.ns_srv, [server_bin, "run", "-c", sp], stdout=srv_log, stderr=subprocess.STDOUT)
     time.sleep(0.4)
@@ -665,12 +739,35 @@ def run_netem_cell(
         srv_log.close()
         cli_log.close()
 
-    pcap_dl = parse_pcap_udp_stats(pcap_path, SRV_IP, rtt_ms=max(rtt_ms, 5.0))
+    pcap_dl = (
+        parse_pcap_udp_stats(
+            pcap_path,
+            SRV_IP,
+            rtt_ms=max(rtt_ms, 5.0),
+            phase_start=m.get("dl_t0"),
+            phase_end=m.get("dl_t1"),
+        )
+        if dl_bytes > 0
+        else {}
+    )
+    pcap_ul = (
+        parse_pcap_udp_stats(
+            pcap_path,
+            CLI_IP,
+            rtt_ms=max(rtt_ms, 5.0),
+            phase_start=m.get("ul_t0"),
+            phase_end=m.get("ul_t1"),
+        )
+        if ul_bytes > 0
+        else {}
+    )
     ack_rate = max(0.8, 1.0 - (loss_pct / 100.0))
     comp = 1.0 / ack_rate
     rtt_eff = max(rtt_ms / 1000.0, 0.001)
     cwnd_theory = max(4 * MTU, int(2.0 * (mbps * 1e6 / 8.0) * rtt_eff * comp))
+    max_burst_limit = compute_max_10ms_burst_limit_bytes(mbps, loss_pct)
     wire_overhead = round(pcap_dl.get("wire_bytes", 0) / max(m["dl_bytes"], 1), 3) if dl_bytes > 0 else None
+    ul_wire_overhead = round(pcap_ul.get("wire_bytes", 0) / max(m["ul_bytes"], 1), 3) if ul_bytes > 0 else None
 
     result = {
         "label": label,
@@ -678,18 +775,23 @@ def run_netem_cell(
         "loss_pct": loss_pct,
         "rtt_ms": rtt_ms,
         "obfs": "salamander" if use_obfs else "none",
+        "dl_bytes": m["dl_bytes"],
         "dl_mbps": m["dl_mbps"],
         "dl_ratio": round(m["dl_mbps"] / max(mbps, 1e-6), 3),
         "dl_sha_ok": m["dl_sha_ok"],
+        "ul_bytes": m["ul_bytes"],
         "ul_mbps": m["ul_mbps"],
         "ul_ratio": round(m["ul_mbps"] / max(mbps, 1e-6), 3) if ul_bytes > 0 else None,
         "ul_sha_ok": m["ul_sha_ok"],
         "wire_overhead_ratio": wire_overhead,
+        "ul_wire_overhead_ratio": ul_wire_overhead,
         "expected_wire_mbps": round(mbps * comp, 3),
         "pacing_mean_100ms_mbps": pcap_dl.get("mean_100ms_wire_mbps"),
         "pacing_p95_100ms_mbps": pcap_dl.get("p95_100ms_wire_mbps"),
         "pacing_max_100ms_mbps": pcap_dl.get("max_100ms_wire_mbps"),
+        "ul_pacing_mean_100ms_mbps": pcap_ul.get("mean_100ms_wire_mbps"),
         "max_10ms_burst_bytes": pcap_dl.get("max_10ms_burst_bytes"),
+        "max_10ms_burst_limit_bytes": max_burst_limit,
         "cwnd_theory_bytes": cwnd_theory,
         "est_rtt_flight_bytes": pcap_dl.get("median_rtt_flight_bytes"),
         "cwnd_implied_2x_flight_bytes": (
@@ -717,6 +819,7 @@ def evaluate_gates(
     control_results: list[dict[str, Any]],
     interop_results: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
+    """Enforce all spec §3.2 quantitative acceptance gates (AND, zero silent skips)."""
     failures: list[dict[str, Any]] = []
 
     by_key: dict[tuple[str, int, float, float], dict[str, Any]] = {}
@@ -732,10 +835,12 @@ def evaluate_gates(
         loss = r["loss_pct"]
         rtt = r["rtt_ms"]
         up = by_key.get(("upstream", rate, loss, rtt))
+        has_ul = bool(r.get("ul_bytes", 1 if r.get("ul_mbps", 0) > 0 or r.get("ul_ratio") is not None else 0))
 
         if not r["dl_sha_ok"] or not r["ul_sha_ok"]:
             failures.append({"gate": "integrity", "cell": r["label"], "reason": "SHA-256 mismatch"})
 
+        # 1a) Download goodput gates
         if loss == 0.0:
             if r["dl_mbps"] < 0.90 * rate:
                 failures.append({
@@ -749,14 +854,14 @@ def evaluate_gates(
                     failures.append({
                         "gate": "goodput_0pct_vs_upstream",
                         "cell": r["label"],
-                        "reason": f"rust {r['dl_mbps']} vs upstream {up['dl_mbps']} (delta {delta:+.1%}, limit ±10%)",
+                        "reason": f"rust dl {r['dl_mbps']} vs upstream {up['dl_mbps']} (delta {delta:+.1%}, limit ±10%)",
                     })
         else:
             if up and up["dl_mbps"] > 0 and r["dl_mbps"] < 0.85 * up["dl_mbps"]:
                 failures.append({
                     "gate": "goodput_loss_vs_upstream",
                     "cell": r["label"],
-                    "reason": f"rust {r['dl_mbps']} < 0.85 * upstream {up['dl_mbps']}",
+                    "reason": f"rust dl {r['dl_mbps']} < 0.85 * upstream {up['dl_mbps']}",
                 })
             if loss == 5.0:
                 r0 = by_key.get(("rust", rate, 0.0, rtt))
@@ -764,20 +869,122 @@ def evaluate_gates(
                     failures.append({
                         "gate": "goodput_5pct_retention",
                         "cell": r["label"],
-                        "reason": f"5% loss {r['dl_mbps']} < 0.85 * 0% loss {r0['dl_mbps']}",
+                        "reason": f"5% loss dl {r['dl_mbps']} < 0.85 * 0% loss {r0['dl_mbps']}",
                     })
 
-        # Pacing smoothness: steady-state 100ms mean wire rate <= 1.05 * target * comp (plus ~6% QUIC/UDP/IP framing margin)
+        # 1b) Upload goodput gates (spec §3.2)
+        if has_ul:
+            if loss == 0.0:
+                if r["ul_mbps"] < 0.90 * rate:
+                    failures.append({
+                        "gate": "ul_goodput_0pct_floor",
+                        "cell": r["label"],
+                        "reason": f"rust ul {r['ul_mbps']} < 0.90 * {rate}",
+                    })
+                if up and up.get("ul_mbps", 0) > 0:
+                    ul_delta = (r["ul_mbps"] - up["ul_mbps"]) / up["ul_mbps"]
+                    if abs(ul_delta) > 0.10:
+                        failures.append({
+                            "gate": "ul_goodput_0pct_vs_upstream",
+                            "cell": r["label"],
+                            "reason": f"rust ul {r['ul_mbps']} vs upstream {up['ul_mbps']} (delta {ul_delta:+.1%}, limit ±10%)",
+                        })
+            else:
+                if up and up.get("ul_mbps", 0) > 0 and r["ul_mbps"] < 0.85 * up["ul_mbps"]:
+                    failures.append({
+                        "gate": "ul_goodput_loss_vs_upstream",
+                        "cell": r["label"],
+                        "reason": f"rust ul {r['ul_mbps']} < 0.85 * upstream {up['ul_mbps']}",
+                    })
+                if loss == 5.0:
+                    r0 = by_key.get(("rust", rate, 0.0, rtt))
+                    if r0 and r0.get("ul_mbps", 0) > 0 and r["ul_mbps"] < 0.85 * r0["ul_mbps"]:
+                        failures.append({
+                            "gate": "ul_goodput_5pct_retention",
+                            "cell": r["label"],
+                            "reason": f"5% loss ul {r['ul_mbps']} < 0.85 * 0% loss {r0['ul_mbps']}",
+                        })
+
+        # 1c) Pacing smoothness: spec §3.2 strict <= 1.05 * (rate * comp); never silent-skip missing pcap
         pacing_mean = r.get("pacing_mean_100ms_mbps")
         exp_wire = r.get("expected_wire_mbps", rate)
-        if pacing_mean is not None and pacing_mean > 1.12 * exp_wire:
+        if pacing_mean is None:
+            failures.append({
+                "gate": "pcap_missing",
+                "cell": r["label"],
+                "reason": "missing pcap pacing_mean_100ms_mbps (tcpdump capture required; silent skip disallowed)",
+            })
+        elif pacing_mean > 1.05 * exp_wire:
             failures.append({
                 "gate": "pacing_overshoot",
                 "cell": r["label"],
-                "reason": f"mean 100ms wire rate {pacing_mean} Mbps > 1.12 * expected {exp_wire} Mbps",
+                "reason": f"mean 100ms wire rate {pacing_mean} Mbps > 1.05 * expected {exp_wire} Mbps",
             })
 
-    # 2) Control grid (0ms / 0% low rates: 1, 5, 10 Mbps -> [0.90, 1.10] * target)
+        ul_pacing_mean = r.get("ul_pacing_mean_100ms_mbps")
+        if has_ul and ul_pacing_mean is not None and ul_pacing_mean > 1.05 * exp_wire:
+            failures.append({
+                "gate": "ul_pacing_overshoot",
+                "cell": r["label"],
+                "reason": f"upload mean 100ms wire rate {ul_pacing_mean} Mbps > 1.05 * expected {exp_wire} Mbps",
+            })
+
+        # 1d) Instantaneous burst ceiling: max_10ms_burst_bytes <= max_burst
+        max_burst = r.get("max_10ms_burst_bytes")
+        burst_limit = r.get("max_10ms_burst_limit_bytes") or compute_max_10ms_burst_limit_bytes(rate, loss)
+        if max_burst is None:
+            failures.append({
+                "gate": "max_burst_missing",
+                "cell": r["label"],
+                "reason": "missing pcap max_10ms_burst_bytes (silent skip disallowed)",
+            })
+        elif max_burst > burst_limit:
+            failures.append({
+                "gate": "max_burst",
+                "cell": r["label"],
+                "reason": f"max 10ms burst {max_burst}B > limit {burst_limit}B",
+            })
+
+        # 1e) cwnd alignment: spec §3.2 steady-state observed cwnd within ±15% of 2*(rate/8)*rtt/ack_rate
+        cwnd_theory = r.get("cwnd_theory_bytes")
+        cwnd_obs = r.get("cwnd_observed_bytes")
+        if cwnd_obs is None:
+            cwnd_obs = r.get("cwnd_implied_2x_flight_bytes")
+        if rtt > 0:
+            if not cwnd_theory or cwnd_obs is None or cwnd_obs <= 0:
+                failures.append({
+                    "gate": "cwnd_alignment",
+                    "cell": r["label"],
+                    "reason": f"missing steady-state cwnd observation (obs={cwnd_obs}, theory={cwnd_theory})",
+                })
+            else:
+                cwnd_err = abs(cwnd_obs - cwnd_theory) / cwnd_theory
+                if cwnd_err > 0.15:
+                    failures.append({
+                        "gate": "cwnd_alignment",
+                        "cell": r["label"],
+                        "reason": f"observed cwnd {cwnd_obs}B vs theory {cwnd_theory}B (err {cwnd_err:.1%}, limit ±15%)",
+                    })
+
+        # 1f) Bufferbloat RTT gate: loaded_rtt_ms must not spike abnormally above idle/netem RTT
+        idle_rtt = r.get("idle_rtt_ms")
+        loaded_rtt = r.get("loaded_rtt_ms")
+        if idle_rtt is None or loaded_rtt is None:
+            failures.append({
+                "gate": "bufferbloat_rtt_missing",
+                "cell": r["label"],
+                "reason": f"missing RTT telemetry (idle_rtt_ms={idle_rtt}, loaded_rtt_ms={loaded_rtt})",
+            })
+        else:
+            rtt_ceiling = max(idle_rtt, rtt) * 1.5 + 25.0
+            if loaded_rtt > rtt_ceiling:
+                failures.append({
+                    "gate": "bufferbloat_rtt",
+                    "cell": r["label"],
+                    "reason": f"loaded_rtt_ms {loaded_rtt:.2f}ms > ceiling {rtt_ceiling:.2f}ms (idle={idle_rtt:.2f}ms, netem={rtt}ms)",
+                })
+
+    # 2) Control grid (0ms / 0% low rates: 1, 5, 10 Mbps -> [0.90, 1.10] * target + pacing/burst)
     for r in control_results:
         if r["engine"] != "rust":
             continue
@@ -787,6 +994,34 @@ def evaluate_gates(
                 "gate": "control_0ms_pacing",
                 "cell": r["label"],
                 "reason": f"0ms/0% goodput {r['dl_mbps']} outside [{0.90*rate:.2f}, {1.10*rate:.2f}] Mbps",
+            })
+        pacing_mean = r.get("pacing_mean_100ms_mbps")
+        exp_wire = r.get("expected_wire_mbps", rate)
+        if pacing_mean is None:
+            failures.append({
+                "gate": "pcap_missing",
+                "cell": r["label"],
+                "reason": "missing pcap pacing_mean_100ms_mbps on 0ms control cell",
+            })
+        elif pacing_mean > 1.05 * exp_wire:
+            failures.append({
+                "gate": "control_0ms_pacing_overshoot",
+                "cell": r["label"],
+                "reason": f"0ms/0% mean 100ms wire rate {pacing_mean} Mbps > 1.05 * expected {exp_wire} Mbps",
+            })
+        max_burst = r.get("max_10ms_burst_bytes")
+        burst_limit = r.get("max_10ms_burst_limit_bytes") or compute_max_10ms_burst_limit_bytes(rate, 0.0)
+        if max_burst is None:
+            failures.append({
+                "gate": "max_burst_missing",
+                "cell": r["label"],
+                "reason": "missing pcap max_10ms_burst_bytes on 0ms control cell",
+            })
+        elif max_burst > burst_limit:
+            failures.append({
+                "gate": "control_0ms_max_burst",
+                "cell": r["label"],
+                "reason": f"0ms/0% max 10ms burst {max_burst}B > limit {burst_limit}B",
             })
 
     # 3) Bidirectional real-UDP hy2 interop
@@ -801,15 +1036,183 @@ def evaluate_gates(
     return failures
 
 
+# ---------------------------------------------------------------------------
+# Offline Self-Test (--selftest): Synthetic Pcap + All §3.2 Gate Oracles
+# ---------------------------------------------------------------------------
+
+
+def _build_eth_ipv4_udp_frame(src_ip: str, dst_ip: str, udp_payload_len: int) -> bytes:
+    eth = b"\x00" * 12 + b"\x08\x00"
+    udp_len = 8 + udp_payload_len
+    ip_total_len = 20 + udp_len
+    ip = struct.pack(
+        "!BBHHHBBH4s4s",
+        0x45, 0, ip_total_len, 0, 0, 64, 17, 0,
+        socket.inet_aton(src_ip),
+        socket.inet_aton(dst_ip),
+    )
+    udp = struct.pack("!HHHH", 18443, 50000, udp_len, 0)
+    return eth + ip + udp
+
+
+def _write_synthetic_pcap(path: str, packets: list[tuple[float, str, str, int]]) -> None:
+    with open(path, "wb") as f:
+        # Little-endian microsecond pcap header, LINKTYPE_ETHERNET (1)
+        f.write(struct.pack("<IHHiIII", 0xA1B2C3D4, 2, 4, 0, 0, 96, 1))
+        for ts, src_ip, dst_ip, quic_len in packets:
+            hdr_bytes = _build_eth_ipv4_udp_frame(src_ip, dst_ip, quic_len)
+            orig_len = len(hdr_bytes) + quic_len
+            incl = hdr_bytes[:96]
+            sec = int(ts)
+            usec = int(round((ts - sec) * 1e6))
+            f.write(struct.pack("<IIII", sec, usec, len(incl), orig_len))
+            f.write(incl)
+
+
+def run_selftest() -> int:
+    """Run local offline self-tests for phase-isolated pcap parsing and every §3.2 gate."""
+    checks: list[str] = []
+
+    # 1) Synthetic pcap test: verify upload ACK window does NOT dilute download pacing/flight/overhead
+    base_t = 1700000000.0
+    rate_mbps = 20.0
+    rtt_ms = 50.0
+    pkt_size = 1200
+    # 20 Mbps = 2,500,000 B/s -> 1 packet every 0.00048s for 3.6s download
+    pkt_interval = pkt_size / (rate_mbps * 1e6 / 8.0)
+    pkts: list[tuple[float, str, str, int]] = []
+    # Idle ping phase before dl_t0
+    for i in range(6):
+        pkts.append((base_t + i * 0.05, SRV_IP, CLI_IP, 48))
+    dl_t0 = base_t + 0.5
+    t = dl_t0
+    dl_end = dl_t0 + 3.6
+    while t < dl_end:
+        pkts.append((t, SRV_IP, CLI_IP, pkt_size))
+        t += pkt_interval
+    dl_t1 = dl_end
+    # Upload phase: 2.0s where SRV_IP only sends tiny 40B ACKs every 20ms (would dilute un-isolated stats!)
+    ul_t0 = dl_t1 + 0.2
+    t = ul_t0
+    ul_end = ul_t0 + 2.0
+    while t < ul_end:
+        pkts.append((t, CLI_IP, SRV_IP, pkt_size))
+        if int((t - ul_t0) / pkt_interval) % 40 == 0:
+            pkts.append((t + 0.001, SRV_IP, CLI_IP, 40))
+        t += pkt_interval
+    ul_t1 = ul_end
+
+    with tempfile.TemporaryDirectory(prefix="hy2-selftest-") as td:
+        pcap_p = os.path.join(td, "synth.pcap")
+        _write_synthetic_pcap(pcap_p, pkts)
+        # Un-isolated (legacy bug) vs phase-isolated
+        legacy_mixed = parse_pcap_udp_stats(pcap_p, SRV_IP, rtt_ms=rtt_ms)
+        isolated_dl = parse_pcap_udp_stats(pcap_p, SRV_IP, rtt_ms=rtt_ms, phase_start=dl_t0, phase_end=dl_t1)
+        isolated_ul = parse_pcap_udp_stats(pcap_p, CLI_IP, rtt_ms=rtt_ms, phase_start=ul_t0, phase_end=ul_t1)
+
+        assert legacy_mixed["mean_100ms_wire_mbps"] < 16.0, (
+            f"expected legacy un-isolated window to be diluted by upload ACKs, got {legacy_mixed}"
+        )
+        assert 19.5 <= isolated_dl["mean_100ms_wire_mbps"] <= 20.5, f"isolated dl pacing wrong: {isolated_dl}"
+        assert 19.5 <= isolated_ul["mean_100ms_wire_mbps"] <= 20.5, f"isolated ul pacing wrong: {isolated_ul}"
+        expected_flight = int((rate_mbps * 1e6 / 8.0) * (rtt_ms / 1000.0))  # 125,000 B
+        assert abs(isolated_dl["median_rtt_flight_bytes"] - expected_flight) / expected_flight <= 0.03, (
+            f"isolated RTT flight wrong: {isolated_dl['median_rtt_flight_bytes']} vs {expected_flight}"
+        )
+        assert isolated_dl["max_10ms_burst_bytes"] <= compute_max_10ms_burst_limit_bytes(rate_mbps, 0.0), (
+            f"steady burst exceeded limit: {isolated_dl}"
+        )
+    checks.append(
+        f"pcap_phase_isolation: PASS (mixed={legacy_mixed['mean_100ms_wire_mbps']}M diluted vs "
+        f"dl={isolated_dl['mean_100ms_wire_mbps']}M ul={isolated_ul['mean_100ms_wire_mbps']}M flight={isolated_dl['median_rtt_flight_bytes']}B)"
+    )
+
+    # 2) evaluate_gates positive & negative oracle coverage for EVERY §3.2 gate
+    def make_cell(engine: str, rate: int = 20, loss: float = 0.0, rtt: float = 50.0, **overrides: Any) -> dict[str, Any]:
+        ack_rate = max(0.8, 1.0 - loss / 100.0)
+        comp = 1.0 / ack_rate
+        cwnd_theory = max(4 * MTU, int(2.0 * (rate * 1e6 / 8.0) * (rtt / 1000.0) * comp))
+        burst_lim = compute_max_10ms_burst_limit_bytes(rate, loss)
+        base = {
+            "engine": engine,
+            "label": f"netem-{engine}-{rate}M-l{loss:g}-r{rtt:g}",
+            "target_mbps": rate,
+            "loss_pct": loss,
+            "rtt_ms": rtt,
+            "dl_bytes": 10 << 20,
+            "dl_mbps": round(rate * 0.96, 3),
+            "dl_sha_ok": True,
+            "ul_bytes": 8 << 20,
+            "ul_mbps": round(rate * 0.95, 3),
+            "ul_sha_ok": True,
+            "expected_wire_mbps": round(rate * comp, 3),
+            "pacing_mean_100ms_mbps": round(rate * comp * 1.01, 3),
+            "ul_pacing_mean_100ms_mbps": round(rate * comp * 1.01, 3),
+            "max_10ms_burst_bytes": int(burst_lim * 0.8),
+            "max_10ms_burst_limit_bytes": burst_lim,
+            "cwnd_theory_bytes": cwnd_theory,
+            "cwnd_implied_2x_flight_bytes": int(cwnd_theory * 1.03),
+            "idle_rtt_ms": rtt + 1.0,
+            "loaded_rtt_ms": rtt + 6.0,
+        }
+        base.update(overrides)
+        return base
+
+    good_matrix = [
+        make_cell("rust", 20, 0.0, 50.0),
+        make_cell("upstream", 20, 0.0, 50.0),
+        make_cell("rust", 20, 5.0, 50.0, dl_mbps=18.2, ul_mbps=18.0),
+        make_cell("upstream", 20, 5.0, 50.0, dl_mbps=18.6, ul_mbps=18.4),
+    ]
+    good_ctrl = [
+        make_cell("rust", 5, 0.0, 0.0, label="ctrl0ms-rust-5M", ul_bytes=0, ul_mbps=0.0, cwnd_implied_2x_flight_bytes=None),
+    ]
+    good_interop = [
+        {"label": "interop-1", "dl_sha_ok": True, "ul_sha_ok": True, "dl_mbps": 19.0, "ul_mbps": 18.5},
+    ]
+    assert evaluate_gates(good_matrix, good_ctrl, good_interop) == [], "expected good baseline to pass all gates"
+    checks.append("evaluate_gates_positive: PASS (0 failures)")
+
+    # Negative tests: each must fail on the exact expected gate name
+    neg_cases = [
+        ("cwnd_alignment", [make_cell("rust", 20, 0.0, 50.0, cwnd_implied_2x_flight_bytes=160000), make_cell("upstream", 20, 0.0, 50.0)]),
+        ("pacing_overshoot", [make_cell("rust", 20, 0.0, 50.0, pacing_mean_100ms_mbps=21.6), make_cell("upstream", 20, 0.0, 50.0)]),  # 1.08x (>1.05x, previously slipped under 1.12x!)
+        ("pcap_missing", [make_cell("rust", 20, 0.0, 50.0, pacing_mean_100ms_mbps=None), make_cell("upstream", 20, 0.0, 50.0)]),
+        ("max_burst", [make_cell("rust", 20, 0.0, 50.0, max_10ms_burst_bytes=90000), make_cell("upstream", 20, 0.0, 50.0)]),
+        ("bufferbloat_rtt", [make_cell("rust", 20, 0.0, 50.0, loaded_rtt_ms=145.0), make_cell("upstream", 20, 0.0, 50.0)]),
+        ("ul_goodput_0pct_floor", [make_cell("rust", 20, 0.0, 50.0, ul_mbps=16.0), make_cell("upstream", 20, 0.0, 50.0)]),
+        ("ul_goodput_loss_vs_upstream", [make_cell("rust", 20, 3.0, 50.0, ul_mbps=14.0), make_cell("upstream", 20, 3.0, 50.0, ul_mbps=19.0)]),
+        ("ul_pacing_overshoot", [make_cell("rust", 20, 0.0, 50.0, ul_pacing_mean_100ms_mbps=21.5), make_cell("upstream", 20, 0.0, 50.0)]),
+    ]
+    for expected_gate, mat in neg_cases:
+        fails = evaluate_gates(mat, good_ctrl, good_interop)
+        got_gates = [f["gate"] for f in fails]
+        assert expected_gate in got_gates, f"expected gate {expected_gate} to fail, got {got_gates}"
+    checks.append(f"evaluate_gates_negative: PASS ({len(neg_cases)}/{len(neg_cases)} gates triggered)")
+
+    # Control grid missing pcap & burst checks
+    ctrl_fails = evaluate_gates([], [make_cell("rust", 5, 0.0, 0.0, label="c", pacing_mean_100ms_mbps=None, max_10ms_burst_bytes=None)], [])
+    ctrl_gates = {f["gate"] for f in ctrl_fails}
+    assert "pcap_missing" in ctrl_gates and "max_burst_missing" in ctrl_gates, f"control missing pcap check failed: {ctrl_gates}"
+    checks.append("control_pcap_required: PASS")
+
+    for line in checks:
+        print(f"SELFTEST {line}", flush=True)
+    print(f"SELFTEST SUMMARY: PASS ({len(checks)}/{len(checks)})", flush=True)
+    return 0
+
+
 def write_csv(path: str, rows: list[dict[str, Any]]) -> None:
     if not rows:
         return
     cols = [
         "section", "engine", "label", "target_mbps", "loss_pct", "rtt_ms", "obfs",
         "dl_mbps", "dl_ratio", "dl_sha_ok", "ul_mbps", "ul_ratio", "ul_sha_ok",
-        "wire_overhead_ratio", "expected_wire_mbps",
+        "wire_overhead_ratio", "ul_wire_overhead_ratio", "expected_wire_mbps",
         "pacing_mean_100ms_mbps", "pacing_p95_100ms_mbps", "pacing_max_100ms_mbps",
-        "max_10ms_burst_bytes", "cwnd_theory_bytes", "est_rtt_flight_bytes",
+        "ul_pacing_mean_100ms_mbps",
+        "max_10ms_burst_bytes", "max_10ms_burst_limit_bytes",
+        "cwnd_theory_bytes", "est_rtt_flight_bytes",
         "cwnd_implied_2x_flight_bytes", "idle_rtt_ms", "loaded_rtt_ms",
     ]
     with open(path, "w", newline="", encoding="utf-8") as f:
@@ -823,8 +1226,9 @@ def main() -> int:
     ap = argparse.ArgumentParser(
         description="Hysteria2 Brutal tc netem benchmark & interop harness (Rust --release vs sing-box 1.14.11)."
     )
-    ap.add_argument("--strict", action="store_true", help="Fail if CAP_NET_ADMIN / netem / UDP / binaries are unavailable (CI mode).")
+    ap.add_argument("--strict", action="store_true", help="Fail if CAP_NET_ADMIN / netem / UDP / binaries / tcpdump are unavailable (CI mode).")
     ap.add_argument("--dry-run", action="store_true", help="Check prerequisites and print planned netem matrix without executing.")
+    ap.add_argument("--selftest", action="store_true", help="Run local offline self-tests for pcap phase isolation and §3.2 gate evaluator.")
     ap.add_argument("--rates", default="20,50", help="Comma-separated target rates in Mbps (default: 20,50).")
     ap.add_argument("--losses", default="0,1,3,5", help="Comma-separated loss percentages (default: 0,1,3,5).")
     ap.add_argument("--rtts", default="20,50,100,200", help="Comma-separated bidirectional RTTs in ms (default: 20,50,100,200).")
@@ -835,6 +1239,9 @@ def main() -> int:
     ap.add_argument("--report-json", default="", help="JSON report output path.")
     ap.add_argument("--report-csv", default="", help="CSV report output path.")
     args = ap.parse_args()
+
+    if args.selftest:
+        return run_selftest()
 
     rates = [int(x.strip()) for x in args.rates.split(",") if x.strip()]
     losses = [float(x.strip()) for x in args.losses.split(",") if x.strip()]
@@ -898,9 +1305,9 @@ def main() -> int:
         # 1) 0/1/3/5% x 20/50/100/200ms x rates (Rust --release vs upstream 1.14.11)
         print("=== Section 1: tc netem Brutal matrix (Rust vs upstream 1.14.11) ===", flush=True)
         for mbps in rates:
-            # Target ~3.5s download so 5x1s ACK estimator stabilizes without blowing CI timeout.
-            dl_bytes = max(2 << 20, min(20 << 20, int(mbps * 1e6 / 8.0 * 3.5)))
-            ul_bytes = max(1 << 20, min(8 << 20, int(mbps * 1e6 / 8.0 * 1.5)))
+            # Target ~4.0s download & ~3.5s upload so 5x1s ACK estimator stabilizes and 1-RTT tail stays <5% even at 200ms RTT.
+            dl_bytes = max(2 << 20, min(25 << 20, int(mbps * 1e6 / 8.0 * 4.0)))
+            ul_bytes = max(2 << 20, min(22 << 20, int(mbps * 1e6 / 8.0 * 3.5)))
             for loss in losses:
                 for rtt in rtts:
                     for engine, bin_path in (("rust", rust_bin), ("upstream", upstream_bin)):

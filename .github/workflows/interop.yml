@@ -87,7 +87,9 @@ jobs:
     timeout-minutes: 30
     env:
       SINGBOX_UPSTREAM_VERSION: v1.14.11
+      SINGBOX_UPSTREAM_SHA256: 4ee312005becc6cdb9315508f42238d2908eac62cde895d2000aa278ec7feeec
       XRAY_VERSION: v26.12.22
+      XRAY_SHA256: 70d9c5eaee8950b117c1a00ee118ae1e65d3bfd4217c7447a4b37b0cb9d7d34e
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -101,16 +103,14 @@ jobs:
         run: |
           set -euo pipefail
           curl -fsSL -o /tmp/up.tar.gz "https://github.com/SagerNet/sing-box/releases/download/${SINGBOX_UPSTREAM_VERSION}/sing-box-${SINGBOX_UPSTREAM_VERSION#v}-linux-amd64.tar.gz"
-          sha256sum /tmp/up.tar.gz
-          if curl -fsSL -o /tmp/up-checksums.txt "https://github.com/SagerNet/sing-box/releases/download/${SINGBOX_UPSTREAM_VERSION}/SHA256SUMS.txt"; then
-            grep "sing-box-${SINGBOX_UPSTREAM_VERSION#v}-linux-amd64.tar.gz" /tmp/up-checksums.txt | awk '{print $1 "  /tmp/up.tar.gz"}' | sha256sum -c -
-          fi
+          echo "${SINGBOX_UPSTREAM_SHA256}  /tmp/up.tar.gz" | sha256sum -c -
           tar -xzf /tmp/up.tar.gz -C /tmp
           /tmp/sing-box-${SINGBOX_UPSTREAM_VERSION#v}-linux-amd64/sing-box version
       - name: Download pinned Xray-core and verify SHA-256
         run: |
           set -euo pipefail
           curl -fsSL -o /tmp/xray.zip "https://github.com/XTLS/Xray-core/releases/download/${XRAY_VERSION}/Xray-linux-64.zip"
+          echo "${XRAY_SHA256}  /tmp/xray.zip" | sha256sum -c -
           curl -fsSL -o /tmp/xray.zip.dgst "https://github.com/XTLS/Xray-core/releases/download/${XRAY_VERSION}/Xray-linux-64.zip.dgst"
           expected_sha="$(grep -Eo '(SHA2-256|SHA256|sha256)[=: ]+[0-9a-fA-F]{64}' /tmp/xray.zip.dgst | head -n1 | grep -Eo '[0-9a-fA-F]{64}')"
           test -n "${expected_sha}"
@@ -144,6 +144,7 @@ jobs:
     timeout-minutes: 45
     env:
       SINGBOX_UPSTREAM_VERSION: v1.14.11
+      SINGBOX_UPSTREAM_SHA256: 4ee312005becc6cdb9315508f42238d2908eac62cde895d2000aa278ec7feeec
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -158,10 +159,7 @@ jobs:
         run: |
           set -euo pipefail
           curl -fsSL -o /tmp/up.tar.gz "https://github.com/SagerNet/sing-box/releases/download/${SINGBOX_UPSTREAM_VERSION}/sing-box-${SINGBOX_UPSTREAM_VERSION#v}-linux-amd64.tar.gz"
-          sha256sum /tmp/up.tar.gz
-          if curl -fsSL -o /tmp/up-checksums.txt "https://github.com/SagerNet/sing-box/releases/download/${SINGBOX_UPSTREAM_VERSION}/SHA256SUMS.txt"; then
-            grep "sing-box-${SINGBOX_UPSTREAM_VERSION#v}-linux-amd64.tar.gz" /tmp/up-checksums.txt | awk '{print $1 "  /tmp/up.tar.gz"}' | sha256sum -c -
-          fi
+          echo "${SINGBOX_UPSTREAM_SHA256}  /tmp/up.tar.gz" | sha256sum -c -
           tar -xzf /tmp/up.tar.gz -C /tmp
           /tmp/sing-box-${SINGBOX_UPSTREAM_VERSION#v}-linux-amd64/sing-box version
       - name: Hysteria2 Brutal tc netem benchmark & interop vs upstream (strict)

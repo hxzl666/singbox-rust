@@ -38,6 +38,7 @@ import base64
 import hashlib
 import json
 import os
+import re
 import select
 import shutil
 import signal
@@ -46,6 +47,7 @@ import ssl
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from dataclasses import dataclass, field
@@ -134,33 +136,56 @@ def deterministic_bytes(size: int, seed: int = 1) -> bytes:
 
 
 def ensure_certs(workdir: str) -> dict[str, str]:
-    """Generate throwaway CA + leaf cert (SAN localhost, 127.0.0.1) under workdir."""
+    """Generate throwaway CA + standard leaf cert + ~11KiB padded leaf cert (SAN localhost, 127.0.0.1)."""
     ca = os.path.join(workdir, "ca.pem")
     ca_key = os.path.join(workdir, "ca-key.pem")
     cert = os.path.join(workdir, "cert.pem")
     key = os.path.join(workdir, "key.pem")
-    if not all(os.path.exists(p) for p in (ca, cert, key)):
+    large_cert = os.path.join(workdir, "large-cert.pem")
+    large_key = os.path.join(workdir, "large-key.pem")
+    if not all(os.path.exists(p) for p in (ca, cert, key, large_cert, large_key)):
         def sh(*args: str) -> None:
             subprocess.run(args, check=True, capture_output=True, text=True)
 
-        sh(
-            "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "30",
-            "-subj", "/CN=vision-reality-test-ca",
-            "-keyout", ca_key, "-out", ca,
-        )
-        csr = os.path.join(workdir, "leaf.csr")
-        ext = os.path.join(workdir, "leaf.ext")
-        sh(
-            "openssl", "req", "-newkey", "rsa:2048", "-nodes",
-            "-subj", "/CN=localhost", "-keyout", key, "-out", csr,
-        )
-        with open(ext, "w", encoding="utf-8") as f:
-            f.write("subjectAltName=DNS:localhost,IP:127.0.0.1\n")
-        sh(
-            "openssl", "x509", "-req", "-days", "30", "-in", csr,
-            "-CA", ca, "-CAkey", ca_key, "-CAcreateserial",
-            "-extfile", ext, "-out", cert,
-        )
+        if not (os.path.exists(ca) and os.path.exists(ca_key)):
+            sh(
+                "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "30",
+                "-subj", "/CN=vision-reality-test-ca",
+                "-keyout", ca_key, "-out", ca,
+            )
+        if not (os.path.exists(cert) and os.path.exists(key)):
+            csr = os.path.join(workdir, "leaf.csr")
+            ext = os.path.join(workdir, "leaf.ext")
+            sh(
+                "openssl", "req", "-newkey", "rsa:2048", "-nodes",
+                "-subj", "/CN=localhost", "-keyout", key, "-out", csr,
+            )
+            with open(ext, "w", encoding="utf-8") as f:
+                f.write("subjectAltName=DNS:localhost,IP:127.0.0.1\n")
+            sh(
+                "openssl", "x509", "-req", "-days", "30", "-in", csr,
+                "-CA", ca, "-CAkey", ca_key, "-CAcreateserial",
+                "-extfile", ext, "-out", cert,
+            )
+        if not (os.path.exists(large_cert) and os.path.exists(large_key)):
+            lcsr = os.path.join(workdir, "large-leaf.csr")
+            lext = os.path.join(workdir, "large-leaf.ext")
+            sh(
+                "openssl", "req", "-newkey", "rsa:2048", "-nodes",
+                "-subj", "/CN=localhost", "-keyout", large_key, "-out", lcsr,
+            )
+            # 10.5 KiB extension yields a ~11.7 KiB TLS 1.3 encrypted handshake flight (>8192B, <16384B)
+            # to deterministically exercise Vision 0x00 + 0x02 >8192B fragmentation BEFORE direct splice.
+            with open(lext, "w", encoding="utf-8") as f:
+                f.write(
+                    "subjectAltName=DNS:localhost,IP:127.0.0.1\n"
+                    "1.2.3.4.5.6.7.8=ASN1:UTF8String:" + ("A" * 10500) + "\n"
+                )
+            sh(
+                "openssl", "x509", "-req", "-days", "30", "-in", lcsr,
+                "-CA", ca, "-CAkey", ca_key, "-CAcreateserial",
+                "-extfile", lext, "-out", large_cert,
+            )
     der = subprocess.run(
         ["openssl", "x509", "-in", cert, "-outform", "DER"],
         check=True, capture_output=True,
@@ -170,6 +195,8 @@ def ensure_certs(workdir: str) -> dict[str, str]:
         "ca": ca,
         "cert": cert,
         "key": key,
+        "large_cert": large_cert,
+        "large_key": large_key,
         "ca_pem": open(ca, encoding="utf-8").read(),
         "cert_pem": open(cert, encoding="utf-8").read(),
         "key_pem": open(key, encoding="utf-8").read(),
@@ -353,29 +380,101 @@ def assert_reality_handshake_oracle(
     }
 
 
+def build_padded_client_hello(target_record_len: int = 16200, sni: str = "localhost") -> bytes:
+    """Build a syntactically valid TLS 1.3 ClientHello padded via RFC 7685 (0x0015) to `target_record_len` bytes."""
+    sni_bytes = sni.encode("ascii")
+    sni_entry = b"\x00" + struct.pack(">H", len(sni_bytes)) + sni_bytes
+    sni_list = struct.pack(">H", len(sni_entry)) + sni_entry
+    ext_sni = struct.pack(">HH", 0x0000, len(sni_list)) + sni_list
+    # supported_versions (0x002b): TLS 1.3 (0x0304)
+    ext_sv = struct.pack(">HHBH", 0x002B, 3, 2, 0x0304)
+    # key_share (0x0033): dummy X25519 (0x001d) 32B share
+    ks_entry = struct.pack(">HH", 0x001D, 32) + bytes((i * 7 + 1) % 256 for i in range(32))
+    ks_list = struct.pack(">H", len(ks_entry)) + ks_entry
+    ext_ks = struct.pack(">HH", 0x0033, len(ks_list)) + ks_list
+
+    fixed_exts = ext_sni + ext_sv + ext_ks
+    # Body before extensions: legacy_version(2) + random(32) + sid_len(1)+sid(32) + cs(4) + comp(2) + ext_len(2)
+    body_prefix = (
+        b"\x03\x03"
+        + bytes((i * 11 + 5) % 256 for i in range(32))
+        + b"\x20"
+        + bytes((i * 13 + 3) % 256 for i in range(32))
+        + b"\x00\x02\x13\x01"
+        + b"\x01\x00"
+    )
+    # Total TLS record = 5 (rec hdr) + 4 (hs hdr) + len(body_prefix) + 2 (ext_total) + len(fixed_exts) + 4 (pad hdr) + pad_len
+    overhead = 5 + 4 + len(body_prefix) + 2 + len(fixed_exts) + 4
+    pad_len = max(0, target_record_len - overhead)
+    ext_pad = struct.pack(">HH", 0x0015, pad_len) + (b"\x00" * pad_len)
+    exts = fixed_exts + ext_pad
+    body = body_prefix + struct.pack(">H", len(exts)) + exts
+    hs = b"\x01" + len(body).to_bytes(3, "big") + body
+    return b"\x16\x03\x01" + struct.pack(">H", len(hs)) + hs
+
+
+VLESS_PARSE_ERR_RE = re.compile(
+    r"(?:"
+    r"\bvless\s+(?:bad\s+version|uuid\s+not\s+authorized|cmd\s+\S+\s+unsupported|addons|header|parse|decode)\b"
+    r"|\bvless\s+inbound\s*:\s*"
+    r"|\bvless\s+inbound\s+conn\s+ended:\s*(?!reality\b)"
+    r"|\bvision\s+(?:unpad|direct\s+unwrap|bridge)\b.*(?:failed|error)"
+    r"|\berror\b.*\bvless\b(?!-in\b)"
+    r"|\bvless\b(?!-in\b).*\berror\b"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def find_vless_parse_error_lines(log_text: str) -> list[str]:
+    """Return exact log lines indicating VLESS protocol parsing or Vision errors.
+
+    Matches line-by-line (never across the whole file) and ignores benign inbound tag
+    references (`vless-in`) or normal `reality splice ended` debug lines.
+    """
+    hits: list[str] = []
+    for lineno, line in enumerate(log_text.splitlines(), 1):
+        if VLESS_PARSE_ERR_RE.search(line):
+            hits.append(f"L{lineno}: {line}")
+    return hits
+
+
 def assert_vision_direct_splice(
     inner_wire: bytes,
     outer_wire: bytes,
     direction: str,
     min_direct_large_records: int = 4,
+    allow_empty_direct: bool = False,
+    min_pre_splice_appdata_bytes: int = 0,
 ) -> dict[str, Any]:
     """Spec §2.3(1): Machine-assertable True 0x02 Direct Splice byte oracle.
 
     Verifies:
-      1) Initial inner TLS 1.3 ApplicationData record(s) (before switch) do NOT appear
-         verbatim in outer_wire (proving outer TLS + Vision 0x02 wrapped R1).
+      1) Outer TLS Vision framing precedes raw splice:
+         - When `allow_empty_direct=False`: at least R1 (`inner_appdata[0]`) is wrapped in
+           outer TLS + Vision `0x02` (`first_direct_idx >= 1`) and its ciphertext does NOT
+           appear verbatim on `outer_wire`.
+         - When `allow_empty_direct=True`: `first_direct_idx == 0` is permitted ONLY if
+           outer TLS already carried >= 1 `17 03 03` Vision frame (e.g. empty `0x02`
+           emitted after peer switched first, `src/proto_vless_trojan.rs:3013-3016`)
+           strictly before `first_direct_pos`. Any pre-splice inner appdata records still
+           must NOT leak verbatim on `outer_wire`.
+         - When `min_pre_splice_appdata_bytes > 0`: verifies at least that many bytes of
+           inner `17 03 03` records were wrapped before direct splice (e.g. `>8192B` to
+           prove `0x00+0x02` fragmentation occurred prior to switching direct).
       2) Subsequent inner TLS 1.3 ApplicationData records (at least `min_direct_large_records`
-         records >= 1024 bytes) appear verbatim byte-for-byte in exact order in outer_wire
-         (fails loudly if degraded to 0x01 / double-TLS).
+         records >= 1024 bytes) appear verbatim byte-for-byte contiguously in order on
+         `outer_wire` (fails loudly if degraded to `0x01` / double-TLS).
       3) The first verbatim direct inner record starts at an EXACT outer TLS record boundary
          (walking outer TLS records from offset 0 lands at `pos` with offset diff == 0,
-         zero dirty bytes, zero padding residue, zero close_notify alert before `pos`).
+         zero dirty bytes, zero padding residue, zero `0x15` alert before `pos`).
     """
     inner_recs, _ = parse_tls_records(inner_wire)
     inner_appdata = [raw for ctype, ver, raw, _s, _e in inner_recs if ctype == 23 and ver == 0x0303]
-    if len(inner_appdata) < min_direct_large_records + 1:
+    min_needed = min_direct_large_records if allow_empty_direct else (min_direct_large_records + 1)
+    if len(inner_appdata) < min_needed:
         raise AssertionError(
-            f"[{direction}] insufficient inner TLS 1.3 appdata records: got {len(inner_appdata)}, need >= {min_direct_large_records + 1}"
+            f"[{direction}] insufficient inner TLS 1.3 appdata records: got {len(inner_appdata)}, need >= {min_needed}"
         )
 
     # Locate the first inner appdata record that appears verbatim in outer_wire.
@@ -393,18 +492,27 @@ def assert_vision_direct_splice(
             f"[{direction}] FAIL: degraded to 0x01 / double-TLS — 0/{len(inner_appdata)} inner TLS 1.3 appdata records found verbatim on outer wire"
         )
 
-    # Assertion 1: outer TLS encryption MUST cover at least R1 (the first 17 03 03 record).
+    # Assertion 1: outer TLS Vision wrapping before direct splice.
+    pre_splice_appdata_bytes = sum(len(r) for r in inner_appdata[:first_direct_idx])
     if first_direct_idx == 0:
+        if not allow_empty_direct:
+            raise AssertionError(
+                f"[{direction}] Assertion 1 failed: R1 appeared verbatim on outer wire without outer Vision 0x02 wrapping"
+            )
+    else:
+        for pre_idx, pre_rec in enumerate(inner_appdata[:first_direct_idx]):
+            ctext = pre_rec[5:]
+            if len(ctext) >= 32 and outer_wire.find(ctext) != -1:
+                raise AssertionError(
+                    f"[{direction}] Assertion 1 failed: pre-splice inner record #{pre_idx} ciphertext leaked verbatim into outer wire"
+                )
+    if pre_splice_appdata_bytes < min_pre_splice_appdata_bytes:
         raise AssertionError(
-            f"[{direction}] Assertion 1 failed: R1 appeared verbatim on outer wire without outer Vision 0x02 wrapping"
-        )
-    r1_ciphertext = inner_appdata[0][5:]
-    if len(r1_ciphertext) >= 32 and outer_wire.find(r1_ciphertext) != -1:
-        raise AssertionError(
-            f"[{direction}] Assertion 1 failed: R1 ciphertext body leaked verbatim into outer wire"
+            f"[{direction}] Assertion 1 failed: only {pre_splice_appdata_bytes}B of inner 17 03 03 records wrapped "
+            f"before direct splice, need >= {min_pre_splice_appdata_bytes}B (expected >8192B 0x00+0x02 fragmentation)"
         )
 
-    # Assertion 2: all subsequent records from first_direct_idx onward must appear verbatim in order.
+    # Assertion 2: all subsequent records from first_direct_idx onward must appear verbatim contiguously in order.
     cursor = first_direct_pos
     large_direct_count = 0
     matched_direct_count = 0
@@ -433,6 +541,7 @@ def assert_vision_direct_splice(
     outer_recs, _outer_end = parse_tls_records(outer_wire)
     boundary_matched = False
     outer_recs_before_splice = 0
+    outer_appdata_before_splice = 0
     for ctype, _ver, _raw, start, end in outer_recs:
         if start == first_direct_pos:
             boundary_matched = True
@@ -447,20 +556,61 @@ def assert_vision_direct_splice(
                 f"[{direction}] Assertion 3 failed: unexpected TLS alert (0x15) at outer offset {start} before direct splice"
             )
         outer_recs_before_splice += 1
+        if ctype == 23:
+            outer_appdata_before_splice += 1
 
     if not boundary_matched:
         raise AssertionError(
             f"[{direction}] Assertion 3 failed: outer TLS record chain did not land cleanly on direct splice offset {first_direct_pos}"
+        )
+    if first_direct_idx == 0 and outer_appdata_before_splice < 1:
+        raise AssertionError(
+            f"[{direction}] Assertion 1/3 failed: first_direct_idx==0 without any preceding outer TLS 17 03 03 Vision frame"
         )
 
     return {
         "direction": direction,
         "inner_appdata_total": len(inner_appdata),
         "first_direct_idx": first_direct_idx,
+        "switched_via_empty_0x02": first_direct_idx == 0,
+        "pre_splice_appdata_bytes": pre_splice_appdata_bytes,
         "first_direct_outer_offset": first_direct_pos,
+        "last_direct_outer_end": cursor,
         "outer_records_before_splice": outer_recs_before_splice,
+        "outer_appdata_before_splice": outer_appdata_before_splice,
         "matched_direct_records": matched_direct_count,
         "large_direct_records_ge_1k": large_direct_count,
+    }
+
+
+def assert_no_outer_close_notify(
+    outer_wire: bytes,
+    direction: str,
+    expected_end_offset: Optional[int] = None,
+) -> dict[str, Any]:
+    """Assert outer wire contains zero TLS 0x15 alert records and (if expected_end_offset given) zero trailing close_notify bytes."""
+    outer_recs, parsed_end = parse_tls_records(outer_wire)
+    alert_offsets = [start for ctype, _ver, _raw, start, _end in outer_recs if ctype == 21]
+    if alert_offsets:
+        raise AssertionError(
+            f"[{direction}] unexpected TLS alert (0x15) on outer wire at offsets {alert_offsets}"
+        )
+    tail = outer_wire[parsed_end:]
+    if len(tail) >= 3 and tail[0] == 21 and tail[1] == 0x03 and tail[2] <= 0x04:
+        raise AssertionError(
+            f"[{direction}] unexpected trailing TLS alert header (0x15) at outer offset {parsed_end}"
+        )
+    if expected_end_offset is not None and len(outer_wire) != expected_end_offset:
+        extra = outer_wire[expected_end_offset:]
+        raise AssertionError(
+            f"[{direction}] unexpected {len(extra)} trailing bytes after last raw inner record "
+            f"(possible outer TLS close_notify leak on SHUT_WR; head={extra[:8].hex()})"
+        )
+    return {
+        "direction": direction,
+        "outer_records_checked": len(outer_recs),
+        "alert_0x15_count": 0,
+        "trailing_bytes_after_splice": 0 if expected_end_offset is not None else len(tail),
     }
 
 
@@ -469,14 +619,105 @@ def assert_vision_direct_splice(
 # ---------------------------------------------------------------------------
 
 
+class TlsRecordBoundaryCoalescer:
+    """Incremental TLS record-boundary tracker that coalesces adjacent 17 03 03 records.
+
+    Parses strictly along 5-byte TLS record headers from byte offset 0, so random `0x17`
+    bytes inside ClientHello/ServerHello or record payloads NEVER trigger false coalescing.
+    Non-appdata records (0x16/0x14/0x15) pass through immediately.
+    """
+
+    def __init__(self, max_coalesce_bursts: int = 6, max_bytes: int = 24576) -> None:
+        self.max_coalesce_bursts = max_coalesce_bursts
+        self.max_bytes = max_bytes
+        self.in_buf = bytearray()
+        self.pending_appdata = bytearray()
+        self.pending_appdata_recs = 0
+        self.coalesced_bursts = 0
+        self.passthrough = False
+
+    def has_pending(self) -> bool:
+        return len(self.pending_appdata) > 0
+
+    def flush_pending(self) -> bytes:
+        if not self.pending_appdata:
+            return b""
+        out = bytes(self.pending_appdata)
+        if self.pending_appdata_recs >= 2:
+            self.coalesced_bursts += 1
+        self.pending_appdata.clear()
+        self.pending_appdata_recs = 0
+        if self.coalesced_bursts >= self.max_coalesce_bursts:
+            self.passthrough = True
+        return out
+
+    def feed(self, data: bytes) -> list[bytes]:
+        """Feed raw wire bytes and return zero or more chunks ready to `sendall()`."""
+        if self.passthrough:
+            return [data] if data else []
+
+        self.in_buf.extend(data)
+        to_send: list[bytes] = []
+
+        while len(self.in_buf) >= 5:
+            ctype = self.in_buf[0]
+            ver_hi = self.in_buf[1]
+            ver_lo = self.in_buf[2]
+            rlen = (self.in_buf[3] << 8) | self.in_buf[4]
+            if ctype not in (20, 21, 22, 23) or ver_hi != 0x03 or ver_lo > 0x04 or rlen > 18432:
+                # Non-TLS stream or framing desync: fail-open into immediate passthrough.
+                flushed = self.flush_pending()
+                if flushed:
+                    to_send.append(flushed)
+                to_send.append(bytes(self.in_buf))
+                self.in_buf.clear()
+                self.passthrough = True
+                break
+            rec_total = 5 + rlen
+            if len(self.in_buf) < rec_total:
+                break
+            rec = bytes(self.in_buf[:rec_total])
+            del self.in_buf[:rec_total]
+
+            if ctype == 23 and ver_lo == 0x03:
+                self.pending_appdata.extend(rec)
+                self.pending_appdata_recs += 1
+                if self.pending_appdata_recs >= 2 or len(self.pending_appdata) >= self.max_bytes:
+                    to_send.append(self.flush_pending())
+                    if self.passthrough:
+                        if self.in_buf:
+                            to_send.append(bytes(self.in_buf))
+                            self.in_buf.clear()
+                        break
+            else:
+                # Handshake / CCS / Alert: never delay; flush any pending appdata first.
+                flushed = self.flush_pending()
+                if flushed:
+                    to_send.append(flushed)
+                to_send.append(rec)
+
+        return to_send
+
+    def finish(self) -> list[bytes]:
+        out: list[bytes] = []
+        flushed = self.flush_pending()
+        if flushed:
+            out.append(flushed)
+        if self.in_buf:
+            out.append(bytes(self.in_buf))
+            self.in_buf.clear()
+        return out
+
+
 @dataclass
 class TapConnRecord:
     c2s: bytearray = field(default_factory=bytearray)
     s2c: bytearray = field(default_factory=bytearray)
+    coalesced_sends: int = 0
 
 
 class TcpWireTap:
-    """In-process transparent TCP tap with optional split / coalesce / delay fuzzing."""
+    """In-process transparent TCP tap with optional split / coalesce / delay / TLS-flight shaping."""
 
     def __init__(
         self,
@@ -485,12 +726,16 @@ class TcpWireTap:
         split_limit_bytes: int = 8192,
         coalesce_after_appdata: bool = False,
         initial_c2s_delay_sec: float = 0.0,
+        split_s2c_before_first_appdata: bool = False,
+        coalesce_s2c_handshake: bool = False,
     ) -> None:
         self.target_port = target_port
         self.split_pattern = split_pattern
         self.split_limit_bytes = split_limit_bytes
         self.coalesce_after_appdata = coalesce_after_appdata
         self.initial_c2s_delay_sec = initial_c2s_delay_sec
+        self.split_s2c_before_first_appdata = split_s2c_before_first_appdata
+        self.coalesce_s2c_handshake = coalesce_s2c_handshake
         self.lock = threading.Lock()
         self.conns: list[TapConnRecord] = []
         self._stop = threading.Event()
@@ -532,23 +777,9 @@ class TcpWireTap:
         data: bytes,
         sent_so_far: int,
         is_c2s: bool,
-        coalesce_buf: Optional[bytearray],
     ) -> int:
         if is_c2s and sent_so_far == 0 and self.initial_c2s_delay_sec > 0:
             time.sleep(self.initial_c2s_delay_sec)
-
-        if coalesce_buf is not None:
-            # Coalesce multiple outer 17 03 03 records (including 0x02 + first raw inner record)
-            # into a single sendall() once we have accumulated >= 2 appdata records or >= 16 KiB.
-            coalesce_buf.extend(data)
-            recs, _ = parse_tls_records(bytes(coalesce_buf))
-            appdata_count = sum(1 for ct, _, _, _, _ in recs if ct == 23)
-            if appdata_count >= 2 or len(coalesce_buf) >= 24576:
-                dst.sendall(bytes(coalesce_buf))
-                n = len(coalesce_buf)
-                coalesce_buf.clear()
-                return sent_so_far + n
-            return sent_so_far
 
         if self.split_pattern and sent_so_far < self.split_limit_bytes:
             idx = 0
@@ -581,24 +812,69 @@ class TcpWireTap:
 
         def pump(src: socket.socket, dst: socket.socket, buf: bytearray, is_c2s: bool) -> None:
             sent = 0
-            c_buf: Optional[bytearray] = bytearray() if self.coalesce_after_appdata else None
-            # When coalescing, only begin buffering once outer TLS handshake finishes (first 0x17 seen).
-            coalescing_active = False
+            coalescer = TlsRecordBoundaryCoalescer() if self.coalesce_after_appdata else None
+            # Optional s2c TLS 1.3 handshake flight shaping for T1 >8192B pre-splice fragmentation.
+            s2c_flight_mode = (
+                "split_before_appdata"
+                if (not is_c2s and self.split_s2c_before_first_appdata)
+                else ("coalesce_hs" if (not is_c2s and self.coalesce_s2c_handshake) else None)
+            )
+            flight_buf = bytearray()
             try:
                 while True:
-                    if c_buf is not None and coalescing_active and len(c_buf) > 0:
-                        rlist, _, _ = select.select([src], [], [], 0.08)
+                    if s2c_flight_mode is not None and len(flight_buf) > 0:
+                        rlist, _, _ = select.select([src], [], [], 0.04)
                         if not rlist:
-                            dst.sendall(bytes(c_buf))
-                            sent += len(c_buf)
-                            c_buf.clear()
-                            coalescing_active = False
+                            # Complete TLS 1.3 server handshake flight accumulated.
+                            recs, end_off = parse_tls_records(bytes(flight_buf))
+                            if s2c_flight_mode == "split_before_appdata" and recs:
+                                pre = bytearray()
+                                app = bytearray()
+                                hit_app = False
+                                for ct, ver, raw_r, _s, _e in recs:
+                                    if ct == 23 and ver == 0x0303:
+                                        hit_app = True
+                                    if hit_app:
+                                        app.extend(raw_r)
+                                    else:
+                                        pre.extend(raw_r)
+                                if pre:
+                                    dst.sendall(bytes(pre))
+                                    sent += len(pre)
+                                    time.sleep(0.04)
+                                if app:
+                                    dst.sendall(bytes(app))
+                                    sent += len(app)
+                                if end_off < len(flight_buf):
+                                    tail = bytes(flight_buf[end_off:])
+                                    dst.sendall(tail)
+                                    sent += len(tail)
+                            else:
+                                dst.sendall(bytes(flight_buf))
+                                sent += len(flight_buf)
+                            flight_buf.clear()
+                            s2c_flight_mode = None
                             continue
+
+                    if coalescer is not None and coalescer.has_pending():
+                        rlist, _, _ = select.select([src], [], [], 0.04)
+                        if not rlist:
+                            flushed = coalescer.flush_pending()
+                            if flushed:
+                                dst.sendall(flushed)
+                                sent += len(flushed)
+                            continue
+
                     data = src.recv(65536)
                     if not data:
-                        if c_buf:
-                            dst.sendall(bytes(c_buf))
-                            c_buf.clear()
+                        if flight_buf:
+                            dst.sendall(bytes(flight_buf))
+                            flight_buf.clear()
+                        if coalescer is not None:
+                            for piece in coalescer.finish():
+                                dst.sendall(piece)
+                            with self.lock:
+                                rec.coalesced_sends += coalescer.coalesced_bursts
                         try:
                             dst.shutdown(socket.SHUT_WR)
                         except OSError:
@@ -606,14 +882,22 @@ class TcpWireTap:
                         break
                     with self.lock:
                         buf.extend(data)
-                    if self.coalesce_after_appdata and not coalescing_active and 0x17 in data:
-                        # Activate coalescing for the window covering Vision 0x02 + first raw record.
-                        coalescing_active = True
-                    active_buf = c_buf if coalescing_active else None
-                    sent = self._send_fuzzed(dst, data, sent, is_c2s, active_buf)
-                    if coalescing_active and c_buf is not None and len(c_buf) == 0 and sent > 0:
-                        # Flushed the coalesced 0x02 + raw inner burst; resume normal pass-through.
-                        coalescing_active = False
+
+                    if s2c_flight_mode is not None:
+                        flight_buf.extend(data)
+                        continue
+
+                    if coalescer is not None:
+                        prev_bursts = coalescer.coalesced_bursts
+                        for piece in coalescer.feed(data):
+                            dst.sendall(piece)
+                            sent += len(piece)
+                        if coalescer.coalesced_bursts > prev_bursts:
+                            with self.lock:
+                                rec.coalesced_sends += (coalescer.coalesced_bursts - prev_bursts)
+                        continue
+
+                    sent = self._send_fuzzed(dst, data, sent, is_c2s)
             except OSError:
                 pass
 
@@ -862,6 +1146,58 @@ class DestHttpsServer:
         except OSError:
             try:
                 raw_sock.close()
+            except OSError:
+                pass
+
+    def close(self) -> None:
+        self._stop.set()
+        try:
+            self.srv.close()
+        except OSError:
+            pass
+
+
+class RawByteCountServer:
+    """Raw TCP dest server that counts all received bytes until client EOF and replies with (len, sha256)."""
+
+    def __init__(self) -> None:
+        self._stop = threading.Event()
+        self.srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.srv.bind(("127.0.0.1", 0))
+        self.srv.listen(16)
+        self.srv.settimeout(0.2)
+        self.port = self.srv.getsockname()[1]
+        self._thread = threading.Thread(target=self._loop, daemon=True)
+        self._thread.start()
+
+    def _loop(self) -> None:
+        while not self._stop.is_set():
+            try:
+                c, _ = self.srv.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            threading.Thread(target=self._handle, args=(c,), daemon=True).start()
+
+    def _handle(self, c: socket.socket) -> None:
+        try:
+            c.settimeout(30.0)
+            h = hashlib.sha256()
+            total = 0
+            while True:
+                d = c.recv(65536)
+                if not d:
+                    break
+                h.update(d)
+                total += len(d)
+            c.sendall(struct.pack(">Q", total) + h.digest())
+        except OSError:
+            pass
+        finally:
+            try:
+                c.close()
             except OSError:
                 pass
 
@@ -1420,23 +1756,56 @@ class HarnessRunner:
     # --- Case implementations ---
 
     def run_t1(self, group: str, transport: str, dest_port: int, priv: str, pub: str) -> None:
-        """T1: Vision 0x02 with payload (<900B + >8192B cross-frag), >=4 MiB SHA-256 + Direct Splice Oracle."""
+        """T1: Vision 0x02 with payload (<900B + true pre-splice >8192B 0x00+0x02 frag), >=4 MiB SHA-256 + Direct Splice Oracle."""
         inner_srv = InnerEchoServer("tls13", self.certs["cert"], self.certs["key"], num_tickets=0)
+        large_cert_srv = InnerEchoServer("tls13", self.certs["large_cert"], self.certs["large_key"], num_tickets=0)
         inner_tap = TcpWireTap(inner_srv.port)
+        # Forces s2c ServerHello+CCS first, then [EE + ~11.3KiB Cert + CV + Fin] (>8192B, <16384B)
+        # as the very first 17 03 03 chunk BEFORE direct splice -> deterministically exercises 0x00+0x02 frag.
+        frag_s2c_tap = TcpWireTap(large_cert_srv.port, split_s2c_before_first_appdata=True)
+        # Coalesces small s2c handshake (0x16-headed) so s2c stays in 0x00 during handshake, ensuring
+        # client's first 12288B write (12310B 17 03 03 record, >8192B & <16384B) triggers c2s 0x00+0x02 frag.
+        frag_c2s_tap = TcpWireTap(inner_srv.port, coalesce_s2c_handshake=True)
         srv_p, cli_p, outer_tap, socks = self._start_pair(group, "T1", transport, dest_port, priv, pub)
         try:
             evidence: dict[str, Any] = {}
-            for label, first_sz in (("small_64B", 64), ("frag_16384B", 16384)):
-                inner_tap.reset_captures()
+            subcases = [
+                ("small_64B", inner_tap, 64, True, True, 0, 0),
+                ("frag_s2c_gt8192B", frag_s2c_tap, 16384, True, False, 0, 8193),
+                ("frag_c2s_gt8192B", frag_c2s_tap, 12288, False, True, 8193, 0),
+            ]
+            for label, tap_obj, first_sz, c2s_allow_empty, s2c_allow_empty, c2s_min_pre, s2c_min_pre in subcases:
+                tap_obj.reset_captures()
                 outer_tap.reset_captures()
                 echo_res = run_inner_tls13_echo(
-                    socks, inner_tap.port, self.certs["ca"], first_sz, 4 * 1024 * 1024
+                    socks,
+                    tap_obj.port,
+                    self.certs["ca"],
+                    first_sz,
+                    4 * 1024 * 1024,
+                    chunk_sizes=[8192, 16384, 8192, 16384],
                 )
                 time.sleep(0.1)
-                in_cap = inner_tap.latest_capture()
+                in_cap = tap_obj.latest_capture()
                 out_cap = outer_tap.latest_capture()
-                c2s_oracle = assert_vision_direct_splice(bytes(in_cap.c2s), bytes(out_cap.c2s), f"{label}-c2s")
-                s2c_oracle = assert_vision_direct_splice(bytes(in_cap.s2c), bytes(out_cap.s2c), f"{label}-s2c")
+                c2s_oracle = assert_vision_direct_splice(
+                    bytes(in_cap.c2s),
+                    bytes(out_cap.c2s),
+                    f"{label}-c2s",
+                    allow_empty_direct=c2s_allow_empty,
+                    min_pre_splice_appdata_bytes=c2s_min_pre,
+                )
+                s2c_oracle = assert_vision_direct_splice(
+                    bytes(in_cap.s2c),
+                    bytes(out_cap.s2c),
+                    f"{label}-s2c",
+                    allow_empty_direct=s2c_allow_empty,
+                    min_pre_splice_appdata_bytes=s2c_min_pre,
+                )
+                if c2s_oracle["first_direct_idx"] == 0 and s2c_oracle["first_direct_idx"] == 0:
+                    raise AssertionError(
+                        f"[{label}] both c2s and s2c had first_direct_idx==0; at least one side must emit payload-bearing 0x02"
+                    )
                 hs_oracle = None
                 if transport == "reality":
                     hs_oracle = assert_reality_handshake_oracle(
@@ -1455,11 +1824,14 @@ class HarnessRunner:
             cli_p.stop()
             srv_p.stop()
             outer_tap.close()
+            frag_c2s_tap.close()
+            frag_s2c_tap.close()
             inner_tap.close()
+            large_cert_srv.close()
             inner_srv.close()
 
     def run_t2(self, group: str, transport: str, dest_port: int, priv: str, pub: str) -> None:
-        """T2: Empty 0x02 (server-first appdata) + half-close (SHUT_WR / TCP FIN)."""
+        """T2: Empty 0x02 (server-first appdata) + half-close (SHUT_WR / TCP FIN, zero outer 0x15 alert)."""
         srv_first_data = deterministic_bytes(16384, seed=202)
         sf_srv = InnerEchoServer(
             "tls13_server_first",
@@ -1473,7 +1845,7 @@ class HarnessRunner:
         echo_tap = TcpWireTap(echo_srv.port)
         srv_p, cli_p, outer_tap, socks = self._start_pair(group, "T2", transport, dest_port, priv, pub)
         try:
-            # Scene A: server sends 16 KiB appdata first -> peer emits 0x02 first -> client emits empty 0x02.
+            # Scene A: server sends 16 KiB appdata first -> peer emits payload 0x02 first -> client emits empty 0x02.
             sf_tap.reset_captures()
             outer_tap.reset_captures()
             raw = socks5_connect(socks, "127.0.0.1", sf_tap.port, timeout=20.0)
@@ -1496,10 +1868,24 @@ class HarnessRunner:
             time.sleep(0.1)
             in_cap = sf_tap.latest_capture()
             out_cap = outer_tap.latest_capture()
-            s2c_a = assert_vision_direct_splice(bytes(in_cap.s2c), bytes(out_cap.s2c), "T2A-s2c", min_direct_large_records=4)
-            c2s_a = assert_vision_direct_splice(bytes(in_cap.c2s), bytes(out_cap.c2s), "T2A-c2s", min_direct_large_records=4)
+            # Server emitted payload-bearing 0x02 first (first_direct_idx >= 1); client may switch via empty 0x02 (first_direct_idx == 0).
+            s2c_a = assert_vision_direct_splice(
+                bytes(in_cap.s2c),
+                bytes(out_cap.s2c),
+                "T2A-s2c",
+                min_direct_large_records=4,
+                allow_empty_direct=False,
+            )
+            c2s_a = assert_vision_direct_splice(
+                bytes(in_cap.c2s),
+                bytes(out_cap.c2s),
+                "T2A-c2s",
+                min_direct_large_records=4,
+                allow_empty_direct=True,
+            )
 
-            # Scene B: client writes payload + SHUT_WR (TCP FIN) and reads complete echoed response cleanly.
+            # Scene B: client writes payload + SHUT_WR (TCP FIN) and reads complete echoed response cleanly;
+            # verify outer wire carries ZERO 0x15 (close_notify) alerts and zero trailing close_notify bytes.
             echo_tap.reset_captures()
             outer_tap.reset_captures()
             hc_res = run_inner_tls13_echo(
@@ -1511,12 +1897,34 @@ class HarnessRunner:
                 chunk_sizes=[4096, 8192],
                 half_close_after_send=True,
             )
+            time.sleep(0.1)
+            in_b = echo_tap.latest_capture()
+            out_b = outer_tap.latest_capture()
+            c2s_b = assert_vision_direct_splice(
+                bytes(in_b.c2s),
+                bytes(out_b.c2s),
+                "T2B-c2s",
+                min_direct_large_records=4,
+                allow_empty_direct=True,
+            )
+            no_alert_c2s = assert_no_outer_close_notify(
+                bytes(out_b.c2s),
+                "T2B-c2s",
+                expected_end_offset=c2s_b["last_direct_outer_end"],
+            )
+            no_alert_s2c = assert_no_outer_close_notify(bytes(out_b.s2c), "T2B-s2c")
             self._record(
                 group,
                 "T2",
                 transport,
                 "PASS",
-                {"scene_a_s2c": s2c_a, "scene_a_c2s": c2s_a, "scene_b_half_close": hc_res},
+                {
+                    "scene_a_s2c": s2c_a,
+                    "scene_a_c2s": c2s_a,
+                    "scene_b_half_close": hc_res,
+                    "scene_b_no_close_notify_c2s": no_alert_c2s,
+                    "scene_b_no_close_notify_s2c": no_alert_s2c,
+                },
             )
         finally:
             cli_p.stop()
@@ -1620,15 +2028,26 @@ class HarnessRunner:
                     bytes(inner_tap.latest_capture().c2s),
                     bytes(outer_tap.latest_capture().c2s),
                     "T4-split-c2s",
+                    allow_empty_direct=True,
                 )
-                evidence["outer_split_1_3_7"] = {"bytes": res["bytes"], "c2s_offset": c2s["first_direct_outer_offset"]}
+                s2c = assert_vision_direct_splice(
+                    bytes(inner_tap.latest_capture().s2c),
+                    bytes(outer_tap.latest_capture().s2c),
+                    "T4-split-s2c",
+                    allow_empty_direct=True,
+                )
+                evidence["outer_split_1_3_7"] = {
+                    "bytes": res["bytes"],
+                    "c2s_offset": c2s["first_direct_outer_offset"],
+                    "s2c_offset": s2c["first_direct_outer_offset"],
+                }
             finally:
                 cli_p.stop()
                 srv_p.stop()
                 outer_tap.close()
                 inner_tap.close()
 
-            # 2) Outer 0x02 + first raw inner TLS record coalesced in single send()
+            # 2) Outer 0x02 + first raw inner TLS record coalesced at exact TLS record boundaries
             inner_tap = TcpWireTap(inner_srv.port)
             srv_p, cli_p, outer_tap, socks = self._start_pair(
                 group,
@@ -1642,20 +2061,26 @@ class HarnessRunner:
             try:
                 res = run_inner_tls13_echo(socks, inner_tap.port, self.certs["ca"], 256, 131072)
                 time.sleep(0.1)
+                out_cap = outer_tap.latest_capture()
                 c2s = assert_vision_direct_splice(
                     bytes(inner_tap.latest_capture().c2s),
-                    bytes(outer_tap.latest_capture().c2s),
+                    bytes(out_cap.c2s),
                     "T4-coalesce-c2s",
+                    allow_empty_direct=True,
                 )
                 s2c = assert_vision_direct_splice(
                     bytes(inner_tap.latest_capture().s2c),
-                    bytes(outer_tap.latest_capture().s2c),
+                    bytes(out_cap.s2c),
                     "T4-coalesce-s2c",
+                    allow_empty_direct=True,
                 )
+                if out_cap.coalesced_sends < 1:
+                    raise AssertionError("T4-coalesce: record-boundary coalescer emitted 0 coalesced multi-record bursts")
                 evidence["outer_coalesce_0x02"] = {
                     "bytes": res["bytes"],
                     "c2s_offset": c2s["first_direct_outer_offset"],
                     "s2c_offset": s2c["first_direct_outer_offset"],
+                    "coalesced_sends": out_cap.coalesced_sends,
                 }
             finally:
                 cli_p.stop()
@@ -1834,10 +2259,13 @@ class HarnessRunner:
             finally:
                 outer_tap.close()
 
-            # Verify zero VLESS parse errors in Rust server log.
-            srv_log = srv_p.log_text().lower()
-            if "vless" in srv_log and "error" in srv_log:
-                raise AssertionError(f"T6 Rust server logged VLESS error during fallback:\n{srv_p.log_tail()}")
+            # Verify zero VLESS protocol parse / Vision errors in Rust server log (exact line-by-line match).
+            vless_err_lines = find_vless_parse_error_lines(srv_p.log_text())
+            if vless_err_lines:
+                raise AssertionError(
+                    f"T6 Rust server logged VLESS/Vision error during fallback ({len(vless_err_lines)} lines):\n"
+                    + "\n".join(vless_err_lines[:10])
+                )
 
             self._record(group, "T6", "reality", "PASS", evidence)
         finally:
@@ -1950,6 +2378,69 @@ class HarnessRunner:
                 }
             finally:
                 srv_p.stop()
+
+        # Dedicated check: verify raw ClientHello bytes are seeded into upload `after_bytes`
+        # (`src/reality.rs:2261` upload.seed_transmitted(raw.len())).
+        # Send a 16,200B valid TLS 1.3 ClientHello with after_bytes=16000, rate=8192, burst=8192:
+        #   - If raw CH IS counted: after_bytes(16000) + 200B of burst already consumed -> remaining
+        #     7992B burst + 8392B throttled at 8192B/s => post-CH 16384B upload takes ~1.024s.
+        #   - If raw CH were NOT counted: after_bytes(16000) + burst(8192) = 24192B > 16384B => <0.05s!
+        raw_sink = RawByteCountServer()
+        ch_srv_port = free_port()
+        ch_lim_cfg = {"after_bytes": 16000, "bytes_per_sec": 8192, "burst_bytes_per_sec": 8192}
+        ch_srv_cfg = build_singbox_server_cfg(
+            ch_srv_port,
+            "reality",
+            self.certs,
+            reality_priv=priv,
+            short_ids=["abcd"],
+            dest_port=raw_sink.port,
+            limit_fallback_upload=ch_lim_cfg,
+        )
+        ch_srv_p = ManagedProcess(
+            self.rust_bin, ch_srv_cfg, self.workdir, f"{group}_T7_raw_ch_after_bytes", ch_srv_port
+        )
+        try:
+            raw_ch = build_padded_client_hello(target_record_len=16200, sni="localhost")
+            followup = deterministic_bytes(16384, seed=79)
+            expected_total = len(raw_ch) + len(followup)
+            expected_sha = hashlib.sha256(raw_ch + followup).digest()
+
+            s = socket.create_connection(("127.0.0.1", ch_srv_port), timeout=15.0)
+            s.settimeout(20.0)
+            s.sendall(raw_ch)
+            # Let server assemble ClientHello, fail REALITY auth, replay raw_ch, and seed_transmitted(len(raw_ch)).
+            time.sleep(0.08)
+            t0 = time.monotonic()
+            s.sendall(followup)
+            s.shutdown(socket.SHUT_WR)
+            receipt = _recv_exact(s, 40)
+            post_ch_dt = time.monotonic() - t0
+            s.close()
+
+            if len(receipt) != 40:
+                raise AssertionError(f"T7[raw_ch_after_bytes] incomplete dest receipt: {len(receipt)}/40 bytes")
+            got_total = struct.unpack(">Q", receipt[:8])[0]
+            got_sha = receipt[8:]
+            if got_total != expected_total or got_sha != expected_sha:
+                raise AssertionError(
+                    f"T7[raw_ch_after_bytes] byte/sha mismatch: got {got_total}/{expected_total}"
+                )
+            # Expected ~1.024s (allow 0.70..2.20s scheduling window; uncounted CH would complete in <0.05s).
+            if not (0.70 <= post_ch_dt <= 2.20):
+                raise AssertionError(
+                    f"T7[raw_ch_after_bytes] post-CH 16KiB upload took {post_ch_dt:.3f}s "
+                    f"(expected ~1.02s if 16200B raw ClientHello counted into after_bytes=16000; uncounted would be <0.05s)"
+                )
+            evidence["raw_ch_upload_after_bytes"] = {
+                "raw_ch_len": len(raw_ch),
+                "followup_len": len(followup),
+                "post_ch_sec": round(post_ch_dt, 3),
+                "sha_match": True,
+            }
+        finally:
+            ch_srv_p.stop()
+            raw_sink.close()
 
         self._record(group, "T7", "reality", "PASS", evidence)
 
@@ -2173,18 +2664,184 @@ def start_pcap(workdir: str) -> Optional[subprocess.Popen[bytes]]:
     return proc
 
 
+def _mk_tls_rec(ctype: int, ver: int, body: bytes) -> bytes:
+    return bytes([ctype, (ver >> 8) & 0xFF, ver & 0xFF]) + struct.pack(">H", len(body)) + body
+
+
+def run_selftest() -> int:
+    """Offline self-test of all wire oracles, log matchers, record-boundary coalescer, and padded-cert TLS flight."""
+    checks: list[str] = []
+
+    # 1) assert_vision_direct_splice: payload 0x02, 0x01 degrade, dirty boundary, empty 0x02, raw-passthrough, >8192B pre-splice
+    r_pre = _mk_tls_rec(23, 0x0303, deterministic_bytes(120, seed=10))
+    r_big_pre = _mk_tls_rec(23, 0x0303, deterministic_bytes(11500, seed=11))
+    direct_recs = [_mk_tls_rec(23, 0x0303, deterministic_bytes(2048, seed=20 + i)) for i in range(5)]
+    outer_hs = _mk_tls_rec(22, 0x0303, b"\x01" + b"\xaa" * 60)
+    outer_v02 = _mk_tls_rec(23, 0x0303, deterministic_bytes(220, seed=99))
+
+    inner_std = _mk_tls_rec(22, 0x0301, b"\x01" * 40) + r_pre + b"".join(direct_recs)
+    outer_good = outer_hs + outer_v02 + b"".join(direct_recs)
+    res_good = assert_vision_direct_splice(inner_std, outer_good, "selftest-good", allow_empty_direct=False)
+    assert res_good["first_direct_idx"] == 1 and not res_good["switched_via_empty_0x02"]
+
+    # 1b) 0x01 degradation must FAIL
+    outer_degraded = outer_hs + outer_v02 + _mk_tls_rec(23, 0x0303, deterministic_bytes(12000, seed=88))
+    try:
+        assert_vision_direct_splice(inner_std, outer_degraded, "selftest-degraded", allow_empty_direct=True)
+        raise AssertionError("degraded 0x01 stream unexpectedly passed")
+    except AssertionError as e:
+        assert "degraded to 0x01" in str(e)
+
+    # 1c) Dirty boundary (+1 byte before first direct record) must FAIL
+    outer_dirty = outer_hs + outer_v02 + b"\xff" + b"".join(direct_recs)
+    try:
+        assert_vision_direct_splice(inner_std, outer_dirty, "selftest-dirty", allow_empty_direct=True)
+        raise AssertionError("dirty boundary unexpectedly passed")
+    except AssertionError as e:
+        assert "Assertion 3" in str(e)
+
+    # 1d) Empty 0x02 (first_direct_idx == 0 AFTER outer TLS 17 03 03 Vision frame)
+    inner_empty02 = _mk_tls_rec(22, 0x0301, b"\x01" * 40) + b"".join(direct_recs)
+    outer_empty02 = outer_hs + outer_v02 + b"".join(direct_recs)
+    res_empty = assert_vision_direct_splice(inner_empty02, outer_empty02, "selftest-empty02", allow_empty_direct=True)
+    assert res_empty["first_direct_idx"] == 0 and res_empty["switched_via_empty_0x02"]
+    assert res_empty["outer_appdata_before_splice"] == 1
+    try:
+        assert_vision_direct_splice(inner_empty02, outer_empty02, "selftest-empty02-strict", allow_empty_direct=False)
+        raise AssertionError("first_direct_idx==0 unexpectedly passed with allow_empty_direct=False")
+    except AssertionError as e:
+        assert "Assertion 1" in str(e)
+
+    # 1e) first_direct_idx == 0 WITHOUT any preceding outer 17 03 03 frame must FAIL even with allow_empty_direct=True
+    outer_no_v02 = outer_hs + b"".join(direct_recs)
+    try:
+        assert_vision_direct_splice(inner_empty02, outer_no_v02, "selftest-no-outer-0x02", allow_empty_direct=True)
+        raise AssertionError("raw passthrough without outer 17 03 03 unexpectedly passed")
+    except AssertionError as e:
+        assert "without any preceding outer TLS 17 03 03" in str(e)
+
+    # 1f) >8192B pre-splice fragmentation assertion (positive & negative)
+    inner_frag = _mk_tls_rec(22, 0x0303, b"\x02" * 40) + r_big_pre + b"".join(direct_recs)
+    outer_frag = outer_hs + _mk_tls_rec(23, 0x0303, deterministic_bytes(8300, seed=71)) + _mk_tls_rec(23, 0x0303, deterministic_bytes(3500, seed=72)) + b"".join(direct_recs)
+    res_frag = assert_vision_direct_splice(
+        inner_frag, outer_frag, "selftest-frag-gt8192", allow_empty_direct=False, min_pre_splice_appdata_bytes=8193
+    )
+    assert res_frag["pre_splice_appdata_bytes"] > 8192
+    try:
+        assert_vision_direct_splice(
+            inner_std, outer_good, "selftest-frag-too-small", allow_empty_direct=False, min_pre_splice_appdata_bytes=8193
+        )
+        raise AssertionError("small pre-splice unexpectedly passed min_pre_splice_appdata_bytes=8193")
+    except AssertionError as e:
+        assert "need >= 8193B" in str(e)
+    checks.append("vision_direct_splice_oracle: PASS (7 subchecks incl. empty-0x02 + >8192B pre-splice)")
+
+    # 2) assert_no_outer_close_notify (T2 Scene B)
+    ok_nc = assert_no_outer_close_notify(outer_good, "selftest-t2b-clean", expected_end_offset=res_good["last_direct_outer_end"])
+    assert ok_nc["alert_0x15_count"] == 0 and ok_nc["trailing_bytes_after_splice"] == 0
+    # Plain 0x15 alert must FAIL
+    try:
+        assert_no_outer_close_notify(outer_good + _mk_tls_rec(21, 0x0303, b"\x01\x00"), "selftest-t2b-alert15")
+        raise AssertionError("outer 0x15 alert unexpectedly passed")
+    except AssertionError as e:
+        assert "0x15" in str(e)
+    # Trailing encrypted TLS 1.3 close_notify after splice end must FAIL
+    try:
+        assert_no_outer_close_notify(
+            outer_good + _mk_tls_rec(23, 0x0303, b"\xaa" * 19),
+            "selftest-t2b-enc-cn",
+            expected_end_offset=res_good["last_direct_outer_end"],
+        )
+        raise AssertionError("trailing encrypted close_notify unexpectedly passed")
+    except AssertionError as e:
+        assert "trailing bytes" in str(e)
+    checks.append("no_outer_close_notify_oracle: PASS (clean + 0x15 alert + trailing close_notify)")
+
+    # 3) find_vless_parse_error_lines (P2-2 exact line matching)
+    benign_log = (
+        "2026-12-30T16:00:00Z INFO inbound started tag=\"vless-in\" listen=127.0.0.1:10443\n"
+        "2026-12-30T16:00:01Z DEBUG reality splice ended: connection reset error\n"
+        "2026-12-30T16:00:02Z DEBUG tag=vless-in fallback proxied to dest\n"
+    )
+    assert find_vless_parse_error_lines(benign_log) == [], f"false positive on benign log: {find_vless_parse_error_lines(benign_log)}"
+    bad_log = (
+        benign_log
+        + "2026-12-30T16:00:03Z DEBUG vless inbound conn ended: vless bad version 22\n"
+        + "2026-12-30T16:00:04Z DEBUG vision unpad failed: unexpected command 9\n"
+        + "2026-12-30T16:00:05Z ERROR vless header decode failed\n"
+    )
+    hits = find_vless_parse_error_lines(bad_log)
+    assert len(hits) == 3, f"expected 3 VLESS error hits, got {hits}"
+    checks.append("t6_log_line_matcher: PASS (0 false positives on vless-in + 3/3 real errors caught)")
+
+    # 4) TlsRecordBoundaryCoalescer (P2-3: 0x17 inside ClientHello must NOT trigger; split 17 03 03 MUST coalesce)
+    co = TlsRecordBoundaryCoalescer()
+    ch_with_0x17 = _mk_tls_rec(22, 0x0301, b"\x01" + (b"\x17" * 80))
+    # Feed ClientHello in awkward fragments containing 0x17 bytes
+    out1 = co.feed(ch_with_0x17[:10])
+    assert out1 == [] and not co.has_pending(), "incomplete ClientHello should buffer in in_buf without pending appdata"
+    out2 = co.feed(ch_with_0x17[10:])
+    assert out2 == [ch_with_0x17] and not co.has_pending() and co.coalesced_bursts == 0, (
+        "ClientHello containing 0x17 must flush immediately without triggering appdata coalescing"
+    )
+    app1 = _mk_tls_rec(23, 0x0303, b"\x11" * 60)
+    app2 = _mk_tls_rec(23, 0x0303, b"\x22" * 80)
+    combined = app1 + app2
+    # Feed across mid-record boundaries
+    emitted: list[bytes] = []
+    emitted.extend(co.feed(combined[:20]))
+    emitted.extend(co.feed(combined[20:70]))
+    emitted.extend(co.feed(combined[70:]))
+    assert emitted == [app1 + app2] and co.coalesced_bursts == 1, f"expected single coalesced burst, got {emitted}"
+    checks.append("t4_record_boundary_coalescer: PASS (0x17 in CH ignored; split appdata coalesced cleanly)")
+
+    # 5) Padded ClientHello builder + REALITY handshake parser + live loopback large-cert TLS 1.3 flight check
+    padded_ch = build_padded_client_hello(target_record_len=16200, sni="localhost")
+    assert len(padded_ch) == 16200, f"expected 16200B padded CH, got {len(padded_ch)}"
+    ch_parsed = parse_client_hello(padded_ch)
+    assert ch_parsed["sni"] == "localhost" and 0x0304 in ch_parsed["supported_versions"] and ch_parsed["session_id_len"] == 32
+    with tempfile.TemporaryDirectory(prefix="vr-selftest-") as td:
+        certs = ensure_certs(td)
+        large_srv = InnerEchoServer("tls13", certs["large_cert"], certs["large_key"], num_tickets=0)
+        split_tap = TcpWireTap(large_srv.port, split_s2c_before_first_appdata=True)
+        try:
+            ctx = make_inner_client_ctx(certs["ca"], "tls13")
+            s = ctx.wrap_socket(socket.create_connection(("127.0.0.1", split_tap.port), timeout=5.0), server_hostname="localhost")
+            s.sendall(b"ping-large-cert")
+            assert _recv_exact(s, 15) == b"ping-large-cert"
+            s.close()
+            time.sleep(0.05)
+            cap = split_tap.latest_capture()
+            recs, _ = parse_tls_records(bytes(cap.s2c))
+            hs_app_bytes = sum(len(raw_r) for ct, ver, raw_r, _, _ in recs[:-1] if ct == 23 and ver == 0x0303)
+            assert 8192 < hs_app_bytes < 16384, f"expected large-cert TLS 1.3 handshake appdata in (8192,16384), got {hs_app_bytes}"
+        finally:
+            split_tap.close()
+            large_srv.close()
+    checks.append(f"padded_ch_and_large_cert_tls13: PASS (ch=16200B, s2c_hs_appdata={hs_app_bytes}B > 8192B)")
+
+    for line in checks:
+        print(f"SELFTEST {line}", flush=True)
+    print(f"SELFTEST SUMMARY: PASS ({len(checks)}/{len(checks)})", flush=True)
+    return 0
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(
         description="Vision 0x02 + REALITY interoperability harness (M1-M4 x T1-T9) with byte-level wire oracles."
     )
     ap.add_argument("--strict", action="store_true", help="Fail on any SKIP (required in CI).")
     ap.add_argument("--dry-run", action="store_true", help="Check prerequisites, config builders, and print planned matrix without running live peers.")
+    ap.add_argument("--selftest", action="store_true", help="Run local offline self-tests for wire oracles, log matcher, coalescer, and large-cert TLS flight.")
     ap.add_argument("--groups", default=",".join(ALL_GROUPS), help="Comma-separated groups (M1,M2,M3,M4).")
     ap.add_argument("--cases", default=",".join(ALL_CASES), help="Comma-separated cases (T1..T9).")
     ap.add_argument("--workdir", default=DEFAULT_WORKDIR, help="Working directory for certs, logs, report.")
     ap.add_argument("--report", default="", help="Output JSON report path (default: <workdir>/report.json).")
     ap.add_argument("--pcap", action="store_true", help="Also run loopback tcpdump pcap capture if permitted.")
     args = ap.parse_args()
+
+    if args.selftest:
+        return run_selftest()
 
     groups = [g.strip().upper() for g in args.groups.split(",") if g.strip()]
     cases = {c.strip().upper() for c in args.cases.split(",") if c.strip()}
