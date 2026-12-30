@@ -224,9 +224,7 @@ pub(crate) fn parse_realm_server_url(raw: &str) -> Result<RealmServerUrl> {
     } else if scheme.eq_ignore_ascii_case("http") {
         false
     } else {
-        bail!(
-            "hysteria2 realm.server_url scheme '{scheme}' unsupported (expected http or https)"
-        );
+        bail!("hysteria2 realm.server_url scheme '{scheme}' unsupported (expected http or https)");
     };
     if rest.contains('?') || rest.contains('#') {
         bail!("hysteria2 realm.server_url must not contain query or fragment");
@@ -449,13 +447,8 @@ pub(crate) fn parse_hy2_realm(v: &Value, inbound: bool) -> Result<Option<Hy2Real
 
     for k in obj.keys() {
         let allowed = match k.as_str() {
-            "server_url"
-            | "token"
-            | "realm_id"
-            | "stun_servers"
-            | "ip_version"
-            | "port_mapping"
-            | "http_client" => true,
+            "server_url" | "token" | "realm_id" | "stun_servers" | "ip_version"
+            | "port_mapping" | "http_client" => true,
             "stun_domain_resolver" => inbound,
             _ => false,
         };
@@ -518,9 +511,7 @@ pub(crate) fn parse_hy2_realm(v: &Value, inbound: bool) -> Result<Option<Hy2Real
             }
         }
         Some(other) => {
-            bail!(
-                "hysteria2 realm.stun_servers must be a string or array of strings, got {other}"
-            );
+            bail!("hysteria2 realm.stun_servers must be a string or array of strings, got {other}");
         }
     }
 
@@ -927,8 +918,7 @@ impl PunchMetadata {
     }
 
     pub(crate) fn decode(&self) -> Result<DecodedPunchMetadata> {
-        let nonce_vec =
-            hex::decode(&self.nonce).map_err(|_| anyhow!("invalid punch nonce hex"))?;
+        let nonce_vec = hex::decode(&self.nonce).map_err(|_| anyhow!("invalid punch nonce hex"))?;
         let nonce: [u8; PUNCH_NONCE_SIZE] = nonce_vec
             .try_into()
             .map_err(|_| anyhow!("invalid punch nonce length"))?;
@@ -941,7 +931,11 @@ impl PunchMetadata {
     }
 }
 
-fn xor_punch_payload(payload: &mut [u8], obfs_key: &[u8; PUNCH_OBFS_KEY_SIZE], salt: &[u8; PUNCH_SALT_LEN]) {
+fn xor_punch_payload(
+    payload: &mut [u8],
+    obfs_key: &[u8; PUNCH_OBFS_KEY_SIZE],
+    salt: &[u8; PUNCH_SALT_LEN],
+) {
     let mut hasher = Sha256::new();
     hasher.update(obfs_key);
     hasher.update(salt);
@@ -1282,8 +1276,7 @@ impl RealmSocket {
                     None
                 } else {
                     map.values().find_map(|entry| {
-                        decode_punch_packet(packet, &entry.meta)
-                            .map(|pkt| (entry.tx.clone(), pkt))
+                        decode_punch_packet(packet, &entry.meta).map(|pkt| (entry.tx.clone(), pkt))
                     })
                 }
             };
@@ -1709,7 +1702,8 @@ struct ParsedHttpHead {
 }
 
 fn parse_http_head(raw: &[u8]) -> Result<ParsedHttpHead> {
-    let text = std::str::from_utf8(raw).map_err(|_| anyhow!("realm HTTP non-UTF8 response head"))?;
+    let text =
+        std::str::from_utf8(raw).map_err(|_| anyhow!("realm HTTP non-UTF8 response head"))?;
     let mut lines = text.split("\r\n");
     let status_line = lines
         .next()
@@ -2313,8 +2307,13 @@ pub(crate) async fn dial_outbound_realm(
 ) -> Result<SocketAddr> {
     let local = base_sock.local_addr()?;
     let eff_family = cfg.ip_version.effective(local);
-    let local_addrs =
-        discover_stun_raw(base_sock, &cfg.stun_servers, eff_family, STUN_DEFAULT_TIMEOUT).await?;
+    let local_addrs = discover_stun_raw(
+        base_sock,
+        &cfg.stun_servers,
+        eff_family,
+        STUN_DEFAULT_TIMEOUT,
+    )
+    .await?;
     let meta = PunchMetadata::generate();
     let decoded = meta.decode()?;
 
@@ -2369,7 +2368,10 @@ async fn run_server_punch_attempt(
         obfs,
     };
     let Ok(decoded) = meta.decode() else {
-        tracing::warn!("hy2 realm '{}': ignoring punch event with invalid nonce/obfs", cfg.realm_id);
+        tracing::warn!(
+            "hy2 realm '{}': ignoring punch event with invalid nonce/obfs",
+            cfg.realm_id
+        );
         return;
     };
     let Ok(local) = sock.local_addr() else {
@@ -2378,7 +2380,10 @@ async fn run_server_punch_attempt(
     let eff_family = cfg.ip_version.effective(local);
     let client_addrs = parse_untrusted_addrs(&client_raw_addrs, eff_family, MAX_REALM_ADDRESSES);
     if client_addrs.is_empty() {
-        tracing::debug!("hy2 realm '{}': ignoring punch event with no compatible client addresses", cfg.realm_id);
+        tracing::debug!(
+            "hy2 realm '{}': ignoring punch event with no compatible client addresses",
+            cfg.realm_id
+        );
         return;
     }
 
@@ -2479,7 +2484,10 @@ pub(crate) fn spawn_inbound_realm_manager(
             let local = match sock.local_addr() {
                 Ok(a) => a,
                 Err(e) => {
-                    tracing::error!("hy2 realm '{}': socket local_addr failed: {e}", cfg.realm_id);
+                    tracing::error!(
+                        "hy2 realm '{}': socket local_addr failed: {e}",
+                        cfg.realm_id
+                    );
                     return;
                 }
             };
@@ -2558,10 +2566,8 @@ pub(crate) fn spawn_inbound_realm_manager(
             backoff = Duration::from_secs(1);
 
             let hb_period = Duration::from_secs((ttl_secs / 2).clamp(2, 300));
-            let mut hb_timer = tokio::time::interval_at(
-                tokio::time::Instant::now() + hb_period,
-                hb_period,
-            );
+            let mut hb_timer =
+                tokio::time::interval_at(tokio::time::Instant::now() + hb_period, hb_period);
             hb_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             let mut hb_count: u64 = 0;
             let mut last_addr_refresh = Instant::now();
@@ -2728,7 +2734,7 @@ mod tests {
         }
 
         // Too short / too long.
-        assert!(decode_punch_packet(&vec![0u8; PUNCH_MIN_WIRE_LEN - 1], &decoded).is_none());
+        assert!(decode_punch_packet(&[0u8; PUNCH_MIN_WIRE_LEN - 1], &decoded).is_none());
         assert!(decode_punch_packet(&vec![0u8; PUNCH_MAX_WIRE_LEN + 1], &decoded).is_none());
 
         // Wrong obfs key -> bad magic.
@@ -2831,7 +2837,10 @@ mod tests {
         let (got_txid_m, got_addr_m) =
             parse_stun_binding_response(&resp_mapped).expect("mapped fallback");
         assert_eq!(got_txid_m, txid);
-        assert_eq!(got_addr_m, "198.51.100.7:5555".parse::<SocketAddr>().unwrap());
+        assert_eq!(
+            got_addr_m,
+            "198.51.100.7:5555".parse::<SocketAddr>().unwrap()
+        );
 
         // Different txid in response does not match expected txid.
         let mut other_txid_resp = resp4.clone();
@@ -2913,7 +2922,10 @@ mod tests {
             ]
         );
         let v6 = parse_untrusted_addrs(&raw, IpVersion::V6, MAX_REALM_ADDRESSES);
-        assert_eq!(v6, vec!["[2001:db8::1]:4433".parse::<SocketAddr>().unwrap()]);
+        assert_eq!(
+            v6,
+            vec!["[2001:db8::1]:4433".parse::<SocketAddr>().unwrap()]
+        );
     }
 
     #[test]
@@ -2923,7 +2935,10 @@ mod tests {
         assert_eq!(u1.port, 443);
         assert_eq!(u1.authority, "realm.example.com");
         assert_eq!(u1.endpoint_path("my-realm", ""), "/v1/my-realm");
-        assert_eq!(u1.endpoint_path("my-realm", "events"), "/v1/my-realm/events");
+        assert_eq!(
+            u1.endpoint_path("my-realm", "events"),
+            "/v1/my-realm/events"
+        );
         assert_eq!(
             u1.endpoint_path("my-realm", "connects/abcd"),
             "/v1/my-realm/connects/abcd"
@@ -2931,7 +2946,10 @@ mod tests {
 
         let u2 = parse_realm_server_url("http://127.0.0.1:8443/prefix/sub/").unwrap();
         assert_eq!(u2.authority, "127.0.0.1:8443");
-        assert_eq!(u2.endpoint_path("r1", "connect"), "/prefix/sub/v1/r1/connect");
+        assert_eq!(
+            u2.endpoint_path("r1", "connect"),
+            "/prefix/sub/v1/r1/connect"
+        );
     }
 
     #[tokio::test]

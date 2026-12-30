@@ -113,7 +113,10 @@ fn read_u32_le(data: &[u8], off: usize) -> u32 {
 
 fn find_zip_eocd(data: &[u8]) -> Result<usize> {
     if data.len() < 22 {
-        return Err(anyhow!("invalid zip: archive too short ({} bytes)", data.len()));
+        return Err(anyhow!(
+            "invalid zip: archive too short ({} bytes)",
+            data.len()
+        ));
     }
     let min_off = data.len().saturating_sub(22 + 65_535);
     for i in (min_off..=data.len() - 22).rev() {
@@ -216,7 +219,9 @@ fn extract_zip_to_dir_with_limits(
     let cd_offset = read_u32_le(data, eocd_pos + 16) as usize;
 
     if disk_num != 0 || cd_disk != 0 || entries_disk != total_entries {
-        return Err(anyhow!("invalid zip: multi-disk archives are not supported"));
+        return Err(anyhow!(
+            "invalid zip: multi-disk archives are not supported"
+        ));
     }
     if total_entries == u16::MAX || cd_size == u32::MAX as usize || cd_offset == u32::MAX as usize {
         return Err(anyhow!("invalid zip: ZIP64 archives are not supported"));
@@ -399,9 +404,7 @@ fn extract_zip_to_dir_with_limits(
         let mut crc = flate2::Crc::new();
         crc.update(&content);
         if crc.sum() != expected_crc {
-            return Err(anyhow!(
-                "invalid zip: CRC-32 mismatch for entry '{name}'"
-            ));
+            return Err(anyhow!("invalid zip: CRC-32 mismatch for entry '{name}'"));
         }
 
         total_uncompressed += content.len();
@@ -420,8 +423,8 @@ fn extract_zip_to_dir_with_limits(
 
     // Unwrap a single top-level directory (GitHub archive zip convention, e.g.
     // `metacubexd-gh-pages/index.html` -> `external_ui/index.html`).
-    let top_entries: Vec<std::fs::DirEntry> = std::fs::read_dir(&tmp_dir)?
-        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let top_entries: Vec<std::fs::DirEntry> =
+        std::fs::read_dir(&tmp_dir)?.collect::<std::result::Result<Vec<_>, _>>()?;
     let src_dir = if top_entries.len() == 1 && top_entries[0].file_type()?.is_dir() {
         top_entries[0].path()
     } else {
@@ -774,9 +777,8 @@ pub fn parse_and_validate(v: &Value) -> Result<ClashApiConfig> {
         None | Some(Value::Null) => None,
         Some(Value::String(s)) if s.trim().is_empty() => None,
         Some(Value::String(s)) => {
-            crate::route::validate_http_url(s).map_err(|e| {
-                anyhow!("experimental.clash_api.external_ui_download_url: {e}")
-            })?;
+            crate::route::validate_http_url(s)
+                .map_err(|e| anyhow!("experimental.clash_api.external_ui_download_url: {e}"))?;
             Some(s.clone())
         }
         Some(_) => {
@@ -1111,12 +1113,12 @@ impl ClashApi {
                         let dns = r.dns_client();
                         if let Some(snapshot) = &ns.dns {
                             match dns.restore_dns_cache_json(snapshot) {
-                                Ok(n) => tracing::debug!(
-                                    "cache_file: restored {n} dns cache entries"
-                                ),
-                                Err(e) => tracing::warn!(
-                                    "cache_file: ignored stored dns cache: {e}"
-                                ),
+                                Ok(n) => {
+                                    tracing::debug!("cache_file: restored {n} dns cache entries")
+                                }
+                                Err(e) => {
+                                    tracing::warn!("cache_file: ignored stored dns cache: {e}")
+                                }
                             }
                         }
                         dns.enable_cache_persistence();
@@ -1256,9 +1258,7 @@ impl ClashApi {
         let api = self.clone();
         tokio::spawn(async move {
             if let Err(e) = api.ensure_external_ui().await {
-                tracing::error!(
-                    "clash_api: external_ui download failed (continuing startup): {e}"
-                );
+                tracing::error!("clash_api: external_ui download failed (continuing startup): {e}");
             }
             let _ = api.ui_download_done.send(true);
         });
@@ -3459,11 +3459,13 @@ mod tests {
             let api = eng.clash_api().unwrap();
             // Switch mode and selector via Clash API.
             assert_eq!(
-                api.dispatch(&req("PATCH", "/configs", &[], b"{\"mode\":\"global\"}")).status,
+                api.dispatch(&req("PATCH", "/configs", &[], b"{\"mode\":\"global\"}"))
+                    .status,
                 204
             );
             assert_eq!(
-                api.dispatch(&req("PUT", "/proxies/sel", &[], b"{\"name\":\"direct2\"}")).status,
+                api.dispatch(&req("PUT", "/proxies/sel", &[], b"{\"name\":\"direct2\"}"))
+                    .status,
                 204
             );
             // Allocate a FakeIP and seed a DNS cache entry.
@@ -3482,8 +3484,7 @@ mod tests {
             let api2 = eng2.clash_api().unwrap();
             assert_eq!(api2.mode(), "global");
             let sel_resp = api2.dispatch(&req("GET", "/proxies/sel", &[], b""));
-            let sel_json: Value =
-                serde_json::from_slice(sel_resp.body.as_ref().unwrap()).unwrap();
+            let sel_json: Value = serde_json::from_slice(sel_resp.body.as_ref().unwrap()).unwrap();
             assert_eq!(sel_json["now"], "direct2");
             let dns2 = eng2.router.dns_client();
             assert_eq!(
@@ -3698,7 +3699,11 @@ mod tests {
             out.extend_from_slice(&compressed);
 
             // Central Directory File Header (46 bytes + name)
-            let version_made_by: u16 = if entry.unix_symlink { (3 << 8) | 20 } else { 20 };
+            let version_made_by: u16 = if entry.unix_symlink {
+                (3 << 8) | 20
+            } else {
+                20
+            };
             let ext_attr: u32 = if entry.unix_symlink {
                 0o120777u32 << 16
             } else {

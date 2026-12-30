@@ -32,9 +32,9 @@ use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, RootCertStore};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Once};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -572,12 +572,7 @@ impl DnsCache {
         let mut lookup = Vec::new();
         let mut wire = Vec::new();
         if !self.disable_cache {
-            for (key, entry) in &self
-                .lookup
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .map
-            {
+            for (key, entry) in &self.lookup.lock().unwrap_or_else(|e| e.into_inner()).map {
                 if !self.disable_expire && now_i >= entry.expires_at {
                     continue;
                 }
@@ -642,8 +637,7 @@ impl DnsCache {
                     continue;
                 }
                 let age = Duration::from_millis(now_ms.saturating_sub(entry.inserted_at_ms));
-                let remaining =
-                    Duration::from_millis(entry.expires_at_ms.saturating_sub(now_ms));
+                let remaining = Duration::from_millis(entry.expires_at_ms.saturating_sub(now_ms));
                 guard.insert_restored(
                     entry.key.clone().into_key(),
                     entry.ips.clone(),
@@ -666,8 +660,7 @@ impl DnsCache {
                     continue;
                 }
                 let age = Duration::from_millis(now_ms.saturating_sub(entry.inserted_at_ms));
-                let remaining =
-                    Duration::from_millis(entry.expires_at_ms.saturating_sub(now_ms));
+                let remaining = Duration::from_millis(entry.expires_at_ms.saturating_sub(now_ms));
                 guard.insert_restored(
                     entry.key.clone().into_key(),
                     entry.response.clone(),

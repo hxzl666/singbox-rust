@@ -396,7 +396,10 @@ fn reject_14_experimental_cache_file_enabled() {
         },
         "outbounds": [{ "type": "direct", "tag": "direct" }]
     });
-    assert!(check(&cfg_dns).is_ok(), "cache_file store_dns must be accepted");
+    assert!(
+        check(&cfg_dns).is_ok(),
+        "cache_file store_dns must be accepted"
+    );
     let cfg_rdrc = json!({
         "experimental": {
             "cache_file": { "enabled": true, "store_rdrc": true }

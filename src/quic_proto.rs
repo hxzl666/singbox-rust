@@ -7598,8 +7598,8 @@ fn parse_hy2_inbound_cfg(v: &Value) -> Result<Hy2InboundCfg> {
         passwords.push(p.to_string());
     }
     let listen = if let Some(ref r) = realm {
-        let explicit_listen = core::s_strict(v, "listen", "hysteria2 inbound")?
-            .filter(|s| !s.is_empty());
+        let explicit_listen =
+            core::s_strict(v, "listen", "hysteria2 inbound")?.filter(|s| !s.is_empty());
         let ip: std::net::IpAddr = match explicit_listen {
             Some(s) => {
                 let ip: std::net::IpAddr = s.parse().map_err(|_| {
@@ -12634,8 +12634,7 @@ mod tests {
                                 let _ = stream.flush().await;
                                 while let Some((kind, data)) = rx.recv().await {
                                     let payload = format!("event: {kind}\ndata: {data}\n\n");
-                                    let chunk =
-                                        format!("{:x}\r\n{}\r\n", payload.len(), payload);
+                                    let chunk = format!("{:x}\r\n{}\r\n", payload.len(), payload);
                                     if stream.write_all(chunk.as_bytes()).await.is_err() {
                                         break;
                                     }
@@ -12745,15 +12744,13 @@ mod tests {
                                     let _ = sess.sse_tx.send(("punch".into(), ev_json));
                                     (rx, sess.addresses.clone())
                                 };
-                                let server_addrs = match tokio::time::timeout(
-                                    Duration::from_secs(5),
-                                    wait_rx,
-                                )
-                                .await
-                                {
-                                    Ok(Ok(fresh)) if !fresh.is_empty() => fresh,
-                                    _ => fallback_addrs,
-                                };
+                                let server_addrs =
+                                    match tokio::time::timeout(Duration::from_secs(5), wait_rx)
+                                        .await
+                                    {
+                                        Ok(Ok(fresh)) if !fresh.is_empty() => fresh,
+                                        _ => fallback_addrs,
+                                    };
                                 write_json_resp(
                                     &mut stream,
                                     200,
@@ -12896,9 +12893,8 @@ mod tests {
             if !obfs_val.is_null() {
                 out_cfg["obfs"] = obfs_val.clone();
             }
-            let client: OutboundRef = Arc::new(
-                build_hy2_outbound(&out_cfg, format!("hy2-out-{realm_id}")).unwrap(),
-            );
+            let client: OutboundRef =
+                Arc::new(build_hy2_outbound(&out_cfg, format!("hy2-out-{realm_id}")).unwrap());
 
             // TCP echo through the realm-punched hy2 QUIC tunnel.
             let mut tcp_s = tokio::time::timeout(
