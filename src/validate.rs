@@ -165,9 +165,11 @@ pub const SUPPORTED_OUTBOUND_TYPES: &[&str] = &[
     "wireguard",
     "openvpn",
     "psiphon",
+    "ssh",
 ];
 
-const DETOUR_OUTBOUND_TYPES: &[&str] = &["shadowsocks", "shadowtls", "snell", "mieru", "naive"];
+const DETOUR_OUTBOUND_TYPES: &[&str] =
+    &["shadowsocks", "shadowtls", "snell", "mieru", "naive", "ssh"];
 
 /// Route-level wired fields.
 const ROUTE_WIRED_KEYS: &[&str] = &["final", "rules", "rule_set"];
@@ -840,6 +842,8 @@ fn wired_field_type(kind: &str, k: &str) -> Option<FieldType> {
         ("hysteria2", "server_ports") => return Some(StrOrList),
         // Hysteria v1 obfs is a string (xplus key), unlike hysteria2's object.
         ("hysteria", "obfs") => return Some(Str),
+        // SSH cipher is Listable[string], unlike OpenVPN's single cipher string.
+        ("ssh", "cipher") => return Some(StrOrList),
         _ => {}
     }
     Some(match k {
@@ -874,8 +878,11 @@ fn wired_field_type(kind: &str, k: &str) -> Option<FieldType> {
         | "tag"
         | "listen"
         | "server"
+        | "user"
         | "username"
         | "password"
+        | "private_key_passphrase"
+        | "client_version"
         | "uuid"
         | "flow"
         | "packet_encoding"
@@ -953,6 +960,10 @@ fn wired_field_type(kind: &str, k: &str) -> Option<FieldType> {
         | "client_cert"
         | "key"
         | "private_key"
+        | "host_key"
+        | "host_key_algorithms"
+        | "mac"
+        | "key_exchange"
         | "client_key"
         | "tls_crypt"
         | "tls_auth" => StrOrList,
@@ -3671,6 +3682,31 @@ pub(crate) fn validate_outbound_schema_for_kind(kind: &str, item: &Value, ctx: &
             false,
             false,
         ),
+        "ssh" => (
+            &[
+                "type",
+                "tag",
+                "server",
+                "server_port",
+                "user",
+                "password",
+                "private_key",
+                "private_key_path",
+                "private_key_passphrase",
+                "host_key",
+                "host_key_algorithms",
+                "client_version",
+                "cipher",
+                "mac",
+                "key_exchange",
+                "detour",
+            ],
+            &[],
+            true,
+            false,
+            false,
+            false,
+        ),
         _ => unreachable!(),
     };
 
@@ -3942,6 +3978,7 @@ fn validate_outbounds(v: &Value, seen_tags: &mut HashSet<String>) -> Result<()> 
             }
             "openvpn" => crate::vpn::validate_openvpn_semantics(item)?,
             "psiphon" => crate::vpn::validate_psiphon_semantics(item)?,
+            "ssh" => crate::proto_ssh::validate_outbound_semantics(item)?,
             _ => {}
         }
     }

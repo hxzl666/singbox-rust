@@ -15,7 +15,7 @@ pub struct Engine {
 const GROUP_KINDS: &[&str] = &["selector", "urltest"];
 /// Outbound types that honour the sing-box `detour` dial field in this
 /// kernel. `detour` on any other type is an explicit error, never ignored.
-const DETOUR_KINDS: &[&str] = &["shadowsocks", "shadowtls", "snell", "mieru", "naive"];
+const DETOUR_KINDS: &[&str] = &["shadowsocks", "shadowtls", "snell", "mieru", "naive", "ssh"];
 /// Inbound types handled by [`serve_inbound`]. Validated eagerly in
 /// [`Engine::new`] so `check` and `run` reject unknown inbound types
 /// identically.
@@ -368,6 +368,9 @@ fn build_outbound(v: &Value, reg: &Registry) -> Result<OutboundRef> {
         return Ok(o);
     }
     if let Some(o) = crate::proto_naive::build_outbound(v, reg)? {
+        return Ok(o);
+    }
+    if let Some(o) = crate::proto_ssh::build_outbound(v, reg)? {
         return Ok(o);
     }
     if let Some(o) = crate::proto_vless_trojan::build_outbound(v)? {

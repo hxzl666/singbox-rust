@@ -40,6 +40,26 @@ x25519-dalek = "=2.0.0-rc.3" # pinned to match boringtun 0.6
 ml-kem = { version = "0.3", features = ["getrandom"] }
 p256 = { version = "0.14.0", default-features = false, features = ["arithmetic", "precomputed-tables", "std"] }
 psiphon-rust = { path = "crates/psiphon-rust" }
+# SSH outbound (sing-box 1.14 `type: "ssh"`): pinned to 0.66.2 matching
+# Cargo.lock / psiphon-rust (already cached offline). Uses `ring` instead of
+# default `aws-lc-rs` to avoid CMake/aws-lc-sys bloat (`ring` + `flate2` are
+# already in tree via rustls/flate2); enables AES/DH/ECDH/ML-KEM/SHA-1 plus
+# RSA/ECDSA/encrypted-key features to match upstream Go SSH key/algo coverage.
+russh = { version = "0.66.2", default-features = false, features = [
+    "flate2",
+    "ring",
+    "cipher-aes-cbc",
+    "cipher-aes-ctr",
+    "cipher-aes-gcm",
+    "kex-dh",
+    "kex-ecdh",
+    "kex-mlkem",
+    "kex-mlkem-nistp",
+    "key-ecdsa",
+    "key-rsa",
+    "key-encryption",
+    "hash-sha1",
+] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 libc = "0.2"
