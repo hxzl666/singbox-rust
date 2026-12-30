@@ -167,7 +167,6 @@ impl WarpAccountState {
 
 #[derive(Clone, Debug)]
 pub(crate) struct ParsedWarpConfig {
-    pub tag: String,
     pub mode: WarpMode,
     pub direct_outbound: Option<String>,
     pub dns_server: Option<String>,
@@ -282,7 +281,7 @@ pub(crate) fn parse_warp_config(v: &Value, ctx: &str) -> Result<ParsedWarpConfig
         .ok_or_else(|| anyhow!("{ctx} must be a JSON object"))?;
     check_unknown_keys(obj, WARP_TOP_KEYS, ctx)?;
 
-    let tag = s_strict(v, "tag", ctx)?.unwrap_or("").to_string();
+    let _tag = s_strict(v, "tag", ctx)?.unwrap_or("");
 
     let mode_str = s_strict(v, "mode", ctx)?
         .filter(|s| !s.is_empty())
@@ -536,7 +535,6 @@ pub(crate) fn parse_warp_config(v: &Value, ctx: &str) -> Result<ParsedWarpConfig
         .collect();
 
     Ok(ParsedWarpConfig {
-        tag,
         mode,
         direct_outbound,
         dns_server,
@@ -815,7 +813,11 @@ impl WarpOutbound {
             reserved: cfg.reserved,
         };
         let local_ips: Vec<IpAddr> = cfg.local_addrs.iter().map(|(ip, _)| *ip).collect();
-        let inner_wg = WgOutbound::from_parts(
+        let bootstrap_ip = match cfg.bootstrap_dns.as_deref() {
+            Some(b) => parse_bootstrap_ip_literal(b)?,
+            None => None,
+        };
+        let inner_wg = WgOutbound::from_parts_with_bootstrap(
             wg_tag.clone(),
             cfg.private_key,
             vec![peer],
@@ -824,6 +826,7 @@ impl WarpOutbound {
             0,
             cfg.udp_timeout,
             true,
+            bootstrap_ip,
         );
         let wg_ob: OutboundRef = inner_wg.clone();
 
@@ -941,7 +944,42 @@ impl WarpOutbound {
             original_domain: Some(host.to_string()),
             is_bootstrap: false,
         };
-        let ips = if let Some(dns) = dns_opt {
+        let ips = if self.mode == WarpMode::WarpDual
+            && self.dns_server.is_none()
+            && dns_opt.as_ref().map_or(true, |d| d.is_default_local())
+        {
+            // Leak surface 4: in warp-dual mode without an explicit non-local dns_server,
+            // query Cloudflare IP-literal DNS strictly through the WG tunnel (zero physical NIC DNS).
+            let v4_dns: SocketAddr = "1.1.1.1:53".parse().unwrap();
+            let v6_dns: SocketAddr = "[2606:4700:4700::1111]:53".parse().unwrap();
+            match crate::dns::query_udp_via_outbound(&self.wg_ob, &self.wg_tag, v4_dns, host, strat)
+                .await
+            {
+                Ok(v) if !v.is_empty() => v,
+                Err(e1) => crate::dns::query_udp_via_outbound(
+                    &self.wg_ob,
+                    &self.wg_tag,
+                    v6_dns,
+                    host,
+                    strat,
+                )
+                .await
+                .map_err(|e2| {
+                    anyhow!(
+                        "warp-dual '{}' tunnel DNS failed for '{host}': v4={e1}; v6={e2}",
+                        self.tag
+                    )
+                })?,
+                Ok(_) => crate::dns::query_udp_via_outbound(
+                    &self.wg_ob,
+                    &self.wg_tag,
+                    v6_dns,
+                    host,
+                    strat,
+                )
+                .await?,
+            }
+        } else if let Some(dns) = dns_opt {
             dns.lookup_with_constraint(host, self.dns_server.as_deref(), strat, &dns_ctx)
                 .await?
         } else {
@@ -1356,6 +1394,674 @@ pub fn build_outbound(v: &Value, reg: &Registry) -> Result<Option<OutboundRef>> 
     }
     let ob = WarpOutbound::from_config(v, reg)?;
     Ok(Some(Arc::new(ob)))
+}
+
+// ============================================================================
+// Pure Rust Cloudflare WARP Device Registration, Rotation & Status CLI (§2.5)
+// ============================================================================
+
+const DEFAULT_WARP_API_VERSION: &str = "v0a2158";
+const WARP_API_HOST: &str = "api.cloudflareclient.com";
+const WARP_API_PORT: u16 = 443;
+
+fn rfc3339_utc_now() -> String {
+    let dur = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    let secs = dur.as_secs();
+    let millis = dur.subsec_millis();
+    let days = (secs / 86400) as i64;
+    let rem = secs % 86400;
+    let hour = rem / 3600;
+    let min = (rem % 3600) / 60;
+    let sec = rem % 60;
+    // Howard Hinnant civil-from-days algorithm (Gregorian UTC).
+    let z = days + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = (z - era * 146097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    format!("{year:04}-{m:02}-{d:02}T{hour:02}:{min:02}:{sec:02}.{millis:03}Z")
+}
+
+fn warp_tls_config() -> Arc<rustls::ClientConfig> {
+    let _ = crate::tls_util::ring_provider().install_default();
+    let mut roots = rustls::RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    Arc::new(
+        rustls::ClientConfig::builder_with_provider(Arc::new(crate::tls_util::ring_provider()))
+            .with_protocol_versions(&[&rustls::version::TLS12, &rustls::version::TLS13])
+            .expect("tls versions")
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+    )
+}
+
+fn decode_chunked_body(raw: &[u8]) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut pos = 0;
+    loop {
+        let crlf = raw[pos..]
+            .windows(2)
+            .position(|w| w == b"\r\n")
+            .ok_or_else(|| anyhow!("warp api: malformed chunked response (missing size CRLF)"))?;
+        let size_line = std::str::from_utf8(&raw[pos..pos + crlf])?;
+        let size_hex = size_line.split(';').next().unwrap_or("").trim();
+        let size = usize::from_str_radix(size_hex, 16)
+            .map_err(|e| anyhow!("warp api: bad chunk size '{size_hex}': {e}"))?;
+        pos += crlf + 2;
+        if size == 0 {
+            break;
+        }
+        if pos + size + 2 > raw.len() {
+            return Err(anyhow!("warp api: truncated chunked body"));
+        }
+        out.extend_from_slice(&raw[pos..pos + size]);
+        pos += size + 2;
+    }
+    Ok(out)
+}
+
+async fn warp_api_request(
+    method: &str,
+    path: &str,
+    bearer_token: Option<&str>,
+    body: Option<&[u8]>,
+) -> Result<(u16, Vec<u8>)> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    // Resolve api.cloudflareclient.com strictly through isolated BootstrapResolver.
+    let resolver = crate::dns::BootstrapResolver::new(
+        "warp-cli",
+        std::iter::once(WARP_API_HOST.to_string()),
+        None,
+    );
+    let addrs = resolver.resolve(WARP_API_HOST, WARP_API_PORT).await?;
+    let target = *addrs
+        .first()
+        .ok_or_else(|| anyhow!("warp api: no IP returned for {WARP_API_HOST}"))?;
+
+    let tcp = tokio::time::timeout(
+        Duration::from_secs(15),
+        tokio::net::TcpStream::connect(target),
+    )
+    .await
+    .map_err(|_| anyhow!("warp api connect timeout ({target})"))??;
+    let sni = rustls::pki_types::ServerName::try_from(WARP_API_HOST.to_string())
+        .map_err(|_| anyhow!("invalid SNI {WARP_API_HOST}"))?;
+    let connector = tokio_rustls::TlsConnector::from(warp_tls_config());
+    let mut tls = tokio::time::timeout(Duration::from_secs(15), connector.connect(sni, tcp))
+        .await
+        .map_err(|_| anyhow!("warp api TLS handshake timeout"))??;
+
+    let mut req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {WARP_API_HOST}\r\nUser-Agent: okhttp/3.12.1\r\nCF-Client-Version: a-6.11-2223\r\nAccept: application/json\r\nConnection: close\r\n"
+    );
+    if let Some(tok) = bearer_token {
+        req.push_str(&format!("Authorization: Bearer {tok}\r\n"));
+    }
+    if let Some(b) = body {
+        req.push_str("Content-Type: application/json; charset=UTF-8\r\n");
+        req.push_str(&format!("Content-Length: {}\r\n", b.len()));
+    }
+    req.push_str("\r\n");
+
+    tokio::time::timeout(Duration::from_secs(20), async {
+        tls.write_all(req.as_bytes()).await?;
+        if let Some(b) = body {
+            tls.write_all(b).await?;
+        }
+        tls.flush().await?;
+        let mut raw = Vec::with_capacity(4096);
+        tls.read_to_end(&mut raw).await?;
+        Ok::<_, anyhow::Error>(raw)
+    })
+    .await
+    .map_err(|_| anyhow!("warp api I/O timeout"))?
+    .and_then(|raw| {
+        let hdr_end = raw
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .ok_or_else(|| anyhow!("warp api: malformed HTTP response"))?;
+        let hdr_str = std::str::from_utf8(&raw[..hdr_end])?;
+        let status_line = hdr_str.split("\r\n").next().unwrap_or("");
+        let status: u16 = status_line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|c| c.parse().ok())
+            .ok_or_else(|| anyhow!("warp api: bad HTTP status line '{status_line}'"))?;
+        let is_chunked = hdr_str.lines().any(|l| {
+            l.to_ascii_lowercase().starts_with("transfer-encoding:")
+                && l.to_ascii_lowercase().contains("chunked")
+        });
+        let raw_body = &raw[hdr_end + 4..];
+        let body = if is_chunked {
+            decode_chunked_body(raw_body)?
+        } else {
+            raw_body.to_vec()
+        };
+        Ok((status, body))
+    })
+}
+
+fn normalize_warp_endpoint(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(anyhow!("warp api response: empty peer endpoint"));
+    }
+    let normalized = if let Some(host) = trimmed.strip_suffix(":0") {
+        format!("{host}:2408")
+    } else if trimmed.starts_with('[') {
+        if trimmed.contains("]:") {
+            trimmed.to_string()
+        } else {
+            format!("{trimmed}:2408")
+        }
+    } else if trimmed.matches(':').count() == 1 {
+        trimmed.to_string()
+    } else if trimmed.contains(':') {
+        // Bare IPv6 literal without port.
+        format!("[{trimmed}]:2408")
+    } else {
+        format!("{trimmed}:2408")
+    };
+    let _ = parse_wg_endpoint(&normalized)?;
+    Ok(normalized)
+}
+
+fn normalize_cidr(raw: &str, expect_v4: bool) -> Result<String> {
+    let trimmed = raw.trim();
+    let (ip, pfx) = parse_cidr(trimmed)
+        .ok_or_else(|| anyhow!("warp api response: invalid IP/CIDR '{trimmed}'"))?;
+    if expect_v4 && !ip.is_ipv4() {
+        return Err(anyhow!(
+            "warp api response: expected IPv4 address, got '{trimmed}'"
+        ));
+    }
+    if !expect_v4 && !ip.is_ipv6() {
+        return Err(anyhow!(
+            "warp api response: expected IPv6 address, got '{trimmed}'"
+        ));
+    }
+    Ok(format!("{ip}/{pfx}"))
+}
+
+/// Strictly parse Cloudflare WARP `/reg` JSON response into [`WarpAccountState`].
+/// Zero fabricated defaults: `reserved` MUST come from base64-decoding `config.client_id`
+/// (first 3 bytes); `addresses.v4`/`v6` MUST come from server allocation (never hardcoded).
+pub(crate) fn parse_warp_reg_response(
+    resp: &Value,
+    api_version: &str,
+    private_key: &str,
+    public_key: &str,
+    endpoint_override: Option<&str>,
+) -> Result<WarpAccountState> {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+
+    let device_id = resp
+        .get("id")
+        .and_then(|x| x.as_str())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow!("warp api response: missing non-empty 'id'"))?
+        .to_string();
+    let access_token = resp
+        .get("token")
+        .and_then(|x| x.as_str())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow!("warp api response: missing non-empty 'token'"))?
+        .to_string();
+    let config = resp
+        .get("config")
+        .and_then(|x| x.as_object())
+        .ok_or_else(|| anyhow!("warp api response: missing 'config' object"))?;
+    let client_id = config
+        .get("client_id")
+        .and_then(|x| x.as_str())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow!("warp api response: missing 'config.client_id'"))?
+        .to_string();
+    let cid_bytes = STANDARD
+        .decode(client_id.trim())
+        .map_err(|e| anyhow!("warp api response: invalid base64 config.client_id: {e}"))?;
+    if cid_bytes.len() < 3 {
+        return Err(anyhow!(
+            "warp api response: config.client_id decoded length {} < 3 (cannot derive reserved)",
+            cid_bytes.len()
+        ));
+    }
+    let reserved = [cid_bytes[0], cid_bytes[1], cid_bytes[2]];
+
+    let peer0 = config
+        .get("peers")
+        .and_then(|x| x.as_array())
+        .and_then(|a| a.first())
+        .ok_or_else(|| anyhow!("warp api response: missing config.peers[0]"))?;
+    let peer_public_key = peer0
+        .get("public_key")
+        .and_then(|x| x.as_str())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow!("warp api response: missing config.peers[0].public_key"))?
+        .to_string();
+    let _ = b64_key(&peer_public_key)
+        .map_err(|e| anyhow!("warp api response: invalid peer public_key: {e}"))?;
+
+    let ep_raw = if let Some(ov) = endpoint_override {
+        let _ = parse_wg_endpoint(ov)?;
+        ov.to_string()
+    } else {
+        let host = peer0
+            .get("endpoint")
+            .and_then(|e| e.get("host"))
+            .and_then(|x| x.as_str())
+            .ok_or_else(|| anyhow!("warp api response: missing config.peers[0].endpoint.host"))?;
+        normalize_warp_endpoint(host)?
+    };
+
+    let addrs = config
+        .get("interface")
+        .and_then(|i| i.get("addresses"))
+        .and_then(|a| a.as_object())
+        .ok_or_else(|| anyhow!("warp api response: missing config.interface.addresses"))?;
+    let v4 = addrs
+        .get("v4")
+        .and_then(|x| x.as_str())
+        .filter(|s| !s.is_empty())
+        .map(|s| normalize_cidr(s, true))
+        .transpose()?;
+    let v6 = addrs
+        .get("v6")
+        .and_then(|x| x.as_str())
+        .filter(|s| !s.is_empty())
+        .map(|s| normalize_cidr(s, false))
+        .transpose()?;
+    if v4.is_none() && v6.is_none() {
+        return Err(anyhow!(
+            "warp api response: config.interface.addresses contains neither v4 nor v6"
+        ));
+    }
+
+    Ok(WarpAccountState {
+        schema_version: 1,
+        api_version: api_version.to_string(),
+        registered_at: rfc3339_utc_now(),
+        device_id,
+        access_token,
+        client_id,
+        private_key: private_key.to_string(),
+        public_key: public_key.to_string(),
+        peer_public_key,
+        endpoint: ep_raw,
+        addresses: WarpAccountAddresses { v4, v6 },
+        reserved,
+    })
+}
+
+/// Atomically persist [`WarpAccountState`] with `0700` parent directory and `0600` file mode.
+pub(crate) fn save_state_atomic(path: &Path, state: &WarpAccountState) -> Result<()> {
+    use std::io::Write;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if !parent.exists() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| anyhow!("failed to create directory '{}': {e}", parent.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+
+    let tmp_name = format!(
+        ".{}.tmp.{}",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("warp-account.json"),
+        std::process::id()
+    );
+    let tmp_path = parent.join(tmp_name);
+    let json_bytes = format!("{}\n", serde_json::to_string_pretty(state)?);
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts
+        .open(&tmp_path)
+        .map_err(|e| anyhow!("failed to create temp file '{}': {e}", tmp_path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
+    }
+    f.write_all(json_bytes.as_bytes())?;
+    f.sync_all()?;
+    drop(f);
+
+    std::fs::rename(&tmp_path, path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp_path);
+        anyhow!("failed to rename '{}' -> '{}': {e}", tmp_path.display(), path.display())
+    })?;
+    Ok(())
+}
+
+async fn register_single_device(
+    api_version: &str,
+    endpoint_override: Option<&str>,
+) -> Result<WarpAccountState> {
+    eprintln!(
+        "Notice: Registering a single personal Cloudflare WARP device via {WARP_API_HOST}/{api_version}/reg."
+    );
+    eprintln!(
+        "By proceeding, you agree to Cloudflare WARP Terms of Service (personal device use only; bulk registration/pooling is prohibited)."
+    );
+    let kp = crate::generate::generate_wg_keypair();
+    let payload = serde_json::json!({
+        "key": kp.public_key,
+        "install_id": "",
+        "fcm_token": "",
+        "tos": rfc3339_utc_now(),
+        "model": "PC",
+        "type": "Android",
+        "locale": "en_US",
+    });
+    let body_bytes = serde_json::to_vec(&payload)?;
+    let path = format!("/{api_version}/reg");
+    let (status, resp_body) = warp_api_request("POST", &path, None, Some(&body_bytes)).await?;
+    if status != 200 {
+        let snippet = String::from_utf8_lossy(&resp_body);
+        return Err(anyhow!(
+            "warp register failed with HTTP {status}: {}",
+            &snippet[..snippet.len().min(300)]
+        ));
+    }
+    let resp_json: Value = serde_json::from_slice(&resp_body)
+        .map_err(|e| anyhow!("warp register returned invalid JSON: {e}"))?;
+    parse_warp_reg_response(
+        &resp_json,
+        api_version,
+        &kp.private_key,
+        &kp.public_key,
+        endpoint_override,
+    )
+}
+
+async fn probe_warp_state_handshake(state: &WarpAccountState) -> Result<()> {
+    let priv_key = b64_key(&state.private_key)?;
+    let peer_pub = b64_key(&state.peer_public_key)?;
+    let ep = parse_wg_endpoint(&state.endpoint)?;
+    let mut local_ips = Vec::new();
+    let mut allowed_ips = Vec::new();
+    if let Some(ref v4) = state.addresses.v4 {
+        if let Some((ip, _)) = parse_cidr(v4) {
+            local_ips.push(ip);
+            allowed_ips.push((IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0));
+        }
+    }
+    if let Some(ref v6) = state.addresses.v6 {
+        if let Some((ip, _)) = parse_cidr(v6) {
+            local_ips.push(ip);
+            allowed_ips.push((IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0));
+        }
+    }
+    let wg = WgOutbound::from_parts(
+        "warp-rotate-probe#wg".into(),
+        priv_key,
+        vec![WgPeer {
+            public_key: peer_pub,
+            endpoint: Some(ep),
+            allowed_ips,
+            preshared_key: None,
+            keepalive: Some(25),
+            reserved: state.reserved,
+        }],
+        local_ips,
+        1280,
+        0,
+        Duration::from_secs(10),
+        true,
+    );
+    let probe_target: Addr = if state.addresses.v4.is_some() {
+        Addr::Socket("1.1.1.1:443".parse().unwrap())
+    } else {
+        Addr::Socket("[2606:4700:4700::1111]:443".parse().unwrap())
+    };
+    let ctx = DialContext {
+        constraint: EgressConstraint::TunnelOnly {
+            tag: "warp-rotate-probe#wg".into(),
+        },
+        ..Default::default()
+    };
+    tokio::time::timeout(Duration::from_secs(10), wg.dial_tcp_ctx(&probe_target, &ctx))
+        .await
+        .map_err(|_| anyhow!("warp rotate probe timed out after 10s"))??;
+    Ok(())
+}
+
+/// CLI entrypoint for `sing-box warp <register|rotate|status>`.
+pub async fn run_cli(args: &[String]) -> Result<()> {
+    let sub = args
+        .first()
+        .map(String::as_str)
+        .ok_or_else(|| anyhow!("usage: sing-box warp <register|rotate|status> [options]"))?;
+    let rest = &args[1..];
+
+    // Anti-abuse guardrail: explicitly reject any bulk/pool flags.
+    for tok in rest {
+        if matches!(
+            tok.as_str(),
+            "--count" | "--batch" | "--pool" | "-n" | "--loop"
+        ) || tok.starts_with("--count=")
+            || tok.starts_with("--batch=")
+            || tok.starts_with("--pool=")
+        {
+            return Err(anyhow!(
+                "warp cli: bulk registration / account pooling flag '{tok}' is strictly prohibited"
+            ));
+        }
+    }
+
+    match sub {
+        "register" => {
+            let mut output: Option<String> = None;
+            let mut api_version = DEFAULT_WARP_API_VERSION.to_string();
+            let mut endpoint_override: Option<String> = None;
+            let mut force = false;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--output" | "-o" => {
+                        output = Some(
+                            rest.get(i + 1)
+                                .cloned()
+                                .ok_or_else(|| anyhow!("warp register: --output needs path"))?,
+                        );
+                        i += 2;
+                    }
+                    "--api-version" => {
+                        api_version = rest
+                            .get(i + 1)
+                            .cloned()
+                            .ok_or_else(|| anyhow!("warp register: --api-version needs value"))?;
+                        i += 2;
+                    }
+                    "--endpoint" => {
+                        let ep = rest
+                            .get(i + 1)
+                            .cloned()
+                            .ok_or_else(|| anyhow!("warp register: --endpoint needs host:port"))?;
+                        let _ = parse_wg_endpoint(&ep)?;
+                        endpoint_override = Some(ep);
+                        i += 2;
+                    }
+                    "--force" => {
+                        force = true;
+                        i += 1;
+                    }
+                    other => {
+                        return Err(anyhow!("warp register: unknown argument '{other}'"));
+                    }
+                }
+            }
+            let out_str = output.ok_or_else(|| {
+                anyhow!(
+                    "warp register: missing --output <path> (usage: sing-box warp register --output <path> [--api-version v0a2158] [--endpoint host:port] [--force])"
+                )
+            })?;
+            let out_path = Path::new(&out_str);
+            if out_path.exists() && !force {
+                return Err(anyhow!(
+                    "warp register: output file '{}' already exists (pass --force to overwrite)",
+                    out_path.display()
+                ));
+            }
+            let state = register_single_device(&api_version, endpoint_override.as_deref()).await?;
+            save_state_atomic(out_path, &state)?;
+            println!(
+                "WARP device registered: device_id={} endpoint={} v4={} v6={} reserved={:?} saved={}",
+                state.device_id,
+                state.endpoint,
+                state.addresses.v4.as_deref().unwrap_or("-"),
+                state.addresses.v6.as_deref().unwrap_or("-"),
+                state.reserved,
+                out_path.display()
+            );
+            Ok(())
+        }
+        "rotate" => {
+            let mut state_file: Option<String> = None;
+            let mut api_version: Option<String> = None;
+            let mut endpoint_override: Option<String> = None;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--state-file" | "-f" => {
+                        state_file = Some(
+                            rest.get(i + 1)
+                                .cloned()
+                                .ok_or_else(|| anyhow!("warp rotate: --state-file needs path"))?,
+                        );
+                        i += 2;
+                    }
+                    "--api-version" => {
+                        api_version = Some(
+                            rest.get(i + 1)
+                                .cloned()
+                                .ok_or_else(|| anyhow!("warp rotate: --api-version needs value"))?,
+                        );
+                        i += 2;
+                    }
+                    "--endpoint" => {
+                        let ep = rest
+                            .get(i + 1)
+                            .cloned()
+                            .ok_or_else(|| anyhow!("warp rotate: --endpoint needs host:port"))?;
+                        let _ = parse_wg_endpoint(&ep)?;
+                        endpoint_override = Some(ep);
+                        i += 2;
+                    }
+                    other => return Err(anyhow!("warp rotate: unknown argument '{other}'")),
+                }
+            }
+            let sf = state_file.ok_or_else(|| {
+                anyhow!("warp rotate: missing --state-file <path>")
+            })?;
+            let path = Path::new(&sf);
+            let old = WarpAccountState::load_checked(path, "warp rotate")?;
+            let api_ver = api_version
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .or_else(|| (!old.api_version.is_empty()).then_some(old.api_version.as_str()))
+                .unwrap_or(DEFAULT_WARP_API_VERSION);
+
+            let new_state = register_single_device(api_ver, endpoint_override.as_deref()).await?;
+            let staging_path = Path::new(&format!("{sf}.staging")).to_path_buf();
+            save_state_atomic(&staging_path, &new_state)?;
+
+            // Probe real WireGuard connectivity before replacing active state file.
+            if let Err(e) = probe_warp_state_handshake(&new_state).await {
+                let _ = std::fs::remove_file(&staging_path);
+                return Err(anyhow!(
+                    "warp rotate: new device probe failed, kept original state untouched: {e}"
+                ));
+            }
+
+            let prev_path = Path::new(&format!("{sf}.prev")).to_path_buf();
+            save_state_atomic(&prev_path, &old)?;
+            std::fs::rename(&staging_path, path)?;
+
+            // Best-effort revoke old device.
+            if !old.device_id.is_empty() && !old.access_token.is_empty() {
+                let del_path = format!("/{api_ver}/reg/{}", old.device_id);
+                if let Err(e) =
+                    warp_api_request("DELETE", &del_path, Some(&old.access_token), None).await
+                {
+                    tracing::warn!(
+                        old_device_id = %old.device_id,
+                        error = %e,
+                        "warp rotate: best-effort revocation of old device failed"
+                    );
+                }
+            }
+            println!(
+                "WARP device rotated: old={} new={} endpoint={} saved={}",
+                old.device_id,
+                new_state.device_id,
+                new_state.endpoint,
+                path.display()
+            );
+            Ok(())
+        }
+        "status" => {
+            let mut state_file: Option<String> = None;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--state-file" | "-f" => {
+                        state_file = Some(
+                            rest.get(i + 1)
+                                .cloned()
+                                .ok_or_else(|| anyhow!("warp status: --state-file needs path"))?,
+                        );
+                        i += 2;
+                    }
+                    other => return Err(anyhow!("warp status: unknown argument '{other}'")),
+                }
+            }
+            let sf = state_file.ok_or_else(|| {
+                anyhow!("warp status: missing --state-file <path>")
+            })?;
+            let path = Path::new(&sf);
+            let state = WarpAccountState::load_checked(path, "warp status")?;
+            println!("state_file: {}", path.display());
+            println!("schema_version: {}", state.schema_version);
+            println!("api_version: {}", state.api_version);
+            println!("registered_at: {}", state.registered_at);
+            println!("device_id: {}", state.device_id);
+            println!("endpoint: {}", state.endpoint);
+            println!(
+                "addresses.v4: {}",
+                state.addresses.v4.as_deref().unwrap_or("-")
+            );
+            println!(
+                "addresses.v6: {}",
+                state.addresses.v6.as_deref().unwrap_or("-")
+            );
+            println!("reserved: {:?}", state.reserved);
+            Ok(())
+        }
+        other => Err(anyhow!(
+            "warp: unknown subcommand '{other}' (expected 'register', 'rotate', or 'status')"
+        )),
+    }
 }
 
 #[cfg(test)]
@@ -1887,5 +2593,326 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(dom.tag(), "direct");
+    }
+
+    #[tokio::test]
+    async fn dns_leak_surfaces_bootstrap_detour_tc_and_cache_isolation() {
+        // 1. Leak Surface 5: BootstrapResolver refuses non-endpoint hosts and resolves whitelisted IP/host.
+        let boot = crate::dns::BootstrapResolver::new(
+            "warp-out#wg",
+            vec!["engage.cloudflareclient.com".to_string()],
+            None,
+        );
+        let denied = boot.resolve("evil.example.com", 443).await;
+        assert!(denied.is_err());
+        assert!(
+            denied
+                .unwrap_err()
+                .to_string()
+                .contains("refused non-endpoint host"),
+            "expected whitelist refusal"
+        );
+        // IP literal passes directly.
+        let ip_ok = boot.resolve("162.159.192.1", 2408).await.unwrap();
+        assert_eq!(ip_ok, vec!["162.159.192.1:2408".parse().unwrap()]);
+
+        // 2. Leak Surfaces 3, 4, 6: DNS server with `detour` routes UDP via detoured outbound,
+        //    TC-truncated UDP falls back to TCP over the EXACT SAME detoured outbound,
+        //    and cache is isolated per egress_scope!
+        struct DnsDetourMock {
+            tag: String,
+            udp_calls: AtomicUsize,
+            tcp_calls: AtomicUsize,
+            return_tc_on_udp: bool,
+            reply_ip: [u8; 4],
+        }
+        struct DnsMockUdp {
+            reply: tokio::sync::Mutex<Option<Vec<u8>>>,
+            return_tc: bool,
+            reply_ip: [u8; 4],
+        }
+        fn make_dns_a_reply(req: &[u8], ip: [u8; 4], tc: bool) -> Vec<u8> {
+            // Minimal valid DNS A reply echoing query ID and question section.
+            let mut out = Vec::new();
+            out.extend_from_slice(&req[0..2]); // ID
+            let flags: u16 = if tc { 0x8380 } else { 0x8180 }; // QR=1, RD=1, RA=1, optional TC=1
+            out.extend_from_slice(&flags.to_be_bytes());
+            out.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT=1
+            out.extend_from_slice(&(if tc { 0u16 } else { 1u16 }).to_be_bytes()); // ANCOUNT
+            out.extend_from_slice(&0u16.to_be_bytes()); // NSCOUNT
+            out.extend_from_slice(&0u16.to_be_bytes()); // ARCOUNT
+            // Copy question section
+            let mut pos = 12;
+            while pos < req.len() && req[pos] != 0 {
+                pos += 1 + req[pos] as usize;
+            }
+            let q_end = (pos + 5).min(req.len());
+            out.extend_from_slice(&req[12..q_end]);
+            if !tc {
+                out.extend_from_slice(&[0xC0, 0x0C]); // name pointer to offset 12
+                out.extend_from_slice(&1u16.to_be_bytes()); // TYPE A
+                out.extend_from_slice(&1u16.to_be_bytes()); // CLASS IN
+                out.extend_from_slice(&60u32.to_be_bytes()); // TTL 60
+                out.extend_from_slice(&4u16.to_be_bytes()); // RDLENGTH 4
+                out.extend_from_slice(&ip);
+            }
+            out
+        }
+        #[async_trait]
+        impl UdpSession for DnsMockUdp {
+            async fn send(&self, _dest: &Addr, data: &[u8]) -> Result<()> {
+                let resp = make_dns_a_reply(data, self.reply_ip, self.return_tc);
+                *self.reply.lock().await = Some(resp);
+                Ok(())
+            }
+            async fn recv(&self) -> Result<(Addr, Vec<u8>)> {
+                let resp = self
+                    .reply
+                    .lock()
+                    .await
+                    .take()
+                    .ok_or_else(|| anyhow!("no reply"))?;
+                Ok((Addr::Socket("1.1.1.1:53".parse().unwrap()), resp))
+            }
+        }
+        #[async_trait]
+        impl Outbound for DnsDetourMock {
+            fn tag(&self) -> &str {
+                &self.tag
+            }
+            fn kind(&self) -> &str {
+                "warp"
+            }
+            async fn dial_tcp(&self, _dest: &Addr) -> Result<BoxStream> {
+                bail!("unexpected non-ctx dial_tcp")
+            }
+            async fn dial_tcp_ctx(&self, _dest: &Addr, ctx: &DialContext) -> Result<BoxStream> {
+                ctx.constraint.check_tunnel(&self.tag)?;
+                self.tcp_calls.fetch_add(1, Ordering::SeqCst);
+                let (client, mut server) = tokio::io::duplex(2048);
+                let ip = self.reply_ip;
+                tokio::spawn(async move {
+                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                    if let Ok(len) = server.read_u16().await {
+                        let mut req = vec![0u8; len as usize];
+                        if server.read_exact(&mut req).await.is_ok() {
+                            let resp = make_dns_a_reply(&req, ip, false);
+                            let _ = server.write_u16(resp.len() as u16).await;
+                            let _ = server.write_all(&resp).await;
+                            let _ = server.flush().await;
+                        }
+                    }
+                });
+                Ok(Box::pin(client))
+            }
+            async fn dial_udp(&self, _dest: &Addr) -> Result<Box<dyn UdpSession>> {
+                bail!("unexpected non-ctx dial_udp")
+            }
+            async fn dial_udp_ctx(
+                &self,
+                _dest: &Addr,
+                ctx: &DialContext,
+            ) -> Result<Box<dyn UdpSession>> {
+                ctx.constraint.check_tunnel(&self.tag)?;
+                self.udp_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(Box::new(DnsMockUdp {
+                    reply: tokio::sync::Mutex::new(None),
+                    return_tc: self.return_tc_on_udp,
+                    reply_ip: self.reply_ip,
+                }))
+            }
+        }
+
+        let mock_ob = Arc::new(DnsDetourMock {
+            tag: "warp-out".into(),
+            udp_calls: AtomicUsize::new(0),
+            tcp_calls: AtomicUsize::new(0),
+            return_tc_on_udp: true,
+            reply_ip: [203, 0, 113, 42],
+        });
+        let mut reg = Registry::default();
+        reg.outbounds.insert("warp-out".into(), mock_ob.clone());
+        reg.order.push("warp-out".into());
+
+        let dns = crate::dns::DnsClient::new(&json!({
+            "dns": {
+                "servers": [{
+                    "type": "udp",
+                    "tag": "warp-dns",
+                    "server": "1.1.1.1",
+                    "server_port": 53,
+                    "detour": "warp-out"
+                }],
+                "final": "warp-dns"
+            }
+        }))
+        .unwrap();
+        dns.attach_registry(reg);
+
+        // Query via DirectOnly vs TunnelOnly scopes -> both hit detoured UDP + TC->TCP fallback,
+        // and different egress scopes DO NOT share cache entries!
+        let ctx_a = DialContext {
+            constraint: EgressConstraint::TunnelOnly {
+                tag: "scope-a".into(),
+            },
+            ..Default::default()
+        };
+        let ctx_b = DialContext {
+            constraint: EgressConstraint::TunnelOnly {
+                tag: "scope-b".into(),
+            },
+            ..Default::default()
+        };
+        let ips_a = dns
+            .lookup_with_constraint("isolated.test", Some("warp-dns"), "ipv4_only", &ctx_a)
+            .await
+            .unwrap();
+        assert_eq!(ips_a, vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 42))]);
+        assert_eq!(mock_ob.udp_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(mock_ob.tcp_calls.load(Ordering::SeqCst), 1); // TC fallback stayed on detour!
+
+        // Repeat same scope -> cache hit (no new upstream calls).
+        let _ = dns
+            .lookup_with_constraint("isolated.test", Some("warp-dns"), "ipv4_only", &ctx_a)
+            .await
+            .unwrap();
+        assert_eq!(mock_ob.udp_calls.load(Ordering::SeqCst), 1);
+
+        // Different scope -> cache miss (isolated!), triggers new upstream call.
+        let _ = dns
+            .lookup_with_constraint("isolated.test", Some("warp-dns"), "ipv4_only", &ctx_b)
+            .await
+            .unwrap();
+        assert_eq!(mock_ob.udp_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(mock_ob.tcp_calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn route_resolve_explicit_server_fail_closed_for_tunnel() {
+        let mut reg = Registry::default();
+        let warp_mock = MockOutbound::new("warp-out", "warp", false, Duration::ZERO);
+        reg.outbounds.insert("warp-out".into(), warp_mock);
+        reg.order.push("warp-out".into());
+
+        // Hosts server with no entry for missing.test -> resolve fails.
+        let cfg = json!({
+            "dns": {
+                "servers": [{ "type": "hosts", "tag": "empty-hosts", "predefined": {} }],
+                "final": "empty-hosts"
+            },
+            "route": {
+                "final": "warp-out",
+                "rules": [
+                    { "action": "resolve", "server": "empty-hosts" }
+                ]
+            }
+        });
+        let router = crate::route::Router::new(&cfg, reg).unwrap();
+        let res = router
+            .route_decision(
+                "in",
+                &Addr::Domain("missing.test".into(), 443),
+                &crate::route::RouteContext::default(),
+            )
+            .await;
+        assert!(res.is_err());
+        assert!(
+            res.unwrap_err().to_string().contains("fail-closed"),
+            "expected fail-closed error when explicit resolve server fails for tunnel outbound"
+        );
+    }
+
+    #[test]
+    fn warp_registration_parser_and_atomic_save_0600() {
+        let kp = crate::generate::generate_wg_keypair();
+        let peer_pub = dummy_key(7);
+        // client_id base64 for bytes [215, 69, 233] => "10Xp"
+        let sample_resp = json!({
+            "id": "dev-1234",
+            "token": "tok-secret",
+            "config": {
+                "client_id": STANDARD.encode([215u8, 69, 233]),
+                "peers": [{
+                    "public_key": peer_pub,
+                    "endpoint": { "host": "engage.cloudflareclient.com:0" }
+                }],
+                "interface": {
+                    "addresses": {
+                        "v4": "172.16.0.2",
+                        "v6": "2606:4700:110:8a36:dfab:1234:5678:9abc"
+                    }
+                }
+            }
+        });
+        let state = parse_warp_reg_response(
+            &sample_resp,
+            "v0a2158",
+            &kp.private_key,
+            &kp.public_key,
+            None,
+        )
+        .unwrap();
+        assert_eq!(state.device_id, "dev-1234");
+        assert_eq!(state.reserved, [215, 69, 233]);
+        assert_eq!(state.endpoint, "engage.cloudflareclient.com:2408");
+        assert_eq!(state.addresses.v4.as_deref(), Some("172.16.0.2/32"));
+        assert_eq!(
+            state.addresses.v6.as_deref(),
+            Some("2606:4700:110:8a36:dfab:1234:5678:9abc/128")
+        );
+
+        // Short client_id (<3 bytes) -> loud fail (never fabricate reserved!)
+        let mut bad_cid = sample_resp.clone();
+        bad_cid["config"]["client_id"] = json!(STANDARD.encode([1u8, 2]));
+        assert!(parse_warp_reg_response(&bad_cid, "v0a2158", &kp.private_key, &kp.public_key, None)
+            .is_err());
+
+        // Atomic save creates 0700 parent dir + 0600 file and passes load_checked.
+        let dir = std::env::temp_dir()
+            .join(format!("warp-save-test-{}", std::process::id()))
+            .join("nested");
+        let file = dir.join("warp-account.json");
+        save_state_atomic(&file, &state).unwrap();
+        let loaded = WarpAccountState::load_checked(&file, "test").unwrap();
+        assert_eq!(loaded.reserved, [215, 69, 233]);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let fmode = std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+            let dmode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+            assert_eq!(fmode, 0o600);
+            assert_eq!(dmode, 0o700);
+        }
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    }
+
+    #[tokio::test]
+    async fn warp_cli_anti_abuse_and_overwrite_guard() {
+        // Anti-abuse: --count rejected loudly.
+        let err = run_cli(&[
+            "register".into(),
+            "--output".into(),
+            "/tmp/x.json".into(),
+            "--count".into(),
+            "10".into(),
+        ])
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("prohibited"), "{err}");
+
+        // Existing file without --force rejected loudly.
+        let file = std::env::temp_dir().join(format!("warp-exists-{}.json", std::process::id()));
+        std::fs::write(&file, "{}").unwrap();
+        let err = run_cli(&[
+            "register".into(),
+            "--output".into(),
+            file.to_string_lossy().into_owned(),
+        ])
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("already exists"), "{err}");
+        let _ = std::fs::remove_file(&file);
     }
 }

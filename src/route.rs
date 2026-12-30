@@ -504,6 +504,9 @@ struct EvalState<'a> {
     process_name: Option<String>,
     process_path: Option<String>,
     clash_mode: &'a str,
+    /// Recorded error if an explicit-server `resolve` rule failed (fail-closed when
+    /// subsequent route selects a TunnelOnly outbound).
+    resolve_server_error: Option<String>,
 }
 
 impl EvalState<'_> {
@@ -1251,6 +1254,7 @@ impl Router {
             process_name,
             process_path,
             clash_mode: current_mode.as_str(),
+            resolve_server_error: None,
         };
 
         let mode_override = matches!(current_mode.as_str(), "direct" | "global");
@@ -1280,6 +1284,14 @@ impl Router {
                     let outbound = self.reg.get(ob_tag)?;
                     let dial_ctx =
                         build_dial_context(&outbound, eval.inbound, eval.domain_hint.clone());
+                    if dial_ctx.constraint.is_tunnel_only() {
+                        if let Some(ref rerr) = eval.resolve_server_error {
+                            return Err(anyhow!(
+                                "route resolve failed (fail-closed for tunnel outbound '{}'): {rerr}",
+                                outbound.tag()
+                            ));
+                        }
+                    }
                     return Ok(RouteDecision::Outbound {
                         outbound,
                         dest: eval.dest,
@@ -1330,34 +1342,46 @@ impl Router {
                 } => {
                     if let Addr::Domain(host, port) = eval.dest.clone() {
                         let strat = strategy.as_deref().unwrap_or("");
+                        let resolve_ctx = DialContext {
+                            constraint: EgressConstraint::Unconstrained,
+                            inbound_tag: Some(eval.inbound.to_string()),
+                            original_domain: Some(host.clone()),
+                            is_bootstrap: false,
+                        };
                         match self
                             .dns
-                            .lookup_ctx_opts(
+                            .lookup_with_constraint_opts(
                                 &host,
                                 server.as_deref(),
                                 strat,
-                                Some(eval.inbound),
+                                &resolve_ctx,
                                 *disable_cache,
                             )
                             .await
                         {
                             Ok(ips) if !ips.is_empty() => {
                                 eval.dest = Addr::Socket(SocketAddr::new(ips[0], port));
+                                eval.resolve_server_error = None;
                             }
                             Ok(_) => {
+                                let msg = format!("route resolve returned no IPs for {host}");
                                 tracing::warn!(
                                     host = %host,
                                     "route resolve returned no IPs, keeping original domain"
                                 );
+                                if server.is_some() {
+                                    eval.resolve_server_error = Some(msg);
+                                }
                             }
                             Err(e) => {
-                                // Divergence from official sing-box: warn and keep domain
-                                // instead of aborting route evaluation.
                                 tracing::warn!(
                                     host = %host,
                                     error = %e,
                                     "route resolve failed, keeping original domain"
                                 );
+                                if server.is_some() {
+                                    eval.resolve_server_error = Some(e.to_string());
+                                }
                             }
                         }
                     }
@@ -1378,6 +1402,14 @@ impl Router {
             }
         };
         let dial_ctx = build_dial_context(&outbound, eval.inbound, eval.domain_hint.clone());
+        if dial_ctx.constraint.is_tunnel_only() {
+            if let Some(ref rerr) = eval.resolve_server_error {
+                return Err(anyhow!(
+                    "route resolve failed (fail-closed for tunnel outbound '{}'): {rerr}",
+                    outbound.tag()
+                ));
+            }
+        }
         Ok(RouteDecision::Outbound {
             outbound,
             dest: eval.dest,
@@ -4381,6 +4413,7 @@ mod tests {
             process_name: name.map(str::to_string),
             process_path: path.map(str::to_string),
             clash_mode: "",
+            resolve_server_error: None,
         };
         assert!(m.matches(&eval(Some("curl"), Some("/usr/bin/curl")), &empty));
         assert!(!m.matches(&eval(Some("Curl"), Some("/usr/bin/curl")), &empty));

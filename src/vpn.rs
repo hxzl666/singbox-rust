@@ -742,6 +742,7 @@ pub(crate) struct WgOutbound {
     listen_port: u16,
     udp_timeout: Duration,
     endpoint_form: bool,
+    bootstrap_dns: Option<SocketAddr>,
     stack: Mutex<Option<StackHandle>>,
     router: std::sync::Mutex<Option<Arc<crate::route::Router>>>,
     self_weak: std::sync::Mutex<Option<std::sync::Weak<WgOutbound>>>,
@@ -974,7 +975,18 @@ impl WgOutbound {
             )
             .map_err(|e| anyhow!("boringtun: {e}"))?;
             let endpoint = match &peer.endpoint {
-                Some(addr) => Some(addr.resolve().await?),
+                Some(Addr::Socket(sa)) => Some(*sa),
+                Some(Addr::Domain(host, port)) => {
+                    // Leak surface 5: resolve WG peer endpoint via isolated BootstrapResolver
+                    // whitelisted strictly to this peer's endpoint host, with audit logging.
+                    let resolver = crate::dns::BootstrapResolver::new(
+                        self.tag.clone(),
+                        std::iter::once(host.clone()),
+                        self.bootstrap_dns,
+                    );
+                    let ips = resolver.resolve(host, *port).await?;
+                    ips.into_iter().next()
+                }
                 None => None,
             };
             peer_states.push(Arc::new(WgPeerState {
@@ -1659,7 +1671,7 @@ pub(crate) fn validate_wireguard_semantics(v: &Value) -> Result<()> {
 
 impl WgOutbound {
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn from_parts(
+    pub(crate) fn from_parts_with_bootstrap(
         tag: String,
         private_key: [u8; 32],
         peers: Vec<WgPeer>,
@@ -1668,6 +1680,7 @@ impl WgOutbound {
         listen_port: u16,
         udp_timeout: Duration,
         endpoint_form: bool,
+        bootstrap_dns: Option<SocketAddr>,
     ) -> Arc<Self> {
         let ob = Arc::new(WgOutbound {
             tag,
@@ -1678,12 +1691,37 @@ impl WgOutbound {
             listen_port,
             udp_timeout,
             endpoint_form,
+            bootstrap_dns,
             stack: Mutex::new(None),
             router: std::sync::Mutex::new(None),
             self_weak: std::sync::Mutex::new(None),
         });
         *ob.self_weak.lock().unwrap() = Some(Arc::downgrade(&ob));
         ob
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_parts(
+        tag: String,
+        private_key: [u8; 32],
+        peers: Vec<WgPeer>,
+        local_addrs: Vec<IpAddr>,
+        mtu: usize,
+        listen_port: u16,
+        udp_timeout: Duration,
+        endpoint_form: bool,
+    ) -> Arc<Self> {
+        Self::from_parts_with_bootstrap(
+            tag,
+            private_key,
+            peers,
+            local_addrs,
+            mtu,
+            listen_port,
+            udp_timeout,
+            endpoint_form,
+            None,
+        )
     }
 }
 
@@ -5247,6 +5285,7 @@ mod tests {
             listen_port: listen,
             udp_timeout: Duration::from_secs(300),
             endpoint_form: true,
+            bootstrap_dns: None,
             stack: Mutex::new(None),
             router: std::sync::Mutex::new(None),
             self_weak: std::sync::Mutex::new(None),
@@ -5747,6 +5786,7 @@ mod tests {
                 listen_port: listen,
                 udp_timeout: Duration::from_secs(300),
                 endpoint_form: true,
+                bootstrap_dns: None,
                 stack: Mutex::new(None),
                 router: std::sync::Mutex::new(None),
                 self_weak: std::sync::Mutex::new(None),

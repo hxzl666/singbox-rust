@@ -247,13 +247,20 @@ impl ClientSubnet {
 // Response Cache (lookup + wire exchange)
 // ============================================================================
 
-/// `(server_key, strategy, host, effective_ecs, rewrite_ttl)`
-type LookupCacheKey = (String, String, String, Option<ClientSubnet>, Option<u32>);
-/// `(server_key, qtype, qclass, qname, effective_ecs, rewrite_ttl, edns, rd, ad, cd)`
+/// `(server_key, strategy, host, effective_ecs, rewrite_ttl, egress_scope)`
+type LookupCacheKey = (
+    String,
+    String,
+    String,
+    Option<ClientSubnet>,
+    Option<u32>,
+    String,
+);
+/// `(server_key, qtype, qclass, qname, effective_ecs, rewrite_ttl, edns, rd, ad, cd, egress_scope)`
 /// where `edns` is `None` for a plain (no-OPT) query or `Some((do_bit,
-/// udp_payload_size))`. QCLASS, EDNS presence/DO/UDP-size and RD/AD/CD all
-/// change upstream answers, so all are in the key: a DO=1/DNSSEC answer must
-/// never serve a DO=0 or no-OPT query and vice versa (DNS-01).
+/// udp_payload_size))`. QCLASS, EDNS presence/DO/UDP-size, RD/AD/CD and
+/// `egress_scope` all change upstream answers or trust boundaries, so all
+/// are in the key (DNS-01 + M1 cache isolation).
 type WireCacheKey = (
     String,
     u16,
@@ -265,6 +272,7 @@ type WireCacheKey = (
     bool,
     bool,
     bool,
+    String,
 );
 
 /// On-disk DNS cache snapshot version (`experimental.cache_file.store_dns`).
@@ -277,6 +285,8 @@ struct PersistedLookupKey {
     host: String,
     ecs: Option<ClientSubnet>,
     rewrite_ttl: Option<u32>,
+    #[serde(default)]
+    egress_scope: String,
 }
 
 impl PersistedLookupKey {
@@ -287,6 +297,7 @@ impl PersistedLookupKey {
             host: key.2.clone(),
             ecs: key.3.clone(),
             rewrite_ttl: key.4,
+            egress_scope: key.5.clone(),
         }
     }
 
@@ -297,6 +308,7 @@ impl PersistedLookupKey {
             self.host,
             self.ecs,
             self.rewrite_ttl,
+            self.egress_scope,
         )
     }
 }
@@ -313,6 +325,8 @@ struct PersistedWireKey {
     rd: bool,
     ad: bool,
     cd: bool,
+    #[serde(default)]
+    egress_scope: String,
 }
 
 impl PersistedWireKey {
@@ -328,6 +342,7 @@ impl PersistedWireKey {
             rd: key.7,
             ad: key.8,
             cd: key.9,
+            egress_scope: key.10.clone(),
         }
     }
 
@@ -343,6 +358,7 @@ impl PersistedWireKey {
             self.rd,
             self.ad,
             self.cd,
+            self.egress_scope,
         )
     }
 }
@@ -1457,6 +1473,37 @@ impl DnsClient {
         *self.registry.write().unwrap() = Some(reg);
     }
 
+    /// True if the default DNS server is `local` (plaintext system resolver).
+    pub(crate) fn is_default_local(&self) -> bool {
+        self.servers
+            .get(self.default_idx)
+            .is_some_and(|sv| matches!(sv.kind, ServerKind::Local))
+    }
+
+    /// Resolve a `DnsServer`'s configured `detour` outbound from the attached registry.
+    /// Fail-closed: if `detour` is configured but registry/outbound is missing, return Err.
+    fn resolve_detour(&self, sv: &DnsServer) -> Result<Option<(String, crate::core::OutboundRef)>> {
+        let Some(ref det_tag) = sv.detour else {
+            return Ok(None);
+        };
+        let reg_guard = self.registry.read().unwrap();
+        let reg = reg_guard.as_ref().ok_or_else(|| {
+            anyhow!(
+                "dns server '{}' requires detour '{}' but outbound registry is not attached",
+                sv.tag,
+                det_tag
+            )
+        })?;
+        let ob = reg.get(det_tag).map_err(|e| {
+            anyhow!(
+                "dns server '{}' detour outbound '{}' unavailable: {e}",
+                sv.tag,
+                det_tag
+            )
+        })?;
+        Ok(Some((det_tag.clone(), ob)))
+    }
+
     async fn acquire_permit(&self, what: &str) -> Result<tokio::sync::OwnedSemaphorePermit> {
         // Admission first (fail fast only past DNS_MAX_WAITERS),
         // then queue up to 1s for a slot: a legitimate burst
@@ -1546,6 +1593,7 @@ impl DnsClient {
             host.to_string(),
             None,
             None,
+            String::new(),
         );
         self.cache.put_lookup(key, ips, ttl_secs);
     }
@@ -1558,6 +1606,7 @@ impl DnsClient {
             host.to_string(),
             None,
             None,
+            String::new(),
         );
         self.cache.get_lookup(&key)
     }
@@ -1590,8 +1639,8 @@ impl DnsClient {
             .await
     }
 
-    /// Resolve `host` carrying a [`crate::core::DialContext`] so egress scope and
-    /// inbound context are propagated (full cache isolation + detour transport in Step 3).
+    /// Resolve `host` carrying a [`crate::core::DialContext`] so egress scope,
+    /// cache isolation, and security level are preserved.
     pub async fn lookup_with_constraint(
         &self,
         host: &str,
@@ -1599,8 +1648,31 @@ impl DnsClient {
         strategy: &str,
         ctx: &crate::core::DialContext,
     ) -> Result<Vec<IpAddr>> {
-        self.lookup_ctx_opts(host, server_tag, strategy, ctx.inbound_tag.as_deref(), false)
+        self.lookup_with_constraint_opts(host, server_tag, strategy, ctx, false)
             .await
+    }
+
+    /// Resolve `host` carrying a [`crate::core::DialContext`] and explicit `disable_cache`.
+    pub async fn lookup_with_constraint_opts(
+        &self,
+        host: &str,
+        server_tag: Option<&str>,
+        strategy: &str,
+        ctx: &crate::core::DialContext,
+        caller_disable_cache: bool,
+    ) -> Result<Vec<IpAddr>> {
+        let scope = ctx.constraint.cache_scope();
+        let forbid_local_fallback = ctx.constraint.is_tunnel_only();
+        self.lookup_internal(
+            host,
+            server_tag,
+            strategy,
+            ctx.inbound_tag.as_deref(),
+            caller_disable_cache,
+            &scope,
+            forbid_local_fallback,
+        )
+        .await
     }
 
     /// Resolve `host` with optional server tag, strategy, inbound tag context,
@@ -1612,6 +1684,29 @@ impl DnsClient {
         strategy: &str,
         inbound: Option<&str>,
         caller_disable_cache: bool,
+    ) -> Result<Vec<IpAddr>> {
+        self.lookup_internal(
+            host,
+            server_tag,
+            strategy,
+            inbound,
+            caller_disable_cache,
+            "",
+            false,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn lookup_internal(
+        &self,
+        host: &str,
+        server_tag: Option<&str>,
+        strategy: &str,
+        inbound: Option<&str>,
+        caller_disable_cache: bool,
+        egress_scope: &str,
+        forbid_local_fallback: bool,
     ) -> Result<Vec<IpAddr>> {
         let _permit = self.acquire_permit("lookup").await?;
         let caller_strat = if strategy.is_empty() {
@@ -1647,6 +1742,7 @@ impl DnsClient {
                     caller_disable_cache,
                     None,
                     None,
+                    egress_scope,
                 )
                 .await;
         }
@@ -1662,7 +1758,9 @@ impl DnsClient {
                     QTYPE_A,
                     "ipv4_only",
                     inbound,
-                    caller_disable_cache
+                    caller_disable_cache,
+                    egress_scope,
+                    forbid_local_fallback,
                 ),
                 self.lookup_single_qtype(
                     host,
@@ -1670,7 +1768,9 @@ impl DnsClient {
                     QTYPE_AAAA,
                     "ipv6_only",
                     inbound,
-                    caller_disable_cache
+                    caller_disable_cache,
+                    egress_scope,
+                    forbid_local_fallback,
                 )
             );
             let mut ips = Vec::new();
@@ -1713,14 +1813,29 @@ impl DnsClient {
         };
         if let Some(action) = self.match_rule(&norm_host, qtype_hint, inbound) {
             return self
-                .exec_lookup_action(action, host, &norm_host, caller_strat, caller_disable_cache)
+                .exec_lookup_action(
+                    action,
+                    host,
+                    &norm_host,
+                    caller_strat,
+                    caller_disable_cache,
+                    egress_scope,
+                )
                 .await;
         }
 
-        self.lookup_default_servers(host, &norm_host, caller_strat, caller_disable_cache)
-            .await
+        self.lookup_default_servers(
+            host,
+            &norm_host,
+            caller_strat,
+            caller_disable_cache,
+            egress_scope,
+            forbid_local_fallback,
+        )
+        .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn lookup_single_qtype(
         &self,
         host: &str,
@@ -1729,6 +1844,8 @@ impl DnsClient {
         family_strat: &str,
         inbound: Option<&str>,
         caller_disable_cache: bool,
+        egress_scope: &str,
+        forbid_local_fallback: bool,
     ) -> Result<Vec<IpAddr>> {
         if let Some(action) = self.match_rule(norm_host, Some(qtype), inbound) {
             // If a matched route rule explicitly forces the opposite IP family, yield empty/error.
@@ -1752,13 +1869,22 @@ impl DnsClient {
                     norm_host,
                     Some(family_strat),
                     caller_disable_cache,
+                    egress_scope,
                 )
                 .await;
         }
-        self.lookup_default_servers(host, norm_host, Some(family_strat), caller_disable_cache)
-            .await
+        self.lookup_default_servers(
+            host,
+            norm_host,
+            Some(family_strat),
+            caller_disable_cache,
+            egress_scope,
+            forbid_local_fallback,
+        )
+        .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn exec_lookup_action(
         &self,
         action: &DnsRuleAction,
@@ -1766,6 +1892,7 @@ impl DnsClient {
         norm_host: &str,
         caller_strat: Option<&str>,
         caller_disable_cache: bool,
+        egress_scope: &str,
     ) -> Result<Vec<IpAddr>> {
         match action {
             DnsRuleAction::Reject {
@@ -1829,6 +1956,7 @@ impl DnsClient {
                     caller_disable_cache || *rule_disable_cache,
                     *rewrite_ttl,
                     client_subnet.as_ref(),
+                    egress_scope,
                 )
                 .await
             }
@@ -1841,6 +1969,8 @@ impl DnsClient {
         norm_host: &str,
         caller_strat: Option<&str>,
         caller_disable_cache: bool,
+        egress_scope: &str,
+        forbid_local_fallback: bool,
     ) -> Result<Vec<IpAddr>> {
         let primary = &self.servers[self.default_idx];
         let primary_strat = caller_strat
@@ -1857,6 +1987,7 @@ impl DnsClient {
                     caller_disable_cache,
                     None,
                     None,
+                    egress_scope,
                 )
                 .await;
         }
@@ -1870,6 +2001,7 @@ impl DnsClient {
                 caller_disable_cache,
                 None,
                 None,
+                egress_scope,
             )
             .await
         {
@@ -1881,15 +2013,33 @@ impl DnsClient {
             Err(e) => e,
         };
 
+        // Leak surface 6: never downgrade from a detoured or tunnel-constrained DNS server
+        // to a lower-security (local or differently-detoured) fallback server.
+        if primary.detour.is_some() || forbid_local_fallback {
+            return Err(last_err);
+        }
+
         for (i, sv) in self.servers.iter().enumerate() {
             if i == self.default_idx || matches!(sv.kind, ServerKind::FakeIp { .. }) {
+                continue;
+            }
+            if sv.detour.is_some() {
                 continue;
             }
             let strat = caller_strat
                 .or(sv.strategy.as_deref())
                 .unwrap_or(self.default_strategy.as_str());
             match self
-                .lookup_on_server(sv, host, norm_host, strat, caller_disable_cache, None, None)
+                .lookup_on_server(
+                    sv,
+                    host,
+                    norm_host,
+                    strat,
+                    caller_disable_cache,
+                    None,
+                    None,
+                    egress_scope,
+                )
                 .await
             {
                 Ok(ips) if !ips.is_empty() => return Ok(ips),
@@ -1915,17 +2065,23 @@ impl DnsClient {
         disable_cache: bool,
         rewrite_ttl: Option<u32>,
         rule_ecs: Option<&ClientSubnet>,
+        egress_scope: &str,
     ) -> Result<Vec<IpAddr>> {
         let eff_ecs = rule_ecs
             .or(sv.client_subnet.as_ref())
             .or(self.client_subnet.as_ref());
         let use_cache = !disable_cache && !matches!(sv.kind, ServerKind::FakeIp { .. });
+        let effective_scope = match &sv.detour {
+            Some(det) => format!("detour:{det}|{egress_scope}"),
+            None => egress_scope.to_string(),
+        };
         let cache_key = (
             self.cache.server_key(&sv.tag),
             strategy.to_string(),
             norm_host.to_string(),
             eff_ecs.cloned(),
             rewrite_ttl,
+            effective_scope,
         );
         if use_cache {
             if let Some(cached) = self.cache.get_lookup(&cache_key) {
@@ -1933,7 +2089,11 @@ impl DnsClient {
             }
         }
 
-        let (ips, upstream_ttl) = sv.query_with_strategy(host, strategy, eff_ecs).await?;
+        let detour = self.resolve_detour(sv)?;
+        let detour_ref = detour.as_ref().map(|(t, ob)| (t.as_str(), ob));
+        let (ips, upstream_ttl) = sv
+            .query_with_strategy(host, strategy, eff_ecs, detour_ref)
+            .await?;
 
         if use_cache && !ips.is_empty() {
             let ttl = rewrite_ttl
@@ -2021,6 +2181,10 @@ impl DnsClient {
         let use_cache =
             !rule_disable_cache && edns.is_some() && !matches!(sv.kind, ServerKind::FakeIp { .. });
         let flags = u16::from_be_bytes([query[2], query[3]]);
+        let wire_scope = match &sv.detour {
+            Some(det) => format!("detour:{det}"),
+            None => String::new(),
+        };
         let wire_key = (
             self.cache.server_key(&sv.tag),
             qtype,
@@ -2032,6 +2196,7 @@ impl DnsClient {
             flags & 0x0100 != 0, // RD
             flags & 0x0020 != 0, // AD
             flags & 0x0010 != 0, // CD
+            wire_scope,
         );
         if use_cache {
             if let Some((mut cached, age)) = self.cache.get_wire(&wire_key) {
@@ -2068,10 +2233,12 @@ impl DnsClient {
             _ => std::borrow::Cow::Borrowed(query),
         };
 
+        let detour = self.resolve_detour(sv)?;
+        let detour_ref = detour.as_ref().map(|(t, ob)| (t.as_str(), ob));
         let synth_ttl = rewrite_ttl.unwrap_or(DEFAULT_CACHE_TTL_SECS);
         let mut resp = match &sv.kind {
             ServerKind::Udp { host, port } => {
-                let mut resp = query_udp(host, *port, &wire_query).await?;
+                let mut resp = query_udp(host, *port, &wire_query, detour_ref).await?;
                 if resp.len() >= 2 {
                     resp[0] = query[0];
                     resp[1] = query[1];
@@ -2079,7 +2246,7 @@ impl DnsClient {
                 resp
             }
             ServerKind::Tcp { host, port } => {
-                let mut resp = query_tcp(host, *port, &wire_query).await?;
+                let mut resp = query_tcp(host, *port, &wire_query, detour_ref).await?;
                 if resp.len() >= 2 {
                     resp[0] = query[0];
                     resp[1] = query[1];
@@ -2087,7 +2254,7 @@ impl DnsClient {
                 resp
             }
             ServerKind::Tls { host, port } => {
-                let mut resp = query_tls(host, *port, &wire_query).await?;
+                let mut resp = query_tls(host, *port, &wire_query, detour_ref).await?;
                 if resp.len() >= 2 {
                     resp[0] = query[0];
                     resp[1] = query[1];
@@ -2100,7 +2267,8 @@ impl DnsClient {
                 path,
                 headers,
             } => {
-                let mut resp = query_https(host, *port, path, headers, &wire_query).await?;
+                let mut resp =
+                    query_https(host, *port, path, headers, &wire_query, detour_ref).await?;
                 if resp.len() >= 2 {
                     resp[0] = query[0];
                     resp[1] = query[1];
@@ -2287,6 +2455,7 @@ impl DnsServer {
         host: &str,
         strategy: &str,
         ecs: Option<&ClientSubnet>,
+        detour: Option<(&str, &crate::core::OutboundRef)>,
     ) -> Result<(Vec<IpAddr>, Option<u32>)> {
         match &self.kind {
             ServerKind::Local => {
@@ -2332,18 +2501,18 @@ impl DnsServer {
             },
             _ => match strategy {
                 "ipv4_only" => {
-                    let (ips, ttl) = self.query_qtype(host, QTYPE_A, ecs).await?;
+                    let (ips, ttl) = self.query_qtype(host, QTYPE_A, ecs, detour).await?;
                     Ok((apply_strategy(ips, strategy, host)?, ttl))
                 }
                 "ipv6_only" => {
-                    let (ips, ttl) = self.query_qtype(host, QTYPE_AAAA, ecs).await?;
+                    let (ips, ttl) = self.query_qtype(host, QTYPE_AAAA, ecs, detour).await?;
                     Ok((apply_strategy(ips, strategy, host)?, ttl))
                 }
                 _ => {
                     // Query A and AAAA concurrently and deduplicate.
                     let (a_res, aaaa_res) = tokio::join!(
-                        self.query_qtype(host, QTYPE_A, ecs),
-                        self.query_qtype(host, QTYPE_AAAA, ecs)
+                        self.query_qtype(host, QTYPE_A, ecs, detour),
+                        self.query_qtype(host, QTYPE_AAAA, ecs, detour)
                     );
                     let mut ips = Vec::new();
                     let mut min_ttl: Option<u32> = None;
@@ -2393,6 +2562,7 @@ impl DnsServer {
         host: &str,
         qtype: u16,
         ecs: Option<&ClientSubnet>,
+        detour: Option<(&str, &crate::core::OutboundRef)>,
     ) -> Result<(Vec<IpAddr>, Option<u32>)> {
         let id: u16 = rand::thread_rng().gen();
         let mut req = build_query(id, host, qtype)?;
@@ -2400,15 +2570,15 @@ impl DnsServer {
             req = append_ecs_to_query(&req, cs);
         }
         let resp = match &self.kind {
-            ServerKind::Udp { host: s, port } => query_udp(s, *port, &req).await?,
-            ServerKind::Tcp { host: s, port } => query_tcp(s, *port, &req).await?,
-            ServerKind::Tls { host: s, port } => query_tls(s, *port, &req).await?,
+            ServerKind::Udp { host: s, port } => query_udp(s, *port, &req, detour).await?,
+            ServerKind::Tcp { host: s, port } => query_tcp(s, *port, &req, detour).await?,
+            ServerKind::Tls { host: s, port } => query_tls(s, *port, &req, detour).await?,
             ServerKind::Https {
                 host: s,
                 port,
                 path,
                 headers,
-            } => query_https(s, *port, path, headers, &req).await?,
+            } => query_https(s, *port, path, headers, &req, detour).await?,
             ServerKind::Quic { host: s, port, tls } => {
                 let target = resolve_server(s, *port).await?;
                 crate::dns_quic::query_doq(target, s, tls, &req).await?
@@ -3846,6 +4016,207 @@ fn split_host_port(input: &str, default_port: u16) -> Result<(String, u16)> {
 // Transports: Local / UDP / TCP / DoT / DoH
 // ============================================================================
 
+/// Direct UDP DNS lookup over an explicit constrained outbound (used by `warp-dual`
+/// built-in tunnel DNS to query IP-literal DNS servers like `1.1.1.1:53` through the
+/// WG tunnel without ever touching the physical NIC).
+pub(crate) async fn query_udp_via_outbound(
+    ob: &crate::core::OutboundRef,
+    detour_tag: &str,
+    server: SocketAddr,
+    host: &str,
+    strategy: &str,
+) -> Result<Vec<IpAddr>> {
+    let eff_strat = if strategy.is_empty() {
+        "prefer_ipv4"
+    } else {
+        strategy
+    };
+    let s_ip = server.ip().to_string();
+    let s_port = server.port();
+    let run_q = |qtype: u16| {
+        let s_ip = s_ip.clone();
+        async move {
+            let id: u16 = rand::thread_rng().gen();
+            let req = build_query(id, host, qtype)?;
+            let resp = query_udp(&s_ip, s_port, &req, Some((detour_tag, ob))).await?;
+            parse_response_with_ttl(&resp).map(|(ips, _)| ips)
+        }
+    };
+    match eff_strat {
+        "ipv4_only" => apply_strategy(run_q(QTYPE_A).await?, eff_strat, host),
+        "ipv6_only" => apply_strategy(run_q(QTYPE_AAAA).await?, eff_strat, host),
+        _ => {
+            let (a_res, aaaa_res) = tokio::join!(run_q(QTYPE_A), run_q(QTYPE_AAAA));
+            let mut ips = Vec::new();
+            let mut first_err = None;
+            match a_res {
+                Ok(v4s) => {
+                    for ip in v4s {
+                        if !ips.contains(&ip) {
+                            ips.push(ip);
+                        }
+                    }
+                }
+                Err(e) => first_err = Some(e),
+            }
+            match aaaa_res {
+                Ok(v6s) => {
+                    for ip in v6s {
+                        if !ips.contains(&ip) {
+                            ips.push(ip);
+                        }
+                    }
+                }
+                Err(e) => {
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+            }
+            if ips.is_empty() {
+                Err(first_err.unwrap_or_else(|| anyhow!("tunnel dns returned no records for {host}")))
+            } else {
+                apply_strategy(ips, eff_strat, host)
+            }
+        }
+    }
+}
+
+/// Isolated Bootstrap DNS resolver for tunnel endpoints (Leak Surface 5).
+/// - Strict host whitelist: refuses any non-endpoint host.
+/// - Isolated cache: completely separate from `DnsClient.cache`.
+/// - Dedicated direct channel (IP-literal UDP/53 or OS bootstrap lookup), never detoured through tunnels.
+/// - Structured audit log on `target: "dns.bootstrap"`.
+pub struct BootstrapResolver {
+    outbound_tag: String,
+    allowed_hosts: std::collections::HashSet<String>,
+    bootstrap_server: Option<SocketAddr>,
+    cache: Mutex<HashMap<String, (Vec<IpAddr>, Instant)>>,
+}
+
+impl BootstrapResolver {
+    pub fn new(
+        outbound_tag: impl Into<String>,
+        allowed_hosts: impl IntoIterator<Item = String>,
+        bootstrap_server: Option<SocketAddr>,
+    ) -> Self {
+        let allowed_hosts = allowed_hosts
+            .into_iter()
+            .map(|h| h.trim_end_matches('.').to_ascii_lowercase())
+            .collect();
+        Self {
+            outbound_tag: outbound_tag.into(),
+            allowed_hosts,
+            bootstrap_server,
+            cache: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub async fn resolve(&self, host: &str, port: u16) -> Result<Vec<SocketAddr>> {
+        if let Ok(ip) = host.parse::<IpAddr>() {
+            return Ok(vec![SocketAddr::new(ip, port)]);
+        }
+        let norm = host.trim_end_matches('.').to_ascii_lowercase();
+        if !self.allowed_hosts.contains(&norm) {
+            return Err(anyhow!(
+                "bootstrap dns refused non-endpoint host '{host}' for outbound '{}'",
+                self.outbound_tag
+            ));
+        }
+
+        // Check isolated bootstrap cache (60s TTL).
+        {
+            let guard = self.cache.lock().unwrap();
+            if let Some((ips, exp)) = guard.get(&norm) {
+                if Instant::now() < *exp && !ips.is_empty() {
+                    return Ok(ips.iter().map(|ip| SocketAddr::new(*ip, port)).collect());
+                }
+            }
+        }
+
+        // Explicit DirectOnly + is_bootstrap context marker for audit boundary.
+        let _bootstrap_ctx = crate::core::DialContext {
+            constraint: crate::core::EgressConstraint::DirectOnly {
+                tag: "bootstrap".into(),
+            },
+            inbound_tag: None,
+            original_domain: Some(host.to_string()),
+            is_bootstrap: true,
+        };
+
+        let ips: Vec<IpAddr> = if let Some(srv) = self.bootstrap_server {
+            let s_ip = srv.ip().to_string();
+            let s_port = srv.port();
+            let id_a: u16 = rand::thread_rng().gen();
+            let id_aaaa: u16 = rand::thread_rng().gen();
+            let req_a = build_query(id_a, host, QTYPE_A)?;
+            let req_aaaa = build_query(id_aaaa, host, QTYPE_AAAA)?;
+            let (ra, raaaa) = tokio::join!(
+                query_udp(&s_ip, s_port, &req_a, None),
+                query_udp(&s_ip, s_port, &req_aaaa, None),
+            );
+            let mut out = Vec::new();
+            if let Ok(resp) = ra {
+                if let Ok((v4s, _)) = parse_response_with_ttl(&resp) {
+                    for ip in v4s {
+                        if !out.contains(&ip) {
+                            out.push(ip);
+                        }
+                    }
+                }
+            }
+            if let Ok(resp) = raaaa {
+                if let Ok((v6s, _)) = parse_response_with_ttl(&resp) {
+                    for ip in v6s {
+                        if !out.contains(&ip) {
+                            out.push(ip);
+                        }
+                    }
+                }
+            }
+            if out.is_empty() {
+                return Err(anyhow!(
+                    "bootstrap dns server {srv} returned no addresses for endpoint '{host}'"
+                ));
+            }
+            out
+        } else {
+            let addrs =
+                tokio::time::timeout(DNS_TIMEOUT, tokio::net::lookup_host((host, port)))
+                    .await
+                    .map_err(|_| anyhow!("bootstrap dns timeout for '{host}'"))??;
+            let mut out = Vec::new();
+            for sa in addrs {
+                let ip = sa.ip();
+                if !out.contains(&ip) {
+                    out.push(ip);
+                }
+            }
+            if out.is_empty() {
+                return Err(anyhow!(
+                    "bootstrap dns returned no addresses for endpoint '{host}'"
+                ));
+            }
+            out
+        };
+
+        tracing::info!(
+            target: "dns.bootstrap",
+            outbound = %self.outbound_tag,
+            host = %host,
+            resolved = ?ips,
+            "bootstrap dns resolved tunnel endpoint"
+        );
+
+        {
+            let mut guard = self.cache.lock().unwrap();
+            guard.insert(norm, (ips.clone(), Instant::now() + Duration::from_secs(60)));
+        }
+
+        Ok(ips.into_iter().map(|ip| SocketAddr::new(ip, port)).collect())
+    }
+}
+
 async fn query_local(host: &str) -> Result<Vec<IpAddr>> {
     let addrs = tokio::time::timeout(DNS_TIMEOUT, tokio::net::lookup_host((host, 0))).await??;
     let mut out = Vec::new();
@@ -3871,31 +4242,88 @@ async fn resolve_server(host: &str, port: u16) -> Result<SocketAddr> {
         .ok_or_else(|| anyhow!("failed to resolve dns server {host}:{port}"))
 }
 
-async fn query_udp(server: &str, port: u16, req: &[u8]) -> Result<Vec<u8>> {
-    let target = resolve_server(server, port).await?;
-    let bind_addr = match target {
-        SocketAddr::V4(_) => "0.0.0.0:0",
-        SocketAddr::V6(_) => "[::]:0",
+fn detour_dial_ctx(det_tag: &str, ob: &crate::core::OutboundRef) -> crate::core::DialContext {
+    let constraint = if ob.kind() == "direct" {
+        crate::core::EgressConstraint::DirectOnly {
+            tag: det_tag.to_string(),
+        }
+    } else {
+        crate::core::EgressConstraint::TunnelOnly {
+            tag: det_tag.to_string(),
+        }
     };
-    let sock = UdpSocket::bind(bind_addr).await?;
-    sock.connect(target).await?;
-    sock.send(req).await?;
+    crate::core::DialContext {
+        constraint,
+        inbound_tag: None,
+        original_domain: None,
+        is_bootstrap: false,
+    }
+}
 
-    let mut buf = vec![0u8; 4096];
-    let n = tokio::time::timeout(DNS_TIMEOUT, sock.recv(&mut buf)).await??;
-    buf.truncate(n);
+fn server_to_addr(server: &str, port: u16) -> crate::core::Addr {
+    if let Ok(ip) = server.parse::<IpAddr>() {
+        crate::core::Addr::Socket(SocketAddr::new(ip, port))
+    } else {
+        crate::core::Addr::Domain(server.to_string(), port)
+    }
+}
+
+async fn query_udp(
+    server: &str,
+    port: u16,
+    req: &[u8],
+    detour: Option<(&str, &crate::core::OutboundRef)>,
+) -> Result<Vec<u8>> {
+    let mut buf = if let Some((det_tag, ob)) = detour {
+        let target = server_to_addr(server, port);
+        let dctx = detour_dial_ctx(det_tag, ob);
+        let sess = tokio::time::timeout(DNS_TIMEOUT, ob.dial_udp_ctx(&target, &dctx)).await??;
+        tokio::time::timeout(DNS_TIMEOUT, sess.send(&target, req)).await??;
+        let (_src, resp) = tokio::time::timeout(DNS_TIMEOUT, sess.recv()).await??;
+        resp
+    } else {
+        let target = resolve_server(server, port).await?;
+        let bind_addr = match target {
+            SocketAddr::V4(_) => "0.0.0.0:0",
+            SocketAddr::V6(_) => "[::]:0",
+        };
+        let sock = UdpSocket::bind(bind_addr).await?;
+        sock.connect(target).await?;
+        sock.send(req).await?;
+
+        let mut buf = vec![0u8; 4096];
+        let n = tokio::time::timeout(DNS_TIMEOUT, sock.recv(&mut buf)).await??;
+        buf.truncate(n);
+        buf
+    };
 
     // Check TC (truncated) bit in header flags byte 2 (0x02).
+    // Leak surface 6: TC fallback to TCP MUST preserve the exact same detour.
     if buf.len() >= 12 && (buf[2] & 0x02) != 0 {
-        return query_tcp(server, port, req).await;
+        return query_tcp(server, port, req, detour).await;
     }
+    if buf.len() < 12 {
+        return Err(anyhow!("dns udp reply too short ({} bytes)", buf.len()));
+    }
+    let _ = &mut buf;
     Ok(buf)
 }
 
-async fn query_tcp(server: &str, port: u16, req: &[u8]) -> Result<Vec<u8>> {
-    let target = resolve_server(server, port).await?;
-    let mut stream = tokio::time::timeout(DNS_TIMEOUT, TcpStream::connect(target)).await??;
+async fn query_tcp(
+    server: &str,
+    port: u16,
+    req: &[u8],
+    detour: Option<(&str, &crate::core::OutboundRef)>,
+) -> Result<Vec<u8>> {
     let len = u16::try_from(req.len()).map_err(|_| anyhow!("dns query too large"))?;
+    let mut stream: crate::core::BoxStream = if let Some((det_tag, ob)) = detour {
+        let target = server_to_addr(server, port);
+        let dctx = detour_dial_ctx(det_tag, ob);
+        tokio::time::timeout(DNS_TIMEOUT, ob.dial_tcp_ctx(&target, &dctx)).await??
+    } else {
+        let target = resolve_server(server, port).await?;
+        Box::pin(tokio::time::timeout(DNS_TIMEOUT, TcpStream::connect(target)).await??)
+    };
     tokio::time::timeout(DNS_TIMEOUT, async {
         stream.write_all(&len.to_be_bytes()).await?;
         stream.write_all(req).await?;
@@ -3908,16 +4336,27 @@ async fn query_tcp(server: &str, port: u16, req: &[u8]) -> Result<Vec<u8>> {
     .await?
 }
 
-async fn query_tls(server: &str, port: u16, req: &[u8]) -> Result<Vec<u8>> {
-    let target = resolve_server(server, port).await?;
+async fn query_tls(
+    server: &str,
+    port: u16,
+    req: &[u8],
+    detour: Option<(&str, &crate::core::OutboundRef)>,
+) -> Result<Vec<u8>> {
     let sni = ServerName::try_from(server.to_string())
         .map_err(|_| anyhow!("dns tls: invalid server name '{server}'"))?;
     let connector = TlsConnector::from(tls_client_config());
     let len = u16::try_from(req.len()).map_err(|_| anyhow!("dns query too large"))?;
 
     tokio::time::timeout(DNS_TIMEOUT, async {
-        let tcp = TcpStream::connect(target).await?;
-        let mut tls = connector.connect(sni, tcp).await?;
+        let raw: crate::core::BoxStream = if let Some((det_tag, ob)) = detour {
+            let target = server_to_addr(server, port);
+            let dctx = detour_dial_ctx(det_tag, ob);
+            ob.dial_tcp_ctx(&target, &dctx).await?
+        } else {
+            let target = resolve_server(server, port).await?;
+            Box::pin(TcpStream::connect(target).await?)
+        };
+        let mut tls = connector.connect(sni, raw).await?;
         tls.write_all(&len.to_be_bytes()).await?;
         tls.write_all(req).await?;
         tls.flush().await?;
@@ -3935,8 +4374,8 @@ async fn query_https(
     path: &str,
     headers: &[(String, String)],
     req: &[u8],
+    detour: Option<(&str, &crate::core::OutboundRef)>,
 ) -> Result<Vec<u8>> {
-    let target = resolve_server(server, port).await?;
     let sni = ServerName::try_from(server.to_string())
         .map_err(|_| anyhow!("dns https: invalid server name '{server}'"))?;
     let connector = TlsConnector::from(tls_client_config());
@@ -3983,8 +4422,15 @@ async fn query_https(
     ));
 
     tokio::time::timeout(DNS_TIMEOUT, async {
-        let tcp = TcpStream::connect(target).await?;
-        let mut tls = connector.connect(sni, tcp).await?;
+        let raw_stream: crate::core::BoxStream = if let Some((det_tag, ob)) = detour {
+            let target = server_to_addr(server, port);
+            let dctx = detour_dial_ctx(det_tag, ob);
+            ob.dial_tcp_ctx(&target, &dctx).await?
+        } else {
+            let target = resolve_server(server, port).await?;
+            Box::pin(TcpStream::connect(target).await?)
+        };
+        let mut tls = connector.connect(sni, raw_stream).await?;
         tls.write_all(http_hdr.as_bytes()).await?;
         tls.write_all(req).await?;
         tls.flush().await?;
@@ -5667,9 +6113,9 @@ mod tests {
             assert!(err.to_string().contains(stype), "{err}");
         }
 
-        // Unsupported non-default server fields
+        // Unsupported non-default server fields (detour is now wired for udp/tcp/tls/https,
+        // rejected on local/fakeip/hosts/quic/h3).
         for (field, val) in [
-            ("detour", json!("proxy")),
             ("domain_resolver", json!("loc")),
             ("address_resolver", json!("loc")),
             ("address_strategy", json!("ipv4_only")),
@@ -5686,6 +6132,24 @@ mod tests {
             .err()
             .unwrap_or_else(|| panic!("expected error for server field {field}"));
             assert!(err.to_string().contains(field), "{err}");
+        }
+        // Detour accepted on udp/tcp/tls/https and rejected on local/hosts/quic/h3
+        for ok_kind in ["udp", "tcp", "tls", "https"] {
+            assert!(DnsClient::new(&json!({
+                "dns": { "servers": [{ "type": ok_kind, "tag": "s", "server": "1.1.1.1", "detour": "warp-out" }] }
+            }))
+            .is_ok());
+        }
+        for bad_sv in [
+            json!({"type": "local", "tag": "l", "detour": "warp-out"}),
+            json!({"type": "hosts", "tag": "h", "detour": "warp-out"}),
+            json!({"type": "quic", "tag": "q", "server": "1.1.1.1", "detour": "warp-out"}),
+            json!({"type": "h3", "tag": "h3", "server": "1.1.1.1", "detour": "warp-out"}),
+        ] {
+            let err = DnsClient::new(&json!({ "dns": { "servers": [bad_sv] } }))
+                .err()
+                .unwrap();
+            assert!(err.to_string().contains("detour"), "{err}");
         }
         let err = DnsClient::new(&json!({
             "dns": {
@@ -6584,6 +7048,7 @@ mod tests {
                 true,
                 false,
                 false,
+                String::new(),
             )
         };
         cache.put_wire(key(1, false), vec![1, 2, 3], 300);
@@ -6768,6 +7233,7 @@ mod tests {
             "store-dns.example".to_string(),
             None,
             None,
+            String::new(),
         );
         let ips: Vec<IpAddr> = vec!["192.0.2.7".parse().unwrap()];
         first.cache.put_lookup(key.clone(), ips.clone(), 300);
@@ -6820,6 +7286,7 @@ mod tests {
             true,
             false,
             false,
+            String::new(),
         );
         let resp_bytes = vec![0x12, 0x34, 0x81, 0x80, 0x00, 0x01, 0x00, 0x01];
         first.cache.put_wire(wkey.clone(), resp_bytes.clone(), 600);

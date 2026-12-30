@@ -238,6 +238,10 @@ async fn main() -> Result<()> {
             init_tracing(&LogOpts::default(), false, opts.disable_color)?;
             return singbox_native::generate::run(&args[i..]);
         }
+        "warp" => {
+            init_tracing(&LogOpts::default(), false, opts.disable_color)?;
+            return singbox_native::warp::run_cli(&args[i..]).await;
+        }
         "rule-set" | "tools" | "geoip" | "geosite" => {
             return Err(anyhow!("command '{cmd}' is not implemented in this kernel"));
         }
