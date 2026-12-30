@@ -1060,108 +1060,11 @@ fn hy2_window(env_key: &str, default: u64, max: u64) -> u64 {
     hy2_window_env(env_key, max).unwrap_or(default)
 }
 
-/// Per-connection hy2/hy1 congestion-control state shared between the
-/// transport config (`BrutalConfig`) and the auth handler.
-/// `rate_bps == 0` means BBR ("auto"); `> 0` means Brutal at that many
-/// bits/s. Server connections start at 0 (BBR) and only switch after
-/// successful auth negotiation, so an unauthenticated peer never gets
-/// an unnegotiated fixed rate. Client connections start at the
-/// configured `up_mbps` and are adjusted by the server's
-/// `Hysteria-CC-RX` reply. See `docs/hysteria2-brutal.md`.
-///
-/// Lock-free atomic snapshot via Boehm seqlock (`seq` + `rate_bps`):
-/// `seq` is even when stable (`generation = seq >> 1`) and odd while a
-/// writer updates `rate_bps`, guaranteeing hot-path `window()` /
-/// `pacing_rate()` / `metrics()` readers always observe a consistent
-/// `(rate_bps, generation)` pair with zero mutexes and zero clock calls
-/// (concurrent `set()` can never pair a new `rate_bps` with a stale
-/// `ack_rate`). `Brutal` owns its `AckRateEstimator` and cached
-/// `ack_rate` locally.
-pub(crate) struct Hy2CcState {
-    /// Seqlock sequence counter: even = stable (`generation = seq >> 1`),
-    /// odd = writer in progress.
-    seq: std::sync::atomic::AtomicU64,
-    rate_bps: std::sync::atomic::AtomicU64,
+mod cc_atomic {
+    pub(super) use std::hint::spin_loop;
+    pub(super) use std::sync::atomic::{fence, AtomicU64, Ordering};
 }
-impl Hy2CcState {
-    pub(crate) fn new(rate_bps: u64) -> Arc<Self> {
-        Arc::new(Self {
-            seq: std::sync::atomic::AtomicU64::new(0),
-            rate_bps: std::sync::atomic::AtomicU64::new(rate_bps),
-        })
-    }
-    /// Atomically reads a consistent `(rate_bps, generation)` snapshot.
-    fn snapshot(&self) -> (u64, u64) {
-        loop {
-            let s1 = self.seq.load(Ordering::Acquire);
-            if s1 & 1 != 0 {
-                std::hint::spin_loop();
-                continue;
-            }
-            let rate = self.rate_bps.load(Ordering::Relaxed);
-            std::sync::atomic::fence(Ordering::Acquire);
-            let s2 = self.seq.load(Ordering::Relaxed);
-            if s1 == s2 {
-                return (rate, s1 >> 1);
-            }
-        }
-    }
-    pub(crate) fn rate(&self) -> u64 {
-        self.snapshot().0
-    }
-    pub(crate) fn set(&self, rate_bps: u64) {
-        loop {
-            let s = self.seq.load(Ordering::Acquire);
-            if s & 1 != 0 {
-                std::hint::spin_loop();
-                continue;
-            }
-            if self
-                .seq
-                .compare_exchange_weak(s, s + 1, Ordering::Acquire, Ordering::Relaxed)
-                .is_ok()
-            {
-                let prev = self.rate_bps.load(Ordering::Relaxed);
-                if prev == rate_bps {
-                    // Unchanged rate: preserve generation and estimator window.
-                    self.seq.store(s, Ordering::Release);
-                } else {
-                    // Pairs with reader Acquire fence: any reader observing
-                    // the new `rate_bps` is guaranteed to see `s2 != s1` and
-                    // retry until the new generation (`s + 2`) is published.
-                    std::sync::atomic::fence(Ordering::Release);
-                    self.rate_bps.store(rate_bps, Ordering::Relaxed);
-                    self.seq.store(s + 2, Ordering::Release);
-                }
-                return;
-            }
-        }
-    }
-    pub(crate) fn reset_estimator(&self) {
-        loop {
-            let s = self.seq.load(Ordering::Acquire);
-            if s & 1 != 0 {
-                std::hint::spin_loop();
-                continue;
-            }
-            if self
-                .seq
-                .compare_exchange_weak(s, s + 2, Ordering::AcqRel, Ordering::Relaxed)
-                .is_ok()
-            {
-                return;
-            }
-        }
-    }
-}
-
-impl std::fmt::Debug for Hy2CcState {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Hy2CcState")
-            .field("rate_bps", &self.rate())
-            .finish()
-    }
-}
+include!("hy2_cc_state.rs");
 
 /// Sliding-window ACK-rate estimator matching upstream Hysteria Brutal
 /// (`apernet/hysteria` / `sing-quic`): 5 slots x 1s circular window
@@ -9006,6 +8909,7 @@ mod tests {
         struct LinkPolicy {
             c2s_drop_every: u64,
             c2s_large_seen: u64,
+            c2s_dropped_ack_eliciting: u64,
             s2c_drop_small_budget: u64,
             s2c_drop_all: bool,
             cli_src: SocketAddr,
@@ -9017,6 +8921,7 @@ mod tests {
         let mut policy = LinkPolicy {
             c2s_drop_every: 0,
             c2s_large_seen: 0,
+            c2s_dropped_ack_eliciting: 0,
             s2c_drop_small_budget: 0,
             s2c_drop_all: false,
             cli_src: cli_addr,
@@ -9056,6 +8961,7 @@ mod tests {
                     policy.c2s_large_seen += 1;
                     if policy.c2s_large_seen % policy.c2s_drop_every == 0 {
                         drop_it = true;
+                        policy.c2s_dropped_ack_eliciting += 1;
                     }
                 }
                 if !drop_it {
@@ -9384,9 +9290,19 @@ mod tests {
             "detect_lost_packets must invoke Brutal::on_lost_packets"
         );
         assert!(
-            cli_stats.lost_pkts.load(Ordering::Relaxed) >= 15,
-            "expected >=15 exact lost ack-eliciting packets, got {}",
-            cli_stats.lost_pkts.load(Ordering::Relaxed)
+            policy.c2s_dropped_ack_eliciting >= 15,
+            "expected >=15 dropped c2s data packets in Phase 2, got {}",
+            policy.c2s_dropped_ack_eliciting
+        );
+        assert_eq!(
+            cli_stats.lost_pkts.load(Ordering::Relaxed),
+            policy.c2s_dropped_ack_eliciting,
+            "Brutal::on_lost_packets must match exact dropped ack-eliciting packet count"
+        );
+        assert_eq!(
+            cli_conn.stats().path.lost_packets,
+            policy.c2s_dropped_ack_eliciting,
+            "quinn-proto path.lost_packets must match exact dropped packet count"
         );
         let comp_pacing = cli_stats.last_pacing_rate.load(Ordering::Relaxed);
         let max_comp_pacing = (target_bytes_per_sec as f64 * 1.25).round() as u64;
@@ -9494,20 +9410,57 @@ mod tests {
         }
         assert!(dropped_first_s2c, "expected to drop first gen-0 server data packet");
         assert!(
+            s2c_delivered >= 5,
+            "expected >=5 gen-0 server data packets delivered to client to trigger packet-threshold loss detection, got {s2c_delivered}"
+        );
+        assert!(
             !held_c2s_acks.is_empty(),
             "expected client ACK replies to hold across path migration"
         );
 
         // Now client sends a newer packet from `cli_addr_migrated` -> server migrates to gen 1
-        // with `self.path.challenge = Some(...)`.
+        // with `self.path.challenge = Some(...)`. Drive the virtual clock properly across
+        // client pacing timers and link propagation (`one_way`) so `poll_transmit` never relies
+        // on zero-delay coincidence.
         let s3 = cli_conn.streams().open(quinn_proto::Dir::Uni).unwrap();
         let _ = cli_conn.send_stream(s3).write(b"migrate-to-gen-1");
         let _ = cli_conn.send_stream(s3).finish();
         let mut resp_buf = Vec::new();
+        let mut migration_pkts: Vec<(std::time::Instant, Vec<u8>)> = Vec::new();
+        for _ in 0..40 {
+            while let Some(t) = cli_conn.poll_transmit(now, 1, &mut buf) {
+                let pkt = buf[..t.size].to_vec();
+                buf.clear();
+                migration_pkts.push((now + one_way, pkt));
+            }
+            if !migration_pkts.is_empty() {
+                break;
+            }
+            if let Some(t) = cli_conn.poll_timeout() {
+                if t > now {
+                    now = t;
+                }
+                cli_conn.handle_timeout(now);
+            } else {
+                now += Duration::from_millis(1);
+            }
+        }
+        assert!(
+            !migration_pkts.is_empty(),
+            "client must emit migration packet after advancing virtual clock"
+        );
+        let path_challenges_before = srv_pair
+            .as_ref()
+            .unwrap()
+            .1
+            .stats()
+            .frame_tx
+            .path_challenge;
         let mut delivered_migration = false;
-        while let Some(t) = cli_conn.poll_transmit(now, 1, &mut buf) {
-            let pkt = buf[..t.size].to_vec();
-            buf.clear();
+        for (deliver_at, pkt) in migration_pkts {
+            if deliver_at > now {
+                now = deliver_at;
+            }
             resp_buf.clear();
             if let Some(quinn_proto::DatagramEvent::ConnectionEvent(_, ce)) = srv_ep.handle(
                 now,
@@ -9522,12 +9475,42 @@ mod tests {
             }
         }
         assert!(delivered_migration, "migration packet must be delivered to server");
+        // Poll server transmit (advancing virtual clock if paced) to emit PATH_CHALLENGE,
+        // proving the server actually migrated to gen 1 and holds an active path challenge
+        // (we intentionally do NOT deliver PATH_CHALLENGE back to the client so validation stays active).
+        let mut srv_emitted_challenge = false;
+        for _ in 0..20 {
+            if let Some((_, ref mut srv_conn)) = srv_pair {
+                while let Some(t) = srv_conn.poll_transmit(now, 1, &mut buf) {
+                    let _ = &buf[..t.size];
+                    buf.clear();
+                }
+                if srv_conn.stats().frame_tx.path_challenge > path_challenges_before {
+                    srv_emitted_challenge = true;
+                    break;
+                }
+                if let Some(t) = srv_conn.poll_timeout() {
+                    if t > now {
+                        now = t;
+                    }
+                    srv_conn.handle_timeout(now);
+                } else {
+                    now += Duration::from_millis(1);
+                }
+            }
+        }
+        assert!(
+            srv_emitted_challenge,
+            "server must emit PATH_CHALLENGE after migration (proving active path validation on gen 1)"
+        );
 
         let srv_acked_before = srv_stats.acked.load(Ordering::Relaxed);
         let srv_lost_before = srv_stats.lost_pkts.load(Ordering::Relaxed);
         let srv_path_lost_stat_before = srv_pair.as_ref().unwrap().1.stats().path.lost_packets;
 
-        // Deliver the held older ACKs (gen-0 packets) while server is on gen 1 & validating.
+        // Advance virtual clock slightly and deliver the held older ACKs (gen-0 packets) while
+        // server is on gen 1 & actively validating.
+        now += Duration::from_millis(1);
         for (src, pkt) in held_c2s_acks {
             resp_buf.clear();
             if let Some(quinn_proto::DatagramEvent::ConnectionEvent(_, ce)) = srv_ep.handle(
@@ -9555,6 +9538,829 @@ mod tests {
             srv_stats.lost_pkts.load(Ordering::Relaxed),
             srv_lost_before,
             "on_lost_packets must be suppressed symmetrically with on_ack for old-generation / validating path packets"
+        );
+    }
+
+    /// Independent golden-vector differential test against upstream `apernet/hysteria`
+    /// (`core/internal/congestion/brutal/brutal.go` + `common/pacer.go`, spec §1.2).
+    ///
+    /// Every expected value below is computed independently from the upstream formulas
+    /// (NOT generated by this implementation):
+    /// - `pktInfoSlotCount = 5` (circular 1s slots indexed by `sec % 5`, valid iff `sec - slot_sec < 5`)
+    /// - `minSampleCount = 50` (when `acked + lost < 50`, `ackRate = 1.0`)
+    /// - `minAckRate = 0.8` (`ackRate = clamp(acked / (acked + lost), 0.8, 1.0)`, `comp = 1.0 / ackRate`)
+    /// - `cwnd = max(4 * mtu, floor((bps / 8) * min(rtt, 10s) * 2 / ackRate))`
+    /// - `pacing_rate = max(1, round((bps / 8) / ackRate))` bytes/s
+    /// - `metrics.pacing_rate = round(bps / ackRate)` bits/s
+    /// - `OnRetransmissionTimeout` / persistent congestion = no-op (lost packets still counted)
+    /// - Rate change resets `pktInfoSlots` & `ackRate = 1.0`; same rate preserves window; `rate == 0` -> BBR.
+    #[test]
+    fn brutal_upstream_formula_golden_vectors() {
+        use quinn::congestion::Controller as _;
+
+        // ---- Sequence 1: 80 Mbps (10_000_000 B/s), 100ms RTT, mtu=1200 ----
+        // Base 2*BDP = 10_000_000 * 0.1 * 2 = 2_000_000 B.
+        // Tests 50-pkt threshold, 0.8 floor, RTO no-op, slot wrap (sec % 5), and 5s expiry.
+        let t0 = std::time::Instant::now();
+        let cc1 = Hy2CcState::new(80_000_000);
+        let mut b1 = Brutal::new(cc1, t0, 1200);
+        b1.rtt = Some(Duration::from_millis(100));
+
+        #[derive(Clone, Copy)]
+        struct Seq1Step {
+            label: &'static str,
+            sec: u64,
+            add_ack: u64,
+            add_lost: u64,
+            rto_persistent: bool,
+            exp_ack_rate: f64,
+            exp_cwnd: u64,
+            exp_pacing_bps_bytes: u64,
+            exp_metrics_bps: u64,
+        }
+        let seq1: &[Seq1Step] = &[
+            // S0: init (0/0 < 50) -> ack_rate=1.0
+            Seq1Step {
+                label: "S0_init",
+                sec: 0,
+                add_ack: 0,
+                add_lost: 0,
+                rto_persistent: false,
+                exp_ack_rate: 1.0,
+                exp_cwnd: 2_000_000,
+                exp_pacing_bps_bytes: 10_000_000,
+                exp_metrics_bps: 80_000_000,
+            },
+            // S1: t=0s, 30 ack + 19 lost = 49 < 50 -> ack_rate=1.0
+            Seq1Step {
+                label: "S1_below_min_sample_49",
+                sec: 0,
+                add_ack: 30,
+                add_lost: 19,
+                rto_persistent: false,
+                exp_ack_rate: 1.0,
+                exp_cwnd: 2_000_000,
+                exp_pacing_bps_bytes: 10_000_000,
+                exp_metrics_bps: 80_000_000,
+            },
+            // S2: t=0s, +1 lost -> 30/50 = 0.6 -> floored to 0.8 (comp=1.25)
+            // cwnd = 2_000_000 * 1.25 = 2_500_000; pacing = 10_000_000 * 1.25 = 12_500_000
+            Seq1Step {
+                label: "S2_cross_50_floor_0.8",
+                sec: 0,
+                add_ack: 0,
+                add_lost: 1,
+                rto_persistent: false,
+                exp_ack_rate: 0.8,
+                exp_cwnd: 2_500_000,
+                exp_pacing_bps_bytes: 12_500_000,
+                exp_metrics_bps: 100_000_000,
+            },
+            // S3: t=1s, +50 ack -> window (80, 20) = 80/100 = 0.8 (comp=1.25)
+            Seq1Step {
+                label: "S3_t1_exact_0.8",
+                sec: 1,
+                add_ack: 50,
+                add_lost: 0,
+                rto_persistent: false,
+                exp_ack_rate: 0.8,
+                exp_cwnd: 2_500_000,
+                exp_pacing_bps_bytes: 12_500_000,
+                exp_metrics_bps: 100_000_000,
+            },
+            // S4: t=2s, +100 ack -> window (180, 20) = 0.9 (comp=10/9)
+            // cwnd = floor(2_000_000 / 0.9) = 2_222_222; pacing = round(10_000_000 / 0.9) = 11_111_111
+            Seq1Step {
+                label: "S4_t2_ack_rate_0.9",
+                sec: 2,
+                add_ack: 100,
+                add_lost: 0,
+                rto_persistent: false,
+                exp_ack_rate: 0.9,
+                exp_cwnd: 2_222_222,
+                exp_pacing_bps_bytes: 11_111_111,
+                exp_metrics_bps: 88_888_889,
+            },
+            // S5: t=3s, RTO / persistent congestion + 50 lost -> RTO is no-op, losses counted:
+            // window (180, 70) = 180/250 = 0.72 -> floored to 0.8 (comp=1.25)
+            Seq1Step {
+                label: "S5_t3_rto_noop_with_50_lost",
+                sec: 3,
+                add_ack: 0,
+                add_lost: 50,
+                rto_persistent: true,
+                exp_ack_rate: 0.8,
+                exp_cwnd: 2_500_000,
+                exp_pacing_bps_bytes: 12_500_000,
+                exp_metrics_bps: 100_000_000,
+            },
+            // S6: t=4s, +250 ack -> window (430, 70) = 430/500 = 0.86
+            // cwnd = floor(2_000_000 / 0.86) = 2_325_581; pacing = round(10_000_000 / 0.86) = 11_627_907
+            Seq1Step {
+                label: "S6_t4_ack_rate_0.86",
+                sec: 4,
+                add_ack: 250,
+                add_lost: 0,
+                rto_persistent: false,
+                exp_ack_rate: 0.86,
+                exp_cwnd: 2_325_581,
+                exp_pacing_bps_bytes: 11_627_907,
+                exp_metrics_bps: 93_023_256,
+            },
+            // S7: t=5s, slot 5%5=0 overwrites t=0 (30,20) with (20,0):
+            // window = t1(50,0)+t2(100,0)+t3(0,50)+t4(250,0)+t5(20,0) = (420, 50) -> 420/470 = 42/47
+            // cwnd = floor(2_000_000 * 47/42) = 2_238_095; pacing = round(10_000_000 * 47/42) = 11_190_476
+            Seq1Step {
+                label: "S7_t5_slot0_wrap_42_over_47",
+                sec: 5,
+                add_ack: 20,
+                add_lost: 0,
+                rto_persistent: false,
+                exp_ack_rate: 42.0 / 47.0,
+                exp_cwnd: 2_238_095,
+                exp_pacing_bps_bytes: 11_190_476,
+                exp_metrics_bps: 89_523_810,
+            },
+            // S8: t=8s, t=1,2,3 expired (8 - slot_sec >= 5); active: t4(250,0)+t5(20,0)+t8(30,0) = (300, 0) -> 1.0
+            Seq1Step {
+                label: "S8_t8_loss_expired_back_to_1.0",
+                sec: 8,
+                add_ack: 30,
+                add_lost: 0,
+                rto_persistent: false,
+                exp_ack_rate: 1.0,
+                exp_cwnd: 2_000_000,
+                exp_pacing_bps_bytes: 10_000_000,
+                exp_metrics_bps: 80_000_000,
+            },
+            // S9: t=13s, all prior slots expired; +10 ack +10 lost = 20 < 50 -> stays 1.0
+            Seq1Step {
+                label: "S9_t13_all_expired_below_50",
+                sec: 13,
+                add_ack: 10,
+                add_lost: 10,
+                rto_persistent: false,
+                exp_ack_rate: 1.0,
+                exp_cwnd: 2_000_000,
+                exp_pacing_bps_bytes: 10_000_000,
+                exp_metrics_bps: 80_000_000,
+            },
+        ];
+
+        for st in seq1 {
+            let now = t0 + Duration::from_secs(st.sec);
+            for _ in 0..st.add_ack {
+                b1.record_ack_packet(now);
+            }
+            if st.rto_persistent {
+                b1.on_congestion_event(now, now, true, st.add_lost * 1200);
+            }
+            if st.add_lost > 0 {
+                b1.on_lost_packets(now, st.add_lost, st.add_lost * 1200, st.rto_persistent);
+            }
+            let got_comp = b1.loss_comp();
+            let got_ack_rate = 1.0 / got_comp;
+            assert!(
+                (got_ack_rate - st.exp_ack_rate).abs() < 1e-12,
+                "{}: ack_rate got {got_ack_rate} expected {}",
+                st.label,
+                st.exp_ack_rate
+            );
+            assert!(
+                (got_comp - 1.0 / st.exp_ack_rate).abs() < 1e-12,
+                "{}: comp got {got_comp} expected {}",
+                st.label,
+                1.0 / st.exp_ack_rate
+            );
+            assert_eq!(b1.window(), st.exp_cwnd, "{}: cwnd mismatch", st.label);
+            assert_eq!(
+                b1.pacing_rate(),
+                Some(st.exp_pacing_bps_bytes),
+                "{}: pacing_rate mismatch",
+                st.label
+            );
+            assert_eq!(
+                b1.metrics().pacing_rate,
+                Some(st.exp_metrics_bps),
+                "{}: metrics.pacing_rate mismatch",
+                st.label
+            );
+        }
+
+        // ---- Sequence 2: 16 Mbps (2_000_000 B/s), dynamic RTT via Controller::on_ack + MTU ----
+        // Each RTT transition injects 9 ack + 1 lost (maintaining exact ack_rate = 0.9:
+        // 90/100 -> 99/110 -> 108/120 -> 117/130 -> 126/140 -> 135/150), verifying that
+        // cwnd tracks RTT/MTU while independent pacing_rate stays invariant at round(2e6/0.9)=2_222_222.
+        let cc2 = Hy2CcState::new(16_000_000);
+        let mut b2 = Brutal::new(cc2, t0, 1200);
+        // S0: pre-sample RTT fallback = 100ms, 90 ack + 10 lost -> ack_rate = 0.9
+        // cwnd = floor(2_000_000 * 0.1 * 2 / 0.9) = 444_444
+        for _ in 0..90 {
+            b2.record_ack_packet(t0);
+        }
+        b2.on_lost_packets(t0, 10, 12_000, false);
+        assert!((1.0 / b2.loss_comp() - 0.9).abs() < 1e-12);
+        assert_eq!(b2.window(), 444_444);
+        assert_eq!(b2.pacing_rate(), Some(2_222_222));
+        assert_eq!(b2.metrics().pacing_rate, Some(17_777_778));
+
+        let seq2_rtt_mtu: &[(&str, Duration, Option<u16>, u64)] = &[
+            // S1: 40ms RTT -> floor(2e6 * 0.04 * 2 / 0.9) = 177_777
+            ("S1_rtt_40ms", Duration::from_millis(40), None, 177_777),
+            // S2: 250ms RTT -> floor(2e6 * 0.25 * 2 / 0.9) = 1_111_111
+            ("S2_rtt_250ms", Duration::from_millis(250), None, 1_111_111),
+            // S3: 0.5ms RTT -> floor(2e6 * 0.0005 * 2 / 0.9) = 2222 < 4*1200 -> 4800
+            ("S3_rtt_0.5ms_floor_1200", Duration::from_micros(500), None, 4_800),
+            // S4: 0.5ms RTT, MTU=1452 -> 4*1452 = 5808
+            ("S4_rtt_0.5ms_mtu_1452", Duration::from_micros(500), Some(1452), 5_808),
+            // S5: 15s RTT -> clamped to BRUTAL_MAX_RTT=10s -> floor(2e6 * 10 * 2 / 0.9) = 44_444_444
+            ("S5_rtt_15s_cap_10s", Duration::from_secs(15), None, 44_444_444),
+        ];
+        for &(label, rtt_dur, mtu_opt, exp_cwnd) in seq2_rtt_mtu {
+            if let Some(m) = mtu_opt {
+                b2.on_mtu_update(m);
+            }
+            b2.rtt = Some(rtt_dur);
+            for _ in 0..9 {
+                b2.record_ack_packet(t0);
+            }
+            b2.on_lost_packets(t0, 1, 1200, false);
+            assert!((1.0 / b2.loss_comp() - 0.9).abs() < 1e-12, "{label}: ack_rate drifted");
+            assert_eq!(b2.window(), exp_cwnd, "{label}: cwnd mismatch");
+            assert_eq!(b2.pacing_rate(), Some(2_222_222), "{label}: pacing_rate must stay decoupled from RTT/MTU");
+            assert_eq!(b2.metrics().pacing_rate, Some(17_777_778), "{label}: metrics.pacing_rate mismatch");
+        }
+
+        // ---- Sequence 3: rate negotiation changes (preserve / reset / BBR fallback / recovery) ----
+        // Fixed 50ms RTT, mtu=1200.
+        let cc3 = Hy2CcState::new(100_000_000);
+        let mut b3 = Brutal::new(cc3.clone(), t0, 1200);
+        b3.rtt = Some(Duration::from_millis(50));
+        // S0: 100Mbps, 80 ack + 20 lost -> ack_rate=0.8, comp=1.25
+        // cwnd = 12_500_000 * 0.05 * 2 * 1.25 = 1_562_500; pacing = 15_625_000
+        for _ in 0..80 {
+            b3.record_ack_packet(t0);
+        }
+        b3.on_lost_packets(t0, 20, 24_000, false);
+        assert_eq!(b3.window(), 1_562_500);
+        assert_eq!(b3.pacing_rate(), Some(15_625_000));
+        assert_eq!(b3.metrics().pacing_rate, Some(125_000_000));
+
+        // S1: set(100Mbps) same rate -> preserves comp=1.25
+        cc3.set(100_000_000);
+        assert!((b3.loss_comp() - 1.25).abs() < 1e-12);
+        assert_eq!(b3.window(), 1_562_500);
+        assert_eq!(b3.pacing_rate(), Some(15_625_000));
+
+        // S2: set(40Mbps) rate change -> resets ack_rate=1.0, comp=1.0 immediately
+        // cwnd = 5_000_000 * 0.05 * 2 * 1.0 = 500_000; pacing = 5_000_000
+        cc3.set(40_000_000);
+        assert!((b3.loss_comp() - 1.0).abs() < 1e-12);
+        assert_eq!(b3.window(), 500_000);
+        assert_eq!(b3.pacing_rate(), Some(5_000_000));
+        assert_eq!(b3.metrics().pacing_rate, Some(40_000_000));
+
+        // S3: t=1s, 45 ack + 5 lost = 50 -> ack_rate=0.9, comp=10/9
+        // cwnd = floor(500_000 * 10/9) = 555_555; pacing = round(5_000_000 * 10/9) = 5_555_556
+        let t1 = t0 + Duration::from_secs(1);
+        for _ in 0..45 {
+            b3.record_ack_packet(t1);
+        }
+        b3.on_lost_packets(t1, 5, 6_000, false);
+        assert!((1.0 / b3.loss_comp() - 0.9).abs() < 1e-12);
+        assert_eq!(b3.window(), 555_555);
+        assert_eq!(b3.pacing_rate(), Some(5_555_556));
+        assert_eq!(b3.metrics().pacing_rate, Some(44_444_444));
+
+        // S4: set(0) -> BBR fallback disables explicit pacing_rate
+        cc3.set(0);
+        assert_eq!(b3.pacing_rate(), None);
+        assert_eq!(b3.window(), b3.bbr.window());
+
+        // S5: t=2s, set(20Mbps) -> back to Brutal with fresh ack_rate=1.0
+        // cwnd = 2_500_000 * 0.05 * 2 = 250_000; pacing = 2_500_000
+        cc3.set(20_000_000);
+        assert!((b3.loss_comp() - 1.0).abs() < 1e-12);
+        assert_eq!(b3.window(), 250_000);
+        assert_eq!(b3.pacing_rate(), Some(2_500_000));
+        assert_eq!(b3.metrics().pacing_rate, Some(20_000_000));
+    }
+
+    /// Per-packet-number exact loss accounting test through real `quinn_proto::Connection`:
+    /// constructs a known 10-packet drop set of exact 1-RTT packet numbers (including
+    /// consecutive runs and small ~200B payloads where `ceil(lost_bytes / mtu)` would
+    /// undercount), drops ONLY those exact PNs, and verifies:
+    /// 1. All 10 target PNs are emitted and dropped.
+    /// 2. `Brutal::on_lost_packets` receives exact `lost_packets == 10` (matching `path.lost_packets`).
+    /// 3. `lost_bytes` equals the exact sum of the 10 dropped PNs' wire sizes, and
+    ///    `ceil(lost_bytes / 1200) < 10` (proving exact PN counting beats byte approximation).
+    /// 4. Resulting `Brutal::pacing_rate()` matches `round((bps / 8) / clamp(acked / (acked + 10), 0.8, 1.0))`.
+    #[test]
+    fn brutal_exact_packet_number_loss_accounting() {
+        use quinn::congestion::Controller;
+        use std::collections::{BTreeMap, BTreeSet, VecDeque};
+        use std::sync::atomic::AtomicU64;
+
+        #[derive(Default)]
+        struct PnSpyStats {
+            sent_pns: std::sync::Mutex<Vec<(u64, u64)>>,
+            acked: AtomicU64,
+            lost_pkts: AtomicU64,
+            lost_bytes: AtomicU64,
+            last_pacing_rate: AtomicU64,
+        }
+        struct PnSpyBrutal {
+            inner: Box<dyn Controller>,
+            stats: Arc<PnSpyStats>,
+        }
+        impl Controller for PnSpyBrutal {
+            fn on_sent(&mut self, now: std::time::Instant, bytes: u64, last_packet_number: u64) {
+                self.stats
+                    .sent_pns
+                    .lock()
+                    .unwrap()
+                    .push((last_packet_number, bytes));
+                self.inner.on_sent(now, bytes, last_packet_number);
+            }
+            fn on_ack(
+                &mut self,
+                now: std::time::Instant,
+                sent: std::time::Instant,
+                bytes: u64,
+                app_limited: bool,
+                rtt: &quinn_proto::RttEstimator,
+            ) {
+                self.stats.acked.fetch_add(1, Ordering::Relaxed);
+                self.inner.on_ack(now, sent, bytes, app_limited, rtt);
+            }
+            fn on_end_acks(
+                &mut self,
+                now: std::time::Instant,
+                in_flight: u64,
+                app_limited: bool,
+                largest_packet_num_acked: Option<u64>,
+            ) {
+                self.inner
+                    .on_end_acks(now, in_flight, app_limited, largest_packet_num_acked);
+            }
+            fn on_congestion_event(
+                &mut self,
+                now: std::time::Instant,
+                sent: std::time::Instant,
+                is_persistent_congestion: bool,
+                lost_bytes: u64,
+            ) {
+                self.inner
+                    .on_congestion_event(now, sent, is_persistent_congestion, lost_bytes);
+            }
+            fn on_lost_packets(
+                &mut self,
+                now: std::time::Instant,
+                lost_packets: u64,
+                lost_bytes: u64,
+                is_persistent_congestion: bool,
+            ) {
+                self.stats
+                    .lost_pkts
+                    .fetch_add(lost_packets, Ordering::Relaxed);
+                self.stats
+                    .lost_bytes
+                    .fetch_add(lost_bytes, Ordering::Relaxed);
+                self.inner
+                    .on_lost_packets(now, lost_packets, lost_bytes, is_persistent_congestion);
+            }
+            fn on_mtu_update(&mut self, new_mtu: u16) {
+                self.inner.on_mtu_update(new_mtu);
+            }
+            fn window(&self) -> u64 {
+                self.inner.window()
+            }
+            fn pacing_rate(&self) -> Option<u64> {
+                let r = self.inner.pacing_rate();
+                self.stats
+                    .last_pacing_rate
+                    .store(r.unwrap_or(0), Ordering::Relaxed);
+                r
+            }
+            fn metrics(&self) -> quinn::congestion::ControllerMetrics {
+                self.inner.metrics()
+            }
+            fn clone_box(&self) -> Box<dyn Controller> {
+                Box::new(Self {
+                    inner: self.inner.clone_box(),
+                    stats: self.stats.clone(),
+                })
+            }
+            fn initial_window(&self) -> u64 {
+                self.inner.initial_window()
+            }
+            fn into_any(self: Box<Self>) -> Box<dyn std::any::Any> {
+                self
+            }
+        }
+        struct PnSpyFactory {
+            cc: Arc<Hy2CcState>,
+            stats: Arc<PnSpyStats>,
+        }
+        impl quinn::congestion::ControllerFactory for PnSpyFactory {
+            fn build(
+                self: Arc<Self>,
+                now: std::time::Instant,
+                current_mtu: u16,
+            ) -> Box<dyn Controller> {
+                Box::new(PnSpyBrutal {
+                    inner: Arc::new(BrutalConfig {
+                        cc: self.cc.clone(),
+                    })
+                    .build(now, current_mtu),
+                    stats: self.stats.clone(),
+                })
+            }
+        }
+
+        let certified = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let cert = rustls::pki_types::CertificateDer::from(certified.cert.der().to_vec());
+        let key = rustls::pki_types::PrivateKeyDer::Pkcs8(
+            certified.key_pair.serialize_der().into(),
+        );
+        let provider = Arc::new(crate::tls_util::ring_provider());
+        let mut srv_tls = rustls::ServerConfig::builder_with_provider(provider.clone())
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert.clone()], key)
+            .unwrap();
+        srv_tls.alpn_protocols = vec![b"h3".to_vec()];
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert).unwrap();
+        let mut cli_tls = rustls::ClientConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        cli_tls.alpn_protocols = vec![b"h3".to_vec()];
+
+        let target_bps = 10_000_000u64; // 10 Mbps -> 1_250_000 B/s
+        let cli_stats = Arc::new(PnSpyStats::default());
+        let mut cli_tc = quinn_proto::TransportConfig::default();
+        cli_tc.congestion_controller_factory(Arc::new(PnSpyFactory {
+            cc: Hy2CcState::new(target_bps),
+            stats: cli_stats.clone(),
+        }));
+        cli_tc.mtu_discovery_config(None);
+
+        let mut srv_tc = quinn_proto::TransportConfig::default();
+        srv_tc.mtu_discovery_config(None);
+
+        let mut cli_cfg = quinn_proto::ClientConfig::new(Arc::new(
+            quinn::crypto::rustls::QuicClientConfig::try_from(cli_tls).unwrap(),
+        ));
+        cli_cfg.transport_config(Arc::new(cli_tc));
+        let mut srv_cfg = quinn_proto::ServerConfig::with_crypto(Arc::new(
+            quinn::crypto::rustls::QuicServerConfig::try_from(srv_tls).unwrap(),
+        ));
+        srv_cfg.transport_config(Arc::new(srv_tc));
+
+        let mut cli_ep = quinn_proto::Endpoint::new(
+            Arc::new(quinn_proto::EndpointConfig::default()),
+            None,
+            false,
+            Some([3u8; 32]),
+        );
+        let mut srv_ep = quinn_proto::Endpoint::new(
+            Arc::new(quinn_proto::EndpointConfig::default()),
+            Some(Arc::new(srv_cfg)),
+            false,
+            Some([4u8; 32]),
+        );
+        let cli_addr: SocketAddr = "127.0.0.1:41001".parse().unwrap();
+        let srv_addr: SocketAddr = "127.0.0.1:4443".parse().unwrap();
+        let mut now = std::time::Instant::now();
+        let one_way = Duration::from_millis(20);
+
+        let (cli_h, mut cli_conn) = cli_ep.connect(now, cli_cfg, srv_addr, "localhost").unwrap();
+        let mut srv_pair: Option<(quinn_proto::ConnectionHandle, quinn_proto::Connection)> = None;
+        let mut queue: VecDeque<(std::time::Instant, bool, Vec<u8>)> = VecDeque::new();
+        let mut srv_streams: Vec<quinn_proto::StreamId> = Vec::new();
+
+        // Helper to deliver queued packets due at `now` and pump events/reads.
+        let pump = |now: &mut std::time::Instant,
+                        cli_ep: &mut quinn_proto::Endpoint,
+                        cli_conn: &mut quinn_proto::Connection,
+                        srv_ep: &mut quinn_proto::Endpoint,
+                        srv_pair: &mut Option<(
+                            quinn_proto::ConnectionHandle,
+                            quinn_proto::Connection,
+                        )>,
+                        queue: &mut VecDeque<(std::time::Instant, bool, Vec<u8>)>,
+                        srv_streams: &mut Vec<quinn_proto::StreamId>,
+                        drop_pns: &BTreeSet<u64>,
+                        dropped_pns: &mut BTreeMap<u64, u64>,
+                        advance_clock: bool|
+         -> usize {
+            let mut srv_read = 0usize;
+            let mut buf = Vec::new();
+            while {
+                let sent_before = cli_stats.sent_pns.lock().unwrap().len();
+                if let Some(t) = cli_conn.poll_transmit(*now, 1, &mut buf) {
+                    let pkt = buf[..t.size].to_vec();
+                    buf.clear();
+                    let new_sent: Vec<(u64, u64)> = {
+                        let guard = cli_stats.sent_pns.lock().unwrap();
+                        guard[sent_before..].to_vec()
+                    };
+                    let mut drop_it = false;
+                    if new_sent.len() == 1 {
+                        let (pn, bytes) = new_sent[0];
+                        if drop_pns.contains(&pn) && !dropped_pns.contains_key(&pn) {
+                            dropped_pns.insert(pn, bytes);
+                            drop_it = true;
+                        }
+                    }
+                    if !drop_it {
+                        queue.push_back((*now + one_way, true, pkt));
+                    }
+                    true
+                } else {
+                    false
+                }
+            } {}
+            if let Some((_, ref mut srv_conn)) = srv_pair {
+                while let Some(t) = srv_conn.poll_transmit(*now, 1, &mut buf) {
+                    let pkt = buf[..t.size].to_vec();
+                    buf.clear();
+                    queue.push_back((*now + one_way, false, pkt));
+                }
+            }
+            while let Some(ev) = cli_conn.poll_endpoint_events() {
+                if let Some(ce) = cli_ep.handle_event(cli_h, ev) {
+                    cli_conn.handle_event(ce);
+                }
+            }
+            if let Some((srv_h, ref mut srv_conn)) = srv_pair {
+                while let Some(ev) = srv_conn.poll_endpoint_events() {
+                    if let Some(ce) = srv_ep.handle_event(*srv_h, ev) {
+                        srv_conn.handle_event(ce);
+                    }
+                }
+            }
+            if advance_clock {
+                let mut next_t = queue.front().map(|x| x.0);
+                if let Some(t) = cli_conn.poll_timeout() {
+                    next_t = Some(next_t.map_or(t, |cur| cur.min(t)));
+                }
+                if let Some((_, ref mut srv_conn)) = srv_pair {
+                    if let Some(t) = srv_conn.poll_timeout() {
+                        next_t = Some(next_t.map_or(t, |cur| cur.min(t)));
+                    }
+                }
+                if let Some(t) = next_t {
+                    if t > *now {
+                        *now = t;
+                    }
+                }
+            }
+            if cli_conn.poll_timeout().is_some_and(|t| t <= *now) {
+                cli_conn.handle_timeout(*now);
+            }
+            if let Some((_, ref mut srv_conn)) = srv_pair {
+                if srv_conn.poll_timeout().is_some_and(|t| t <= *now) {
+                    srv_conn.handle_timeout(*now);
+                }
+            }
+            let mut resp = Vec::new();
+            while queue.front().is_some_and(|x| x.0 <= *now) {
+                let (_, c2s, pkt) = queue.pop_front().unwrap();
+                resp.clear();
+                if c2s {
+                    if let Some(ev) = srv_ep.handle(
+                        *now,
+                        cli_addr,
+                        None,
+                        None,
+                        bytes::BytesMut::from(pkt.as_slice()),
+                        &mut resp,
+                    ) {
+                        match ev {
+                            quinn_proto::DatagramEvent::NewConnection(inc) => {
+                                *srv_pair = Some(srv_ep.accept(inc, *now, &mut resp, None).unwrap());
+                            }
+                            quinn_proto::DatagramEvent::ConnectionEvent(_, ce) => {
+                                if let Some((_, ref mut srv_conn)) = srv_pair {
+                                    srv_conn.handle_event(ce);
+                                }
+                            }
+                            quinn_proto::DatagramEvent::Response(_) => {}
+                        }
+                    }
+                } else if let Some(quinn_proto::DatagramEvent::ConnectionEvent(_, ce)) =
+                    cli_ep.handle(
+                        *now,
+                        srv_addr,
+                        None,
+                        None,
+                        bytes::BytesMut::from(pkt.as_slice()),
+                        &mut resp,
+                    )
+                {
+                    cli_conn.handle_event(ce);
+                }
+            }
+            while cli_conn.poll().is_some() {}
+            if let Some((_, ref mut srv_conn)) = srv_pair {
+                while srv_conn.poll().is_some() {}
+                while let Some(sid) = srv_conn.streams().accept(quinn_proto::Dir::Uni) {
+                    srv_streams.push(sid);
+                }
+                for &sid in srv_streams.iter() {
+                    if let Ok(mut chunks) = srv_conn.recv_stream(sid).read(true) {
+                        while let Ok(Some(c)) = chunks.next(usize::MAX) {
+                            srv_read += c.bytes.len();
+                        }
+                        let _ = chunks.finalize();
+                    }
+                }
+            }
+            srv_read
+        };
+
+        let empty_drops = BTreeSet::new();
+        let mut dropped_pns: BTreeMap<u64, u64> = BTreeMap::new();
+        for _ in 0..200 {
+            pump(
+                &mut now,
+                &mut cli_ep,
+                &mut cli_conn,
+                &mut srv_ep,
+                &mut srv_pair,
+                &mut queue,
+                &mut srv_streams,
+                &empty_drops,
+                &mut dropped_pns,
+                true,
+            );
+            if !cli_conn.is_handshaking()
+                && srv_pair
+                    .as_ref()
+                    .is_some_and(|(_, s)| !s.is_handshaking())
+            {
+                break;
+            }
+        }
+        assert!(!cli_conn.is_handshaking());
+        for _ in 0..40 {
+            pump(
+                &mut now,
+                &mut cli_ep,
+                &mut cli_conn,
+                &mut srv_ep,
+                &mut srv_pair,
+                &mut queue,
+                &mut srv_streams,
+                &empty_drops,
+                &mut dropped_pns,
+                true,
+            );
+            if queue.is_empty() {
+                break;
+            }
+        }
+
+        // Send 1 warmup 1-RTT small packet so we know the exact current 1-RTT packet number base.
+        let s = cli_conn.streams().open(quinn_proto::Dir::Uni).unwrap();
+        let chunk = [0x77u8; 180];
+        let mut total_written = 0usize;
+        let mut total_read = 0usize;
+        total_written += cli_conn.send_stream(s).write(&chunk).unwrap();
+        total_read += pump(
+            &mut now,
+            &mut cli_ep,
+            &mut cli_conn,
+            &mut srv_ep,
+            &mut srv_pair,
+            &mut queue,
+            &mut srv_streams,
+            &empty_drops,
+            &mut dropped_pns,
+            false,
+        );
+        let base_pn = cli_stats
+            .sent_pns
+            .lock()
+            .unwrap()
+            .last()
+            .expect("warmup 1-RTT packet must record PN")
+            .0;
+
+        // Exact 10-PN drop set (includes consecutive runs +2,+3, +11,+12,+13, +25,+26).
+        let target_drop_pns: BTreeSet<u64> = [2, 3, 7, 11, 12, 13, 19, 25, 26, 30]
+            .into_iter()
+            .map(|off| base_pn + off)
+            .collect();
+        let lost_pkts_before = cli_stats.lost_pkts.load(Ordering::Relaxed);
+        let lost_bytes_before = cli_stats.lost_bytes.load(Ordering::Relaxed);
+        let path_lost_before = cli_conn.stats().path.lost_packets;
+
+        // Emit 70 distinct small (~180B payload -> ~220B wire) 1-RTT packets spaced by 2ms
+        // so each write becomes its own small packet rather than coalescing to 1200B.
+        for i in 0..70 {
+            total_written += cli_conn.send_stream(s).write(&chunk).unwrap();
+            if i == 69 {
+                let _ = cli_conn.send_stream(s).finish();
+            }
+            now += Duration::from_millis(2);
+            total_read += pump(
+                &mut now,
+                &mut cli_ep,
+                &mut cli_conn,
+                &mut srv_ep,
+                &mut srv_pair,
+                &mut queue,
+                &mut srv_streams,
+                &target_drop_pns,
+                &mut dropped_pns,
+                false,
+            );
+        }
+        // Drain retransmissions and ACKs until every byte arrives and all packets settle.
+        for _ in 0..500 {
+            total_read += pump(
+                &mut now,
+                &mut cli_ep,
+                &mut cli_conn,
+                &mut srv_ep,
+                &mut srv_pair,
+                &mut queue,
+                &mut srv_streams,
+                &target_drop_pns,
+                &mut dropped_pns,
+                true,
+            );
+            if total_read >= total_written && queue.is_empty() {
+                break;
+            }
+        }
+        assert_eq!(total_read, total_written, "all bytes must be delivered after retransmit");
+
+        // 1. Every target PN was emitted and dropped once.
+        let actually_dropped_set: BTreeSet<u64> = dropped_pns.keys().copied().collect();
+        assert_eq!(
+            actually_dropped_set, target_drop_pns,
+            "dropped PN set mismatch"
+        );
+        // 2. Exact lost packet count == 10 in both Brutal::on_lost_packets and quinn-proto stats.
+        let exact_lost_pkts = cli_stats.lost_pkts.load(Ordering::Relaxed) - lost_pkts_before;
+        let exact_path_lost = cli_conn.stats().path.lost_packets - path_lost_before;
+        assert_eq!(
+            exact_lost_pkts,
+            target_drop_pns.len() as u64,
+            "Brutal::on_lost_packets must count exact 10 dropped PNs"
+        );
+        assert_eq!(
+            exact_path_lost,
+            target_drop_pns.len() as u64,
+            "quinn-proto path.lost_packets must match exact 10 dropped PNs"
+        );
+        // 3. Exact lost bytes == exact sum of the 10 dropped PNs' sizes, AND proves byte-based
+        // ceil(lost_bytes / 1200) would have severely undercounted (< 10).
+        let expected_lost_bytes: u64 = dropped_pns.values().sum();
+        let exact_lost_bytes = cli_stats.lost_bytes.load(Ordering::Relaxed) - lost_bytes_before;
+        assert_eq!(
+            exact_lost_bytes, expected_lost_bytes,
+            "Brutal::on_lost_packets lost_bytes must match exact sum of dropped PNs"
+        );
+        let old_approx_pkts = exact_lost_bytes.div_ceil(1200);
+        assert!(
+            old_approx_pkts < target_drop_pns.len() as u64,
+            "test must exercise small packets where ceil(lost_bytes/1200) ({old_approx_pkts}) < exact 10"
+        );
+        // 4. Exact Brutal loss-compensated pacing_rate from exact (acked, lost=10).
+        let total_acked = cli_stats.acked.load(Ordering::Relaxed);
+        let total_lost = cli_stats.lost_pkts.load(Ordering::Relaxed);
+        assert!(
+            total_acked + total_lost >= 50,
+            "expected >=50 samples in 5s window, got acked={total_acked} lost={total_lost}"
+        );
+        let exp_ack_rate = (total_acked as f64 / (total_acked + total_lost) as f64).clamp(0.8, 1.0);
+        let exp_pacing = ((target_bps as f64 / 8.0) / exp_ack_rate).round() as u64;
+        // Trigger one final pacing_rate read after the last ACK/loss settled.
+        cli_conn.ping();
+        let _ = pump(
+            &mut now,
+            &mut cli_ep,
+            &mut cli_conn,
+            &mut srv_ep,
+            &mut srv_pair,
+            &mut queue,
+            &mut srv_streams,
+            &empty_drops,
+            &mut dropped_pns,
+            false,
+        );
+        let got_pacing = cli_stats.last_pacing_rate.load(Ordering::Relaxed);
+        assert!(
+            got_pacing.abs_diff(exp_pacing) <= 1,
+            "Brutal pacing_rate ({got_pacing} B/s) must match exact formula ({exp_pacing} B/s) for acked={total_acked} lost={total_lost}"
         );
     }
 
@@ -9762,6 +10568,146 @@ mod tests {
         assert!(
             mbps >= target_mbps * 0.80,
             "256KiB at cfg 2Mbps took {elapsed:?} ({mbps:.2}Mbps < 1.60Mbps): pacing under-run (<0.80x target)"
+        );
+    }
+
+    /// Regression after removing application-layer `Hy2RateLimiter`: verifies that
+    /// Hysteria2 UDP datagrams (`dial_udp` -> `Hy2UdpSession::send` -> QUIC DATAGRAM)
+    /// are paced strictly by `quinn-proto`'s transport `Pacer` (`Brutal::pacing_rate()`).
+    #[tokio::test]
+    async fn hy2_udp_datagram_loopback_pacing() {
+        // Dedicated local UDP sink measuring delivered payload bytes and elapsed span
+        // without adding a second return-path pacing leg.
+        let sink = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let sink_addr = sink.local_addr().unwrap();
+
+        let port = free_udp_port();
+        let server_task = tokio::spawn(serve_inbound(
+            serde_json::json!({
+                "type": "hysteria2",
+                "tag": "hy2-udp-pace-in",
+                "listen": "127.0.0.1",
+                "listen_port": port,
+                "password": "secret",
+                "up_mbps": 20,
+                "down_mbps": 2,
+                "obfs": {"type": "salamander", "password": "udp-pace-obfs"}
+            }),
+            test_router(),
+        ));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        let client = build_outbound(&serde_json::json!({
+            "type": "hysteria2",
+            "tag": "hy2-udp-pace-out",
+            "server": "127.0.0.1",
+            "server_port": port,
+            "password": "secret",
+            "up_mbps": 2,
+            "down_mbps": 20,
+            "tls": {"insecure": true, "server_name": "localhost"},
+            "obfs": {"type": "salamander", "password": "udp-pace-obfs"}
+        }))
+        .unwrap()
+        .unwrap();
+
+        let dest = Addr::Socket(sink_addr);
+        let udp_sess = tokio::time::timeout(Duration::from_secs(10), client.dial_udp(&dest))
+            .await
+            .unwrap()
+            .unwrap();
+
+        // Warmup datagram: ensures QUIC handshake, H3 auth (negotiating 2 Mbps Brutal),
+        // and server-side UDP session dial all complete before the pacing timer starts.
+        let warmup = b"WARM";
+        udp_sess.send(&dest, warmup).await.unwrap();
+        let mut recv_buf = vec![0u8; 2048];
+        let (n, _) = tokio::time::timeout(Duration::from_secs(5), sink.recv_from(&mut recv_buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&recv_buf[..n], warmup);
+
+        // Send 240 datagrams x 1000B payload = 240_000 B (~254 KiB wire incl. ~5.8%
+        // hy2 UDP header + QUIC DATAGRAM/short-header/AEAD + salamander obfs).
+        // Fits comfortably within quinn-proto's 1 MiB `datagram_send_buffer_size` so
+        // zero datagrams are evicted on enqueue, while transport Pacer meters them at
+        // 2 Mbps (250_000 B/s -> ~1.02s elapsed, ~1.89 Mbps theoretical payload ceiling).
+        const COUNT: u32 = 240;
+        const PAYLOAD_LEN: usize = 1000;
+        let rx_task = tokio::spawn(async move {
+            let mut buf = vec![0u8; 2048];
+            let mut received = 0u32;
+            let mut first_rx: Option<std::time::Instant> = None;
+            let mut last_rx = std::time::Instant::now();
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            while received < COUNT {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                // After receiving packets, if idle for 300ms assume tail complete.
+                let wait = if received > 0 {
+                    remaining.min(Duration::from_millis(300))
+                } else {
+                    remaining
+                };
+                match tokio::time::timeout(wait, sink.recv_from(&mut buf)).await {
+                    Ok(Ok((len, _))) if len == PAYLOAD_LEN => {
+                        let now = std::time::Instant::now();
+                        if first_rx.is_none() {
+                            first_rx = Some(now);
+                        }
+                        last_rx = now;
+                        received += 1;
+                    }
+                    Ok(Ok(_)) => continue,
+                    Ok(Err(_)) | Err(_) => break,
+                }
+            }
+            (received, first_rx, last_rx)
+        });
+
+        let t0 = std::time::Instant::now();
+        for seq in 0..COUNT {
+            let mut pkt = vec![0x6du8; PAYLOAD_LEN];
+            pkt[0..4].copy_from_slice(&seq.to_be_bytes());
+            udp_sess.send(&dest, &pkt).await.unwrap();
+        }
+
+        let (received, first_rx, last_rx) = rx_task.await.unwrap();
+        server_task.abort();
+
+        assert!(
+            received >= 230,
+            "expected >=230/{COUNT} paced UDP datagrams delivered on loopback, got {received}"
+        );
+        // Measure from send start `t0` to last received datagram `last_rx` (also sanity-check
+        // receiver arrival span `last_rx - first_rx` to prove pacing is real over-the-wire
+        // spacing and not merely delayed startup).
+        let elapsed = last_rx.duration_since(t0);
+        let arrival_span = last_rx.duration_since(first_rx.unwrap());
+        let payload_bytes = received as f64 * PAYLOAD_LEN as f64;
+        let mbps = payload_bytes * 8.0 / elapsed.as_secs_f64() / 1e6;
+        let target_mbps = 2.0_f64;
+
+        // Bounds rationale (debug build / shared-host scheduler jitter):
+        // - Upper bound <= 1.10 * target (2.20 Mbps): catches unpaced datagram blast
+        //   (>50 Mbps on loopback without Hy2RateLimiter) and 1.25x coupled-pacer overshoot.
+        // - Lower bound >= 0.75 * target (1.50 Mbps): accounts for ~6% per-datagram
+        //   hy2+QUIC+salamander framing overhead (~1.89 Mbps payload ceiling) plus
+        //   debug-build tokio timer wakeup jitter while ruling out starvation.
+        assert!(
+            mbps <= target_mbps * 1.10,
+            "hy2 UDP datagrams ({received}x{PAYLOAD_LEN}B) at cfg 2Mbps took {elapsed:?} (span={arrival_span:?}, {mbps:.2}Mbps > 2.20Mbps): datagram pacing overshoot"
+        );
+        assert!(
+            mbps >= target_mbps * 0.75,
+            "hy2 UDP datagrams ({received}x{PAYLOAD_LEN}B) at cfg 2Mbps took {elapsed:?} (span={arrival_span:?}, {mbps:.2}Mbps < 1.50Mbps): datagram pacing under-run"
+        );
+        assert!(
+            arrival_span >= Duration::from_millis(750),
+            "hy2 UDP datagram arrival span {arrival_span:?} too short (<750ms): packets arrived as an unpaced burst"
         );
     }
 
