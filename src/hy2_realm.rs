@@ -601,7 +601,7 @@ pub(crate) fn is_stun_message(pkt: &[u8]) -> bool {
         return false;
     }
     let msg_len = u16::from_be_bytes([pkt[2], pkt[3]]) as usize;
-    msg_len % 4 == 0 && 20 + msg_len == pkt.len()
+    msg_len.is_multiple_of(4) && 20 + msg_len == pkt.len()
 }
 
 pub(crate) fn parse_stun_binding_response(pkt: &[u8]) -> Option<([u8; 12], SocketAddr)> {
@@ -622,9 +622,7 @@ pub(crate) fn parse_stun_binding_response(pkt: &[u8]) -> Option<([u8; 12], Socke
         let attr_type = u16::from_be_bytes([pkt[off], pkt[off + 1]]);
         let attr_len = u16::from_be_bytes([pkt[off + 2], pkt[off + 3]]) as usize;
         let val_start = off + 4;
-        let Some(val_end) = val_start.checked_add(attr_len) else {
-            return None;
-        };
+        let val_end = val_start.checked_add(attr_len)?;
         if val_end > pkt.len() {
             return None;
         }
@@ -745,7 +743,7 @@ fn finish_stun_results(results: HashSet<SocketAddr>) -> Result<Vec<SocketAddr>> 
         bail!("no STUN binding responses received");
     }
     let mut addrs: Vec<SocketAddr> = results.into_iter().collect();
-    addrs.sort_by(|a, b| a.to_string().cmp(&b.to_string()));
+    addrs.sort_by_key(|a| a.to_string());
     addrs.truncate(MAX_REALM_ADDRESSES);
     Ok(addrs)
 }
@@ -1082,7 +1080,7 @@ pub(crate) fn candidate_punch_addrs(
         }
     }
 
-    candidates.sort_by(|a, b| a.to_string().cmp(&b.to_string()));
+    candidates.sort_by_key(|a| a.to_string());
     candidates
 }
 
@@ -2027,6 +2025,7 @@ impl RendezvousClient {
         req
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn do_json<In: Serialize, Out: for<'de> Deserialize<'de>>(
         &self,
         method: &str,
@@ -2354,6 +2353,7 @@ pub(crate) async fn dial_outbound_realm(
 
 // ---------- Inbound realm lifecycle manager ----------
 
+#[allow(clippy::too_many_arguments)]
 async fn run_server_punch_attempt(
     sock: Arc<RealmSocket>,
     client: RendezvousClient,
@@ -2645,7 +2645,7 @@ pub(crate) fn spawn_inbound_realm_manager(
                         }
                         hb_count = hb_count.wrapping_add(1);
                         let should_refresh =
-                            hb_count % 5 == 0 || last_addr_refresh.elapsed() >= Duration::from_secs(300);
+                            hb_count.is_multiple_of(5) || last_addr_refresh.elapsed() >= Duration::from_secs(300);
                         let refreshed = if should_refresh {
                             match discover_stun_via_realm_socket(
                                 &sock,
