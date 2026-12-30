@@ -2874,14 +2874,14 @@ async fn udp_relay_2022(
                 let Some(udp_permit) = crate::relay::try_acquire_udp_session() else {
                     continue;
                 };
-                let ob = match router.route(&inbound_tag, &dest).await {
-                    Ok(o) => o,
+                let (ob, final_dest, dial_ctx) = match router.route_with_ctx(&inbound_tag, &dest, "udp").await {
+                    Ok(r) => r,
                     Err(e) => {
                         tracing::warn!("ss2022 udp inbound route failed for {dest}: {e}");
                         continue;
                     }
                 };
-                let sess_box = match ob.dial_udp(&dest).await {
+                let sess_box = match crate::core::dial_udp_routed(&ob, &dest, &final_dest, &dial_ctx).await {
                     Ok(s) => s,
                     Err(e) => {
                         tracing::warn!(
@@ -3169,8 +3169,8 @@ pub async fn route_and_copy_with_permit(
     mut stream: BoxStream,
     permit: tokio::sync::OwnedSemaphorePermit,
 ) -> Result<()> {
-    let outbound = router.route(inbound_tag, dest).await?;
-    let mut upstream = outbound.dial_tcp(dest).await?;
+    let (outbound, final_dest, dial_ctx) = router.route_with_ctx(inbound_tag, dest, "tcp").await?;
+    let mut upstream = outbound.dial_tcp_ctx(&final_dest, &dial_ctx).await?;
     crate::relay::relay_bidirectional_with_permit(&mut stream, &mut upstream, permit).await?;
     Ok(())
 }

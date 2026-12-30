@@ -816,7 +816,8 @@ pub(crate) struct WgOutbound {
     listen_port: u16,
     udp_timeout: Duration,
     endpoint_form: bool,
-    bootstrap_dns: Option<SocketAddr>,
+    bootstrap_resolver: Arc<crate::dns::BootstrapResolver>,
+    dns: std::sync::Mutex<Option<Arc<crate::dns::DnsClient>>>,
     stack: Mutex<Option<StackHandle>>,
     router: std::sync::Mutex<Option<Arc<crate::route::Router>>>,
     self_weak: std::sync::Mutex<Option<std::sync::Weak<WgOutbound>>>,
@@ -1051,14 +1052,9 @@ impl WgOutbound {
             let endpoint = match &peer.endpoint {
                 Some(Addr::Socket(sa)) => Some(*sa),
                 Some(Addr::Domain(host, port)) => {
-                    // Leak surface 5: resolve WG peer endpoint via isolated BootstrapResolver
-                    // whitelisted strictly to this peer's endpoint host, with audit logging.
-                    let resolver = crate::dns::BootstrapResolver::new(
-                        self.tag.clone(),
-                        std::iter::once(host.clone()),
-                        self.bootstrap_dns,
-                    );
-                    let ips = resolver.resolve(host, *port).await?;
+                    // Leak surface 5: resolve WG peer endpoint via persistent isolated
+                    // BootstrapResolver whitelisted strictly to peer endpoint hosts.
+                    let ips = self.bootstrap_resolver.resolve(host, *port).await?;
                     ips.into_iter().next()
                 }
                 None => None,
@@ -1338,6 +1334,62 @@ impl WgOutbound {
     }
 }
 
+async fn resolve_wg_target(
+    tag: &str,
+    peers: &[WgPeer],
+    endpoint_form: bool,
+    dns: Option<&Arc<crate::dns::DnsClient>>,
+    dest: &Addr,
+    ctx: &core::DialContext,
+) -> Result<SocketAddr> {
+    match dest {
+        Addr::Socket(s) => {
+            ctx.constraint.check_ip(s.ip())?;
+            if wg_peer_index_for(peers, s.ip(), !endpoint_form).is_none() {
+                bail!("wireguard: dest {dest} not in any peer allowed_ips");
+            }
+            Ok(*s)
+        }
+        Addr::Domain(host, port) => {
+            let strat = match ctx.constraint.required_family() {
+                Some(core::IpFamily::V4) => "ipv4_only",
+                Some(core::IpFamily::V6) => "ipv6_only",
+                None => "",
+            };
+            let ips: Vec<IpAddr> = if let Some(dns_client) = dns {
+                dns_client
+                    .lookup_with_constraint(host, None, strat, ctx)
+                    .await?
+            } else {
+                // Fail-closed (A-P1-4 / C4): never fall back to bare OS `dest.resolve()`
+                // on WireGuard domain targets (physical NIC DNS leak / wrong-family risk).
+                bail!(
+                    "wireguard '{tag}': cannot resolve domain '{host}' without attached DnsClient (fail-closed)"
+                );
+            };
+            let mut matched = None;
+            let mut family_ok = false;
+            for ip in ips {
+                if ctx.constraint.check_ip(ip).is_ok() {
+                    family_ok = true;
+                    if wg_peer_index_for(peers, ip, !endpoint_form).is_some() {
+                        matched = Some(SocketAddr::new(ip, *port));
+                        break;
+                    }
+                }
+            }
+            match matched {
+                Some(sa) => Ok(sa),
+                None if !family_ok => bail!(
+                    "wireguard '{tag}': egress constraint violation — no resolved IP for '{host}' matches {:?}",
+                    ctx.constraint
+                ),
+                None => bail!("wireguard: dest {dest} not in any peer allowed_ips"),
+            }
+        }
+    }
+}
+
 #[async_trait]
 impl Outbound for WgOutbound {
     fn tag(&self) -> &str {
@@ -1345,6 +1397,10 @@ impl Outbound for WgOutbound {
     }
     fn kind(&self) -> &str {
         "wireguard"
+    }
+    fn attach_dns(&self, dns: Arc<crate::dns::DnsClient>) {
+        self.bootstrap_resolver.attach_dns(dns.clone());
+        *self.dns.lock().unwrap() = Some(dns);
     }
     fn attach_router(&self, router: Arc<crate::route::Router>) {
         *self.router.lock().unwrap() = Some(router);
@@ -1368,20 +1424,16 @@ impl Outbound for WgOutbound {
     }
     async fn dial_tcp_ctx(&self, dest: &Addr, ctx: &core::DialContext) -> Result<BoxStream> {
         ctx.constraint.check_tunnel(&self.tag)?;
-        let sa = match dest {
-            Addr::Socket(s) => {
-                ctx.constraint.check_ip(s.ip())?;
-                *s
-            }
-            Addr::Domain(_, _) => {
-                let s = dest.resolve().await?;
-                ctx.constraint.check_ip(s.ip())?;
-                s
-            }
-        };
-        if wg_peer_index_for(&self.peers, sa.ip(), !self.endpoint_form).is_none() {
-            bail!("wireguard: dest {dest} not in any peer allowed_ips");
-        }
+        let dns = self.dns.lock().unwrap().clone();
+        let sa = resolve_wg_target(
+            &self.tag,
+            &self.peers,
+            self.endpoint_form,
+            dns.as_ref(),
+            dest,
+            ctx,
+        )
+        .await?;
         let stack = self.ensure_stack().await?;
         stack.dial_tcp(sa).await
     }
@@ -1394,20 +1446,16 @@ impl Outbound for WgOutbound {
         ctx: &core::DialContext,
     ) -> Result<Box<dyn UdpSession>> {
         ctx.constraint.check_tunnel(&self.tag)?;
-        let sa = match dest {
-            Addr::Socket(s) => {
-                ctx.constraint.check_ip(s.ip())?;
-                *s
-            }
-            Addr::Domain(_, _) => {
-                let s = dest.resolve().await?;
-                ctx.constraint.check_ip(s.ip())?;
-                s
-            }
-        };
-        if wg_peer_index_for(&self.peers, sa.ip(), !self.endpoint_form).is_none() {
-            bail!("wireguard: dest {dest} not in any peer allowed_ips");
-        }
+        let dns = self.dns.lock().unwrap().clone();
+        let _sa = resolve_wg_target(
+            &self.tag,
+            &self.peers,
+            self.endpoint_form,
+            dns.as_ref(),
+            dest,
+            ctx,
+        )
+        .await?;
         let stack = self.ensure_stack().await?;
         let inner = stack.dial_udp().await?;
         Ok(Box::new(WgConstrainedUdpSession {
@@ -1415,7 +1463,8 @@ impl Outbound for WgOutbound {
             peers: self.peers.clone(),
             endpoint_form: self.endpoint_form,
             tag: self.tag.clone(),
-            constraint: ctx.constraint.clone(),
+            dns,
+            ctx: ctx.clone(),
         }))
     }
 }
@@ -1425,20 +1474,24 @@ struct WgConstrainedUdpSession {
     peers: Vec<WgPeer>,
     endpoint_form: bool,
     tag: String,
-    constraint: core::EgressConstraint,
+    dns: Option<Arc<crate::dns::DnsClient>>,
+    ctx: core::DialContext,
 }
 
 #[async_trait]
 impl UdpSession for WgConstrainedUdpSession {
     async fn send(&self, dest: &Addr, data: &[u8]) -> Result<()> {
-        self.constraint.check_tunnel(&self.tag)?;
-        if let Addr::Socket(sa) = dest {
-            self.constraint.check_ip(sa.ip())?;
-            if wg_peer_index_for(&self.peers, sa.ip(), !self.endpoint_form).is_none() {
-                bail!("wireguard: dest {dest} not in any peer allowed_ips");
-            }
-        }
-        self.inner.send(dest, data).await
+        self.ctx.constraint.check_tunnel(&self.tag)?;
+        let sa = resolve_wg_target(
+            &self.tag,
+            &self.peers,
+            self.endpoint_form,
+            self.dns.as_ref(),
+            dest,
+            &self.ctx,
+        )
+        .await?;
+        self.inner.send(&Addr::Socket(sa), data).await
     }
     async fn recv(&self) -> Result<(Addr, Vec<u8>)> {
         self.inner.recv().await
@@ -1755,7 +1808,21 @@ impl WgOutbound {
         udp_timeout: Duration,
         endpoint_form: bool,
         bootstrap_dns: Option<SocketAddr>,
+        bootstrap_dns_tag: Option<String>,
     ) -> Arc<Self> {
+        let allowed_hosts: Vec<String> = peers
+            .iter()
+            .filter_map(|p| match &p.endpoint {
+                Some(Addr::Domain(host, _)) => Some(host.clone()),
+                _ => None,
+            })
+            .collect();
+        let bootstrap_resolver = Arc::new(crate::dns::BootstrapResolver::with_dns_tag(
+            tag.clone(),
+            allowed_hosts,
+            bootstrap_dns,
+            bootstrap_dns_tag,
+        ));
         let ob = Arc::new(WgOutbound {
             tag,
             private_key,
@@ -1765,7 +1832,8 @@ impl WgOutbound {
             listen_port,
             udp_timeout,
             endpoint_form,
-            bootstrap_dns,
+            bootstrap_resolver,
+            dns: std::sync::Mutex::new(None),
             stack: Mutex::new(None),
             router: std::sync::Mutex::new(None),
             self_weak: std::sync::Mutex::new(None),
@@ -1795,7 +1863,13 @@ impl WgOutbound {
             udp_timeout,
             endpoint_form,
             None,
+            None,
         )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bootstrap_resolver(&self) -> &Arc<crate::dns::BootstrapResolver> {
+        &self.bootstrap_resolver
     }
 }
 
@@ -2703,6 +2777,8 @@ struct OvpnOutbound {
     auth: OvpnAuthDigest,
     tcp: bool,
     mtu: usize,
+    bootstrap_resolver: Arc<crate::dns::BootstrapResolver>,
+    dns: std::sync::Mutex<Option<Arc<crate::dns::DnsClient>>>,
     stack: Mutex<Option<(StackHandle, Arc<AtomicBool>)>>,
 }
 
@@ -2967,7 +3043,23 @@ async fn handle_ovpn_packet(
 
 impl OvpnOutbound {
     async fn connect_stack(&self) -> Result<(StackHandle, Arc<AtomicBool>)> {
-        let server_sa = self.server.resolve().await?;
+        // Leak surface 5 (A-P1-4): resolve OpenVPN server endpoint strictly through
+        // whitelisted BootstrapResolver rather than bare `self.server.resolve()`.
+        let server_sa = match &self.server {
+            Addr::Socket(sa) => *sa,
+            Addr::Domain(host, port) => self
+                .bootstrap_resolver
+                .resolve(host, *port)
+                .await?
+                .into_iter()
+                .next()
+                .ok_or_else(|| {
+                    anyhow!(
+                        "openvpn '{}': bootstrap dns returned no addresses for '{host}'",
+                        self.tag
+                    )
+                })?,
+        };
         // 统一包通道：UDP 直接发包；TCP 按 OpenVPN TCP 帧 [u16BE 长度][包] 收发
         let (pkt_tx, mut pkt_rx) = mpsc::channel::<Vec<u8>>(512);
         let (ctrl_in_tx, mut ctrl_in_rx) = mpsc::channel::<Vec<u8>>(64);
@@ -3760,11 +3852,67 @@ impl Outbound for OvpnOutbound {
     fn kind(&self) -> &str {
         "openvpn"
     }
-    async fn dial_tcp(&self, dest: &Addr) -> Result<BoxStream> {
-        let stack = self.stack().await?;
-        stack.dial_tcp(dest.resolve().await?).await
+    fn attach_dns(&self, dns: Arc<crate::dns::DnsClient>) {
+        self.bootstrap_resolver.attach_dns(dns.clone());
+        *self.dns.lock().unwrap() = Some(dns);
     }
-    async fn dial_udp(&self, _dest: &Addr) -> Result<Box<dyn UdpSession>> {
+    async fn dial_tcp(&self, dest: &Addr) -> Result<BoxStream> {
+        self.dial_tcp_ctx(dest, &core::DialContext::default()).await
+    }
+    async fn dial_tcp_ctx(&self, dest: &Addr, ctx: &core::DialContext) -> Result<BoxStream> {
+        ctx.constraint.check_tunnel(&self.tag)?;
+        let sa = match dest {
+            Addr::Socket(s) => {
+                ctx.constraint.check_ip(s.ip())?;
+                *s
+            }
+            Addr::Domain(host, port) => {
+                let dns = self.dns.lock().unwrap().clone();
+                if let Some(dns_client) = dns {
+                    let strat = match ctx.constraint.required_family() {
+                        Some(core::IpFamily::V4) => "ipv4_only",
+                        Some(core::IpFamily::V6) => "ipv6_only",
+                        None => "",
+                    };
+                    let ips = dns_client
+                        .lookup_with_constraint(host, None, strat, ctx)
+                        .await?;
+                    ips.into_iter()
+                        .find(|ip| ctx.constraint.check_ip(*ip).is_ok())
+                        .map(|ip| SocketAddr::new(ip, *port))
+                        .ok_or_else(|| {
+                            anyhow!("openvpn '{}': no IP matching egress constraint for '{host}'", self.tag)
+                        })?
+                } else if ctx.constraint != core::EgressConstraint::Unconstrained {
+                    bail!(
+                        "openvpn '{}': cannot resolve domain '{host}' under constrained DialContext without attached DnsClient (fail-closed)",
+                        self.tag
+                    );
+                } else {
+                    dest.resolve().await?
+                }
+            }
+        };
+        let stack = self.stack().await?;
+        stack.dial_tcp(sa).await
+    }
+    async fn dial_udp(&self, dest: &Addr) -> Result<Box<dyn UdpSession>> {
+        self.dial_udp_ctx(dest, &core::DialContext::default()).await
+    }
+    async fn dial_udp_ctx(
+        &self,
+        dest: &Addr,
+        ctx: &core::DialContext,
+    ) -> Result<Box<dyn UdpSession>> {
+        ctx.constraint.check_tunnel(&self.tag)?;
+        if let Addr::Socket(s) = dest {
+            ctx.constraint.check_ip(s.ip())?;
+        } else if ctx.constraint.required_family().is_some() {
+            bail!(
+                "openvpn '{}': FamilyBound UDP domain target '{dest}' requires pre-resolved SocketAddr",
+                self.tag
+            );
+        }
         let stack = self.stack().await?;
         Ok(Box::new(stack.dial_udp().await?))
     }
@@ -3983,6 +4131,15 @@ fn parse_openvpn(v: &Value) -> Result<OutboundRef> {
         .to_string();
     let server_name = parse_openvpn_server_name(v)?;
     let mtu = core::u_strict_range(v, "mtu", "openvpn", 576, 65535)?.unwrap_or(1400) as usize;
+    let allowed_hosts: Vec<String> = match &server {
+        Addr::Domain(host, _) => vec![host.clone()],
+        Addr::Socket(_) => Vec::new(),
+    };
+    let bootstrap_resolver = Arc::new(crate::dns::BootstrapResolver::new(
+        tag.clone(),
+        allowed_hosts,
+        None,
+    ));
     Ok(Arc::new(OvpnOutbound {
         tag,
         server,
@@ -3997,6 +4154,8 @@ fn parse_openvpn(v: &Value) -> Result<OutboundRef> {
         server_name,
         tcp,
         mtu,
+        bootstrap_resolver,
+        dns: std::sync::Mutex::new(None),
         stack: Mutex::new(None),
     }))
 }
@@ -4324,6 +4483,20 @@ impl Outbound for PsiphonOutbound {
         "psiphon"
     }
     async fn dial_tcp(&self, dest: &Addr) -> Result<BoxStream> {
+        self.dial_tcp_ctx(dest, &core::DialContext::default()).await
+    }
+    async fn dial_tcp_ctx(&self, dest: &Addr, ctx: &core::DialContext) -> Result<BoxStream> {
+        ctx.constraint.check_tunnel(&self.tag)?;
+        match dest {
+            Addr::Socket(sa) => ctx.constraint.check_ip(sa.ip())?,
+            Addr::Domain(_, _) if ctx.constraint.required_family().is_some() => {
+                bail!(
+                    "psiphon '{}': FamilyBound domain target '{dest}' cannot enforce remote IP family (fail-closed)",
+                    self.tag
+                );
+            }
+            Addr::Domain(_, _) => {}
+        }
         let held = self.session().await?;
         let stream = held
             .session
@@ -4333,11 +4506,29 @@ impl Outbound for PsiphonOutbound {
         Ok(Box::pin(stream))
     }
     async fn dial_udp(&self, dest: &Addr) -> Result<Box<dyn UdpSession>> {
-        // 先校验/解析 dest（udpgw 仅认 IP）
-        let _ = dest
-            .resolve()
-            .await
-            .map_err(|e| anyhow!("psiphon udpgw resolve {dest}: {e}"))?;
+        self.dial_udp_ctx(dest, &core::DialContext::default()).await
+    }
+    async fn dial_udp_ctx(
+        &self,
+        dest: &Addr,
+        ctx: &core::DialContext,
+    ) -> Result<Box<dyn UdpSession>> {
+        ctx.constraint.check_tunnel(&self.tag)?;
+        match dest {
+            Addr::Socket(sa) => ctx.constraint.check_ip(sa.ip())?,
+            Addr::Domain(_, _) if ctx.constraint != core::EgressConstraint::Unconstrained => {
+                bail!(
+                    "psiphon '{}': constrained UDP domain target '{dest}' must be pre-resolved (fail-closed)",
+                    self.tag
+                );
+            }
+            Addr::Domain(_, _) => {
+                let _ = dest
+                    .resolve()
+                    .await
+                    .map_err(|e| anyhow!("psiphon udpgw resolve {dest}: {e}"))?;
+            }
+        }
         let session = self.session().await?;
         let stream = session
             .session
@@ -5359,7 +5550,8 @@ mod tests {
             listen_port: listen,
             udp_timeout: Duration::from_secs(300),
             endpoint_form: true,
-            bootstrap_dns: None,
+            bootstrap_resolver: Arc::new(crate::dns::BootstrapResolver::new(tag, std::iter::empty(), None)),
+            dns: std::sync::Mutex::new(None),
             stack: Mutex::new(None),
             router: std::sync::Mutex::new(None),
             self_weak: std::sync::Mutex::new(None),
@@ -5860,7 +6052,8 @@ mod tests {
                 listen_port: listen,
                 udp_timeout: Duration::from_secs(300),
                 endpoint_form: true,
-                bootstrap_dns: None,
+                bootstrap_resolver: Arc::new(crate::dns::BootstrapResolver::new(tag, std::iter::empty(), None)),
+                dns: std::sync::Mutex::new(None),
                 stack: Mutex::new(None),
                 router: std::sync::Mutex::new(None),
                 self_weak: std::sync::Mutex::new(None),

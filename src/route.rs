@@ -61,7 +61,7 @@ use rustls::{
     ClientConfig, ClientConnection, DigitallySignedStruct, RootCertStore, SignatureScheme,
 };
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream as StdTcpStream, ToSocketAddrs};
@@ -291,7 +291,54 @@ impl fmt::Debug for RouteDecision {
     }
 }
 
+fn is_tunnel_outbound_kind(kind: &str) -> bool {
+    matches!(kind, "warp" | "wireguard" | "openvpn" | "psiphon" | "tor")
+}
+
+fn resolve_active_group_leaf(
+    reg: &Registry,
+    outbound: &OutboundRef,
+    visited: &mut HashSet<String>,
+) -> Option<OutboundRef> {
+    if !matches!(outbound.kind(), "selector" | "urltest") {
+        return Some(outbound.clone());
+    }
+    if !visited.insert(outbound.tag().to_string()) {
+        return None;
+    }
+    let now_tag = outbound.group_now()?;
+    let member = reg.get(&now_tag).ok()?;
+    resolve_active_group_leaf(reg, &member, visited)
+}
+
+fn group_contains_tunnel(
+    reg: &Registry,
+    outbound: &OutboundRef,
+    visited: &mut HashSet<String>,
+) -> bool {
+    if is_tunnel_outbound_kind(outbound.kind()) {
+        return true;
+    }
+    if !matches!(outbound.kind(), "selector" | "urltest") {
+        return false;
+    }
+    if !visited.insert(outbound.tag().to_string()) {
+        return false;
+    }
+    if let Some(members) = outbound.group_all() {
+        for m in members {
+            if let Ok(ob) = reg.get(&m) {
+                if group_contains_tunnel(reg, &ob, visited) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 fn build_dial_context(
+    reg: &Registry,
     outbound: &OutboundRef,
     inbound: &str,
     domain_hint: Option<String>,
@@ -300,9 +347,23 @@ fn build_dial_context(
         "direct" => EgressConstraint::DirectOnly {
             tag: outbound.tag().to_string(),
         },
-        "warp" | "wireguard" | "openvpn" | "psiphon" | "tor" => EgressConstraint::TunnelOnly {
+        k if is_tunnel_outbound_kind(k) => EgressConstraint::TunnelOnly {
             tag: outbound.tag().to_string(),
         },
+        "selector" | "urltest" => {
+            let mut visited = HashSet::new();
+            match resolve_active_group_leaf(reg, outbound, &mut visited) {
+                Some(leaf) if leaf.kind() == "direct" => EgressConstraint::DirectOnly {
+                    tag: outbound.tag().to_string(),
+                },
+                Some(leaf) if is_tunnel_outbound_kind(leaf.kind()) => {
+                    EgressConstraint::TunnelOnly {
+                        tag: outbound.tag().to_string(),
+                    }
+                }
+                _ => EgressConstraint::Unconstrained,
+            }
+        }
         _ => EgressConstraint::Unconstrained,
     };
     DialContext {
@@ -1282,9 +1343,16 @@ impl Router {
             match &rule.action {
                 RuleAction::Route(ob_tag) => {
                     let outbound = self.reg.get(ob_tag)?;
-                    let dial_ctx =
-                        build_dial_context(&outbound, eval.inbound, eval.domain_hint.clone());
-                    if dial_ctx.constraint.is_tunnel_only() {
+                    let dial_ctx = build_dial_context(
+                        &self.reg,
+                        &outbound,
+                        eval.inbound,
+                        eval.domain_hint.clone(),
+                    );
+                    let mut visited = HashSet::new();
+                    if dial_ctx.constraint.is_tunnel_only()
+                        || group_contains_tunnel(&self.reg, &outbound, &mut visited)
+                    {
                         if let Some(ref rerr) = eval.resolve_server_error {
                             return Err(anyhow!(
                                 "route resolve failed (fail-closed for tunnel outbound '{}'): {rerr}",
@@ -1408,8 +1476,16 @@ impl Router {
                 }
             }
         };
-        let dial_ctx = build_dial_context(&outbound, eval.inbound, eval.domain_hint.clone());
-        if dial_ctx.constraint.is_tunnel_only() {
+        let dial_ctx = build_dial_context(
+            &self.reg,
+            &outbound,
+            eval.inbound,
+            eval.domain_hint.clone(),
+        );
+        let mut visited = HashSet::new();
+        if dial_ctx.constraint.is_tunnel_only()
+            || group_contains_tunnel(&self.reg, &outbound, &mut visited)
+        {
             if let Some(ref rerr) = eval.resolve_server_error {
                 return Err(anyhow!(
                     "route resolve failed (fail-closed for tunnel outbound '{}'): {rerr}",
@@ -1422,6 +1498,31 @@ impl Router {
             dest: eval.dest,
             dial_ctx,
         })
+    }
+
+    /// Route with full [`DialContext`] and `RuleAction::Resolve` destination preserved.
+    /// Remote proxy inbounds use this instead of `route()` so `EgressConstraint`, `inbound_tag`,
+    /// `original_domain`, and resolved target addresses are never dropped.
+    pub async fn route_with_ctx(
+        &self,
+        inbound: &str,
+        dest: &Addr,
+        network: &str,
+    ) -> Result<(OutboundRef, Addr, DialContext)> {
+        let rctx = RouteContext {
+            network: network.to_string(),
+            ..Default::default()
+        };
+        match self.route_decision(inbound, dest, &rctx).await? {
+            RouteDecision::Outbound {
+                outbound,
+                dest,
+                dial_ctx,
+            } => Ok((outbound, dest, dial_ctx)),
+            RouteDecision::HijackDns { dest } => Err(anyhow!(
+                "route matched hijack-dns for {dest}; caller must use route_decision() and DNS hijack path"
+            )),
+        }
     }
 
     pub async fn route(&self, inbound: &str, dest: &Addr) -> Result<OutboundRef> {

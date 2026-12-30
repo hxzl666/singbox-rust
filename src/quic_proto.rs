@@ -3178,14 +3178,18 @@ pub(crate) fn router_dialers(
             // the unmetered relay entry point (counted once).
             let permit =
                 crate::relay::try_acquire_established().ok_or_else(crate::relay::quota_error)?;
-            let upstream = r.route(&t, &dest).await?.dial_tcp(&dest).await?;
+            let (ob, final_dest, dial_ctx) = r.route_with_ctx(&t, &dest, "tcp").await?;
+            let upstream = ob.dial_tcp_ctx(&final_dest, &dial_ctx).await?;
             Ok(Box::pin(crate::relay::wrap_with_permit(upstream, permit)) as BoxStream)
         })
     });
     let udp: UdpDialer = Arc::new(move |dest| {
         let r = router.clone();
         let t = tag.clone();
-        Box::pin(async move { r.route(&t, &dest).await?.dial_udp(&dest).await })
+        Box::pin(async move {
+            let (ob, final_dest, dial_ctx) = r.route_with_ctx(&t, &dest, "udp").await?;
+            crate::core::dial_udp_routed(&ob, &dest, &final_dest, &dial_ctx).await
+        })
     });
     (tcp, udp)
 }

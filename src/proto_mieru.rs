@@ -2569,14 +2569,15 @@ async fn handle_server_udp_associate_idle(
             let Some(udp_permit) = crate::relay::try_acquire_udp_session() else {
                 continue;
             };
-            let ob = match router.route(&inbound_tag, &dest).await {
-                Ok(o) => o,
+            let (ob, final_dest, dial_ctx) = match router.route_with_ctx(&inbound_tag, &dest, "udp").await {
+                Ok(r) => r,
                 Err(e) => {
                     tracing::debug!("mieru udp assoc route failed for {dest}: {e}");
                     continue;
                 }
             };
-            let sess: Arc<dyn UdpSession> = match ob.dial_udp(&dest).await {
+            let sess: Arc<dyn UdpSession> =
+                match crate::core::dial_udp_routed(&ob, &dest, &final_dest, &dial_ctx).await {
                 Ok(s) => Arc::from(s),
                 Err(e) => {
                     tracing::debug!("mieru udp assoc dial_udp failed for {dest}: {e}");

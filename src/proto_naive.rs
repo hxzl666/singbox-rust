@@ -2499,8 +2499,11 @@ async fn handle_uot_inbound(
         let _udp_permit = crate::relay::try_acquire_udp_session()
             .ok_or_else(|| anyhow!("global UDP session quota exceeded"))?;
         let dest = fixed_dest.expect("v2 connect always has destination");
-        let outbound = router.route(inbound_tag, &dest).await?;
-        let upstream: Arc<dyn UdpSession> = Arc::from(outbound.dial_udp(&dest).await?);
+        let (outbound, final_dest, dial_ctx) =
+            router.route_with_ctx(inbound_tag, &dest, "udp").await?;
+        let upstream: Arc<dyn UdpSession> = Arc::from(
+            crate::core::dial_udp_routed(&outbound, &dest, &final_dest, &dial_ctx).await?,
+        );
         crate::relay::release_pending();
 
         let activity = crate::relay::UdpActivity::new();
@@ -2631,19 +2634,24 @@ async fn handle_uot_inbound(
                     );
                     continue;
                 };
-                let outbound = match router.route(inbound_tag, &dest).await {
-                    Ok(o) => o,
-                    Err(e) => {
-                        tracing::debug!(
-                            dest = %dest,
-                            error = %e,
-                            "naive uot inbound: route failed, skipping packet"
-                        );
-                        continue;
-                    }
-                };
-                let sess_box =
-                    match tokio::time::timeout(DIAL_TIMEOUT, outbound.dial_udp(&dest)).await {
+                let (outbound, final_dest, dial_ctx) =
+                    match router.route_with_ctx(inbound_tag, &dest, "udp").await {
+                        Ok(r) => r,
+                        Err(e) => {
+                            tracing::debug!(
+                                dest = %dest,
+                                error = %e,
+                                "naive uot inbound: route failed, skipping packet"
+                            );
+                            continue;
+                        }
+                    };
+                let sess_box = match tokio::time::timeout(
+                    DIAL_TIMEOUT,
+                    crate::core::dial_udp_routed(&outbound, &dest, &final_dest, &dial_ctx),
+                )
+                .await
+                {
                         Ok(Ok(s)) => s,
                         Ok(Err(e)) => {
                             tracing::debug!(

@@ -577,17 +577,117 @@ pub(crate) fn warp_outbound_deps(v: &Value) -> Result<Vec<String>> {
 }
 
 /// Cross-reference validation called from `validate_config`:
+/// Extract DNS server host from either modern `server` or legacy `address` field
+/// (e.g. `https://cloudflare-dns.com/dns-query`, `tls://1.1.1.1:853`, `[2606:4700::1111]:53`).
+fn extract_dns_server_host(obj: &serde_json::Map<String, Value>) -> Option<String> {
+    if let Some(s) = obj
+        .get("server")
+        .and_then(|x| x.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(s.to_string());
+    }
+    let addr = obj
+        .get("address")
+        .and_then(|x| x.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let lower = addr.to_ascii_lowercase();
+    if lower == "local" || lower == "fakeip" || lower.starts_with("rcode://") {
+        return None;
+    }
+    let rest = if let Some((_, after)) = addr.split_once("://") {
+        after
+    } else {
+        addr
+    };
+    let authority = rest.split(['/', '?']).next().unwrap_or("").trim();
+    if authority.is_empty() {
+        return None;
+    }
+    if let Some(bracketed) = authority.strip_prefix('[') {
+        let host = bracketed.split(']').next().unwrap_or("").trim();
+        return (!host.is_empty()).then(|| host.to_string());
+    }
+    if authority.parse::<IpAddr>().is_ok() {
+        return Some(authority.to_string());
+    }
+    if let Some((host, port_str)) = authority.rsplit_once(':') {
+        if !host.is_empty() && !port_str.is_empty() && port_str.chars().all(|c| c.is_ascii_digit())
+        {
+            return Some(host.to_string());
+        }
+    }
+    Some(authority.to_string())
+}
+
+/// True if `start_tag` equals `target_tag` or transitively reaches `target_tag` through
+/// `selector` / `urltest` group outbounds.
+fn detour_reaches_outbound(
+    start_tag: &str,
+    target_tag: &str,
+    group_members: &HashMap<String, Vec<String>>,
+) -> bool {
+    let mut stack = vec![start_tag];
+    let mut visited = HashSet::new();
+    while let Some(cur) = stack.pop() {
+        if cur == target_tag {
+            return true;
+        }
+        if !visited.insert(cur) {
+            continue;
+        }
+        if let Some(members) = group_members.get(cur) {
+            for m in members {
+                stack.push(m.as_str());
+            }
+        }
+    }
+    false
+}
+
 /// - `warp.direct_outbound` must reference an existing `type: "direct"` outbound
 /// - `warp.dns_server` (if set) must exist in `dns.servers[]`, and must NOT be `local` in `warp-dual`
 /// - `warp.bootstrap_dns` (if set and not an IP literal) must exist in `dns.servers[]`
-///   and must NOT detour back to this `warp` outbound
-/// - `dns.servers[].detour` targets must exist in `outbounds`/`endpoints`
+///   and must NOT detour (directly or via selector/urltest) back to this `warp` outbound
+/// - `dns.servers[].detour` targets must exist in `outbounds`/`endpoints`, and any DNS server
+///   whose detour reaches a `warp` outbound (directly or indirectly, whether via explicit
+///   `warp.dns_server`, `dns.final`, `dns.servers[0]`, or `dns.rules[]`) must use an IP literal
+///   host (supporting both modern `server` and legacy `address` syntax) to prevent recursive DNS
 pub(crate) fn validate_warp_and_dns_cross_refs(
     cfg: &Value,
     outbound_kinds: &HashMap<String, String>,
     outbound_tags: &HashSet<String>,
 ) -> Result<()> {
-    // Collect DNS server metadata: tag -> (kind, detour, server_host)
+    // Collect selector/urltest group membership for transitive cycle detection (A-P1-3).
+    let mut group_members: HashMap<String, Vec<String>> = HashMap::new();
+    if let Some(outbounds) = cfg.get("outbounds").and_then(|x| x.as_array()) {
+        for item in outbounds {
+            let kind = item.get("type").and_then(|x| x.as_str()).unwrap_or("");
+            if matches!(kind, "selector" | "urltest") {
+                if let Some(tag) = item
+                    .get("tag")
+                    .and_then(|x| x.as_str())
+                    .filter(|s| !s.is_empty())
+                {
+                    let members: Vec<String> = item
+                        .get("outbounds")
+                        .and_then(|x| x.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|v| v.as_str().map(str::to_string))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    group_members.insert(tag.to_string(), members);
+                }
+            }
+        }
+    }
+
+    // Collect DNS server metadata: (tag, kind, detour, server_host)
+    let mut dns_server_list: Vec<(String, String, Option<String>, Option<String>)> = Vec::new();
     let mut dns_servers: HashMap<String, (String, Option<String>, Option<String>)> = HashMap::new();
     if let Some(servers) = cfg
         .get("dns")
@@ -632,10 +732,7 @@ pub(crate) fn validate_warp_and_dns_cross_refs(
                 .and_then(|x| x.as_str())
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
-            let server_host = obj
-                .get("server")
-                .and_then(|x| x.as_str())
-                .map(str::to_string);
+            let server_host = extract_dns_server_host(obj);
 
             if let Some(ref det) = detour {
                 let exists = if outbound_tags.is_empty() {
@@ -649,11 +746,20 @@ pub(crate) fn validate_warp_and_dns_cross_refs(
                     ));
                 }
             }
+            dns_server_list.push((tag.clone(), kind.clone(), detour.clone(), server_host.clone()));
             if !tag.is_empty() {
                 dns_servers.insert(tag, (kind, detour, server_host));
             }
         }
     }
+
+    let default_dns_tag: Option<String> = cfg
+        .get("dns")
+        .and_then(|d| d.get("final"))
+        .and_then(|x| x.as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| dns_server_list.first().map(|(t, _, _, _)| t.clone()));
 
     // Validate warp outbounds cross references.
     if let Some(outbounds) = cfg.get("outbounds").and_then(|x| x.as_array()) {
@@ -681,6 +787,23 @@ pub(crate) fn validate_warp_and_dns_cross_refs(
                 }
             }
 
+            // Anti-recursion check across ALL dns.servers[] (covers explicit warp.dns_server,
+            // default dns.final / dns.servers[0], legacy `address` format, and indirect cycles
+            // via selector/urltest groups).
+            for (sv_tag, _kind, detour, host) in &dns_server_list {
+                if let Some(ref det) = detour {
+                    if !tag.is_empty() && detour_reaches_outbound(det, tag, &group_members) {
+                        if let Some(h) = host {
+                            if h.parse::<IpAddr>().is_err() {
+                                return Err(anyhow!(
+                                    "{ctx}: dns server '{sv_tag}' detours (via '{det}') to '{tag}' and must use an IP literal server address to prevent recursive DNS resolution (got '{h}')"
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+
             if let Some(ref dns_tag) = parsed.dns_server {
                 match dns_servers.get(dns_tag) {
                     Some((kind, detour, host)) => {
@@ -689,14 +812,14 @@ pub(crate) fn validate_warp_and_dns_cross_refs(
                                 "{ctx}: dns_server '{dns_tag}' cannot be type 'local' in warp-dual mode (plaintext system DNS leak risk)"
                             ));
                         }
-                        // If a DNS server detours back into this same warp outbound, its server
-                        // address must be an IP literal to avoid recursive DNS resolution.
-                        if detour.as_deref() == Some(tag) {
-                            if let Some(h) = host {
-                                if h.parse::<IpAddr>().is_err() {
-                                    return Err(anyhow!(
-                                        "{ctx}: dns_server '{dns_tag}' detours via '{tag}' and must use an IP literal server address (got '{h}')"
-                                    ));
+                        if let Some(ref det) = detour {
+                            if !tag.is_empty() && detour_reaches_outbound(det, tag, &group_members) {
+                                if let Some(h) = host {
+                                    if h.parse::<IpAddr>().is_err() {
+                                        return Err(anyhow!(
+                                            "{ctx}: dns_server '{dns_tag}' detours via '{det}' -> '{tag}' and must use an IP literal server address (got '{h}')"
+                                        ));
+                                    }
                                 }
                             }
                         }
@@ -707,16 +830,31 @@ pub(crate) fn validate_warp_and_dns_cross_refs(
                         ));
                     }
                 }
+            } else if let Some(ref def_tag) = default_dns_tag {
+                if let Some((_kind, Some(ref det), Some(ref h))) = dns_servers.get(def_tag) {
+                    if !tag.is_empty()
+                        && detour_reaches_outbound(det, tag, &group_members)
+                        && h.parse::<IpAddr>().is_err()
+                    {
+                        return Err(anyhow!(
+                            "{ctx}: default dns server '{def_tag}' detours via '{det}' -> '{tag}' and must use an IP literal server address (got '{h}')"
+                        ));
+                    }
+                }
             }
 
             if let Some(ref bdns) = parsed.bootstrap_dns {
                 if parse_bootstrap_ip_literal(bdns)?.is_none() {
                     match dns_servers.get(bdns) {
                         Some((_kind, detour, _host)) => {
-                            if detour.as_deref() == Some(tag) {
-                                return Err(anyhow!(
-                                    "{ctx}: bootstrap_dns '{bdns}' cannot detour back to warp outbound '{tag}'"
-                                ));
+                            if let Some(ref det) = detour {
+                                if !tag.is_empty()
+                                    && detour_reaches_outbound(det, tag, &group_members)
+                                {
+                                    return Err(anyhow!(
+                                        "{ctx}: bootstrap_dns '{bdns}' cannot detour (via '{det}') back to warp outbound '{tag}'"
+                                    ));
+                                }
                             }
                         }
                         None => {
@@ -813,9 +951,12 @@ impl WarpOutbound {
             reserved: cfg.reserved,
         };
         let local_ips: Vec<IpAddr> = cfg.local_addrs.iter().map(|(ip, _)| *ip).collect();
-        let bootstrap_ip = match cfg.bootstrap_dns.as_deref() {
-            Some(b) => parse_bootstrap_ip_literal(b)?,
-            None => None,
+        let (bootstrap_ip, bootstrap_tag) = match cfg.bootstrap_dns.as_deref() {
+            Some(b) => match parse_bootstrap_ip_literal(b)? {
+                Some(sa) => (Some(sa), None),
+                None => (None, Some(b.to_string())),
+            },
+            None => (None, None),
         };
         let inner_wg = WgOutbound::from_parts_with_bootstrap(
             wg_tag.clone(),
@@ -827,6 +968,7 @@ impl WarpOutbound {
             cfg.udp_timeout,
             true,
             bootstrap_ip,
+            bootstrap_tag,
         );
         let wg_ob: OutboundRef = inner_wg.clone();
 
@@ -1192,29 +1334,90 @@ impl UdpSession for WarpUdpSession {
 
     async fn recv(&self) -> Result<(Addr, Vec<u8>)> {
         loop {
+            // Register Notify waiter BEFORE locking/inspecting v4_sess and v6_sess (C5)
+            // so a concurrent `get_or_init_family -> notify_waiters()` can never be lost.
+            let notified = self.notify_ready.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
             let s4 = self.v4_sess.lock().await.clone();
             let s6 = self.v6_sess.lock().await.clone();
             match (s4, s6) {
                 (Some(a), Some(b)) => {
-                    return tokio::select! {
-                        r = a.recv() => r,
-                        r = b.recv() => r,
-                    };
+                    tokio::select! {
+                        r = a.recv() => match r {
+                            Ok(pkt) => return Ok(pkt),
+                            Err(e) => {
+                                tracing::debug!(
+                                    outbound = %self.tag,
+                                    error = %e,
+                                    "warp udp v4 session recv error; keeping healthy v6 sibling alive"
+                                );
+                                let mut g = self.v4_sess.lock().await;
+                                if g.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &a)) {
+                                    *g = None;
+                                }
+                                continue;
+                            }
+                        },
+                        r = b.recv() => match r {
+                            Ok(pkt) => return Ok(pkt),
+                            Err(e) => {
+                                tracing::debug!(
+                                    outbound = %self.tag,
+                                    error = %e,
+                                    "warp udp v6 session recv error; keeping healthy v4 sibling alive"
+                                );
+                                let mut g = self.v6_sess.lock().await;
+                                if g.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &b)) {
+                                    *g = None;
+                                }
+                                continue;
+                            }
+                        },
+                    }
                 }
                 (Some(a), None) => {
-                    return tokio::select! {
-                        r = a.recv() => r,
-                        _ = self.notify_ready.notified() => continue,
-                    };
+                    tokio::select! {
+                        r = a.recv() => match r {
+                            Ok(pkt) => return Ok(pkt),
+                            Err(e) => {
+                                let mut g4 = self.v4_sess.lock().await;
+                                if g4.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &a)) {
+                                    *g4 = None;
+                                }
+                                drop(g4);
+                                // If sibling v6 session came online meanwhile, keep serving it.
+                                if self.v6_sess.lock().await.is_some() {
+                                    continue;
+                                }
+                                return Err(e);
+                            }
+                        },
+                        _ = &mut notified => continue,
+                    }
                 }
                 (None, Some(b)) => {
-                    return tokio::select! {
-                        r = b.recv() => r,
-                        _ = self.notify_ready.notified() => continue,
-                    };
+                    tokio::select! {
+                        r = b.recv() => match r {
+                            Ok(pkt) => return Ok(pkt),
+                            Err(e) => {
+                                let mut g6 = self.v6_sess.lock().await;
+                                if g6.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &b)) {
+                                    *g6 = None;
+                                }
+                                drop(g6);
+                                if self.v4_sess.lock().await.is_some() {
+                                    continue;
+                                }
+                                return Err(e);
+                            }
+                        },
+                        _ = &mut notified => continue,
+                    }
                 }
                 (None, None) => {
-                    self.notify_ready.notified().await;
+                    notified.await;
                 }
             }
         }
@@ -1236,6 +1439,7 @@ impl Outbound for WarpOutbound {
         self.wg_ob.attach_router(router);
     }
     fn attach_dns(&self, dns: Arc<crate::dns::DnsClient>) {
+        self.wg_ob.attach_dns(dns.clone());
         *self.dns.lock().unwrap() = Some(dns);
     }
     async fn dial_tcp(&self, dest: &Addr) -> Result<BoxStream> {
@@ -3189,5 +3393,604 @@ mod tests {
             err_explicit.contains("type=local"),
             "expected explicit local refusal: {err_explicit}"
         );
+    }
+
+    #[tokio::test]
+    async fn step_b_c3_default_dial_ctx_fail_closed_and_a_p1_1_remote_inbound_ctx() {
+        use std::sync::Mutex as StdMutex;
+        struct UnconstrainedOnlyOutbound {
+            tag: String,
+        }
+        #[async_trait]
+        impl Outbound for UnconstrainedOnlyOutbound {
+            fn tag(&self) -> &str {
+                &self.tag
+            }
+            fn kind(&self) -> &str {
+                "dummy"
+            }
+            async fn dial_tcp(&self, _dest: &Addr) -> Result<BoxStream> {
+                let (a, _b) = tokio::io::duplex(64);
+                Ok(Box::pin(a))
+            }
+            async fn dial_udp(&self, _dest: &Addr) -> Result<Box<dyn UdpSession>> {
+                Err(anyhow!("dummy udp unsupported"))
+            }
+        }
+
+        let ob = UnconstrainedOnlyOutbound {
+            tag: "dummy".into(),
+        };
+        let target = Addr::Socket("1.1.1.1:443".parse().unwrap());
+        // Unconstrained delegates to dial_tcp
+        assert!(ob.dial_tcp_ctx(&target, &DialContext::default()).await.is_ok());
+        // Constrained MUST fail-closed (C3)
+        let constrained = DialContext {
+            constraint: EgressConstraint::TunnelOnly {
+                tag: "dummy".into(),
+            },
+            ..Default::default()
+        };
+        let err_tcp = ob.dial_tcp_ctx(&target, &constrained).await.err().unwrap().to_string();
+        assert!(err_tcp.contains("fail-closed"), "expected C3 fail-closed tcp error: {err_tcp}");
+        let err_udp = ob.dial_udp_ctx(&target, &constrained).await.err().unwrap().to_string();
+        assert!(err_udp.contains("fail-closed"), "expected C3 fail-closed udp error: {err_udp}");
+
+        // A-P1-1: remote inbound `route_and_copy_with_permit` / `route_with_ctx` preserves
+        // inbound_tag, EgressConstraint::TunnelOnly, and RuleAction::Resolve final_dest!
+        struct CaptureOutbound {
+            tag: String,
+            seen: StdMutex<Vec<(Addr, DialContext)>>,
+        }
+        #[async_trait]
+        impl Outbound for CaptureOutbound {
+            fn tag(&self) -> &str {
+                &self.tag
+            }
+            fn kind(&self) -> &str {
+                "tor"
+            }
+            async fn dial_tcp(&self, _dest: &Addr) -> Result<BoxStream> {
+                Err(anyhow!("unconstrained dial_tcp must not be called"))
+            }
+            async fn dial_tcp_ctx(&self, dest: &Addr, ctx: &DialContext) -> Result<BoxStream> {
+                self.seen.lock().unwrap().push((dest.clone(), ctx.clone()));
+                let (a, _b) = tokio::io::duplex(64);
+                Ok(Box::pin(a))
+            }
+        }
+
+        let cap = Arc::new(CaptureOutbound {
+            tag: "tor-out".into(),
+            seen: StdMutex::new(Vec::new()),
+        });
+        let mut reg = Registry::default();
+        reg.order.push("tor-out".into());
+        reg.outbounds.insert("tor-out".into(), cap.clone());
+        let router = crate::route::Router::new(
+            &json!({
+                "dns": {
+                    "servers": [{
+                        "type": "hosts",
+                        "tag": "h",
+                        "predefined": { "resolved.test": ["203.0.113.42"] }
+                    }]
+                },
+                "route": {
+                    "rules": [
+                        { "domain": ["resolved.test"], "action": "resolve", "server": "h" },
+                        { "inbound": ["vless-a", "hy2-b"], "outbound": "tor-out" }
+                    ],
+                    "final": "tor-out"
+                }
+            }),
+            reg,
+        )
+        .unwrap();
+
+        let (ob1, dest1, ctx1) = router
+            .route_with_ctx("vless-a", &Addr::Domain("resolved.test".into(), 443), "tcp")
+            .await
+            .unwrap();
+        assert_eq!(dest1, Addr::Socket("203.0.113.42:443".parse().unwrap()));
+        assert_eq!(ctx1.inbound_tag.as_deref(), Some("vless-a"));
+        assert_eq!(
+            ctx1.constraint,
+            EgressConstraint::TunnelOnly {
+                tag: "tor-out".into()
+            }
+        );
+        let _ = ob1.dial_tcp_ctx(&dest1, &ctx1).await.unwrap();
+
+        let (ob2, dest2, ctx2) = router
+            .route_with_ctx("hy2-b", &Addr::Domain("foo.onion".into(), 80), "tcp")
+            .await
+            .unwrap();
+        assert_eq!(dest2, Addr::Domain("foo.onion".into(), 80));
+        assert_eq!(ctx2.inbound_tag.as_deref(), Some("hy2-b"));
+        let _ = ob2.dial_tcp_ctx(&dest2, &ctx2).await.unwrap();
+
+        let seen = cap.seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0].1.inbound_tag.as_deref(), Some("vless-a"));
+        assert_eq!(seen[1].1.inbound_tag.as_deref(), Some("hy2-b"));
+    }
+
+    #[tokio::test]
+    async fn step_b_a_p1_2_bootstrap_dns_tag_wired_and_isolated_cache() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        // Bind a real local TCP DNS stub returning 198.51.100.77 for warp.endpoint.test
+        let ln = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = ln.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = hits.clone();
+        let srv = tokio::spawn(async move {
+            while let Ok((mut s, _)) = ln.accept().await {
+                let hits_bg = hits_bg.clone();
+                tokio::spawn(async move {
+                    let Ok(len) = s.read_u16().await else { return };
+                    let mut buf = vec![0u8; len as usize];
+                    if s.read_exact(&mut buf).await.is_err() {
+                        return;
+                    }
+                    hits_bg.fetch_add(1, Ordering::SeqCst);
+                    let id = u16::from_be_bytes([buf[0], buf[1]]);
+                    let qname = {
+                        let mut p = 12;
+                        let mut parts = Vec::new();
+                        while p < buf.len() && buf[p] != 0 {
+                            let l = buf[p] as usize;
+                            p += 1;
+                            if p + l <= buf.len() {
+                                parts.push(String::from_utf8_lossy(&buf[p..p + l]).to_string());
+                            }
+                            p += l;
+                        }
+                        parts.join(".")
+                    };
+                    let mut resp = Vec::new();
+                    resp.extend_from_slice(&id.to_be_bytes());
+                    resp.extend_from_slice(&[
+                        0x81, 0x80, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00,
+                    ]);
+                    for part in qname.split('.') {
+                        resp.push(part.len() as u8);
+                        resp.extend_from_slice(part.as_bytes());
+                    }
+                    resp.push(0);
+                    resp.extend_from_slice(&[0x00, 0x01, 0x00, 0x01]);
+                    resp.extend_from_slice(&[0xc0, 0x0c, 0x00, 0x01, 0x00, 0x01]);
+                    resp.extend_from_slice(&60u32.to_be_bytes());
+                    resp.extend_from_slice(&4u16.to_be_bytes());
+                    resp.extend_from_slice(&[198, 51, 100, 77]);
+                    let _ = s.write_u16(resp.len() as u16).await;
+                    let _ = s.write_all(&resp).await;
+                    let _ = s.flush().await;
+                });
+            }
+        });
+
+        let dns = Arc::new(
+            crate::dns::DnsClient::new(&json!({
+                "dns": {
+                    "servers": [
+                        {
+                            "type": "tcp",
+                            "tag": "boot-dns",
+                            "server": addr.ip().to_string(),
+                            "server_port": addr.port(),
+                            "strategy": "ipv4_only"
+                        }
+                    ],
+                    "final": "boot-dns"
+                }
+            }))
+            .unwrap(),
+        );
+
+        let cfg = json!({
+            "type": "warp",
+            "tag": "warp-out",
+            "mode": "warp-dual",
+            "bootstrap_dns": "boot-dns",
+            "wireguard": {
+                "private_key": dummy_key(1),
+                "peer_public_key": dummy_key(2),
+                "endpoint": "warp.endpoint.test:2408",
+                "address": ["172.16.0.2/32", "2606:4700:110::2/128"]
+            }
+        });
+        let reg = Registry::default();
+        let ob = WarpOutbound::from_config(&cfg, &reg).unwrap();
+        ob.attach_dns(dns.clone());
+
+        let wg = ob.inner_wg().unwrap();
+        let resolver = wg.bootstrap_resolver();
+        // Whitelisted host resolves via `boot-dns` tag (A-P1-2)
+        let addrs = resolver.resolve("warp.endpoint.test", 2408).await.unwrap();
+        assert_eq!(addrs, vec!["198.51.100.77:2408".parse::<SocketAddr>().unwrap()]);
+        let hits_after_first = hits.load(Ordering::SeqCst);
+        assert!(hits_after_first >= 1);
+        // Second resolve hits persistent BootstrapResolver cache (A-P2-2)
+        let addrs2 = resolver.resolve("warp.endpoint.test", 2408).await.unwrap();
+        assert_eq!(addrs2, addrs);
+        assert_eq!(hits.load(Ordering::SeqCst), hits_after_first);
+        // Non-whitelisted host is refused
+        assert!(resolver.resolve("evil.example.com", 443).await.is_err());
+        // DnsClient cache was NOT polluted by bootstrap lookup (normal lookup must still hit upstream)
+        let _ = dns
+            .lookup_with("warp.endpoint.test", Some("boot-dns"), "ipv4_only")
+            .await
+            .unwrap();
+        assert!(hits.load(Ordering::SeqCst) > hits_after_first);
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn step_b_a_p1_3_selector_detour_and_three_antiloop_bypasses() {
+        // 1. Validate all 3 anti-loop bypasses are rejected by `validate_warp_and_dns_cross_refs`
+        let mut kinds = HashMap::new();
+        kinds.insert("direct".into(), "direct".into());
+        kinds.insert("warp-out".into(), "warp".into());
+        kinds.insert("proxy-group".into(), "selector".into());
+        let tags: HashSet<String> = kinds.keys().cloned().collect();
+
+        // Bypass A: legacy `address` field with domain host detouring to warp-out
+        let cfg_legacy = json!({
+            "dns": {
+                "servers": [
+                    { "tag": "cf-legacy", "address": "https://cloudflare-dns.com/dns-query", "detour": "warp-out" }
+                ]
+            },
+            "outbounds": [
+                { "type": "direct", "tag": "direct" },
+                {
+                    "type": "warp",
+                    "tag": "warp-out",
+                    "mode": "warp-dual",
+                    "dns_server": "cf-legacy",
+                    "wireguard": {
+                        "private_key": dummy_key(1),
+                        "peer_public_key": dummy_key(2),
+                        "endpoint": "162.159.192.1:2408",
+                        "address": ["172.16.0.2/32", "2606:4700:110::2/128"]
+                    }
+                }
+            ]
+        });
+        let err_a = validate_warp_and_dns_cross_refs(&cfg_legacy, &kinds, &tags)
+            .unwrap_err()
+            .to_string();
+        assert!(err_a.contains("IP literal"), "legacy address bypass not caught: {err_a}");
+
+        // Bypass B: omitted `warp.dns_server`, `dns.final` has domain host detouring to warp-out
+        let cfg_final = json!({
+            "dns": {
+                "servers": [
+                    { "type": "https", "tag": "cf-dom", "server": "cloudflare-dns.com", "detour": "warp-out" }
+                ],
+                "final": "cf-dom"
+            },
+            "outbounds": [
+                { "type": "direct", "tag": "direct" },
+                {
+                    "type": "warp",
+                    "tag": "warp-out",
+                    "mode": "warp-dual",
+                    "wireguard": {
+                        "private_key": dummy_key(1),
+                        "peer_public_key": dummy_key(2),
+                        "endpoint": "162.159.192.1:2408",
+                        "address": ["172.16.0.2/32", "2606:4700:110::2/128"]
+                    }
+                }
+            ]
+        });
+        let err_b = validate_warp_and_dns_cross_refs(&cfg_final, &kinds, &tags)
+            .unwrap_err()
+            .to_string();
+        assert!(err_b.contains("IP literal"), "dns.final bypass not caught: {err_b}");
+
+        // Bypass C: indirect cycle through selector (`proxy-group` -> `warp-out`)
+        let cfg_indirect = json!({
+            "dns": {
+                "servers": [
+                    { "type": "https", "tag": "cf-ind", "server": "cloudflare-dns.com", "detour": "proxy-group" }
+                ]
+            },
+            "outbounds": [
+                { "type": "direct", "tag": "direct" },
+                { "type": "selector", "tag": "proxy-group", "outbounds": ["warp-out", "direct"] },
+                {
+                    "type": "warp",
+                    "tag": "warp-out",
+                    "mode": "warp-dual",
+                    "dns_server": "cf-ind",
+                    "wireguard": {
+                        "private_key": dummy_key(1),
+                        "peer_public_key": dummy_key(2),
+                        "endpoint": "162.159.192.1:2408",
+                        "address": ["172.16.0.2/32", "2606:4700:110::2/128"]
+                    }
+                }
+            ]
+        });
+        let err_c = validate_warp_and_dns_cross_refs(&cfg_indirect, &kinds, &tags)
+            .unwrap_err()
+            .to_string();
+        assert!(err_c.contains("IP literal"), "indirect selector dns bypass not caught: {err_c}");
+
+        // Indirect bootstrap_dns cycle through selector
+        let cfg_boot_ind = json!({
+            "dns": {
+                "servers": [
+                    { "type": "udp", "tag": "boot-loop", "server": "1.1.1.1", "detour": "proxy-group" }
+                ]
+            },
+            "outbounds": [
+                { "type": "direct", "tag": "direct" },
+                { "type": "selector", "tag": "proxy-group", "outbounds": ["warp-out", "direct"] },
+                {
+                    "type": "warp",
+                    "tag": "warp-out",
+                    "mode": "warp-dual",
+                    "bootstrap_dns": "boot-loop",
+                    "wireguard": {
+                        "private_key": dummy_key(1),
+                        "peer_public_key": dummy_key(2),
+                        "endpoint": "162.159.192.1:2408",
+                        "address": ["172.16.0.2/32", "2606:4700:110::2/128"]
+                    }
+                }
+            ]
+        });
+        let err_boot = validate_warp_and_dns_cross_refs(&cfg_boot_ind, &kinds, &tags)
+            .unwrap_err()
+            .to_string();
+        assert!(err_boot.contains("bootstrap_dns"), "indirect bootstrap_dns loop not caught: {err_boot}");
+
+        // 2. Runtime: dns.servers[].detour pointing to selector works when warp-out is selected,
+        //    and fails closed under TunnelOnly when selector switches to direct!
+        let mock_warp = MockOutbound::new("warp-out", "warp", false, Duration::ZERO);
+        let direct_ob = crate::outbound_basic::build(
+            &json!({ "type": "direct", "tag": "direct" }),
+            &Registry::default(),
+        )
+        .unwrap()
+        .unwrap();
+        let mut reg = Registry::default();
+        reg.order.push("direct".into());
+        reg.outbounds.insert("direct".into(), direct_ob);
+        reg.order.push("warp-out".into());
+        reg.outbounds.insert("warp-out".into(), mock_warp.clone());
+        let sel = crate::outbound_basic::build(
+            &json!({
+                "type": "selector",
+                "tag": "proxy-group",
+                "outbounds": ["warp-out", "direct"],
+                "default": "warp-out"
+            }),
+            &reg,
+        )
+        .unwrap()
+        .unwrap();
+        reg.order.push("proxy-group".into());
+        reg.outbounds.insert("proxy-group".into(), sel.clone());
+
+        let tunnel_group_ctx = DialContext {
+            constraint: EgressConstraint::TunnelOnly {
+                tag: "proxy-group".into(),
+            },
+            ..Default::default()
+        };
+        let target = Addr::Socket("1.1.1.1:443".parse().unwrap());
+        // With warp-out selected, selector remaps TunnelOnly("proxy-group") -> TunnelOnly("warp-out")
+        assert!(sel.dial_tcp_ctx(&target, &tunnel_group_ctx).await.is_ok());
+        assert_eq!(mock_warp.tcp_calls.load(Ordering::SeqCst), 1);
+
+        // Switch selector to direct -> TunnelOnly MUST fail closed!
+        sel.group_select("direct").unwrap().unwrap();
+        let err_sel = sel
+            .dial_tcp_ctx(&target, &tunnel_group_ctx)
+            .await
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(
+            err_sel.contains("forbids direct"),
+            "expected selector TunnelOnly->direct fail-closed: {err_sel}"
+        );
+    }
+
+    #[tokio::test]
+    async fn step_b_a_p1_4_c4_wg_domain_fail_closed_and_c5_udp_recv_notify_and_sibling() {
+        // 1. A-P1-4 / C4: WgOutbound without DnsClient refuses Addr::Domain fail-closed (no bare resolve())
+        let wg = WgOutbound::from_parts(
+            "wg-test".into(),
+            [1u8; 32],
+            vec![WgPeer {
+                public_key: [2u8; 32],
+                endpoint: Some(Addr::Socket("127.0.0.1:2408".parse().unwrap())),
+                allowed_ips: vec![(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)],
+                preshared_key: None,
+                keepalive: None,
+                reserved: [0; 3],
+            }],
+            vec![IpAddr::V4(Ipv4Addr::new(172, 16, 0, 2))],
+            1280,
+            0,
+            Duration::from_secs(30),
+            true,
+        );
+        let ctx_v4 = DialContext {
+            constraint: EgressConstraint::FamilyBound {
+                family: IpFamily::V4,
+                target: Box::new(EgressConstraint::TunnelOnly {
+                    tag: "wg-test".into(),
+                }),
+            },
+            ..Default::default()
+        };
+        let err_tcp = wg
+            .dial_tcp_ctx(&Addr::Domain("example.com".into(), 443), &ctx_v4)
+            .await
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(
+            err_tcp.contains("without attached DnsClient"),
+            "expected wg domain fail-closed without dns: {err_tcp}"
+        );
+        let err_udp = wg
+            .dial_udp_ctx(&Addr::Domain("example.com".into(), 53), &ctx_v4)
+            .await
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(
+            err_udp.contains("without attached DnsClient"),
+            "expected wg udp domain fail-closed without dns: {err_udp}"
+        );
+
+        // Attach hosts DNS returning IPv6 only -> WgOutbound + WgConstrainedUdpSession MUST enforce
+        // FamilyBound(V4) on Addr::Domain!
+        let hosts_dns = Arc::new(
+            crate::dns::DnsClient::new(&json!({
+                "servers": [{
+                    "type": "hosts",
+                    "tag": "h",
+                    "predefined": {
+                        "v6only.test": ["2606:4700:4700::1111"],
+                        "v4ok.test": ["1.1.1.1"]
+                    }
+                }]
+            }))
+            .unwrap(),
+        );
+        wg.attach_dns(hosts_dns);
+        let err_fam = wg
+            .dial_tcp_ctx(&Addr::Domain("v6only.test".into(), 443), &ctx_v4)
+            .await
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(
+            !err_fam.is_empty(),
+            "expected v6only under V4 constraint to fail"
+        );
+        // Open UDP session on v4 socket, then send to Domain("v6only.test") -> MUST fail family check (C4)!
+        let udp_sess = wg
+            .dial_udp_ctx(&Addr::Socket("1.1.1.1:53".parse().unwrap()), &ctx_v4)
+            .await
+            .unwrap();
+        let err_send_dom = udp_sess
+            .send(&Addr::Domain("v6only.test".into(), 53), b"hi")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            !err_send_dom.is_empty(),
+            "expected WgConstrainedUdpSession::send to reject v6only domain under V4 constraint"
+        );
+
+        // 2. C5: WarpUdpSession::recv Notify race & single-family error must NOT kill healthy sibling!
+        struct ScriptedUdpSession {
+            rx: tokio::sync::Mutex<tokio::sync::mpsc::Receiver<Result<(Addr, Vec<u8>)>>>,
+        }
+        #[async_trait]
+        impl UdpSession for ScriptedUdpSession {
+            async fn send(&self, _dest: &Addr, _data: &[u8]) -> Result<()> {
+                Ok(())
+            }
+            async fn recv(&self) -> Result<(Addr, Vec<u8>)> {
+                self.rx
+                    .lock()
+                    .await
+                    .recv()
+                    .await
+                    .unwrap_or_else(|| Err(anyhow!("closed")))
+            }
+        }
+        let (tx4, rx4) = tokio::sync::mpsc::channel(4);
+        let (tx6, rx6) = tokio::sync::mpsc::channel(4);
+        let s4: Arc<dyn UdpSession> = Arc::new(ScriptedUdpSession {
+            rx: tokio::sync::Mutex::new(rx4),
+        });
+        let s6: Arc<dyn UdpSession> = Arc::new(ScriptedUdpSession {
+            rx: tokio::sync::Mutex::new(rx6),
+        });
+
+        let dummy_wg = MockOutbound::new("warp#wg", "wireguard", false, Duration::ZERO);
+        let agg = Arc::new(WarpUdpSession {
+            tag: "warp-test".into(),
+            v4_policy: None,
+            v6_policy: None,
+            forced_family: None,
+            inbound_tag: None,
+            v4_sess: tokio::sync::Mutex::new(Some(s4)),
+            v6_sess: tokio::sync::Mutex::new(Some(s6)),
+            dns: None,
+            dns_server: None,
+            mode: WarpMode::WarpDual,
+            direct_tag: None,
+            wg_tag: "warp#wg".into(),
+            wg_ob: dummy_wg,
+            notify_ready: tokio::sync::Notify::new(),
+        });
+
+        // v4 errors, v6 delivers packet -> aggregate recv() must NOT die on v4 Err, must return v6 pkt!
+        tx4.send(Err(anyhow!("v4 family broken"))).await.unwrap();
+        let expected_v6 = Addr::Socket("[2606:4700:4700::1111]:53".parse::<SocketAddr>().unwrap());
+        tx6.send(Ok((expected_v6.clone(), b"v6-alive".to_vec())))
+            .await
+            .unwrap();
+        let (got_addr, got_data) = tokio::time::timeout(Duration::from_secs(2), agg.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(got_addr, expected_v6);
+        assert_eq!(got_data, b"v6-alive");
+
+        // Now test Notify wakeup from (None, None) -> concurrent insert + notify_waiters()
+        let agg2 = Arc::new(WarpUdpSession {
+            tag: "warp-test2".into(),
+            v4_policy: None,
+            v6_policy: None,
+            forced_family: None,
+            inbound_tag: None,
+            v4_sess: tokio::sync::Mutex::new(None),
+            v6_sess: tokio::sync::Mutex::new(None),
+            dns: None,
+            dns_server: None,
+            mode: WarpMode::WarpDual,
+            direct_tag: None,
+            wg_tag: "warp#wg".into(),
+            wg_ob: MockOutbound::new("warp#wg", "wireguard", false, Duration::ZERO),
+            notify_ready: tokio::sync::Notify::new(),
+        });
+        let (tx_late, rx_late) = tokio::sync::mpsc::channel(4);
+        let s_late: Arc<dyn UdpSession> = Arc::new(ScriptedUdpSession {
+            rx: tokio::sync::Mutex::new(rx_late),
+        });
+        let agg2_c = agg2.clone();
+        let recv_task = tokio::spawn(async move { agg2_c.recv().await });
+        tokio::task::yield_now().await;
+        {
+            *agg2.v4_sess.lock().await = Some(s_late);
+            agg2.notify_ready.notify_waiters();
+        }
+        let expected_v4 = Addr::Socket("1.1.1.1:53".parse::<SocketAddr>().unwrap());
+        tx_late
+            .send(Ok((expected_v4.clone(), b"woke-up".to_vec())))
+            .await
+            .unwrap();
+        let (a, d) = tokio::time::timeout(Duration::from_secs(2), recv_task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(a, expected_v4);
+        assert_eq!(d, b"woke-up");
     }
 }

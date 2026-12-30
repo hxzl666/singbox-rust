@@ -1038,8 +1038,8 @@ async fn handle_vmess_udp(
         crate::relay::try_acquire_established().ok_or_else(crate::relay::quota_error)?;
     let _udp_permit = crate::relay::try_acquire_udp_session()
         .ok_or_else(|| anyhow!("global UDP session quota exceeded"))?;
-    let outbound = router.route(inbound_tag, dest).await?;
-    let upstream_box = match outbound.dial_udp(dest).await {
+    let (outbound, final_dest, dial_ctx) = router.route_with_ctx(inbound_tag, dest, "udp").await?;
+    let upstream_box = match crate::core::dial_udp_routed(&outbound, dest, &final_dest, &dial_ctx).await {
         Ok(u) => u,
         Err(e) => {
             tracing::warn!(

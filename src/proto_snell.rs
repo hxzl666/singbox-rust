@@ -2346,8 +2346,8 @@ async fn handle_reuse_connect(
     snell_w: &mut SnellFrameWriter<tokio::io::WriteHalf<BoxStream>>,
     buf: &mut Vec<u8>,
 ) -> Result<bool> {
-    let outbound = router.route(inbound_tag, dest).await?;
-    let upstream = outbound.dial_tcp(dest).await?;
+    let (outbound, final_dest, dial_ctx) = router.route_with_ctx(inbound_tag, dest, "tcp").await?;
+    let upstream = outbound.dial_tcp_ctx(&final_dest, &dial_ctx).await?;
     let (mut up_r, mut up_w) = tokio::io::split(upstream);
 
     let initial = std::mem::take(buf);
@@ -2496,14 +2496,16 @@ async fn handle_udp_over_tcp(
                 };
                 // A route/dial failure for one destination drops
                 // that packet; it must not kill the association.
-                let ob = match router.route(&inbound_tag, &dest).await {
-                    Ok(ob) => ob,
-                    Err(e) => {
-                        tracing::debug!("snell udp route failed for {dest}: {e}");
-                        continue;
-                    }
-                };
-                let s: Arc<dyn UdpSession> = match ob.dial_udp(&dest).await {
+                let (ob, final_dest, dial_ctx) =
+                    match router.route_with_ctx(&inbound_tag, &dest, "udp").await {
+                        Ok(r) => r,
+                        Err(e) => {
+                            tracing::debug!("snell udp route failed for {dest}: {e}");
+                            continue;
+                        }
+                    };
+                let s: Arc<dyn UdpSession> =
+                    match crate::core::dial_udp_routed(&ob, &dest, &final_dest, &dial_ctx).await {
                     Ok(s) => Arc::from(s),
                     Err(e) => {
                         tracing::debug!("snell udp dial failed for {dest}: {e}");

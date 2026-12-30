@@ -1409,8 +1409,11 @@ pub async fn serve_udp(
         crate::relay::try_acquire_established().ok_or_else(crate::relay::quota_error)?;
     let _udp_permit = crate::relay::try_acquire_udp_session()
         .ok_or_else(|| anyhow!("global UDP session quota exceeded"))?;
-    let outbound = router.route(inbound_tag, &req.dest).await?;
-    let upstream: Arc<dyn UdpSession> = Arc::from(outbound.dial_udp(&req.dest).await?);
+    let (outbound, final_dest, dial_ctx) =
+        router.route_with_ctx(inbound_tag, &req.dest, "udp").await?;
+    let upstream: Arc<dyn UdpSession> = Arc::from(
+        crate::core::dial_udp_routed(&outbound, &req.dest, &final_dest, &dial_ctx).await?,
+    );
     crate::relay::release_pending();
     let (wire, mut session) = req
         .udp_parts

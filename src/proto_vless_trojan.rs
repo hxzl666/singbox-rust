@@ -4649,14 +4649,14 @@ async fn handle_vless_xudp(
             let Some(udp_permit) = crate::relay::try_acquire_udp_session() else {
                 continue;
             };
-            let ob = match router.route(inbound_tag, &pkt_dest).await {
-                Ok(o) => o,
+            let (ob, final_dest, dial_ctx) = match router.route_with_ctx(inbound_tag, &pkt_dest, "udp").await {
+                Ok(r) => r,
                 Err(e) => {
                     tracing::warn!(dest = %pkt_dest, error = %e, "vless xudp inbound: route failed");
                     continue;
                 }
             };
-            let sess_box = match ob.dial_udp(&pkt_dest).await {
+            let sess_box = match crate::core::dial_udp_routed(&ob, &pkt_dest, &final_dest, &dial_ctx).await {
                 Ok(s) => s,
                 Err(e) => {
                     tracing::warn!(
@@ -4766,8 +4766,8 @@ async fn handle_vless_udp(
         crate::relay::try_acquire_established().ok_or_else(crate::relay::quota_error)?;
     let _udp_permit = crate::relay::try_acquire_udp_session()
         .ok_or_else(|| anyhow!("global UDP session quota exceeded"))?;
-    let outbound = router.route(inbound_tag, dest).await?;
-    let upstream_box = match outbound.dial_udp(dest).await {
+    let (outbound, final_dest, dial_ctx) = router.route_with_ctx(inbound_tag, dest, "udp").await?;
+    let upstream_box = match crate::core::dial_udp_routed(&outbound, dest, &final_dest, &dial_ctx).await {
         Ok(u) => u,
         Err(e) => {
             tracing::warn!(
@@ -4980,14 +4980,14 @@ async fn handle_trojan_udp(
             let Some(udp_permit) = crate::relay::try_acquire_udp_session() else {
                 continue;
             };
-            let ob = match router.route(inbound_tag, &pkt_dest).await {
-                Ok(o) => o,
+            let (ob, final_dest, dial_ctx) = match router.route_with_ctx(inbound_tag, &pkt_dest, "udp").await {
+                Ok(r) => r,
                 Err(e) => {
                     tracing::warn!(dest = %pkt_dest, error = %e, "trojan udp inbound: route failed");
                     continue;
                 }
             };
-            let sess_box = match ob.dial_udp(&pkt_dest).await {
+            let sess_box = match crate::core::dial_udp_routed(&ob, &pkt_dest, &final_dest, &dial_ctx).await {
                 Ok(s) => s,
                 Err(e) => {
                     tracing::warn!(

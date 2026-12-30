@@ -270,11 +270,17 @@ impl Outbound for Block {
             self.tag
         ))
     }
+    async fn dial_tcp_ctx(&self, dest: &Addr, _ctx: &DialContext) -> Result<BoxStream> {
+        self.dial_tcp(dest).await
+    }
     async fn dial_udp(&self, dest: &Addr) -> Result<Box<dyn UdpSession>> {
         Err(anyhow!(
             "blocked by outbound '{}' (udp -> {dest})",
             self.tag
         ))
+    }
+    async fn dial_udp_ctx(&self, dest: &Addr, _ctx: &DialContext) -> Result<Box<dyn UdpSession>> {
+        self.dial_udp(dest).await
     }
 }
 
@@ -300,11 +306,17 @@ impl Outbound for DnsOutbound {
             self.tag
         ))
     }
+    async fn dial_tcp_ctx(&self, dest: &Addr, _ctx: &DialContext) -> Result<BoxStream> {
+        self.dial_tcp(dest).await
+    }
     async fn dial_udp(&self, _dest: &Addr) -> Result<Box<dyn UdpSession>> {
         Err(anyhow!(
             "dns outbound '{}' requires DNS hijack context and does not support direct UDP dialing",
             self.tag
         ))
+    }
+    async fn dial_udp_ctx(&self, dest: &Addr, _ctx: &DialContext) -> Result<Box<dyn UdpSession>> {
+        self.dial_udp(dest).await
     }
 }
 
@@ -370,6 +382,107 @@ impl Selector {
     }
 }
 
+fn is_constrained_tunnel_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "warp" | "wireguard" | "openvpn" | "psiphon" | "tor" | "selector" | "urltest"
+    )
+}
+
+fn remap_group_constraint(
+    group_tag: &str,
+    selected: &OutboundRef,
+    constraint: &EgressConstraint,
+) -> Result<EgressConstraint> {
+    match constraint {
+        EgressConstraint::Unconstrained => {
+            if selected.kind() == "direct" {
+                Ok(EgressConstraint::DirectOnly {
+                    tag: selected.tag().to_string(),
+                })
+            } else if is_constrained_tunnel_kind(selected.kind()) {
+                Ok(EgressConstraint::TunnelOnly {
+                    tag: selected.tag().to_string(),
+                })
+            } else {
+                Ok(EgressConstraint::Unconstrained)
+            }
+        }
+        EgressConstraint::DirectOnly { tag } => {
+            if selected.kind() == "direct" {
+                if tag.is_empty() || tag == group_tag || tag == selected.tag() {
+                    Ok(EgressConstraint::DirectOnly {
+                        tag: selected.tag().to_string(),
+                    })
+                } else {
+                    Err(anyhow!(
+                        "egress constraint violation: DirectOnly('{tag}') forbids direct outbound '{}' selected in group '{group_tag}'",
+                        selected.tag()
+                    ))
+                }
+            } else if matches!(selected.kind(), "selector" | "urltest") {
+                let next_tag = if tag == group_tag {
+                    selected.tag().to_string()
+                } else {
+                    tag.clone()
+                };
+                Ok(EgressConstraint::DirectOnly { tag: next_tag })
+            } else {
+                Err(anyhow!(
+                    "egress constraint violation: DirectOnly('{tag}') forbids non-direct outbound '{}' (type '{}') selected in group '{group_tag}'",
+                    selected.tag(),
+                    selected.kind()
+                ))
+            }
+        }
+        EgressConstraint::TunnelOnly { tag } => {
+            if selected.kind() == "direct" {
+                return Err(anyhow!(
+                    "egress constraint violation: TunnelOnly('{tag}') forbids direct outbound '{}' selected in group '{group_tag}'",
+                    selected.tag()
+                ));
+            }
+            if tag.is_empty() || tag == group_tag {
+                if is_constrained_tunnel_kind(selected.kind()) {
+                    Ok(EgressConstraint::TunnelOnly {
+                        tag: selected.tag().to_string(),
+                    })
+                } else {
+                    // Selected member is a regular non-direct proxy (e.g. vless/trojan/ss/socks).
+                    // Non-directness was enforced above; clear group-level tag so C3 default dial
+                    // does not reject proxy outbounds that lack family-bound ctx overrides.
+                    Ok(EgressConstraint::Unconstrained)
+                }
+            } else {
+                // Caller pinned a specific tunnel tag (not this group); propagate unchanged so
+                // only that specific tunnel (or a nested group selecting it) can satisfy it.
+                Ok(EgressConstraint::TunnelOnly { tag: tag.clone() })
+            }
+        }
+        EgressConstraint::FamilyBound { family, target } => {
+            let remapped = remap_group_constraint(group_tag, selected, target)?;
+            Ok(EgressConstraint::FamilyBound {
+                family: *family,
+                target: Box::new(remapped),
+            })
+        }
+    }
+}
+
+fn delegate_group_ctx(
+    group_tag: &str,
+    selected: &OutboundRef,
+    ctx: &DialContext,
+) -> Result<DialContext> {
+    let constraint = remap_group_constraint(group_tag, selected, &ctx.constraint)?;
+    Ok(DialContext {
+        constraint,
+        inbound_tag: ctx.inbound_tag.clone(),
+        original_domain: ctx.original_domain.clone(),
+        is_bootstrap: ctx.is_bootstrap,
+    })
+}
+
 #[async_trait]
 impl Outbound for Selector {
     fn tag(&self) -> &str {
@@ -384,7 +497,8 @@ impl Outbound for Selector {
     }
     async fn dial_tcp_ctx(&self, dest: &Addr, ctx: &DialContext) -> Result<BoxStream> {
         let ob = self.current();
-        ob.dial_tcp_ctx(dest, ctx).await
+        let child_ctx = delegate_group_ctx(&self.tag, &ob, ctx)?;
+        ob.dial_tcp_ctx(dest, &child_ctx).await
     }
     async fn dial_udp(&self, dest: &Addr) -> Result<Box<dyn UdpSession>> {
         let ob = self.current();
@@ -392,7 +506,8 @@ impl Outbound for Selector {
     }
     async fn dial_udp_ctx(&self, dest: &Addr, ctx: &DialContext) -> Result<Box<dyn UdpSession>> {
         let ob = self.current();
-        ob.dial_udp_ctx(dest, ctx).await
+        let child_ctx = delegate_group_ctx(&self.tag, &ob, ctx)?;
+        ob.dial_udp_ctx(dest, &child_ctx).await
     }
     fn group_all(&self) -> Option<Vec<String>> {
         Some(self.members.iter().map(|(t, _)| t.clone()).collect())
@@ -566,7 +681,8 @@ impl Outbound for UrlTest {
     }
     async fn dial_tcp_ctx(&self, dest: &Addr, ctx: &DialContext) -> Result<BoxStream> {
         let ob = self.pick().await;
-        ob.dial_tcp_ctx(dest, ctx).await
+        let child_ctx = delegate_group_ctx(&self.tag, &ob, ctx)?;
+        ob.dial_tcp_ctx(dest, &child_ctx).await
     }
     async fn dial_udp(&self, dest: &Addr) -> Result<Box<dyn UdpSession>> {
         let ob = self.pick().await;
@@ -574,7 +690,8 @@ impl Outbound for UrlTest {
     }
     async fn dial_udp_ctx(&self, dest: &Addr, ctx: &DialContext) -> Result<Box<dyn UdpSession>> {
         let ob = self.pick().await;
-        ob.dial_udp_ctx(dest, ctx).await
+        let child_ctx = delegate_group_ctx(&self.tag, &ob, ctx)?;
+        ob.dial_udp_ctx(dest, &child_ctx).await
     }
     fn group_all(&self) -> Option<Vec<String>> {
         Some(self.members.iter().map(|(t, _)| t.clone()).collect())

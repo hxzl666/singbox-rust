@@ -224,14 +224,17 @@ pub async fn serve(
                     };
                     // Permit is intentionally leaked into the pump task
                     // lifetime via move below; see pump spawn.
-                    let ob = match router.route(inbound_tag, &dest).await {
-                        Ok(o) => o,
-                        Err(e) => {
-                            tracing::debug!("uot route {dest}: {e}");
-                            continue;
-                        }
-                    };
-                    let sess: Arc<dyn UdpSession> = match ob.dial_udp(&dest).await {
+                    let (ob, final_dest, dial_ctx) =
+                        match router.route_with_ctx(inbound_tag, &dest, "udp").await {
+                            Ok(r) => r,
+                            Err(e) => {
+                                tracing::debug!("uot route {dest}: {e}");
+                                continue;
+                            }
+                        };
+                    let sess: Arc<dyn UdpSession> =
+                        match crate::core::dial_udp_routed(&ob, &dest, &final_dest, &dial_ctx).await
+                        {
                         Ok(s) => Arc::from(s),
                         Err(e) => {
                             tracing::debug!("uot dial_udp {dest}: {e}");

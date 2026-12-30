@@ -257,8 +257,19 @@ pub trait Outbound: Send + Sync {
     fn tag(&self) -> &str;
     fn kind(&self) -> &str;
     async fn dial_tcp(&self, dest: &Addr) -> Result<BoxStream>;
-    /// Dial TCP carrying an explicit [`DialContext`] (default delegates to `dial_tcp`).
-    async fn dial_tcp_ctx(&self, dest: &Addr, _ctx: &DialContext) -> Result<BoxStream> {
+    /// Dial TCP carrying an explicit [`DialContext`].
+    /// Fail-closed default (C3): refuses any non-`Unconstrained` [`EgressConstraint`]
+    /// so an outbound that has not explicitly implemented constraint checks cannot silently
+    /// drop security boundaries.
+    async fn dial_tcp_ctx(&self, dest: &Addr, ctx: &DialContext) -> Result<BoxStream> {
+        if ctx.constraint != EgressConstraint::Unconstrained {
+            return Err(anyhow!(
+                "outbound '{}' (type '{}') does not implement egress-constrained dial_tcp_ctx (fail-closed for {:?})",
+                self.tag(),
+                self.kind(),
+                ctx.constraint
+            ));
+        }
         self.dial_tcp(dest).await
     }
     /// UDP: send one datagram, receive replies via callback channel semantics:
@@ -266,8 +277,17 @@ pub trait Outbound: Send + Sync {
     async fn dial_udp(&self, _dest: &Addr) -> Result<Box<dyn UdpSession>> {
         Err(anyhow!("udp not supported by outbound {}", self.tag()))
     }
-    /// Dial UDP carrying an explicit [`DialContext`] (default delegates to `dial_udp`).
-    async fn dial_udp_ctx(&self, dest: &Addr, _ctx: &DialContext) -> Result<Box<dyn UdpSession>> {
+    /// Dial UDP carrying an explicit [`DialContext`].
+    /// Fail-closed default (C3): refuses any non-`Unconstrained` [`EgressConstraint`].
+    async fn dial_udp_ctx(&self, dest: &Addr, ctx: &DialContext) -> Result<Box<dyn UdpSession>> {
+        if ctx.constraint != EgressConstraint::Unconstrained {
+            return Err(anyhow!(
+                "outbound '{}' (type '{}') does not implement egress-constrained dial_udp_ctx (fail-closed for {:?})",
+                self.tag(),
+                self.kind(),
+                ctx.constraint
+            ));
+        }
         self.dial_udp(dest).await
     }
     /// Attach engine DNS client so outbounds like `Direct` and `WarpOutbound`
@@ -318,6 +338,49 @@ pub trait UdpSession: Send + Sync {
 }
 
 pub type OutboundRef = Arc<dyn Outbound>;
+
+/// Wrapper preserving a router-resolved destination (`RuleAction::Resolve`) for UDP sessions
+/// when the caller continues sending packets addressed to the original domain `Addr`.
+struct ResolvedDestUdpSession {
+    inner: Box<dyn UdpSession>,
+    orig_dest: Addr,
+    resolved_dest: Addr,
+}
+
+#[async_trait]
+impl UdpSession for ResolvedDestUdpSession {
+    async fn send(&self, dest: &Addr, data: &[u8]) -> Result<()> {
+        if dest == &self.orig_dest {
+            self.inner.send(&self.resolved_dest, data).await
+        } else {
+            self.inner.send(dest, data).await
+        }
+    }
+
+    async fn recv(&self) -> Result<(Addr, Vec<u8>)> {
+        self.inner.recv().await
+    }
+}
+
+/// Dial a UDP session using `final_dest` and `ctx`, automatically remapping sends to `orig_dest`
+/// onto `final_dest` if `RuleAction::Resolve` rewrote the destination address.
+pub async fn dial_udp_routed(
+    ob: &OutboundRef,
+    orig_dest: &Addr,
+    final_dest: &Addr,
+    ctx: &DialContext,
+) -> Result<Box<dyn UdpSession>> {
+    let sess = ob.dial_udp_ctx(final_dest, ctx).await?;
+    if orig_dest != final_dest {
+        Ok(Box::new(ResolvedDestUdpSession {
+            inner: sess,
+            orig_dest: orig_dest.clone(),
+            resolved_dest: final_dest.clone(),
+        }))
+    } else {
+        Ok(sess)
+    }
+}
 
 #[derive(Default, Clone)]
 pub struct Registry {
