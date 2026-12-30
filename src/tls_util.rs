@@ -4,12 +4,14 @@
 //! Implemented: client TLS (SNI, ALPN, insecure, custom CA PEM inline/path),
 //! uTLS config validation (`validate_utls`, `utls_enabled`, `utls_fingerprint`)
 //! with best-effort ClientHello shaping within rustls (per-profile cipher suite
-//! order, key-exchange group order, protocol versions, and default ALPN, with a
-//! one-time warning per fingerprint; not byte-identical browser mimicry — no
-//! GREASE, extension-order, or ALPS emulation), server TLS (cert/key PEM
+//! order, key-exchange group order, protocol versions, signature_algorithms
+//! order, and default ALPN, with a one-time warning per fingerprint; not
+//! byte-identical browser mimicry — no GREASE, extension-order, or ALPS
+//! emulation), server TLS (cert/key PEM
 //! inline/path, rcgen self-signed fallback, ALPN), REALITY client + server
 //! (see `crate::reality`: two-pass ClientHello on stock rustls, dest splice on
-//! auth failure; no dest mimicry, no spider), and record-gated extractable
+//! auth failure, optional spider GET on auth mismatch, server-side limit
+//! fallback), and record-gated extractable
 //! Vision wires (`VisionWire` / `tls_client_vision` / `tls_accept_vision`) for
 //! VLESS Vision `CommandPaddingDirect (0x02)` raw splice (emit + unwrap, split
 //! read/write direct state via raw bypass of rustls).
@@ -25,8 +27,9 @@
 //! |---|---|
 //! | Profile name validation + aliases (chrome_* -> plain chrome, PSK/PQ/padding/shuffle variant behaviour not simulated and warns once; random per process, randomized reshuffled per connection) | implemented (unknown names are explicit errors) |
 //! | Unsupported-extension classification (UTLS-01) | implemented as reporting: per-profile extensions rustls cannot emit (e.g. NPN 13172, ChannelID 30031, ALPS 17513) plus uncontrollable extension order are named in the one-time warning; the extensions themselves are not sent |
-//! | Cipher-suite order (ring-supported suites only) | approximate (per-profile order) |
+//! | Cipher-suite order (ring-supported suites only) | approximate (per-profile order; asserted by ClientHello parse test) |
 //! | Key-exchange groups / key_share group choice | approximate (group order only; rustls picks the share) |
+//! | Signature algorithms order (verifier `supported_verify_schemes`) | approximate (per-profile order emitted in signature_algorithms; verified by ClientHello parse test; ring-supported schemes only, ed25519 only on profiles that include it) |
 //! | Protocol versions, default ALPN | approximate |
 //! | GREASE values | not implemented |
 //! | Extension set / extension order | not implemented (rustls fixed order) |
@@ -218,6 +221,30 @@ struct UtlsProfile {
     provider: rustls::crypto::CryptoProvider,
     versions: &'static [&'static rustls::SupportedProtocolVersion],
     default_alpn: Vec<Vec<u8>>,
+    sig_algs: Vec<SignatureScheme>,
+}
+
+/// Keep only signature schemes the provider can verify, in the requested
+/// order (deduped). Falls back to all provider schemes if the request had
+/// nothing usable.
+fn filter_sig_algs(
+    provider: &rustls::crypto::CryptoProvider,
+    wanted: &[SignatureScheme],
+) -> Vec<SignatureScheme> {
+    let supported = provider
+        .signature_verification_algorithms
+        .supported_schemes();
+    let mut out = Vec::new();
+    for s in wanted {
+        if supported.contains(s) && !out.contains(s) {
+            out.push(*s);
+        }
+    }
+    if out.is_empty() {
+        supported
+    } else {
+        out
+    }
 }
 
 /// Build a best-effort rustls `CryptoProvider`, protocol versions, and default
@@ -344,10 +371,54 @@ fn utls_profile(effective_fp: &str) -> UtlsProfile {
 
     provider.cipher_suites = cipher_suites;
     provider.kx_groups = kx_groups;
+    let sig_algs = {
+        use SignatureScheme::{
+            ECDSA_NISTP256_SHA256 as ECDSA256, ECDSA_NISTP384_SHA384 as ECDSA384, ED25519,
+            RSA_PKCS1_SHA256 as PKCS1_256, RSA_PKCS1_SHA384 as PKCS1_384,
+            RSA_PKCS1_SHA512 as PKCS1_512, RSA_PSS_SHA256 as PSS_256, RSA_PSS_SHA384 as PSS_384,
+            RSA_PSS_SHA512 as PSS_512,
+        };
+        let requested: Vec<SignatureScheme> = match effective_fp {
+            // NSS-style order, ed25519 offered at the end.
+            "firefox" => vec![
+                ECDSA256, ECDSA384, PSS_256, PSS_384, PSS_512, PKCS1_256, PKCS1_384, PKCS1_512,
+                ED25519,
+            ],
+            // Apple order: ECDSA suites ahead of RSA, interleaved by hash for RSA.
+            "safari" | "ios" => vec![
+                ECDSA256, ECDSA384, PSS_256, PKCS1_256, PSS_384, PKCS1_384, PSS_512, PKCS1_512,
+            ],
+            // Conscrypt-like order with ed25519.
+            "android" => vec![
+                ECDSA256, PSS_256, PKCS1_256, ECDSA384, PSS_384, PKCS1_384, PSS_512, PKCS1_512,
+                ED25519,
+            ],
+            // Older Chromium forks: RSA first, no ed25519.
+            "360" | "qq" => vec![
+                PSS_256, PKCS1_256, ECDSA256, PSS_384, PKCS1_384, ECDSA384, PSS_512, PKCS1_512,
+            ],
+            "randomized" => {
+                use rand::seq::SliceRandom;
+                let mut rng = rand::thread_rng();
+                let mut all = provider
+                    .signature_verification_algorithms
+                    .supported_schemes();
+                all.shuffle(&mut rng);
+                all
+            }
+            // chrome / edge (BoringSSL): the 8 classic schemes, no ed25519
+            // per this kernel's profile template.
+            _ => vec![
+                ECDSA256, PSS_256, PKCS1_256, ECDSA384, PSS_384, PKCS1_384, PSS_512, PKCS1_512,
+            ],
+        };
+        filter_sig_algs(&provider, &requested)
+    };
     UtlsProfile {
         provider,
         versions: TLS13_AND_12,
         default_alpn,
+        sig_algs,
     }
 }
 
@@ -372,6 +443,7 @@ struct UtlsClientHelloSpec {
     effective_fp: String,
     cipher_suites: Vec<String>,
     kx_groups: Vec<String>,
+    signature_algorithms: Vec<String>,
     default_alpn: Vec<String>,
 }
 
@@ -391,6 +463,7 @@ impl UtlsClientHelloSpec {
                 .iter()
                 .map(|g| format!("{:?}", g.name()))
                 .collect(),
+            signature_algorithms: profile.sig_algs.iter().map(|s| format!("{s:?}")).collect(),
             default_alpn: profile
                 .default_alpn
                 .iter()
@@ -452,19 +525,42 @@ impl UtlsClientHelloSpec {
     }
 }
 
+/// Whether a raw `tls.utls.fingerprint` spelling is one of the `chrome_*`
+/// variant aliases whose PSK/post-quantum/padding/shuffle behaviour is not
+/// simulated by our plain `chrome` rustls shaping.
+fn is_utls_chrome_variant_alias(raw: &str) -> bool {
+    matches!(
+        raw,
+        "chrome_psk"
+            | "chrome_psk_shuffle"
+            | "chrome_padding_psk_shuffle"
+            | "chrome_pq"
+            | "chrome_pq_psk"
+    )
+}
+
+fn warn_utls_alias_if_applicable(tls_cfg: &Value, effective_fp: &str) {
+    let raw = tls_cfg
+        .get("utls")
+        .and_then(|u| s(u, "fingerprint"))
+        .unwrap_or("");
+    if is_utls_chrome_variant_alias(raw) && claim_utls_warn_slot("alias", raw) {
+        tracing::warn!(
+            fingerprint = raw,
+            effective = effective_fp,
+            "tls.utls fingerprint alias resolves to plain {effective_fp} shaping; \
+             its PSK/post-quantum/padding/shuffle variant behaviour is not simulated"
+        );
+    }
+}
+
 /// Emit a one-time warning per effective uTLS fingerprint explaining rustls
 /// shaping limits on plain TLS so uTLS is never silently ignored or
-/// misrepresented. When the actual generated spec is available it is
-/// passed in (UTLS-02) so the unsupported-extension classification
-/// reflects that spec — for `randomized`, the reshuffled template really
-/// generated for the connection — instead of a name-only template guess.
+/// misrepresented. Builds the profile spec when called without one so check
+/// and dial paths both report concrete cipher/kx/sigalg/ALPN lists (UTLS-02).
 fn warn_utls_once(effective_fp: &str) {
-    warn_utls_spec_once(&UtlsClientHelloSpec {
-        effective_fp: effective_fp.to_string(),
-        cipher_suites: Vec::new(),
-        kx_groups: Vec::new(),
-        default_alpn: Vec::new(),
-    });
+    let profile = utls_profile(effective_fp);
+    warn_utls_spec_once(&UtlsClientHelloSpec::from_profile(effective_fp, &profile));
 }
 
 fn warn_utls_spec_once(spec: &UtlsClientHelloSpec) {
@@ -473,10 +569,11 @@ fn warn_utls_spec_once(spec: &UtlsClientHelloSpec) {
             fingerprint = spec.effective_fp.as_str(),
             cipher_suites = spec.cipher_suites.join(",").as_str(),
             kx_groups = spec.kx_groups.join(",").as_str(),
+            signature_algorithms = spec.signature_algorithms.join(",").as_str(),
             default_alpn = spec.default_alpn.join(",").as_str(),
             unsupported_extensions = spec.unsupported_extensions().join(", ").as_str(),
             "tls.utls fingerprint shaping is best-effort within rustls \
-             (cipher/kx/ALPN/version order on plain TLS), not a byte-identical \
+             (cipher/kx/signature_algorithms/ALPN/version order on plain TLS), not a byte-identical \
              browser ClientHello and not JA3/JA4-equivalent to the named \
              browser; listed extensions/features cannot be sent and \
              extension order is not profile-controlled"
@@ -537,17 +634,7 @@ pub fn warn_utls_if_enabled(tls_cfg: &Value) {
         // plain chrome shaping above: the PSK, post-quantum key-share,
         // padding, and extension-shuffle behaviour their names imply is
         // NOT simulated. Say so instead of letting the alias imply it.
-        let raw = tls_cfg
-            .get("utls")
-            .and_then(|u| s(u, "fingerprint"))
-            .unwrap_or("");
-        if raw != fp && claim_utls_warn_slot("alias", raw) {
-            tracing::warn!(
-                fingerprint = raw,
-                effective = fp.as_str(),
-                "tls.utls fingerprint alias resolves to plain {fp} shaping;                  its PSK/post-quantum/padding/shuffle variant behaviour is                  not simulated"
-            );
-        }
+        warn_utls_alias_if_applicable(tls_cfg, &fp);
     }
 }
 
@@ -1245,6 +1332,55 @@ pub(crate) fn pem_from_cfg(
     Ok(inline)
 }
 
+/// Wraps a verifier to control the signature_algorithms order rustls sends
+/// (rustls builds the ClientHello extension from
+/// `verifier.supported_verify_schemes()`). Verification itself is delegated
+/// unchanged, so schemes we advertise must already be verifiable by `inner`.
+#[derive(Debug)]
+struct SigAlgsVerifier {
+    inner: Arc<dyn ServerCertVerifier>,
+    schemes: Vec<SignatureScheme>,
+}
+
+impl ServerCertVerifier for SigAlgsVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        ocsp_response: &[u8],
+        now: UnixTime,
+    ) -> std::result::Result<ServerCertVerified, rustls::Error> {
+        self.inner
+            .verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now)
+    }
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls12_signature(message, cert, dss)
+    }
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls13_signature(message, cert, dss)
+    }
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.schemes.clone()
+    }
+    fn requires_raw_public_keys(&self) -> bool {
+        self.inner.requires_raw_public_keys()
+    }
+    fn root_hint_subjects(&self) -> Option<&[rustls::DistinguishedName]> {
+        self.inner.root_hint_subjects()
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct NoVerify(pub(crate) Arc<rustls::crypto::CryptoProvider>);
 impl ServerCertVerifier for NoVerify {
@@ -1289,29 +1425,52 @@ impl ServerCertVerifier for NoVerify {
     }
 }
 
-/// Type-check and schema-validate a `tls` config object for the given side
-/// (`is_inbound = false` for clients, `true` for servers), reusing
-/// `validate::validate_tls` so direct TLS callers and `validate_config`
-/// never drift on unknown or unwired TLS fields.
-pub(crate) fn validate_tls_fields_for_side(cfg: &Value, is_inbound: bool) -> Result<()> {
+/// Type-check and schema-validate a `tls` config object regardless of
+/// whether `enabled` or `insecure` is true, reusing
+/// `validate::validate_tls_with_side` so direct TLS callers and
+/// `validate_config` never drift on unknown or unwired TLS fields.
+/// `is_inbound` selects the side-specific rules (REALITY spider_x /
+/// limit_fallback / ML-DSA fields, client-only uTLS, client ECH config vs
+/// server-side ECH loud-fail); `None` is the side-agnostic form.
+fn validate_tls_fields_side(cfg: &Value, is_inbound: Option<bool>) -> Result<()> {
     if cfg.is_null() {
         return Ok(());
     }
     if !cfg.is_object() {
         return Err(anyhow!("tls must be an object, got {cfg}"));
     }
-    crate::validate::validate_tls(cfg, "tls", is_inbound)?;
+    crate::validate::validate_tls_with_side(cfg, "tls", is_inbound)?;
     Ok(())
 }
 
-/// Type-check and schema-validate a client `tls` config object.
+/// Type-check and schema-validate a `tls` config object for the given side
+/// (`is_inbound = false` for clients, `true` for servers).
+pub(crate) fn validate_tls_fields_for_side(cfg: &Value, is_inbound: bool) -> Result<()> {
+    validate_tls_fields_side(cfg, Some(is_inbound))
+}
+
+/// Type-check and schema-validate a client `tls` config object. All
+/// merged callers of this name are client/outbound paths, so it keeps the
+/// client-side semantics (client ECH `config`/`config_path` allowed,
+/// server-only REALITY fields rejected).
 pub(crate) fn validate_tls_fields(cfg: &Value) -> Result<()> {
-    validate_tls_fields_for_side(cfg, false)
+    validate_tls_fields_side(cfg, Some(false))
+}
+
+/// Type-check and schema-validate a client `tls` config object.
+pub(crate) fn validate_tls_client_fields(cfg: &Value) -> Result<()> {
+    validate_tls_fields_side(cfg, Some(false))
+}
+
+/// Type-check and schema-validate a server/inbound `tls` config object
+/// (server-side ECH and client-only REALITY/uTLS fields loud-fail).
+pub(crate) fn validate_tls_server_fields(cfg: &Value) -> Result<()> {
+    validate_tls_fields_side(cfg, Some(true))
 }
 
 /// Type-check and schema-validate a server/inbound `tls` config object.
 pub(crate) fn validate_server_tls_fields(cfg: &Value) -> Result<()> {
-    validate_tls_fields_for_side(cfg, true)
+    validate_tls_fields_side(cfg, Some(true))
 }
 
 /// Plain-TLS client config + SNI from the sing-box `tls` object.
@@ -1320,33 +1479,55 @@ fn plain_client_config(
     cfg: &Value,
     default_sni: &str,
 ) -> Result<(Arc<ClientConfig>, ServerName<'static>)> {
-    validate_tls_fields(cfg)?;
-    let (provider, builder, default_utls_alpn) = if let Some(fp) = utls_fingerprint(cfg) {
+    validate_tls_client_fields(cfg)?;
+    let (provider, builder, default_utls_alpn, profile_sig_algs) = if let Some(fp) =
+        utls_fingerprint(cfg)
+    {
         let profile = utls_profile(&fp);
         // UTLS-02: warn from the actual generated spec (for `randomized`,
         // the reshuffled template for this connection), not by name alone.
         warn_utls_spec_once(&UtlsClientHelloSpec::from_profile(&fp, &profile));
+        warn_utls_alias_if_applicable(cfg, &fp);
+        let default_alpn = profile.default_alpn.clone();
+        let sig_algs = profile.sig_algs.clone();
         let provider = Arc::new(profile.provider);
-        let builder = ClientConfig::builder_with_provider(provider.clone())
-            .with_protocol_versions(profile.versions)
-            .map_err(|e| anyhow!("tls versions: {e}"))?;
-        (provider, builder, Some(profile.default_alpn))
+        // ECH + uTLS is loud-fail in validate_and_parse_ech (already
+        // rejected by validate_tls_client_fields above); routing the
+        // uTLS branch through the same helper keeps that guard and the
+        // profile protocol versions in one place.
+        let builder = crate::ech::client_builder_with_ech_or_versions(
+            provider.clone(),
+            cfg,
+            "tls",
+            Some(profile.versions),
+        )?;
+        (provider, builder, Some(default_alpn), Some(sig_algs))
     } else {
         let provider = Arc::new(ring_provider());
         let builder =
             crate::ech::client_builder_with_ech_or_versions(provider.clone(), cfg, "tls", None)?;
-        (provider, builder, None)
+        (provider, builder, None, None)
     };
-    let mut config = if b_strict(cfg, "insecure", "tls")? {
+    let base_verifier: Arc<dyn ServerCertVerifier> = if b_strict(cfg, "insecure", "tls")? {
         validate_client_ca(cfg)?;
-        builder
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(NoVerify(provider)))
-            .with_no_client_auth()
+        Arc::new(NoVerify(provider))
     } else {
         let roots = client_root_cert_store(cfg)?;
-        builder.with_root_certificates(roots).with_no_client_auth()
+        rustls::client::WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider)
+            .build()
+            .map_err(|e| anyhow!("tls verifier: {e}"))?
     };
+    let verifier: Arc<dyn ServerCertVerifier> = match profile_sig_algs {
+        Some(schemes) if !schemes.is_empty() => Arc::new(SigAlgsVerifier {
+            inner: base_verifier,
+            schemes,
+        }),
+        _ => base_verifier,
+    };
+    let mut config = builder
+        .dangerous()
+        .with_custom_certificate_verifier(verifier)
+        .with_no_client_auth();
     let alpn = alpn_list_strict(cfg)?;
     if !alpn.is_empty() {
         config.alpn_protocols = alpn;
@@ -1367,7 +1548,7 @@ fn plain_client_config(
 /// Client TLS wrap. `cfg` is the sing-box `tls` object; disabled/absent
 /// returns the stream unchanged.
 pub async fn tls_client(stream: BoxStream, cfg: &Value, default_sni: &str) -> Result<BoxStream> {
-    validate_tls_fields(cfg)?;
+    validate_tls_client_fields(cfg)?;
     if cfg.is_null() {
         return Ok(stream);
     }
@@ -1398,7 +1579,7 @@ pub async fn tls_client_alpn(
     cfg: &Value,
     default_sni: &str,
 ) -> Result<(BoxStream, Option<Vec<u8>>)> {
-    validate_tls_fields(cfg)?;
+    validate_tls_client_fields(cfg)?;
     if cfg.is_null() {
         return Ok((stream, None));
     }
@@ -1428,7 +1609,7 @@ pub async fn tls_accept_alpn(
     stream: BoxStream,
     cfg: &Value,
 ) -> Result<(Option<BoxStream>, Option<Vec<u8>>)> {
-    validate_server_tls_fields(cfg)?;
+    validate_tls_server_fields(cfg)?;
     validate_server_utls(cfg)?;
     if crate::reality::reality_enabled_strict(cfg)? {
         return Ok(match crate::reality::server(stream, cfg).await? {
@@ -1457,7 +1638,7 @@ pub async fn tls_client_vision(
     cfg: &Value,
     default_sni: &str,
 ) -> Result<VisionWire> {
-    validate_tls_fields(cfg)?;
+    validate_tls_client_fields(cfg)?;
     if cfg.is_null() {
         return Ok(VisionWire::boxed(stream));
     }
@@ -1482,7 +1663,7 @@ pub async fn tls_client_vision(
 /// Server TLS acceptor from the sing-box `tls` object. `Ok(None)` when TLS
 /// disabled. Self-signed (rcgen) when no cert/key supplied.
 pub fn tls_acceptor(cfg: &Value) -> Result<Option<tokio_rustls::TlsAcceptor>> {
-    validate_server_tls_fields(cfg)?;
+    validate_tls_server_fields(cfg)?;
     validate_server_utls(cfg)?;
     if crate::reality::reality_enabled_strict(cfg)? {
         return Err(anyhow!(
@@ -1555,7 +1736,7 @@ pub enum TlsAccept {
 
 /// Accept-side TLS wrap, REALITY-aware.
 pub async fn tls_accept(stream: BoxStream, cfg: &Value) -> Result<TlsAccept> {
-    validate_server_tls_fields(cfg)?;
+    validate_tls_server_fields(cfg)?;
     validate_server_utls(cfg)?;
     if crate::reality::reality_enabled_strict(cfg)? {
         return Ok(match crate::reality::server(stream, cfg).await? {
@@ -1583,7 +1764,7 @@ pub enum TlsAcceptVision {
 /// rustls stream sits on a [`RecordGatedStream`] and stays extractable for
 /// `CommandPaddingDirect (0x02)` raw splice.
 pub async fn tls_accept_vision(stream: BoxStream, cfg: &Value) -> Result<TlsAcceptVision> {
-    validate_server_tls_fields(cfg)?;
+    validate_tls_server_fields(cfg)?;
     validate_server_utls(cfg)?;
     if crate::reality::reality_enabled_strict(cfg)? {
         return Ok(match crate::reality::server_vision(stream, cfg).await? {
@@ -2189,5 +2370,243 @@ mod tests {
         let missing = "/nonexistent/singbox-missing-ca-file.pem";
         assert!(client_root_cert_store(&json!({"certificate_path": missing})).is_err());
         assert!(validate_client_ca(&json!({"certificate_path": missing})).is_err());
+    }
+
+    /// Drain the first TLS handshake message (ClientHello) out of a rustls
+    /// ClientConnection and parse it with reality::parse_client_hello.
+    fn parse_plain_clienthello(cfg: &Value) -> crate::reality::ClientHello {
+        let (config, server_name) = plain_client_config(cfg, "example.com").unwrap();
+        let mut conn = rustls::ClientConnection::new(config, server_name).unwrap();
+        let mut raw = Vec::new();
+        while conn.wants_write() {
+            conn.write_tls(&mut raw).unwrap();
+        }
+        let mut hs = Vec::new();
+        let mut pos = 0usize;
+        while pos + 5 <= raw.len() {
+            let ty = raw[pos];
+            let len = u16::from_be_bytes([raw[pos + 3], raw[pos + 4]]) as usize;
+            let body = &raw[pos + 5..pos + 5 + len];
+            if ty == 22 {
+                hs.extend_from_slice(body);
+            }
+            pos += 5 + len;
+        }
+        crate::reality::parse_client_hello(&hs).unwrap()
+    }
+
+    #[test]
+    fn utls_clienthello_emits_profile_sigalgs_and_cipher_order() {
+        use serde_json::json;
+        let chrome_cfg = json!({
+            "enabled": true,
+            "server_name": "example.com",
+            "insecure": true,
+            "utls": {"enabled": true, "fingerprint": "chrome"}
+        });
+        let chrome = parse_plain_clienthello(&chrome_cfg);
+        // ecdsa_secp256r1_sha256, rsa_pss_rsae_sha256, rsa_pkcs1_sha256,
+        // ecdsa_secp384r1_sha384, rsa_pss_rsae_sha384, rsa_pkcs1_sha384,
+        // rsa_pss_rsae_sha512, rsa_pkcs1_sha512
+        assert_eq!(
+            chrome.signature_algorithms,
+            vec![0x0403, 0x0804, 0x0401, 0x0503, 0x0805, 0x0501, 0x0806, 0x0601]
+        );
+        assert_eq!(
+            &chrome.cipher_suites[..3],
+            &[0x1301, 0x1302, 0x1303],
+            "chrome TLS1.3 cipher order"
+        );
+        // TLS1.2 legacy order retained too (at least one ECDSA then RSA).
+        assert!(chrome.cipher_suites.contains(&0xc02b));
+        assert!(chrome.cipher_suites.contains(&0xc02f));
+
+        let firefox_cfg = json!({
+            "enabled": true,
+            "server_name": "example.com",
+            "insecure": true,
+            "utls": {"enabled": true, "fingerprint": "firefox"}
+        });
+        let firefox = parse_plain_clienthello(&firefox_cfg);
+        assert_eq!(
+            firefox.signature_algorithms,
+            vec![0x0403, 0x0503, 0x0804, 0x0805, 0x0806, 0x0401, 0x0501, 0x0601, 0x0807]
+        );
+        assert_eq!(
+            &firefox.cipher_suites[..3],
+            &[0x1301, 0x1303, 0x1302],
+            "firefox TLS1.3 cipher order"
+        );
+
+        // Safari: no ed25519 in its sigalg list, ECDSA before RSA.
+        let safari_cfg = json!({
+            "enabled": true,
+            "server_name": "example.com",
+            "insecure": true,
+            "utls": {"enabled": true, "fingerprint": "safari"}
+        });
+        let safari = parse_plain_clienthello(&safari_cfg);
+        assert_eq!(
+            safari.signature_algorithms,
+            vec![0x0403, 0x0503, 0x0804, 0x0401, 0x0805, 0x0501, 0x0806, 0x0601]
+        );
+
+        // Non-uTLS default verifier still advertises the provider schemes.
+        let plain_cfg = json!({
+            "enabled": true,
+            "server_name": "example.com",
+            "insecure": true
+        });
+        let plain = parse_plain_clienthello(&plain_cfg);
+        assert!(plain.signature_algorithms.contains(&0x0807));
+        assert!(plain.signature_algorithms.contains(&0x0403));
+
+        // Android: X25519 + P256 only (no P384), ed25519 included, h2 + http/1.1.
+        let android = parse_plain_clienthello(&json!({
+            "enabled": true,
+            "server_name": "example.com",
+            "insecure": true,
+            "utls": {"enabled": true, "fingerprint": "android"}
+        }));
+        assert_eq!(android.supported_groups, vec![0x001d, 0x0017]);
+        assert_eq!(android.alpn, vec![b"h2".to_vec(), b"http/1.1".to_vec()]);
+        assert!(android.signature_algorithms.contains(&0x0807));
+
+        // 360 and qq: legacy P256-first group order, http/1.1-only default ALPN,
+        // no ed25519 in signature_algorithms.
+        let p360 = parse_plain_clienthello(&json!({
+            "enabled": true,
+            "server_name": "example.com",
+            "insecure": true,
+            "utls": {"enabled": true, "fingerprint": "360"}
+        }));
+        assert_eq!(p360.supported_groups, vec![0x0017, 0x001d, 0x0018]);
+        assert_eq!(p360.alpn, vec![b"http/1.1".to_vec()]);
+        assert!(!p360.signature_algorithms.contains(&0x0807));
+
+        let qq = parse_plain_clienthello(&json!({
+            "enabled": true,
+            "server_name": "example.com",
+            "insecure": true,
+            "utls": {"enabled": true, "fingerprint": "qq"}
+        }));
+        assert_eq!(qq.supported_groups, vec![0x0017, 0x0018, 0x001d]);
+        assert_eq!(qq.alpn, vec![b"http/1.1".to_vec()]);
+        assert!(!qq.signature_algorithms.contains(&0x0807));
+
+        // Alias classifier only matches chrome_* variant aliases, not "" or "random".
+        assert!(is_utls_chrome_variant_alias("chrome_psk"));
+        assert!(is_utls_chrome_variant_alias("chrome_pq_psk"));
+        assert!(!is_utls_chrome_variant_alias(""));
+        assert!(!is_utls_chrome_variant_alias("chrome"));
+        assert!(!is_utls_chrome_variant_alias("random"));
+        assert!(!is_utls_chrome_variant_alias("randomized"));
+    }
+
+    #[tokio::test]
+    async fn utls_profiles_complete_loopback_tls_handshake() {
+        use serde_json::json;
+        let srv_cfg = json!({"enabled": true, "server_name": "example.com"});
+        for fp in [
+            "chrome",
+            "firefox",
+            "safari",
+            "android",
+            "360",
+            "qq",
+            "randomized",
+        ] {
+            let (cli_raw, srv_raw) = tokio::io::duplex(65536);
+            let srv_cfg_c = srv_cfg.clone();
+            let server = tokio::spawn(async move {
+                let mut s = tls_server(Box::pin(srv_raw), &srv_cfg_c).await.unwrap();
+                let mut buf = [0u8; 4];
+                s.read_exact(&mut buf).await.unwrap();
+                assert_eq!(&buf, b"ping");
+                s.write_all(b"pong").await.unwrap();
+                s.flush().await.unwrap();
+            });
+            let cli_cfg = json!({
+                "enabled": true,
+                "server_name": "example.com",
+                "insecure": true,
+                "utls": {"enabled": true, "fingerprint": fp}
+            });
+            let mut c = tls_client(Box::pin(cli_raw), &cli_cfg, "example.com")
+                .await
+                .unwrap_or_else(|e| panic!("handshake failed for fp={fp}: {e}"));
+            c.write_all(b"ping").await.unwrap();
+            c.flush().await.unwrap();
+            let mut resp = [0u8; 4];
+            c.read_exact(&mut resp).await.unwrap();
+            assert_eq!(&resp, b"pong");
+            drop(c);
+            server.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn utls_sigalgs_verifier_enforces_cert_verification() {
+        use serde_json::json;
+        let signed = rcgen::generate_simple_self_signed(vec!["example.com".to_string()]).unwrap();
+        let cert_pem = signed.cert.pem();
+        let key_pem = signed.key_pair.serialize_pem();
+        let srv_cfg = json!({
+            "enabled": true,
+            "server_name": "example.com",
+            "certificate": cert_pem,
+            "key": key_pem,
+        });
+
+        // Untrusted self-signed cert with insecure=false + uTLS must fail verification.
+        let (cli_raw, srv_raw) = tokio::io::duplex(65536);
+        let srv_cfg1 = srv_cfg.clone();
+        let server1 = tokio::spawn(async move {
+            let _ = tls_server(Box::pin(srv_raw), &srv_cfg1).await;
+        });
+        let untrusted_cfg = json!({
+            "enabled": true,
+            "server_name": "example.com",
+            "utls": {"enabled": true, "fingerprint": "chrome"}
+        });
+        assert!(
+            tls_client(Box::pin(cli_raw), &untrusted_cfg, "example.com")
+                .await
+                .is_err(),
+            "SigAlgsVerifier must not bypass certificate verification"
+        );
+        let _ = server1.await;
+
+        // Same cert trusted via custom CA succeeds with uTLS enabled.
+        let (cli_raw, srv_raw) = tokio::io::duplex(65536);
+        let server2 = tokio::spawn(async move {
+            let mut s = tls_server(Box::pin(srv_raw), &srv_cfg).await.unwrap();
+            let mut buf = [0u8; 4];
+            s.read_exact(&mut buf).await.unwrap();
+            assert_eq!(&buf, b"ping");
+            s.write_all(b"pong").await.unwrap();
+            s.flush().await.unwrap();
+        });
+        let trusted_cfg = json!({
+            "enabled": true,
+            "server_name": "example.com",
+            "certificate": cert_pem,
+            "utls": {"enabled": true, "fingerprint": "firefox"}
+        });
+        let ch = parse_plain_clienthello(&trusted_cfg);
+        assert_eq!(
+            ch.signature_algorithms,
+            vec![0x0403, 0x0503, 0x0804, 0x0805, 0x0806, 0x0401, 0x0501, 0x0601, 0x0807]
+        );
+        let mut c = tls_client(Box::pin(cli_raw), &trusted_cfg, "example.com")
+            .await
+            .unwrap();
+        c.write_all(b"ping").await.unwrap();
+        c.flush().await.unwrap();
+        let mut resp = [0u8; 4];
+        c.read_exact(&mut resp).await.unwrap();
+        assert_eq!(&resp, b"pong");
+        drop(c);
+        server2.await.unwrap();
     }
 }

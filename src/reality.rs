@@ -13,14 +13,34 @@
 //! identical except session_id, so rustls' transcript matches the wire.
 //! Key shares are `[X25519MLKEM768, X25519]` (hybrid component is the same
 //! X25519 ephemeral), version bytes `[26, 3, 27]`, TLS 1.3 only, resumption
-//! disabled, ALPN none accepted. Cert verification is the REALITY HMAC check
-//! only; on failure the handshake errors (no spider, no dest-cert fallback).
+//! disabled, ALPN none accepted. Cert verification is the REALITY HMAC check;
+//! without `spider_x`, failure errors immediately (no dest-cert fallback).
+//!
+//! Spider (`tls.reality.spider_x`, approximate): on REALITY auth mismatch the
+//! client completes TLS to the destination (verified with webpki roots, or any
+//! dest cert when `tls.insecure` is set for the crawl only), sends one bounded
+//! HTTP/1.1 `GET <spider_x>` with the SNI as Host, drains a bounded response
+//! and always errors; an unauthenticated connection never carries proxy
+//! traffic. This is a minimal single-GET HTTP/1.1 approximation, not Xray's
+//! HTTP/2 recursive `href` link crawler or SpiderY `p/c/t/i/r` scheduler. When
+//! spider is set and `tls.alpn` is unset the client offers only `http/1.1`; if
+//! the peer negotiates another ALPN the GET is skipped and the connection
+//! errors. Without `spider_x` the old fail-without-spider behaviour is
+//! unchanged.
 //!
 //! Server: peek/parse the ClientHello (fragmentation, 64 KiB cap, raw bytes
 //! kept), authenticate (SNI, key share plain-X25519-preferred else hybrid
 //! component, HKDF/AES-GCM open, short_id set, optional time window). Any
 //! failure dials the handshake dest, replays the raw bytes and splices
 //! bidirectionally, reporting `Proxied` so callers never run proxy parsing.
+//! `tls.reality.limit_fallback_upload` / `limit_fallback_download` (camelCase
+//! aliases accepted, server-only) apply Xray-style limit-fallback to that
+//! unverified splice: after `after_bytes` transmitted in that direction, a
+//! byte token bucket with capacity `burst_bytes_per_sec` when greater than
+//! `bytes_per_sec` (otherwise `bytes_per_sec`) starts full and refills at
+//! `bytes_per_sec` tokens/sec; upload counts the replayed raw ClientHello
+//! bytes. `bytes_per_sec == 0` disables a direction. Limited splice writes are
+//! chunked to <= 64 KiB and sleep until tokens exist (no busy-wait).
 //! Success terminates TLS 1.3 with a per-connection rustls config (kx groups
 //! restricted to groups the client actually sent shares for, so no HRR is
 //! forced on plain-X25519-only clients; hybrid is preferred when both shares
@@ -32,14 +52,19 @@
 //!
 //! Honest limits: REALITY keeps its fixed two-pass stock-rustls ClientHello
 //! (`tls.utls` is validated and warns once when enabled, without reshaping the
-//! REALITY hello), no dest ServerHello/record-length
-//! mimicry, no spider, no ML-DSA-65 (config requiring it is rejected),
-//! Vision `CommandPaddingDirect (0x02)` emit + receive-side unwrap over
-//! REALITY is implemented via the record-gated extractable wires
-//! (`client_vision` / `server_vision`, see `proto_vless_trojan`).
-//! `tls.utls.fingerprint` is currently IGNORED (rustls-shaped hello):
-//! approximate, not browser-fingerprint equivalent; loud-fail / uTLS
-//! backend is tracked on the merge branch, do not claim L4 here.
+//! REALITY hello), no dest ServerHello/record-length mimicry, no ML-DSA-65
+//! (config requiring it is rejected after base64url/size validation; Xray
+//! embeds the ML-DSA-65 signature in the camouflage certificate flight and our
+//! server does not mimic that flight length, and no Xray interop evidence
+//! exists — the pure-Rust `ml-kem` family works, and an `ml-dsa` crate 0.1.3 is
+//! present in the local cargo cache, so the crypto primitive is feasible but
+//! the wire embedding + interop test is the blocker), Vision
+//! `CommandPaddingDirect (0x02)` emit + receive-side unwrap over REALITY is
+//! implemented via the record-gated extractable wires (`client_vision` /
+//! `server_vision`, see `proto_vless_trojan`). Spider HTTP request headers are
+//! deliberately minimal (Host/User-Agent/Accept/Connection), not a browser
+//! byte template. `tls.utls.fingerprint` is IGNORED for REALITY hellos
+//! (rustls-shaped hello): approximate, not browser-fingerprint equivalent.
 
 use crate::core::{
     b, b_strict, check_server_name, is_valid_bare_host, s_strict, u_strict_range, Addr, BoxStream,
@@ -74,9 +99,14 @@ use serde_json::Value;
 use sha2::{Sha256, Sha512};
 use std::cell::RefCell;
 use std::fmt;
+use std::future::Future;
+use std::io;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use x25519_dalek::{x25519, X25519_BASEPOINT_BYTES};
 
 pub const CLIENT_VERSION: [u8; 3] = [26, 3, 27];
@@ -113,6 +143,197 @@ pub fn reality_enabled_strict(tls_cfg: &Value) -> Result<bool> {
     }
 }
 
+fn mldsa_field_str<'a>(r: &'a Value, k: &str) -> Result<Option<&'a str>> {
+    match r.get(k) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(x)) => {
+            if x.trim().is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(x.as_str()))
+            }
+        }
+        Some(_) => Err(anyhow!("tls.reality.{k} must be a string")),
+    }
+}
+
+const MLDSA_UNSUPPORTED_REASON: &str = "ML-DSA-65 REALITY is unsupported in this kernel: the key material decodes with the expected size, but Xray embeds the ML-DSA-65 signature in the camouflage certificate flight and this kernel's REALITY server does not mimic the dest certificate flight length; there is no interop evidence against Xray (a pure-Rust ml-dsa crate is present in the local cargo cache, so the crypto primitive is feasible, but wire embedding + an Xray interop test is the blocker)";
+
+fn decode_mldsa_b64url(
+    value: &str,
+    field: &str,
+    expected_len: usize,
+    what: &str,
+) -> Result<Vec<u8>> {
+    let v = value.trim();
+    let decoded = URL_SAFE_NO_PAD
+        .decode(v)
+        .or_else(|_| URL_SAFE.decode(v))
+        .map_err(|_| anyhow!("tls.reality.{field}: not valid base64url"))?;
+    if decoded.len() != expected_len {
+        return Err(anyhow!(
+            "tls.reality.{field}: {what} must decode to exactly {expected_len} bytes, got {} bytes",
+            decoded.len()
+        ));
+    }
+    Ok(decoded)
+}
+
+fn check_mldsa_dual_spelling(r: &Value) -> Result<()> {
+    let Some(robj) = r.as_object() else {
+        return Ok(());
+    };
+    let _ = get_alias(robj, "mldsa65_verify", "mldsa65Verify", "tls.reality")?;
+    let _ = get_alias(robj, "mldsa65_seed", "mldsa65Seed", "tls.reality")?;
+    Ok(())
+}
+
+fn check_mldsa_client(r: &Value) -> Result<()> {
+    check_mldsa_dual_spelling(r)?;
+    for k in ["mldsa65_seed", "mldsa65Seed"] {
+        if r.get(k).is_some_and(|v| !v.is_null()) {
+            return Err(anyhow!(
+                "tls.reality.{k}: mldsa65_seed is a server-only field and must not be set in a client config"
+            ));
+        }
+    }
+    for k in ["mldsa65_verify", "mldsa65Verify"] {
+        if let Some(v) = mldsa_field_str(r, k)? {
+            decode_mldsa_b64url(v, k, 1952, "ML-DSA-65 verification key")?;
+            return Err(anyhow!("tls.reality.{k}: {MLDSA_UNSUPPORTED_REASON}"));
+        }
+    }
+    Ok(())
+}
+
+fn check_mldsa_server(r: &Value) -> Result<()> {
+    check_mldsa_dual_spelling(r)?;
+    for k in ["mldsa65_verify", "mldsa65Verify"] {
+        if r.get(k).is_some_and(|v| !v.is_null()) {
+            return Err(anyhow!(
+                "tls.reality.{k}: mldsa65_verify is a client-only field and must not be set in a server config"
+            ));
+        }
+    }
+    for k in ["mldsa65_seed", "mldsa65Seed"] {
+        if let Some(v) = mldsa_field_str(r, k)? {
+            decode_mldsa_b64url(v, k, 32, "ML-DSA-65 seed")?;
+            return Err(anyhow!("tls.reality.{k}: {MLDSA_UNSUPPORTED_REASON}"));
+        }
+    }
+    Ok(())
+}
+
+const MAX_SPIDER_PATH_LEN: usize = 1024;
+
+/// Fetch a canonical field or its camelCase alias, rejecting a config that
+/// sets both spellings at once.
+fn get_alias<'a>(
+    obj: &'a serde_json::Map<String, Value>,
+    canonical: &'static str,
+    alias: &'static str,
+    ctx: &str,
+) -> Result<Option<&'a Value>> {
+    if obj.contains_key(canonical) && obj.contains_key(alias) {
+        return Err(anyhow!(
+            "{ctx}: both '{canonical}' and '{alias}' are set; use one spelling"
+        ));
+    }
+    match obj.get(canonical).filter(|v| !v.is_null()) {
+        Some(v) => Ok(Some(v)),
+        None => Ok(obj.get(alias).filter(|v| !v.is_null())),
+    }
+}
+
+fn parse_limit_fallback(
+    r: &Value,
+    canonical: &'static str,
+    alias: &'static str,
+) -> Result<LimitFallback> {
+    let robj = r
+        .as_object()
+        .ok_or_else(|| anyhow!("tls.reality must be an object, got {r}"))?;
+    let ctx = format!("tls.reality.{canonical}");
+    let Some(v) = get_alias(robj, canonical, alias, "tls.reality")? else {
+        return Ok(LimitFallback::default());
+    };
+    let obj = v
+        .as_object()
+        .ok_or_else(|| anyhow!("{ctx} must be an object, got {v}"))?;
+    for k in obj.keys() {
+        if !matches!(
+            k.as_str(),
+            "after_bytes"
+                | "afterBytes"
+                | "bytes_per_sec"
+                | "bytesPerSec"
+                | "burst_bytes_per_sec"
+                | "burstBytesPerSec"
+        ) {
+            return Err(anyhow!("{ctx}: unknown field '{k}'"));
+        }
+    }
+    let after = get_alias(obj, "after_bytes", "afterBytes", &ctx)?;
+    let rate = get_alias(obj, "bytes_per_sec", "bytesPerSec", &ctx)?;
+    let burst = get_alias(obj, "burst_bytes_per_sec", "burstBytesPerSec", &ctx)?;
+    let read_u64 = |v: Option<&Value>, name: &str| -> Result<u64> {
+        match v {
+            None => Ok(0),
+            Some(x) => x
+                .as_u64()
+                .ok_or_else(|| anyhow!("{ctx}.{name} must be a non-negative integer, got {x}")),
+        }
+    };
+    Ok(LimitFallback {
+        after_bytes: read_u64(after, "after_bytes")?,
+        bytes_per_sec: read_u64(rate, "bytes_per_sec")?,
+        burst_bytes_per_sec: read_u64(burst, "burst_bytes_per_sec")?,
+    })
+}
+
+fn parse_spider_x(r: &Value) -> Result<Option<String>> {
+    let robj = r
+        .as_object()
+        .ok_or_else(|| anyhow!("tls.reality must be an object, got {r}"))?;
+    let Some(v) = get_alias(robj, "spider_x", "spiderX", "tls.reality")? else {
+        return Ok(None);
+    };
+    let s = v
+        .as_str()
+        .ok_or_else(|| anyhow!("tls.reality.spider_x must be a string, got {v}"))?;
+    if s.is_empty() {
+        return Ok(None);
+    }
+    if s.len() > MAX_SPIDER_PATH_LEN {
+        return Err(anyhow!(
+            "tls.reality.spider_x: path is {} bytes, maximum is {MAX_SPIDER_PATH_LEN}",
+            s.len()
+        ));
+    }
+    if !s.starts_with('/') {
+        return Err(anyhow!(
+            "tls.reality.spider_x: path must start with '/', got '{s}'"
+        ));
+    }
+    if !s.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
+        return Err(anyhow!(
+            "tls.reality.spider_x: path must contain only visible ASCII (no spaces, control chars, or CR/LF)"
+        ));
+    }
+    Ok(Some(s.to_string()))
+}
+
+/// Direction-agnostic subfield and alias validation for `tls.reality`, called
+/// from `validate::validate_tls` even when `reality.enabled == false` so
+/// bogus subfields or dual spellings are never silently swallowed.
+pub(crate) fn validate_reality_subfields(r: &Value) -> Result<()> {
+    check_mldsa_dual_spelling(r)?;
+    parse_limit_fallback(r, "limit_fallback_upload", "limitFallbackUpload")?;
+    parse_limit_fallback(r, "limit_fallback_download", "limitFallbackDownload")?;
+    parse_spider_x(r)?;
+    Ok(())
+}
+
 fn reality_cfg(tls_cfg: &Value) -> Result<&Value> {
     if !b_strict(tls_cfg, "enabled", "tls")? {
         return Err(anyhow!("tls.reality.enabled requires tls.enabled = true"));
@@ -123,25 +344,6 @@ fn reality_cfg(tls_cfg: &Value) -> Result<&Value> {
     let r = tls_cfg
         .get("reality")
         .ok_or_else(|| anyhow!("tls.reality is not enabled"))?;
-    for k in [
-        "mldsa65_verify",
-        "mldsa65_seed",
-        "mldsa65Verify",
-        "mldsa65Seed",
-    ] {
-        if let Some(v) = r.get(k) {
-            let non_empty = match v {
-                Value::String(x) => !x.trim().is_empty(),
-                Value::Null => false,
-                _ => true,
-            };
-            if non_empty {
-                return Err(anyhow!(
-                    "tls.reality.{k}: ML-DSA-65 REALITY is unsupported in this kernel"
-                ));
-            }
-        }
-    }
     Ok(r)
 }
 
@@ -234,17 +436,71 @@ pub fn parse_duration(value: &str) -> Result<Option<Duration>> {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LimitFallback {
+    pub after_bytes: u64,
+    pub bytes_per_sec: u64,
+    pub burst_bytes_per_sec: u64,
+}
+
+impl LimitFallback {
+    /// `bytes_per_sec == 0` disables the limiter even when after/burst are set.
+    pub fn enabled(&self) -> bool {
+        self.bytes_per_sec > 0
+    }
+
+    /// Token bucket capacity in bytes. Xray: `burst_bytes_per_sec` only has an
+    /// effect when greater than `bytes_per_sec`; when `burst <= rate` we treat
+    /// capacity as `bytes_per_sec` (bucket starts full either way).
+    fn capacity(&self) -> u64 {
+        if self.burst_bytes_per_sec > self.bytes_per_sec {
+            self.burst_bytes_per_sec
+        } else {
+            self.bytes_per_sec
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct ClientCfg {
     pub public_key: [u8; 32],
     pub short_id: [u8; 8],
     pub server_name: Option<String>,
     pub alpn: Vec<Vec<u8>>,
+    pub spider_x: Option<String>,
+    /// `tls.insecure` — used only to accept any destination certificate during
+    /// an unauthenticated spider crawl; never bypasses REALITY auth.
+    pub spider_insecure: bool,
+    /// Trust roots used to verify the destination certificate for a spider
+    /// crawl when `tls.insecure` is false (webpki roots + `tls.certificate`).
+    pub spider_roots: Option<rustls::RootCertStore>,
 }
 
 pub fn parse_client_cfg(tls_cfg: &Value) -> Result<ClientCfg> {
-    crate::tls_util::validate_tls_fields(tls_cfg)?;
+    crate::tls_util::validate_tls_client_fields(tls_cfg)?;
     let r = reality_cfg(tls_cfg)?;
+    // Server-only fields must loud-fail on a client, never be swallowed.
+    for k in [
+        "limit_fallback_upload",
+        "limit_fallback_download",
+        "limitFallbackUpload",
+        "limitFallbackDownload",
+    ] {
+        if r.get(k).is_some_and(|v| !v.is_null()) {
+            return Err(anyhow!(
+                "tls.reality.{k}: limit fallback is server-only and must not be set in a client config"
+            ));
+        }
+    }
+    for k in ["private_key", "handshake", "max_time_difference"] {
+        if r.get(k).is_some_and(|v| !v.is_null()) {
+            return Err(anyhow!(
+                "tls.reality.{k}: server-only field must not be set in a client config"
+            ));
+        }
+    }
+    check_mldsa_client(r)?;
+    let spider_x = parse_spider_x(r)?;
     let public_key = decode_key32(
         s_strict(r, "public_key", "tls.reality")?
             .ok_or_else(|| anyhow!("tls.reality.public_key: missing"))?,
@@ -259,7 +515,30 @@ pub fn parse_client_cfg(tls_cfg: &Value) -> Result<ClientCfg> {
             ))
         }
     };
-    let alpn = crate::tls_util::alpn_list_strict(tls_cfg)?;
+    let explicit_alpn = crate::tls_util::alpn_list_strict(tls_cfg)?;
+    let alpn = if explicit_alpn.is_empty() {
+        if spider_x.is_some() {
+            // Make the spider HTTP/1.1 GET valid when the user did not pick ALPN.
+            vec![b"http/1.1".to_vec()]
+        } else {
+            vec![b"h2".to_vec(), b"http/1.1".to_vec()]
+        }
+    } else {
+        explicit_alpn
+    };
+    let (spider_insecure, spider_roots) = if spider_x.is_some() {
+        if b_strict(tls_cfg, "insecure", "tls")? {
+            crate::tls_util::validate_client_ca(tls_cfg)?;
+            (true, None)
+        } else {
+            (
+                false,
+                Some(crate::tls_util::client_root_cert_store(tls_cfg)?),
+            )
+        }
+    } else {
+        (false, None)
+    };
     if let Some(name) = s_strict(tls_cfg, "server_name", "tls")? {
         check_server_name(name, "tls.server_name")?;
     }
@@ -269,11 +548,10 @@ pub fn parse_client_cfg(tls_cfg: &Value) -> Result<ClientCfg> {
         server_name: s_strict(tls_cfg, "server_name", "tls")?
             .filter(|x| !x.is_empty())
             .map(|x| x.to_string()),
-        alpn: if alpn.is_empty() {
-            vec![b"h2".to_vec(), b"http/1.1".to_vec()]
-        } else {
-            alpn
-        },
+        alpn,
+        spider_x,
+        spider_insecure,
+        spider_roots,
     })
 }
 
@@ -285,12 +563,32 @@ pub struct ServerCfg {
     pub dest_port: u16,
     pub server_name: String,
     pub max_time_difference: Option<Duration>,
+    pub limit_fallback_upload: LimitFallback,
+    pub limit_fallback_download: LimitFallback,
 }
 
 pub fn parse_server_cfg(tls_cfg: &Value) -> Result<ServerCfg> {
-    crate::tls_util::validate_tls_fields(tls_cfg)?;
+    crate::tls_util::validate_tls_server_fields(tls_cfg)?;
     crate::tls_util::validate_server_utls(tls_cfg)?;
     let r = reality_cfg(tls_cfg)?;
+    // Client-only fields must loud-fail on a server, never be swallowed.
+    for k in ["spider_x", "spiderX"] {
+        if r.get(k).is_some_and(|v| !v.is_null()) {
+            return Err(anyhow!(
+                "tls.reality.{k}: spider is client-only and must not be set in a server config"
+            ));
+        }
+    }
+    if r.get("public_key").is_some_and(|v| !v.is_null()) {
+        return Err(anyhow!(
+            "tls.reality.public_key: client-only field must not be set in a server config"
+        ));
+    }
+    check_mldsa_server(r)?;
+    let limit_fallback_upload =
+        parse_limit_fallback(r, "limit_fallback_upload", "limitFallbackUpload")?;
+    let limit_fallback_download =
+        parse_limit_fallback(r, "limit_fallback_download", "limitFallbackDownload")?;
     for k in ["certificate_path", "key_path"] {
         if s_strict(tls_cfg, k, "tls")?
             .map(|x| !x.trim().is_empty())
@@ -402,6 +700,8 @@ pub fn parse_server_cfg(tls_cfg: &Value) -> Result<ServerCfg> {
         dest_port,
         server_name,
         max_time_difference,
+        limit_fallback_upload,
+        limit_fallback_download,
     })
 }
 
@@ -1033,9 +1333,24 @@ pub fn make_temp_cert(auth: &[u8; 32], server_name: &str) -> Result<(Vec<u8>, Ve
 // Client cert verifier
 // ---------------------------------------------------------------------------
 
+#[derive(Default)]
+struct SpiderOutcome {
+    authenticated: AtomicBool,
+}
+
+enum SpiderDest {
+    /// `tls.insecure = true`: accept any destination certificate for the
+    /// unauthenticated spider crawl only (still never yields a proxy stream).
+    AcceptAny,
+    /// Verify the destination certificate with webpki roots (+ custom CA).
+    Verify(Arc<dyn ServerCertVerifier>),
+}
+
 struct RealityVerifier {
     auth: [u8; 32],
     provider: Arc<CryptoProvider>,
+    outcome: Arc<SpiderOutcome>,
+    spider_dest: Option<SpiderDest>,
 }
 
 impl fmt::Debug for RealityVerifier {
@@ -1048,22 +1363,31 @@ impl ServerCertVerifier for RealityVerifier {
     fn verify_server_cert(
         &self,
         end_entity: &CertificateDer<'_>,
-        _intermediates: &[CertificateDer<'_>],
-        _server_name: &ServerName<'_>,
-        _ocsp: &[u8],
-        _now: UnixTime,
+        intermediates: &[CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        ocsp: &[u8],
+        now: UnixTime,
     ) -> std::result::Result<ServerCertVerified, rustls::Error> {
         if let Some((pub_key, signature)) = parse_leaf_ed25519(end_entity.as_ref()) {
             if ct_eq(&hmac_sha512(&self.auth, &pub_key), &signature) {
+                self.outcome.authenticated.store(true, Ordering::SeqCst);
                 return Ok(ServerCertVerified::assertion());
             }
         }
-        // Real dest cert (auth failed / MITM): no spider, just error, and
-        // never send proxy traffic over this connection.
-        Err(rustls::Error::General(
-            "REALITY verification failed (server did not prove REALITY auth; spider unsupported)"
-                .into(),
-        ))
+        // Real dest cert (auth failed / MITM). If spider is enabled, accept the
+        // destination cert for the crawl (outcome stays unauthenticated, so
+        // client_connect sends a spider GET and errors; the stream is never
+        // handed out). Otherwise fail exactly as before.
+        match &self.spider_dest {
+            None => Err(rustls::Error::General(
+                "REALITY verification failed (server did not prove REALITY auth; spider unsupported)"
+                    .into(),
+            )),
+            Some(SpiderDest::AcceptAny) => Ok(ServerCertVerified::assertion()),
+            Some(SpiderDest::Verify(v)) => {
+                v.verify_server_cert(end_entity, intermediates, server_name, ocsp, now)
+            }
+        }
     }
     fn verify_tls12_signature(
         &self,
@@ -1312,16 +1636,47 @@ fn try_assemble(raw: &[u8]) -> Assembly {
 struct PreparedClient {
     config: Arc<ClientConfig>,
     server_name: ServerName<'static>,
+    sni: String,
     predetermined: Predetermined,
+    outcome: Arc<SpiderOutcome>,
 }
 
-fn build_client_config(cfg: &ClientCfg, auth: [u8; 32]) -> Result<Arc<ClientConfig>> {
+fn build_client_config(
+    cfg: &ClientCfg,
+    auth: [u8; 32],
+) -> Result<(Arc<ClientConfig>, Arc<SpiderOutcome>)> {
     let provider = client_provider();
+    let outcome = Arc::new(SpiderOutcome::default());
+    let spider_dest = if cfg.spider_x.is_some() {
+        if cfg.spider_insecure {
+            Some(SpiderDest::AcceptAny)
+        } else {
+            let roots = cfg
+                .spider_roots
+                .clone()
+                .ok_or_else(|| anyhow!("reality spider: missing destination trust roots"))?;
+            let v = rustls::client::WebPkiServerVerifier::builder_with_provider(
+                Arc::new(roots),
+                provider.clone(),
+            )
+            .build()
+            .map_err(|e| anyhow!("reality spider dest verifier: {e}"))?;
+            let v: Arc<dyn ServerCertVerifier> = v;
+            Some(SpiderDest::Verify(v))
+        }
+    } else {
+        None
+    };
     let mut config = ClientConfig::builder_with_provider(provider.clone())
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|e| anyhow!("reality tls versions: {e}"))?
         .dangerous()
-        .with_custom_certificate_verifier(Arc::new(RealityVerifier { auth, provider }))
+        .with_custom_certificate_verifier(Arc::new(RealityVerifier {
+            auth,
+            provider,
+            outcome: outcome.clone(),
+            spider_dest,
+        }))
         .with_no_client_auth();
     config.resumption = Resumption::disabled();
     config.kx_selector = &BOTH_SHARES;
@@ -1329,7 +1684,7 @@ fn build_client_config(cfg: &ClientCfg, auth: [u8; 32]) -> Result<Arc<ClientConf
     // Accept no-ALPN (REALITY server selects none); still reject an ALPN we
     // did not offer.
     config.check_selected_alpn = true;
-    Ok(Arc::new(config))
+    Ok((Arc::new(config), outcome))
 }
 
 /// Drain the ClientHello handshake message out of a throwaway connection.
@@ -1374,7 +1729,7 @@ fn prepare_client(cfg: &ClientCfg, default_sni: &str) -> Result<PreparedClient> 
     let shared = x25519_shared(x25519_priv, cfg.public_key)
         .ok_or_else(|| anyhow!("tls.reality.public_key: non-contributory X25519 public key"))?;
     let auth = auth_key(&shared, &random);
-    let config = build_client_config(cfg, auth)?;
+    let (config, outcome) = build_client_config(cfg, auth)?;
 
     // Pass 1: zero session_id, drain + assert the exact hello rustls emits.
     let pass1 = Predetermined {
@@ -1450,6 +1805,8 @@ fn prepare_client(cfg: &ClientCfg, default_sni: &str) -> Result<PreparedClient> 
     Ok(PreparedClient {
         config,
         server_name,
+        sni,
+        outcome,
         predetermined: Predetermined {
             session_id,
             seed,
@@ -1458,6 +1815,59 @@ fn prepare_client(cfg: &ClientCfg, default_sni: &str) -> Result<PreparedClient> 
             mlkem_seed,
         },
     })
+}
+
+/// Unauthenticated spider crawl: send one bounded HTTP/1.1 GET for `path`
+/// (Host = SNI), drain a bounded response with a timeout, and return. The
+/// caller always returns an error afterwards; the stream is never exposed.
+async fn spider_crawl<IO>(
+    tls: &mut tokio_rustls::client::TlsStream<IO>,
+    path: &str,
+    sni: &str,
+) -> Result<()>
+where
+    IO: AsyncRead + AsyncWrite + Unpin,
+{
+    if let Some(alpn) = tls
+        .get_ref()
+        .1
+        .alpn_protocol()
+        .filter(|a| *a != b"http/1.1")
+        .map(|a| String::from_utf8_lossy(a).into_owned())
+    {
+        let _ = tokio::time::timeout(Duration::from_millis(500), tls.shutdown()).await;
+        return Err(anyhow!(
+            "negotiated ALPN '{alpn}' is not http/1.1; skipping spider GET"
+        ));
+    }
+    let host = if sni.contains(':') && !sni.starts_with('[') {
+        format!("[{sni}]")
+    } else {
+        sni.to_string()
+    };
+    let req = format!(
+        "GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: Mozilla/5.0\r\nAccept: */*\r\nConnection: close\r\n\r\n"
+    );
+    const MAX_SPIDER_RESP_BYTES: usize = 16 * 1024;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tls.write_all(req.as_bytes()).await?;
+        tls.flush().await?;
+        let mut total = 0usize;
+        let mut buf = [0u8; 4096];
+        while total < MAX_SPIDER_RESP_BYTES {
+            let to_read = (MAX_SPIDER_RESP_BYTES - total).min(buf.len());
+            let n = tls.read(&mut buf[..to_read]).await?;
+            if n == 0 {
+                break;
+            }
+            total += n;
+        }
+        let _ = tls.shutdown().await;
+        Ok::<(), std::io::Error>(())
+    })
+    .await
+    .map_err(|_| anyhow!("spider GET timed out"))??;
+    Ok(())
 }
 
 async fn client_connect<IO>(
@@ -1487,9 +1897,24 @@ where
             "reality: rustls ClientHello construction changed on the real pass; refusing to continue"
         ));
     }
-    connect_fut
+    let mut tls = tokio::time::timeout(Duration::from_secs(30), connect_fut)
         .await
-        .map_err(|e| anyhow!("reality client handshake: {e}"))
+        .map_err(|_| anyhow!("reality client handshake timeout"))?
+        .map_err(|e| anyhow!("reality client handshake: {e}"))?;
+    if !prepared.outcome.authenticated.load(Ordering::SeqCst) {
+        let path = cfg.spider_x.as_deref().ok_or_else(|| {
+            anyhow!("reality: server did not prove REALITY auth (no spider_x configured)")
+        })?;
+        spider_crawl(&mut tls, path, &prepared.sni)
+            .await
+            .map_err(|e| {
+                anyhow!("reality: unauthenticated (REALITY auth failed); spider crawl: {e}")
+            })?;
+        return Err(anyhow!(
+            "reality: server did not prove REALITY auth; sent spider GET {path} and closed without proxying"
+        ));
+    }
+    Ok(tls)
 }
 
 /// REALITY client handshake over an already-connected stream.
@@ -1606,6 +2031,208 @@ fn authenticate(cfg: &ServerCfg, ch: &ClientHello, hs: &[u8]) -> Option<[u8; 32]
     Some(auth)
 }
 
+const NANOS_PER_SEC: u128 = 1_000_000_000;
+const MAX_LIMITED_WRITE_CHUNK: usize = 64 * 1024;
+
+/// Per-direction Xray limit-fallback token bucket with an injectable
+/// nanosecond clock (unit-testable without wall time).
+#[derive(Clone, Debug)]
+struct FallbackLimiter {
+    cfg: LimitFallback,
+    capacity_nano: u128,
+    tokens_nano: u128,
+    seen: u64,
+    last_nanos: u128,
+}
+
+impl FallbackLimiter {
+    fn new(cfg: LimitFallback) -> Self {
+        let capacity_nano = (cfg.capacity() as u128).saturating_mul(NANOS_PER_SEC);
+        Self {
+            cfg,
+            capacity_nano,
+            tokens_nano: capacity_nano,
+            seen: 0,
+            last_nanos: 0,
+        }
+    }
+
+    fn enabled(&self) -> bool {
+        self.cfg.enabled()
+    }
+
+    fn advance(&mut self, now_nanos: u128) {
+        if !self.enabled() {
+            self.last_nanos = now_nanos;
+            return;
+        }
+        if now_nanos > self.last_nanos {
+            let elapsed = now_nanos - self.last_nanos;
+            self.last_nanos = now_nanos;
+            let add = elapsed.saturating_mul(self.cfg.bytes_per_sec as u128);
+            self.tokens_nano = self.tokens_nano.saturating_add(add).min(self.capacity_nano);
+        }
+    }
+
+    /// Bytes that may be written now from `want` (capped at `max_chunk` while
+    /// limited). Zero means wait via `wait_until_token`.
+    fn allowable(&mut self, now_nanos: u128, want: usize, max_chunk: usize) -> usize {
+        if !self.enabled() {
+            return want;
+        }
+        self.advance(now_nanos);
+        let cap = want.min(max_chunk);
+        if self.seen < self.cfg.after_bytes {
+            return (self.cfg.after_bytes - self.seen).min(cap as u64) as usize;
+        }
+        (self.tokens_nano / NANOS_PER_SEC).min(cap as u128) as usize
+    }
+
+    fn consume(&mut self, now_nanos: u128, n: usize) {
+        if n == 0 {
+            return;
+        }
+        self.advance(now_nanos);
+        let mut remaining = n as u64;
+        if !self.enabled() {
+            self.seen = self.seen.saturating_add(remaining);
+            return;
+        }
+        if self.seen < self.cfg.after_bytes {
+            let free = (self.cfg.after_bytes - self.seen).min(remaining);
+            self.seen = self.seen.saturating_add(free);
+            remaining -= free;
+        }
+        if remaining > 0 {
+            let cost = (remaining as u128).saturating_mul(NANOS_PER_SEC);
+            self.tokens_nano = self.tokens_nano.saturating_sub(cost);
+            self.seen = self.seen.saturating_add(remaining);
+        }
+    }
+
+    /// Account bytes already transmitted before the relay started (the
+    /// replayed raw ClientHello bytes count toward upload's `after_bytes`).
+    fn seed_transmitted(&mut self, n: usize) {
+        self.consume(0, n);
+    }
+
+    fn wait_until_token(&mut self, now_nanos: u128) -> Duration {
+        if !self.enabled() {
+            return Duration::ZERO;
+        }
+        self.advance(now_nanos);
+        if self.seen < self.cfg.after_bytes {
+            return Duration::ZERO;
+        }
+        if self.tokens_nano >= NANOS_PER_SEC {
+            return Duration::ZERO;
+        }
+        let need = NANOS_PER_SEC - self.tokens_nano;
+        let rate = self.cfg.bytes_per_sec as u128;
+        let nanos = need.div_ceil(rate);
+        Duration::from_nanos(nanos.min(u64::MAX as u128) as u64)
+    }
+}
+
+/// Async stream wrapper that rate-limits only the write side; reads, flush,
+/// and shutdown pass straight through to `inner` so relay half-close
+/// semantics are preserved.
+struct LimitedIo<S> {
+    inner: S,
+    limiter: FallbackLimiter,
+    epoch: tokio::time::Instant,
+    sleep: Option<Pin<Box<tokio::time::Sleep>>>,
+}
+
+impl<S> LimitedIo<S> {
+    fn new(inner: S, limiter: FallbackLimiter) -> Self {
+        Self {
+            inner,
+            limiter,
+            epoch: tokio::time::Instant::now(),
+            sleep: None,
+        }
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for LimitedIo<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for LimitedIo<S> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        let this = self.get_mut();
+        if !this.limiter.enabled() {
+            return Pin::new(&mut this.inner).poll_write(cx, buf);
+        }
+        loop {
+            let now = this.epoch.elapsed().as_nanos();
+            let allowed = this
+                .limiter
+                .allowable(now, buf.len(), MAX_LIMITED_WRITE_CHUNK);
+            if allowed > 0 {
+                this.sleep = None;
+                match Pin::new(&mut this.inner).poll_write(cx, &buf[..allowed]) {
+                    Poll::Ready(Ok(n)) => {
+                        let n = n.min(allowed);
+                        this.limiter.consume(now, n);
+                        return Poll::Ready(Ok(n));
+                    }
+                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                    Poll::Pending => return Poll::Pending,
+                }
+            }
+            if let Some(sleep) = this.sleep.as_mut() {
+                if !sleep.is_elapsed() {
+                    match Future::poll(sleep.as_mut(), cx) {
+                        Poll::Ready(()) => continue,
+                        Poll::Pending => return Poll::Pending,
+                    }
+                }
+            }
+            let wait = this.limiter.wait_until_token(now);
+            let wait = if wait.is_zero() {
+                Duration::from_nanos(1)
+            } else {
+                wait
+            };
+            let deadline = tokio::time::Instant::now() + wait;
+            let sleep = if let Some(s) = this.sleep.as_mut() {
+                s.as_mut().reset(deadline);
+                s
+            } else {
+                this.sleep
+                    .insert(Box::pin(tokio::time::sleep_until(deadline)))
+            };
+            match Future::poll(sleep.as_mut(), cx) {
+                Poll::Ready(()) => continue,
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
 async fn splice_to_dest(mut client: BoxStream, raw: Vec<u8>, cfg: &ServerCfg) -> Result<()> {
     if raw.is_empty() {
         return Ok(());
@@ -1629,9 +2256,31 @@ async fn splice_to_dest(mut client: BoxStream, raw: Vec<u8>, cfg: &ServerCfg) ->
     .map_err(|e| anyhow!("reality dest dial {}: {e}", cfg.dest_host))?;
     upstream.write_all(&raw).await?;
     upstream.flush().await?;
-    match crate::relay::relay_bidirectional_with_permit(&mut client, &mut upstream, permit).await {
-        Ok(_) => {}
-        Err(e) => tracing::debug!("reality splice ended: {e}"),
+    if cfg.limit_fallback_upload.enabled() || cfg.limit_fallback_download.enabled() {
+        let mut upload = FallbackLimiter::new(cfg.limit_fallback_upload);
+        upload.seed_transmitted(raw.len());
+        let download = FallbackLimiter::new(cfg.limit_fallback_download);
+        // relay(a, b): a->b = client->dest = upload, b->a = dest->client =
+        // download. LimitedIo limits writes only, so wrap each writer side.
+        let mut client_lim = LimitedIo::new(client, download);
+        let mut upstream_lim = LimitedIo::new(upstream, upload);
+        match crate::relay::relay_bidirectional_with_permit(
+            &mut client_lim,
+            &mut upstream_lim,
+            permit,
+        )
+        .await
+        {
+            Ok(_) => {}
+            Err(e) => tracing::debug!("reality limited splice ended: {e}"),
+        }
+    } else {
+        match crate::relay::relay_bidirectional_with_permit(&mut client, &mut upstream, permit)
+            .await
+        {
+            Ok(_) => {}
+            Err(e) => tracing::debug!("reality splice ended: {e}"),
+        }
     }
     Ok(())
 }
@@ -2254,7 +2903,12 @@ mod tests {
             .with_protocol_versions(&[&rustls::version::TLS13])
             .unwrap()
             .dangerous()
-            .with_custom_certificate_verifier(Arc::new(RealityVerifier { auth, provider }))
+            .with_custom_certificate_verifier(Arc::new(RealityVerifier {
+                auth,
+                provider,
+                outcome: Arc::new(SpiderOutcome::default()),
+                spider_dest: None,
+            }))
             .with_no_client_auth();
         config.resumption = Resumption::disabled();
         config.alpn_protocols = cfg.alpn.clone();
@@ -2458,5 +3112,1006 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("type"));
+    }
+
+    #[test]
+    fn limit_fallback_limiter_math_with_injected_time() {
+        let mut lim = FallbackLimiter::new(LimitFallback {
+            after_bytes: 10,
+            bytes_per_sec: 5,
+            burst_bytes_per_sec: 20,
+        });
+        // First after_bytes are free (gate), chunk-capped.
+        assert_eq!(lim.allowable(0, 1000, MAX_LIMITED_WRITE_CHUNK), 10);
+        lim.consume(0, 10);
+        assert_eq!(lim.seen, 10);
+        // Bucket starts full at capacity = burst (> rate) = 20.
+        assert_eq!(lim.allowable(0, 1000, MAX_LIMITED_WRITE_CHUNK), 20);
+        lim.consume(0, 20);
+        assert_eq!(lim.allowable(0, 1000, MAX_LIMITED_WRITE_CHUNK), 0);
+        // 1 token at 5 B/s = 200ms.
+        assert_eq!(lim.wait_until_token(0), Duration::from_millis(200));
+        // 0.5s refills 2.5 bytes -> 2 whole bytes usable.
+        assert_eq!(lim.allowable(500_000_000, 1000, MAX_LIMITED_WRITE_CHUNK), 2);
+        lim.consume(500_000_000, 2);
+        // 0.5 byte carried + 2.5 refilled by 1.0s = 3.0 bytes.
+        assert_eq!(
+            lim.allowable(1_000_000_000, 1000, MAX_LIMITED_WRITE_CHUNK),
+            3
+        );
+
+        // burst <= rate => capacity = rate.
+        let mut low_burst = FallbackLimiter::new(LimitFallback {
+            after_bytes: 0,
+            bytes_per_sec: 10,
+            burst_bytes_per_sec: 3,
+        });
+        assert_eq!(low_burst.allowable(0, 1000, 64), 10);
+        // burst > rate => capacity = burst, chunk cap still respected.
+        let mut big = FallbackLimiter::new(LimitFallback {
+            after_bytes: 0,
+            bytes_per_sec: 10,
+            burst_bytes_per_sec: 100_000,
+        });
+        assert_eq!(big.allowable(0, 200_000, 64 * 1024), 64 * 1024);
+        // A single huge write cannot exceed capacity even below chunk cap.
+        let mut small_burst = FallbackLimiter::new(LimitFallback {
+            after_bytes: 0,
+            bytes_per_sec: 10,
+            burst_bytes_per_sec: 100,
+        });
+        assert_eq!(small_burst.allowable(0, 1000, 64 * 1024), 100);
+
+        // bytes_per_sec == 0 disables even with after/burst set.
+        let mut off = FallbackLimiter::new(LimitFallback {
+            after_bytes: 0,
+            bytes_per_sec: 0,
+            burst_bytes_per_sec: 999,
+        });
+        assert!(!off.enabled());
+        assert_eq!(off.allowable(0, 12_345, 16), 12_345);
+        assert_eq!(off.wait_until_token(0), Duration::ZERO);
+        off.consume(0, 12_345);
+
+        // Seeded pre-transmitted bytes (raw ClientHello) count toward the
+        // after_bytes gate and consume excess from the bucket.
+        let mut seeded = FallbackLimiter::new(LimitFallback {
+            after_bytes: 4,
+            bytes_per_sec: 10,
+            burst_bytes_per_sec: 10,
+        });
+        seeded.seed_transmitted(14);
+        assert_eq!(seeded.seen, 14);
+        assert_eq!(seeded.allowable(0, 1000, MAX_LIMITED_WRITE_CHUNK), 0);
+        assert_eq!(seeded.wait_until_token(0), Duration::from_millis(100));
+    }
+
+    #[test]
+    fn limit_fallback_config_aliases_types_and_server_only() {
+        let (priv_key, pub_key) = test_keypair();
+        // canonical snake_case
+        let mut s = server_tls(priv_key, vec!["abcd"], 443);
+        s["reality"]["limit_fallback_upload"] = json!({
+            "after_bytes": 100,
+            "bytes_per_sec": 500,
+            "burst_bytes_per_sec": 1000
+        });
+        let cfg = parse_server_cfg(&s).unwrap();
+        assert_eq!(
+            cfg.limit_fallback_upload,
+            LimitFallback {
+                after_bytes: 100,
+                bytes_per_sec: 500,
+                burst_bytes_per_sec: 1000
+            }
+        );
+        assert_eq!(cfg.limit_fallback_download, LimitFallback::default());
+
+        // camelCase top-level + camelCase subfields
+        let mut s = server_tls(priv_key, vec!["abcd"], 443);
+        s["reality"]["limitFallbackDownload"] = json!({
+            "afterBytes": 7,
+            "bytesPerSec": 9,
+            "burstBytesPerSec": 11
+        });
+        let cfg = parse_server_cfg(&s).unwrap();
+        assert_eq!(
+            cfg.limit_fallback_download,
+            LimitFallback {
+                after_bytes: 7,
+                bytes_per_sec: 9,
+                burst_bytes_per_sec: 11
+            }
+        );
+
+        // missing subfields default 0; null object treated as absent
+        let mut s = server_tls(priv_key, vec!["abcd"], 443);
+        s["reality"]["limit_fallback_upload"] = json!({});
+        assert_eq!(
+            parse_server_cfg(&s).unwrap().limit_fallback_upload,
+            LimitFallback::default()
+        );
+        let mut s = server_tls(priv_key, vec!["abcd"], 443);
+        s["reality"]["limit_fallback_upload"] = Value::Null;
+        assert_eq!(
+            parse_server_cfg(&s).unwrap().limit_fallback_upload,
+            LimitFallback::default()
+        );
+
+        // Both spellings rejected at top level and per subfield.
+        let mut s = server_tls(priv_key, vec!["abcd"], 443);
+        s["reality"]["limit_fallback_upload"] = json!({"bytes_per_sec": 10});
+        s["reality"]["limitFallbackUpload"] = json!({"bytes_per_sec": 10});
+        assert!(parse_server_cfg(&s).is_err());
+        let mut s = server_tls(priv_key, vec!["abcd"], 443);
+        s["reality"]["limit_fallback_upload"] = json!({
+            "after_bytes": 1, "afterBytes": 2, "bytes_per_sec": 10
+        });
+        assert!(parse_server_cfg(&s).is_err());
+        let mut s = server_tls(priv_key, vec!["abcd"], 443);
+        s["reality"]["limit_fallback_download"] = json!({
+            "bytes_per_sec": 1, "bytesPerSec": 2
+        });
+        assert!(parse_server_cfg(&s).is_err());
+        let mut s = server_tls(priv_key, vec!["abcd"], 443);
+        s["reality"]["limit_fallback_download"] = json!({
+            "burst_bytes_per_sec": 1, "burstBytesPerSec": 2
+        });
+        assert!(parse_server_cfg(&s).is_err());
+
+        // Non-object rejected by schema validation (expected an object).
+        for bad in [json!("x"), json!([]), json!(true), json!(5)] {
+            let mut s = server_tls(priv_key, vec!["abcd"], 443);
+            s["reality"]["limit_fallback_upload"] = bad;
+            let err = parse_server_cfg(&s).unwrap_err().to_string();
+            assert!(err.contains("expected an object"), "{err}");
+        }
+        // Unknown subfield rejected.
+        let mut s = server_tls(priv_key, vec!["abcd"], 443);
+        s["reality"]["limit_fallback_upload"] = json!({"bogus": 1});
+        let err = parse_server_cfg(&s).unwrap_err().to_string();
+        assert!(err.contains("unknown field 'bogus'"), "{err}");
+        // Negative / float / string / bool subfield values rejected.
+        for bad in [json!(-1), json!(1.5), json!("10"), json!(true)] {
+            for key in ["after_bytes", "bytes_per_sec", "burst_bytes_per_sec"] {
+                let mut s = server_tls(priv_key, vec!["abcd"], 443);
+                s["reality"]["limit_fallback_upload"] = json!({ key: bad.clone() });
+                let err = parse_server_cfg(&s).unwrap_err().to_string();
+                assert!(
+                    err.contains("non-negative integer"),
+                    "key {key} bad {bad}: {err}"
+                );
+            }
+        }
+
+        // Client carrying limit_fallback_* must loud-fail.
+        for key in [
+            "limit_fallback_upload",
+            "limit_fallback_download",
+            "limitFallbackUpload",
+            "limitFallbackDownload",
+        ] {
+            let mut c = client_tls(pub_key, "abcd");
+            c["reality"][key] = json!({"bytes_per_sec": 1});
+            let err = parse_client_cfg(&c).unwrap_err().to_string();
+            assert!(err.contains("server-only"), "key {key}: {err}");
+        }
+    }
+
+    #[test]
+    fn spider_x_config_aliases_path_validation_and_client_only() {
+        let (priv_key, pub_key) = test_keypair();
+        // Default without spider keeps h2 + http/1.1.
+        let cfg = parse_client_cfg(&client_tls(pub_key, "abcd")).unwrap();
+        assert_eq!(cfg.spider_x, None);
+        assert_eq!(cfg.alpn, vec![b"h2".to_vec(), b"http/1.1".to_vec()]);
+
+        // spider_x set with no explicit alpn => http/1.1 only.
+        let mut c = client_tls(pub_key, "abcd");
+        c["reality"]["spider_x"] = json!("/spider");
+        let cfg = parse_client_cfg(&c).unwrap();
+        assert_eq!(cfg.spider_x.as_deref(), Some("/spider"));
+        assert_eq!(cfg.alpn, vec![b"http/1.1".to_vec()]);
+
+        // camelCase alias accepted; explicit alpn preserved.
+        let mut c = client_tls(pub_key, "abcd");
+        c["reality"]["spiderX"] = json!("/abc?x=1");
+        c["alpn"] = json!("h2");
+        let cfg = parse_client_cfg(&c).unwrap();
+        assert_eq!(cfg.spider_x.as_deref(), Some("/abc?x=1"));
+        assert_eq!(cfg.alpn, vec![b"h2".to_vec()]);
+
+        // Empty string disables.
+        let mut c = client_tls(pub_key, "abcd");
+        c["reality"]["spider_x"] = json!("");
+        let cfg = parse_client_cfg(&c).unwrap();
+        assert_eq!(cfg.spider_x, None);
+        assert_eq!(cfg.alpn, vec![b"h2".to_vec(), b"http/1.1".to_vec()]);
+
+        // Both spellings rejected.
+        let mut c = client_tls(pub_key, "abcd");
+        c["reality"]["spider_x"] = json!("/a");
+        c["reality"]["spiderX"] = json!("/b");
+        assert!(parse_client_cfg(&c).is_err());
+
+        // Wrong type / bad paths / length cap.
+        let mut c = client_tls(pub_key, "abcd");
+        c["reality"]["spider_x"] = json!(123);
+        assert!(parse_client_cfg(&c).is_err());
+        for bad in [
+            json!("spider"),
+            json!("/has space"),
+            json!("/cr\r\nlf"),
+            json!("/tab\there"),
+            json!("/ctrl\u{0007}"),
+            json!(format!("/{}", "a".repeat(MAX_SPIDER_PATH_LEN))),
+        ] {
+            let mut c = client_tls(pub_key, "abcd");
+            c["reality"]["spider_x"] = bad.clone();
+            let err = parse_client_cfg(&c).unwrap_err().to_string();
+            assert!(err.contains("spider_x"), "bad {bad}: {err}");
+        }
+
+        // Server-side spider_x/spiderX presence loud-fails.
+        for key in ["spider_x", "spiderX"] {
+            let mut s = server_tls(priv_key, vec!["abcd"], 443);
+            s["reality"][key] = json!("/spider");
+            let err = parse_server_cfg(&s).unwrap_err().to_string();
+            assert!(err.contains("client-only"), "key {key}: {err}");
+        }
+        // validate_outbound accepts spider_x; validate_inbound rejects it.
+        let mut c = client_tls(pub_key, "abcd");
+        c["reality"]["spider_x"] = json!("/spider");
+        let v = json!({"type":"vless","tag":"out","tls":c});
+        assert!(validate_outbound(&v).is_ok());
+        let mut s = server_tls(priv_key, vec!["abcd"], 443);
+        s["reality"]["spider_x"] = json!("/spider");
+        let v = json!({"type":"vless","tag":"in","tls":s});
+        assert!(validate_inbound(&v).is_err());
+    }
+
+    #[test]
+    fn mldsa_validation_precise_sizes_before_unsupported() {
+        let (priv_key, pub_key) = test_keypair();
+        let seed32 = URL_SAFE_NO_PAD.encode([3u8; 32]);
+        let vk1952 = URL_SAFE_NO_PAD.encode(vec![4u8; 1952]);
+
+        // Client: verify key base64url/size checks, then unsupported reason.
+        let mut c = client_tls(pub_key, "abcd");
+        c["reality"]["mldsa65_verify"] = json!("!!!");
+        let err = parse_client_cfg(&c).unwrap_err().to_string();
+        assert!(err.contains("base64url"), "{err}");
+        let mut c = client_tls(pub_key, "abcd");
+        c["reality"]["mldsa65_verify"] = json!("AAAA");
+        let err = parse_client_cfg(&c).unwrap_err().to_string();
+        assert!(err.contains("1952 bytes"), "{err}");
+        let mut c = client_tls(pub_key, "abcd");
+        c["reality"]["mldsa65_verify"] = json!(vk1952);
+        let err = parse_client_cfg(&c).unwrap_err().to_string();
+        assert!(err.contains("ML-DSA-65 REALITY is unsupported"), "{err}");
+        // Client seed is the wrong side (server-only) loud-fail.
+        let mut c = client_tls(pub_key, "abcd");
+        c["reality"]["mldsa65_seed"] = json!(seed32);
+        let err = parse_client_cfg(&c).unwrap_err().to_string();
+        assert!(err.contains("server-only"), "{err}");
+
+        // Server: seed base64url/size checks, then unsupported reason.
+        let mut s = server_tls(priv_key, vec!["abcd"], 443);
+        s["reality"]["mldsa65_seed"] = json!("!!!");
+        let err = parse_server_cfg(&s).unwrap_err().to_string();
+        assert!(err.contains("base64url"), "{err}");
+        let mut s = server_tls(priv_key, vec!["abcd"], 443);
+        s["reality"]["mldsa65_seed"] = json!("AAAA");
+        let err = parse_server_cfg(&s).unwrap_err().to_string();
+        assert!(err.contains("32 bytes"), "{err}");
+        let mut s = server_tls(priv_key, vec!["abcd"], 443);
+        s["reality"]["mldsa65_seed"] = json!(seed32);
+        let err = parse_server_cfg(&s).unwrap_err().to_string();
+        assert!(err.contains("ML-DSA-65 REALITY is unsupported"), "{err}");
+        // Same-side empty string means unset (accepted); wrong-side empty string is rejected.
+        let mut c = client_tls(pub_key, "abcd");
+        c["reality"]["mldsa65_verify"] = json!("");
+        assert!(parse_client_cfg(&c).is_ok());
+        let mut s = server_tls(priv_key, vec!["abcd"], 443);
+        s["reality"]["mldsa65_seed"] = json!("");
+        assert!(parse_server_cfg(&s).is_ok());
+        let mut c = client_tls(pub_key, "abcd");
+        c["reality"]["mldsa65_seed"] = json!("");
+        assert!(parse_client_cfg(&c)
+            .unwrap_err()
+            .to_string()
+            .contains("server-only"));
+        let mut s = server_tls(priv_key, vec!["abcd"], 443);
+        s["reality"]["mldsa65_verify"] = json!("");
+        assert!(parse_server_cfg(&s)
+            .unwrap_err()
+            .to_string()
+            .contains("client-only"));
+        // Server verify key is the wrong side (client-only) loud-fail.
+        let mut s = server_tls(priv_key, vec!["abcd"], 443);
+        s["reality"]["mldsa65_verify"] = json!(vk1952);
+        let err = parse_server_cfg(&s).unwrap_err().to_string();
+        assert!(err.contains("client-only"), "{err}");
+        // camelCase spellings are covered too.
+        let mut c = client_tls(pub_key, "abcd");
+        c["reality"]["mldsa65Verify"] = json!(vk1952);
+        assert!(parse_client_cfg(&c)
+            .unwrap_err()
+            .to_string()
+            .contains("unsupported"));
+        let mut s = server_tls(priv_key, vec!["abcd"], 443);
+        s["reality"]["mldsa65Seed"] = json!(seed32);
+        assert!(parse_server_cfg(&s)
+            .unwrap_err()
+            .to_string()
+            .contains("unsupported"));
+    }
+
+    #[tokio::test]
+    async fn spider_sends_http_get_and_never_returns_stream() {
+        let (_priv, pub_key) = test_keypair();
+        let acc = crate::tls_util::tls_acceptor(&json!({
+            "enabled": true,
+            "server_name": "example.com"
+        }))
+        .unwrap()
+        .unwrap();
+        let (cli_raw, srv_raw) = tokio::io::duplex(65536);
+        let server = tokio::spawn(async move {
+            let mut tls = match tokio::time::timeout(
+                Duration::from_secs(5),
+                acc.accept(Box::pin(srv_raw) as BoxStream),
+            )
+            .await
+            {
+                Ok(Ok(t)) => t,
+                _ => return Vec::new(),
+            };
+            let mut buf = vec![0u8; 4096];
+            let mut got = Vec::new();
+            loop {
+                let n = match tokio::time::timeout(Duration::from_secs(5), tls.read(&mut buf)).await
+                {
+                    Ok(Ok(n)) => n,
+                    _ => break,
+                };
+                if n == 0 {
+                    break;
+                }
+                got.extend_from_slice(&buf[..n]);
+                if got.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let _ = tls
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nhi",
+                        )
+                        .await;
+                    let _ = tls.shutdown().await;
+                    break;
+                }
+            }
+            got
+        });
+        let mut tls_cfg = client_tls(pub_key, "abcd");
+        tls_cfg["insecure"] = json!(true);
+        tls_cfg["reality"]["spider_x"] = json!("/spider");
+        let res = client(Box::pin(cli_raw) as BoxStream, &tls_cfg, "example.com").await;
+        assert!(res.is_err(), "spider must never return a proxy stream");
+        let got = tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .unwrap()
+            .unwrap();
+        let text = String::from_utf8_lossy(&got);
+        assert!(
+            text.starts_with("GET /spider HTTP/1.1\r\n"),
+            "expected spider GET, got {text:?}"
+        );
+        assert!(text.contains("Host: example.com\r\n"), "got {text:?}");
+    }
+
+    #[tokio::test]
+    async fn no_spider_errors_without_sending_http_get() {
+        let (_priv, pub_key) = test_keypair();
+        let acc = crate::tls_util::tls_acceptor(&json!({
+            "enabled": true,
+            "server_name": "example.com"
+        }))
+        .unwrap()
+        .unwrap();
+        let (cli_raw, srv_raw) = tokio::io::duplex(65536);
+        let server = tokio::spawn(async move {
+            let mut got = Vec::new();
+            if let Ok(Ok(mut tls)) = tokio::time::timeout(
+                Duration::from_secs(3),
+                acc.accept(Box::pin(srv_raw) as BoxStream),
+            )
+            .await
+            {
+                let mut buf = vec![0u8; 2048];
+                if let Ok(Ok(n)) =
+                    tokio::time::timeout(Duration::from_millis(400), tls.read(&mut buf)).await
+                {
+                    got.extend_from_slice(&buf[..n]);
+                }
+            }
+            got
+        });
+        let mut tls_cfg = client_tls(pub_key, "abcd");
+        tls_cfg["insecure"] = json!(true);
+        let res = client(Box::pin(cli_raw) as BoxStream, &tls_cfg, "example.com").await;
+        assert!(res.is_err());
+        let got = tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            !String::from_utf8_lossy(&got).contains("GET "),
+            "no spider_x must not send an HTTP GET: {:?}",
+            String::from_utf8_lossy(&got)
+        );
+    }
+
+    #[tokio::test]
+    async fn limited_splice_delivers_intact_both_ways_and_throttles_upload() {
+        let (priv_key, _pub_key) = test_keypair();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dest_port = listener.local_addr().unwrap().port();
+        let raw = b"RAWHELLO!!".to_vec();
+        let payload: Vec<u8> = (0..12_288usize).map(|i| (i % 251) as u8).collect();
+        let expected = payload.clone();
+        let dest_payload = payload.clone();
+        let raw_len = raw.len();
+        let dest_raw = raw.clone();
+        let dest = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut got_raw = vec![0u8; raw_len];
+            sock.read_exact(&mut got_raw).await.unwrap();
+            assert_eq!(got_raw, dest_raw);
+            let mut got = vec![0u8; dest_payload.len()];
+            sock.read_exact(&mut got).await.unwrap();
+            assert_eq!(got, dest_payload);
+            sock.write_all(&got).await.unwrap();
+            sock.shutdown().await.unwrap();
+        });
+        let mut s = server_tls(priv_key, vec!["abcd"], dest_port);
+        // Upload ~8 KiB/s with 8 KiB burst over 12 KiB payload => ~0.5s;
+        // download much faster so echo stays intact but is still limited.
+        s["reality"]["limit_fallback_upload"] = json!({
+            "after_bytes": 0,
+            "bytes_per_sec": 8192,
+            "burst_bytes_per_sec": 8192
+        });
+        s["reality"]["limit_fallback_download"] = json!({
+            "after_bytes": 0,
+            "bytes_per_sec": 65536,
+            "burst_bytes_per_sec": 65536
+        });
+        let cfg = parse_server_cfg(&s).unwrap();
+        let (client_side, server_side) = tokio::io::duplex(65536);
+        let start = tokio::time::Instant::now();
+        let splice = tokio::spawn(async move {
+            splice_to_dest(Box::pin(server_side) as BoxStream, raw, &cfg)
+                .await
+                .unwrap();
+        });
+        let (mut rd, mut wr) = tokio::io::split(client_side);
+        let write_payload = payload.clone();
+        let writer = tokio::spawn(async move {
+            wr.write_all(&write_payload).await.unwrap();
+            wr.shutdown().await.unwrap();
+        });
+        let mut echoed = Vec::new();
+        tokio::time::timeout(Duration::from_secs(10), rd.read_to_end(&mut echoed))
+            .await
+            .unwrap()
+            .unwrap();
+        let elapsed = start.elapsed();
+        writer.await.unwrap();
+        splice.await.unwrap();
+        dest.await.unwrap();
+        assert_eq!(echoed, expected);
+        assert!(
+            elapsed >= Duration::from_millis(300),
+            "limited splice did not delay throttled upload: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn reality_wrong_side_fields_dual_mldsa_and_disabled_subfields_loud_fail() {
+        let (priv_key, pub_key) = test_keypair();
+        let priv_b64 = URL_SAFE_NO_PAD.encode(priv_key);
+        let pub_b64 = URL_SAFE_NO_PAD.encode(pub_key);
+        let seed32 = URL_SAFE_NO_PAD.encode([3u8; 32]);
+        let vk1952 = URL_SAFE_NO_PAD.encode(vec![4u8; 1952]);
+
+        // Server-only fields on client must loud-fail.
+        for (k, v) in [
+            ("private_key", json!(priv_b64)),
+            (
+                "handshake",
+                json!({"server": "example.com", "server_port": 443}),
+            ),
+            ("max_time_difference", json!("1m")),
+        ] {
+            let mut c = client_tls(pub_key, "abcd");
+            c["reality"][k] = v;
+            let err = parse_client_cfg(&c).unwrap_err().to_string();
+            assert!(err.contains("server-only"), "client {k}: {err}");
+        }
+
+        // Client-only public_key on server must loud-fail.
+        let mut s = server_tls(priv_key, vec!["abcd"], 443);
+        s["reality"]["public_key"] = json!(pub_b64);
+        let err = parse_server_cfg(&s).unwrap_err().to_string();
+        assert!(err.contains("client-only"), "server public_key: {err}");
+
+        // Dual spellings for mldsa65 fields must loud-fail.
+        let mut c = client_tls(pub_key, "abcd");
+        c["reality"]["mldsa65_verify"] = json!(vk1952);
+        c["reality"]["mldsa65Verify"] = json!(vk1952);
+        assert!(parse_client_cfg(&c)
+            .unwrap_err()
+            .to_string()
+            .contains("both"));
+
+        let mut s = server_tls(priv_key, vec!["abcd"], 443);
+        s["reality"]["mldsa65_seed"] = json!(seed32);
+        s["reality"]["mldsa65Seed"] = json!(seed32);
+        assert!(parse_server_cfg(&s)
+            .unwrap_err()
+            .to_string()
+            .contains("both"));
+
+        // Disabled reality still validates limit_fallback subfields & spider_x path via validate_tls.
+        let disabled_bad_lf = json!({
+            "enabled": true,
+            "reality": {
+                "enabled": false,
+                "limit_fallback_upload": {"bogus": 1}
+            }
+        });
+        assert!(crate::validate::validate_tls(&disabled_bad_lf, "tls", true).is_err());
+
+        let disabled_bad_spider = json!({
+            "enabled": true,
+            "reality": {
+                "enabled": false,
+                "spider_x": "no-leading-slash"
+            }
+        });
+        assert!(crate::validate::validate_tls(&disabled_bad_spider, "tls", false).is_err());
+
+        // Inbound with disabled reality carrying client-only spider_x loud-fails in validate_tls.
+        let inbound_spider = json!({
+            "enabled": true,
+            "reality": {
+                "enabled": false,
+                "spider_x": "/spider"
+            }
+        });
+        assert!(crate::validate::validate_tls(&inbound_spider, "tls", true)
+            .unwrap_err()
+            .to_string()
+            .contains("client-only"));
+
+        // Outbound with disabled reality carrying server-only fields loud-fails in validate_tls.
+        for (k, v) in [
+            ("limit_fallback_upload", json!({"bytes_per_sec": 10})),
+            ("limitFallbackDownload", json!({"bytesPerSec": 10})),
+            ("private_key", json!(priv_b64)),
+            (
+                "handshake",
+                json!({"server": "example.com", "server_port": 443}),
+            ),
+            ("max_time_difference", json!("1m")),
+            ("mldsa65_seed", json!("")),
+        ] {
+            let outbound_bad = json!({
+                "enabled": true,
+                "reality": {
+                    "enabled": false,
+                    k: v
+                }
+            });
+            let err = crate::validate::validate_tls(&outbound_bad, "tls", false)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("server-only"), "outbound {k}: {err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn spider_with_verified_custom_ca_and_untrusted_dest_behavior() {
+        let (_priv, pub_key) = test_keypair();
+        let signed = rcgen::generate_simple_self_signed(vec!["example.com".to_string()]).unwrap();
+        let cert_pem = signed.cert.pem();
+        let key_pem = signed.key_pair.serialize_pem();
+        let acc = crate::tls_util::tls_acceptor(&json!({
+            "enabled": true,
+            "server_name": "example.com",
+            "certificate": cert_pem,
+            "key": key_pem,
+            "alpn": ["http/1.1"]
+        }))
+        .unwrap()
+        .unwrap();
+
+        // 1) Untrusted dest with insecure=false: fails cert verification BEFORE sending GET.
+        let (cli_raw, srv_raw) = tokio::io::duplex(65536);
+        let acc1 = acc.clone();
+        let srv1 = tokio::spawn(async move {
+            let mut got = Vec::new();
+            if let Ok(Ok(mut tls)) = tokio::time::timeout(
+                Duration::from_secs(3),
+                acc1.accept(Box::pin(srv_raw) as BoxStream),
+            )
+            .await
+            {
+                let mut buf = vec![0u8; 1024];
+                if let Ok(Ok(n)) =
+                    tokio::time::timeout(Duration::from_millis(300), tls.read(&mut buf)).await
+                {
+                    got.extend_from_slice(&buf[..n]);
+                }
+            }
+            got
+        });
+        let mut tls_untrusted = client_tls(pub_key, "abcd");
+        tls_untrusted["reality"]["spider_x"] = json!("/spider");
+        assert!(client(
+            Box::pin(cli_raw) as BoxStream,
+            &tls_untrusted,
+            "example.com"
+        )
+        .await
+        .is_err());
+        let got1 = tokio::time::timeout(Duration::from_secs(5), srv1)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            !String::from_utf8_lossy(&got1).contains("GET "),
+            "untrusted MITM must not receive GET"
+        );
+
+        // 2) Trusted custom CA with insecure=false: completes TLS, sends GET, still errors.
+        let (cli_raw, srv_raw) = tokio::io::duplex(65536);
+        let acc2 = acc.clone();
+        let srv2 = tokio::spawn(async move {
+            let mut tls = acc2.accept(Box::pin(srv_raw) as BoxStream).await.unwrap();
+            let mut got = Vec::new();
+            let mut buf = vec![0u8; 2048];
+            loop {
+                let n = tls.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                got.extend_from_slice(&buf[..n]);
+                if got.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let _ = tls
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                        )
+                        .await;
+                    let _ = tls.shutdown().await;
+                    break;
+                }
+            }
+            got
+        });
+        let mut tls_trusted = client_tls(pub_key, "abcd");
+        tls_trusted["certificate"] = json!(cert_pem);
+        tls_trusted["reality"]["spider_x"] = json!("/verified");
+        let err = client(Box::pin(cli_raw) as BoxStream, &tls_trusted, "example.com")
+            .await
+            .err()
+            .expect("spider must always error");
+        assert!(
+            err.to_string().contains("sent spider GET /verified"),
+            "{err}"
+        );
+        let got2 = tokio::time::timeout(Duration::from_secs(5), srv2)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(String::from_utf8_lossy(&got2).starts_with("GET /verified HTTP/1.1\r\n"));
+    }
+
+    #[tokio::test]
+    async fn spider_skips_get_on_h2_alpn_and_vision_path_never_returns_wire() {
+        let (_priv, pub_key) = test_keypair();
+        // Explicit h2 ALPN negotiated by dest => skip GET and error.
+        let h2_acc = crate::tls_util::tls_acceptor(&json!({
+            "enabled": true,
+            "server_name": "example.com",
+            "alpn": ["h2"]
+        }))
+        .unwrap()
+        .unwrap();
+        let (cli_raw, srv_raw) = tokio::io::duplex(65536);
+        let srv = tokio::spawn(async move {
+            match h2_acc.accept(Box::pin(srv_raw) as BoxStream).await {
+                Ok(mut tls) => {
+                    let mut buf = vec![0u8; 512];
+                    match tokio::time::timeout(Duration::from_millis(300), tls.read(&mut buf)).await
+                    {
+                        Ok(Ok(n)) => buf[..n].to_vec(),
+                        _ => Vec::new(),
+                    }
+                }
+                // Client closes as soon as it sees h2 ALPN; under TLS 1.3 the server's
+                // post-handshake NewSessionTicket flush in accept() can hit BrokenPipe/EOF.
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::BrokenPipe
+                            | std::io::ErrorKind::UnexpectedEof
+                            | std::io::ErrorKind::ConnectionReset
+                    ) =>
+                {
+                    Vec::new()
+                }
+                Err(e) => panic!("unexpected h2 accept error: {e:?}"),
+            }
+        });
+        let mut tls_h2 = client_tls(pub_key, "abcd");
+        tls_h2["insecure"] = json!(true);
+        tls_h2["alpn"] = json!(["h2"]);
+        tls_h2["reality"]["spider_x"] = json!("/spider");
+        let err = client(Box::pin(cli_raw) as BoxStream, &tls_h2, "example.com")
+            .await
+            .err()
+            .expect("h2 spider must error");
+        assert!(err.to_string().contains("not http/1.1"), "{err}");
+        let got = tokio::time::timeout(Duration::from_secs(5), srv)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!String::from_utf8_lossy(&got).contains("GET "));
+
+        // Vision client path with spider_x also crawls and errors (never returns VisionWire).
+        let h1_acc = crate::tls_util::tls_acceptor(&json!({
+            "enabled": true,
+            "server_name": "example.com",
+            "alpn": ["http/1.1"]
+        }))
+        .unwrap()
+        .unwrap();
+        let (cli_raw, srv_raw) = tokio::io::duplex(65536);
+        let srv = tokio::spawn(async move {
+            let mut tls = h1_acc.accept(Box::pin(srv_raw) as BoxStream).await.unwrap();
+            let mut got = Vec::new();
+            let mut buf = vec![0u8; 2048];
+            loop {
+                let n = tls.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                got.extend_from_slice(&buf[..n]);
+                if got.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let _ = tls
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
+                    let _ = tls.shutdown().await;
+                    break;
+                }
+            }
+            got
+        });
+        let mut tls_vis = client_tls(pub_key, "abcd");
+        tls_vis["insecure"] = json!(true);
+        tls_vis["reality"]["spider_x"] = json!("/vision-spider");
+        assert!(
+            client_vision(Box::pin(cli_raw) as BoxStream, &tls_vis, "example.com")
+                .await
+                .is_err()
+        );
+        let got = tokio::time::timeout(Duration::from_secs(5), srv)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(String::from_utf8_lossy(&got).starts_with("GET /vision-spider HTTP/1.1\r\n"));
+    }
+
+    #[tokio::test]
+    async fn spider_configured_still_allows_authenticated_reality_handshake() {
+        let (priv_key, pub_key) = test_keypair();
+        let (cli_raw, srv_raw) = tokio::io::duplex(65536);
+        let server = tokio::spawn(async move {
+            match server(
+                Box::pin(srv_raw) as BoxStream,
+                &server_tls(priv_key, vec!["abcd"], 443),
+            )
+            .await
+            .unwrap()
+            {
+                ServerOutcome::Stream(mut s) => {
+                    let mut buf = [0u8; 4];
+                    s.read_exact(&mut buf).await.unwrap();
+                    assert_eq!(&buf, b"ping");
+                    s.write_all(b"pong").await.unwrap();
+                    s.flush().await.unwrap();
+                }
+                ServerOutcome::Proxied => panic!("authenticated client must not be proxied"),
+            }
+        });
+        let mut cli_cfg = client_tls(pub_key, "abcd");
+        cli_cfg["reality"]["spider_x"] = json!("/spider");
+        let mut tls = client(Box::pin(cli_raw) as BoxStream, &cli_cfg, "example.com")
+            .await
+            .unwrap();
+        tls.write_all(b"ping").await.unwrap();
+        tls.flush().await.unwrap();
+        let mut buf = [0u8; 4];
+        tls.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"pong");
+        drop(tls);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn limited_splice_throttles_download_and_counts_seeded_raw_toward_after_bytes() {
+        let (priv_key, _pub_key) = test_keypair();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dest_port = listener.local_addr().unwrap().port();
+        // Raw ClientHello (512 bytes) consumes the entire upload after_bytes gate (512),
+        // leaving download throttled after its own 1024-byte gate.
+        let raw = vec![0x16u8; 512];
+        let down_payload: Vec<u8> = (0..14_336usize).map(|i| ((i * 7) % 251) as u8).collect();
+        let expected_down = down_payload.clone();
+        let raw_len = raw.len();
+        let dest = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut got_raw = vec![0u8; raw_len];
+            sock.read_exact(&mut got_raw).await.unwrap();
+            sock.write_all(&down_payload).await.unwrap();
+            sock.shutdown().await.unwrap();
+        });
+        let mut s = server_tls(priv_key, vec!["abcd"], dest_port);
+        // Upload disabled (bytes_per_sec=0); download has after_bytes=1024, rate=8192 B/s,
+        // burst=4096 (<= rate, so capacity = rate = 8192).
+        // Remaining throttled bytes = 14336 - 1024 - 8192 = 5120 B @ 8192 B/s => ~625 ms.
+        s["reality"]["limit_fallback_upload"] = json!({
+            "after_bytes": 512,
+            "bytes_per_sec": 0,
+            "burst_bytes_per_sec": 100
+        });
+        s["reality"]["limit_fallback_download"] = json!({
+            "after_bytes": 1024,
+            "bytes_per_sec": 8192,
+            "burst_bytes_per_sec": 4096
+        });
+        let cfg = parse_server_cfg(&s).unwrap();
+        let (client_side, server_side) = tokio::io::duplex(65536);
+        let start = tokio::time::Instant::now();
+        let splice = tokio::spawn(async move {
+            splice_to_dest(Box::pin(server_side) as BoxStream, raw, &cfg)
+                .await
+                .unwrap();
+        });
+        let (mut rd, mut wr) = tokio::io::split(client_side);
+        wr.shutdown().await.unwrap();
+        let mut got = Vec::new();
+        tokio::time::timeout(Duration::from_secs(10), rd.read_to_end(&mut got))
+            .await
+            .unwrap()
+            .unwrap();
+        let elapsed = start.elapsed();
+        splice.await.unwrap();
+        dest.await.unwrap();
+        assert_eq!(got, expected_down);
+        assert!(
+            elapsed >= Duration::from_millis(300),
+            "limited splice did not delay throttled download: {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn spider_bounds_oversized_response_and_errors() {
+        let (_priv, pub_key) = test_keypair();
+        let acc = crate::tls_util::tls_acceptor(&json!({
+            "enabled": true,
+            "server_name": "example.com",
+            "alpn": ["http/1.1"]
+        }))
+        .unwrap()
+        .unwrap();
+        let (cli_raw, srv_raw) = tokio::io::duplex(65536);
+        let server = tokio::spawn(async move {
+            let mut tls = acc.accept(Box::pin(srv_raw) as BoxStream).await.unwrap();
+            let mut req = Vec::new();
+            let mut buf = [0u8; 1024];
+            while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = tls.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                req.extend_from_slice(&buf[..n]);
+            }
+            // Stream way more than the 16 KiB spider cap; client must stop and close.
+            let chunk = vec![b'A'; 8192];
+            let mut sent = 0usize;
+            for _ in 0..64 {
+                match tls.write(&chunk).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => sent += n,
+                }
+            }
+            sent
+        });
+        let mut tls_cfg = client_tls(pub_key, "abcd");
+        tls_cfg["insecure"] = json!(true);
+        tls_cfg["reality"]["spider_x"] = json!("/huge");
+        let err = client(Box::pin(cli_raw) as BoxStream, &tls_cfg, "example.com")
+            .await
+            .err()
+            .expect("spider must error even on huge response");
+        assert!(err.to_string().contains("sent spider GET /huge"), "{err}");
+        let sent = tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .unwrap()
+            .unwrap();
+        // Server should stop well short of writing all 512 KiB once client closes after 16 KiB.
+        assert!(sent < 256 * 1024, "client drained too much: {sent} bytes");
+    }
+
+    #[test]
+    fn validate_config_wires_reality_subfields_mldsa_and_sides() {
+        let (priv_key, pub_key) = test_keypair();
+        let seed32 = URL_SAFE_NO_PAD.encode([3u8; 32]);
+        let vk1952 = URL_SAFE_NO_PAD.encode(vec![4u8; 1952]);
+
+        // Valid inbound with limit_fallback_upload/download + valid outbound with spider_x.
+        let mut srv = server_tls(priv_key, vec!["abcd"], 443);
+        srv["reality"]["limit_fallback_upload"] =
+            json!({"after_bytes": 100, "bytes_per_sec": 1024});
+        srv["reality"]["limitFallbackDownload"] = json!({"bytesPerSec": 2048});
+        let mut cli = client_tls(pub_key, "abcd");
+        cli["reality"]["spider_x"] = json!("/spider");
+        let ok_cfg = json!({
+            "inbounds": [{
+                "type": "vless", "tag": "in-vless", "listen": "127.0.0.1", "listen_port": 443,
+                "users": [{"uuid": "00000000-0000-0000-0000-000000000001"}],
+                "tls": srv
+            }],
+            "outbounds": [{
+                "type": "vless", "tag": "out-vless", "server": "127.0.0.1", "server_port": 443,
+                "uuid": "00000000-0000-0000-0000-000000000001",
+                "tls": cli
+            }]
+        });
+        assert!(
+            crate::validate::validate_config(&ok_cfg).is_ok(),
+            "{:?}",
+            crate::validate::validate_config(&ok_cfg)
+        );
+
+        // Enabled REALITY outbound with valid ML-DSA-65 verify key loud-fails in validate_config.
+        let mut bad_mldsa_out = ok_cfg.clone();
+        bad_mldsa_out["outbounds"][0]["tls"]["reality"]["mldsa65_verify"] = json!(vk1952);
+        let err = crate::validate::validate_config(&bad_mldsa_out)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("ML-DSA-65 REALITY is unsupported"), "{err}");
+
+        // Enabled REALITY inbound with valid ML-DSA-65 seed loud-fails in validate_config.
+        let mut bad_mldsa_in = ok_cfg.clone();
+        bad_mldsa_in["inbounds"][0]["tls"]["reality"]["mldsa65_seed"] = json!(seed32);
+        let err = crate::validate::validate_config(&bad_mldsa_in)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("ML-DSA-65 REALITY is unsupported"), "{err}");
+
+        // Wrong-side limit_fallback on outbound loud-fails in validate_config.
+        let mut bad_side_out = ok_cfg.clone();
+        bad_side_out["outbounds"][0]["tls"]["reality"]["limit_fallback_upload"] =
+            json!({"bytes_per_sec": 10});
+        assert!(crate::validate::validate_config(&bad_side_out).is_err());
+
+        // Wrong-side spider_x on inbound loud-fails in validate_config.
+        let mut bad_side_in = ok_cfg.clone();
+        bad_side_in["inbounds"][0]["tls"]["reality"]["spider_x"] = json!("/x");
+        assert!(crate::validate::validate_config(&bad_side_in).is_err());
     }
 }
