@@ -2633,6 +2633,50 @@ fn udp_sendto_permitted(ipv6: bool) -> bool {
     }
 }
 
+fn make_base_udp_socket(
+    bind: SocketAddr,
+    max_peers: Option<usize>,
+) -> Result<Arc<dyn quinn::AsyncUdpSocket>> {
+    let runtime = quinn::default_runtime().ok_or_else(|| anyhow!("no quinn runtime"))?;
+    let std_sock = bind_reuse_udp(bind, None)?;
+    if udp_sendto_permitted(bind.is_ipv6()) {
+        return Ok(runtime.wrap_udp_socket(std_sock)?);
+    }
+    let local_addr = std_sock.local_addr()?;
+    let udp_state = quinn::udp::UdpSocketState::new((&std_sock).into())?;
+    let io = Arc::new(tokio::net::UdpSocket::from_std(std_sock)?);
+    Ok(Arc::new(FallbackUdpSocket {
+        io,
+        udp_state,
+        local_addr,
+        handle: tokio::runtime::Handle::current(),
+        peers: std::sync::Mutex::new(HashMap::new()),
+        peer_seq: std::sync::atomic::AtomicU64::new(0),
+        max_peers,
+        fallback_active: std::sync::atomic::AtomicBool::new(true),
+        blocked_peer: std::sync::Mutex::new(None),
+        rx_waker: std::sync::Mutex::new(None),
+    }))
+}
+
+fn make_endpoint_from_socket(
+    base: Arc<dyn quinn::AsyncUdpSocket>,
+    server_cfg: Option<quinn::ServerConfig>,
+    obfs: Option<ObfsKind>,
+) -> Result<quinn::Endpoint> {
+    let runtime = quinn::default_runtime().ok_or_else(|| anyhow!("no quinn runtime"))?;
+    let socket: Arc<dyn quinn::AsyncUdpSocket> = match obfs {
+        None => base,
+        Some(kind) => Arc::new(ObfsSocket { inner: base, kind }),
+    };
+    Ok(quinn::Endpoint::new_with_abstract_socket(
+        quinn::EndpointConfig::default(),
+        server_cfg,
+        socket,
+        runtime,
+    )?)
+}
+
 pub(crate) fn make_endpoint(
     bind: SocketAddr,
     server_cfg: Option<quinn::ServerConfig>,
@@ -2967,8 +3011,9 @@ const HY2_TCP_REQUEST: u64 = 0x401;
 
 struct Hy2Outbound {
     tag: String,
-    server: Addr,
+    server: Option<Addr>,
     hop: Option<Hy2HopConfig>,
+    realm: Option<crate::hy2_realm::Hy2RealmConfig>,
     password: String,
     sni: String,
     client_cfg: quinn::ClientConfig,
@@ -3233,21 +3278,44 @@ impl Hy2Outbound {
             cc.set(self.up_mbps.saturating_mul(1_000_000));
             cc.reset_estimator();
         }
-        let resolved = self.server.resolve().await?;
-        let bind: SocketAddr = if resolved.is_ipv6() {
-            "[::]:0".parse().unwrap()
+        let (endpoint, addr) = if let Some(realm_cfg) = &self.realm {
+            let bind = crate::hy2_realm::choose_outbound_realm_bind(realm_cfg).await;
+            let base_sock = match make_base_udp_socket(bind, None) {
+                Ok(s) => s,
+                Err(_)
+                    if bind.is_ipv6()
+                        && realm_cfg.ip_version == crate::hy2_realm::IpVersion::Any =>
+                {
+                    make_base_udp_socket("0.0.0.0:0".parse().unwrap(), None)?
+                }
+                Err(e) => return Err(e),
+            };
+            let punched_peer =
+                crate::hy2_realm::dial_outbound_realm(realm_cfg, base_sock.as_ref()).await?;
+            let endpoint = make_endpoint_from_socket(base_sock, None, self.obfs.clone())?;
+            (endpoint, punched_peer)
         } else {
-            "0.0.0.0:0".parse().unwrap()
+            let server = self
+                .server
+                .as_ref()
+                .ok_or_else(|| anyhow!("hy2 outbound missing server"))?;
+            let resolved = server.resolve().await?;
+            let bind: SocketAddr = if resolved.is_ipv6() {
+                "[::]:0".parse().unwrap()
+            } else {
+                "0.0.0.0:0".parse().unwrap()
+            };
+            let (addr, hop_arg) = match &self.hop {
+                Some(cfg) => {
+                    let initial_port = cfg.pick_port(None);
+                    let initial_peer = SocketAddr::new(resolved.ip(), initial_port);
+                    (initial_peer, Some((cfg.clone(), initial_peer)))
+                }
+                None => (resolved, None),
+            };
+            let endpoint = make_endpoint_with_hop(bind, None, self.obfs.clone(), hop_arg)?;
+            (endpoint, addr)
         };
-        let (addr, hop_arg) = match &self.hop {
-            Some(cfg) => {
-                let initial_port = cfg.pick_port(None);
-                let initial_peer = SocketAddr::new(resolved.ip(), initial_port);
-                (initial_peer, Some((cfg.clone(), initial_peer)))
-            }
-            None => (resolved, None),
-        };
-        let endpoint = make_endpoint_with_hop(bind, None, self.obfs.clone(), hop_arg)?;
         let conn = tokio::time::timeout(
             Duration::from_secs(10),
             endpoint
@@ -7063,6 +7131,7 @@ fn validate_hy2_fields(v: &Value, inbound: bool) -> Result<()> {
     if !inbound && v.get("masquerade").is_some_and(|x| !x.is_null()) {
         bail!("hysteria2 masquerade is not a hysteria2 outbound field");
     }
+    let realm = crate::hy2_realm::parse_hy2_realm(v, inbound)?;
     if inbound {
         let _ = parse_hy2_masquerade(v)?;
         let server_ports_set = match v.get("server_ports") {
@@ -7088,7 +7157,24 @@ fn validate_hy2_fields(v: &Value, inbound: bool) -> Result<()> {
             );
         }
     } else {
-        let _ = parse_hy2_hop_config(v)?;
+        let hop = parse_hy2_hop_config(v)?;
+        if realm.is_some() {
+            if core::s_strict(v, "server", "hysteria2")?.is_some_and(|s| !s.is_empty()) {
+                bail!("hysteria2 realm conflicts with server");
+            }
+            if core::u16_strict(v, "server_port", "hysteria2")?.is_some_and(|p| p != 0) {
+                bail!("hysteria2 realm conflicts with server_port");
+            }
+            if hop.is_some() {
+                bail!("hysteria2 realm conflicts with server_ports");
+            }
+            if core::s_strict(v, "hop_interval", "hysteria2")?.is_some_and(|s| !s.is_empty()) {
+                bail!("hysteria2 realm conflicts with hop_interval");
+            }
+            if core::s_strict(v, "hop_interval_max", "hysteria2")?.is_some_and(|s| !s.is_empty()) {
+                bail!("hysteria2 realm conflicts with hop_interval_max");
+            }
+        }
     }
     if core::b_strict(v, "brutal_debug", "hysteria2")? {
         bail!("hysteria2 brutal_debug unsupported in this kernel");
@@ -7170,8 +7256,11 @@ pub(crate) fn validate_outbound_semantics(kind: &str, v: &Value) -> Result<()> {
     match kind {
         "hysteria2" => {
             validate_hy2_fields(v, false)?;
+            let realm = crate::hy2_realm::parse_hy2_realm(v, false)?;
             let hop = parse_hy2_hop_config(v)?;
-            let _ = parse_hy2_outbound_target(v, hop.as_ref())?;
+            if realm.is_none() {
+                let _ = parse_hy2_outbound_target(v, hop.as_ref())?;
+            }
             obfs_password(v, "hysteria2")?;
             build_client_config(v, "h3", "hysteria2", false)?;
             Ok(())
@@ -7205,12 +7294,20 @@ pub(crate) fn validate_outbound_semantics(kind: &str, v: &Value) -> Result<()> {
 fn build_hy2_outbound(v: &Value, tag: String) -> Result<Hy2Outbound> {
     crate::validate::validate_outbound_schema_for("hysteria2", v, "hysteria2")?;
     validate_hy2_fields(v, false)?;
+    let realm = crate::hy2_realm::parse_hy2_realm(v, false)?;
     let hop = parse_hy2_hop_config(v)?;
-    let server = parse_hy2_outbound_target(v, hop.as_ref())?;
+    let server = if realm.is_some() {
+        None
+    } else {
+        Some(parse_hy2_outbound_target(v, hop.as_ref())?)
+    };
     let sni = tls_str(v, "server_name", "hysteria2")?
         .filter(|s| !s.is_empty())
         .map(|s| s.to_string())
-        .unwrap_or_else(|| server.host());
+        .unwrap_or_else(|| match &realm {
+            Some(r) => r.server_url.host.clone(),
+            None => server.as_ref().map(|s| s.host()).unwrap_or_default(),
+        });
     let password = core::s_strict(v, "password", "hysteria2")?
         .unwrap_or("")
         .to_string();
@@ -7224,6 +7321,7 @@ fn build_hy2_outbound(v: &Value, tag: String) -> Result<Hy2Outbound> {
         tag,
         server,
         hop,
+        realm,
         password,
         sni,
         client_cfg,
@@ -7316,11 +7414,13 @@ struct Hy2InboundCfg {
     down_mbps: u64,
     ignore_client_bandwidth: bool,
     masquerade: Option<Hy2Masquerade>,
+    realm: Option<crate::hy2_realm::Hy2RealmConfig>,
 }
 
 fn parse_hy2_inbound_cfg(v: &Value) -> Result<Hy2InboundCfg> {
     validate_hy2_fields(v, true)?;
     let masquerade = parse_hy2_masquerade(v)?;
+    let realm = crate::hy2_realm::parse_hy2_realm(v, true)?;
     let mut passwords = Vec::new();
     for (idx, u) in core::arr_strict(v, "users", "hysteria2 inbound")?
         .into_iter()
@@ -7338,7 +7438,42 @@ fn parse_hy2_inbound_cfg(v: &Value) -> Result<Hy2InboundCfg> {
     if let Some(p) = core::s_strict(v, "password", "hysteria2 inbound")? {
         passwords.push(p.to_string());
     }
-    let listen = listen_addr(v, "hysteria2 inbound")?;
+    let listen = if let Some(ref r) = realm {
+        let explicit_listen = core::s_strict(v, "listen", "hysteria2 inbound")?
+            .filter(|s| !s.is_empty());
+        let ip: std::net::IpAddr = match explicit_listen {
+            Some(s) => {
+                let ip: std::net::IpAddr = s.parse().map_err(|_| {
+                    anyhow!("hysteria2 inbound: listen '{s}' is not a valid IP address")
+                })?;
+                match (r.ip_version, ip) {
+                    (crate::hy2_realm::IpVersion::V6, std::net::IpAddr::V4(_)) => {
+                        bail!(
+                            "hysteria2 inbound: listen address '{ip}' is incompatible with realm.ip_version 6"
+                        );
+                    }
+                    (crate::hy2_realm::IpVersion::V4, std::net::IpAddr::V6(_)) => {
+                        bail!(
+                            "hysteria2 inbound: listen address '{ip}' is incompatible with realm.ip_version 4"
+                        );
+                    }
+                    _ => ip,
+                }
+            }
+            None => match r.ip_version {
+                crate::hy2_realm::IpVersion::V6 => {
+                    std::net::IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED)
+                }
+                crate::hy2_realm::IpVersion::V4 | crate::hy2_realm::IpVersion::Any => {
+                    std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)
+                }
+            },
+        };
+        let port = core::u16_strict(v, "listen_port", "hysteria2 inbound")?.unwrap_or(0);
+        SocketAddr::new(ip, port)
+    } else {
+        listen_addr(v, "hysteria2 inbound")?
+    };
     let obfs = obfs_password(v, "hysteria2 inbound")?.map(ObfsKind::Salamander);
     validate_server_tls_fields(v, "h3", "hysteria2 inbound")?;
     let up_mbps =
@@ -7355,6 +7490,7 @@ fn parse_hy2_inbound_cfg(v: &Value) -> Result<Hy2InboundCfg> {
         down_mbps,
         ignore_client_bandwidth,
         masquerade,
+        realm,
     })
 }
 
@@ -7460,7 +7596,26 @@ pub async fn serve_inbound(v: Value, router: Arc<crate::route::Router>) -> Resul
                 .transpose()?
                 .map(Arc::new);
             let base_server_cfg = server_config(&v, "h3", "hysteria2 inbound")?;
-            let endpoint = make_endpoint(cfg.listen, Some(base_server_cfg.clone()), cfg.obfs)?;
+            let (endpoint, _realm_shutdown) = if let Some(realm_cfg) = cfg.realm {
+                let base_sock = make_base_udp_socket(cfg.listen, None)?;
+                let realm_sock = crate::hy2_realm::RealmSocket::new(base_sock);
+                let endpoint = make_endpoint_from_socket(
+                    realm_sock.clone(),
+                    Some(base_server_cfg.clone()),
+                    cfg.obfs,
+                )?;
+                let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+                crate::hy2_realm::spawn_inbound_realm_manager(realm_cfg, realm_sock, shutdown_rx);
+                (
+                    endpoint,
+                    Some(crate::hy2_realm::RealmShutdownGuard::new(shutdown_tx)),
+                )
+            } else {
+                (
+                    make_endpoint(cfg.listen, Some(base_server_cfg.clone()), cfg.obfs)?,
+                    None,
+                )
+            };
             // Server point of view: up_mbps = server send rate,
             // down_mbps = server receive rate advertised as
             // Hysteria-CC-RX. Each incoming connection gets its own
@@ -11703,5 +11858,687 @@ mod tests {
         fwd_c2s.abort();
         fwd_s2c.abort();
         server_task.abort();
+    }
+
+    #[test]
+    fn hy2_realm_outbound_sni_defaults_to_server_url_host() {
+        let ob_default = build_hy2_outbound(
+            &serde_json::json!({
+                "type": "hysteria2",
+                "tag": "hy2-realm-sni",
+                "password": "secret",
+                "realm": {
+                    "server_url": "https://realm.example.com:8443/sub",
+                    "realm_id": "demo",
+                    "stun_servers": ["127.0.0.1:3478"]
+                },
+                "tls": {"insecure": true}
+            }),
+            "hy2-realm-sni".into(),
+        )
+        .unwrap();
+        assert_eq!(ob_default.sni, "realm.example.com");
+
+        let ob_explicit = build_hy2_outbound(
+            &serde_json::json!({
+                "type": "hysteria2",
+                "tag": "hy2-realm-sni-explicit",
+                "password": "secret",
+                "realm": {
+                    "server_url": "https://realm.example.com:8443",
+                    "realm_id": "demo",
+                    "stun_servers": ["127.0.0.1:3478"]
+                },
+                "tls": {"insecure": true, "server_name": "custom.sni.test"}
+            }),
+            "hy2-realm-sni-explicit".into(),
+        )
+        .unwrap();
+        assert_eq!(ob_explicit.sni, "custom.sni.test");
+    }
+
+    /// End-to-end loopback integration test for Hysteria2 Realm:
+    /// fake STUN UDP server + fake rendezvous HTTP/SSE server (with path prefix)
+    /// + real hy2 inbound with realm + real hy2 outbound with realm.
+    /// Verifies:
+    /// 1. Full flow (plain and with salamander obfs):
+    ///    STUN -> register -> SSE -> connect -> punch event -> fresh STUN ->
+    ///    connects/{nonce} -> UDP hole-punch -> QUIC handshake on same UDP socket ->
+    ///    TCP echo + UDP echo.
+    /// 2. Negative: unregistered realm -> 404 realm_not_found error surfaced.
+    /// 3. Negative: wrong token -> 401 invalid_token error surfaced.
+    #[tokio::test]
+    async fn hy2_realm_loopback_tcp_udp_and_obfs_integration() {
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // 1. Spawn fake RFC 5389 STUN server on loopback (EPERM-safe reply socket).
+        let stun_std = bind_reuse_udp("127.0.0.1:0".parse().unwrap(), None).unwrap();
+        let stun_addr = stun_std.local_addr().unwrap();
+        let stun_sock = Arc::new(tokio::net::UdpSocket::from_std(stun_std).unwrap());
+        let stun_hits = Arc::new(AtomicUsize::new(0));
+        let stun_task = {
+            let stun_sock = stun_sock.clone();
+            let stun_hits = stun_hits.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1500];
+                while let Ok((n, src)) = stun_sock.recv_from(&mut buf).await {
+                    if n < 20 || buf[0..2] != [0x00, 0x01] || buf[4..8] != [0x21, 0x12, 0xA4, 0x42]
+                    {
+                        continue;
+                    }
+                    stun_hits.fetch_add(1, AtomicOrdering::Relaxed);
+                    let mut resp = Vec::with_capacity(32);
+                    resp.extend_from_slice(&0x0101u16.to_be_bytes());
+                    resp.extend_from_slice(&12u16.to_be_bytes());
+                    resp.extend_from_slice(&[0x21, 0x12, 0xA4, 0x42]);
+                    resp.extend_from_slice(&buf[8..20]);
+                    resp.extend_from_slice(&0x0020u16.to_be_bytes());
+                    resp.extend_from_slice(&8u16.to_be_bytes());
+                    resp.push(0);
+                    resp.push(0x01);
+                    let SocketAddr::V4(v4) = src else { continue };
+                    resp.extend_from_slice(&(v4.port() ^ 0x2112).to_be_bytes());
+                    let octs = v4.ip().octets();
+                    let cookie = [0x21u8, 0x12, 0xA4, 0x42];
+                    for i in 0..4 {
+                        resp.push(octs[i] ^ cookie[i]);
+                    }
+                    if let Err(e) = stun_sock.send_to(&resp, src).await {
+                        if e.kind() == io::ErrorKind::PermissionDenied {
+                            if let Ok(std_reply) = bind_reuse_udp(stun_addr, Some(src)) {
+                                let _ = std_reply.send(&resp);
+                            }
+                        }
+                    }
+                }
+            })
+        };
+
+        // 2. Spawn fake rendezvous HTTP/SSE server implementing /prefix/v1/{id}...
+        struct FakeSession {
+            session_id: String,
+            addresses: Vec<String>,
+            sse_tx: tokio::sync::mpsc::UnboundedSender<(String, String)>,
+            sse_rx: Option<tokio::sync::mpsc::UnboundedReceiver<(String, String)>>,
+            pending: HashMap<String, tokio::sync::oneshot::Sender<Vec<String>>>,
+        }
+        struct FakeRendezvousState {
+            token: String,
+            prefix: String,
+            realms: HashMap<String, FakeSession>,
+            connects_delivered: usize,
+            next_sid: u64,
+        }
+
+        let rdv_state = Arc::new(tokio::sync::Mutex::new(FakeRendezvousState {
+            token: "test-realm-token".into(),
+            prefix: "/custom/prefix".into(),
+            realms: HashMap::new(),
+            connects_delivered: 0,
+            next_sid: 1,
+        }));
+        let rdv_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let rdv_addr = rdv_listener.local_addr().unwrap();
+
+        async fn write_json_resp(
+            s: &mut tokio::net::TcpStream,
+            status: u16,
+            reason: &str,
+            body: Option<serde_json::Value>,
+        ) {
+            if let Some(val) = body {
+                let b = serde_json::to_vec(&val).unwrap();
+                let hdr = format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    b.len()
+                );
+                let _ = s.write_all(hdr.as_bytes()).await;
+                let _ = s.write_all(&b).await;
+            } else {
+                let hdr = format!("HTTP/1.1 {status} {reason}\r\nConnection: close\r\n\r\n");
+                let _ = s.write_all(hdr.as_bytes()).await;
+            }
+            let _ = s.flush().await;
+        }
+
+        let rdv_task = {
+            let state = rdv_state.clone();
+            tokio::spawn(async move {
+                while let Ok((mut stream, _)) = rdv_listener.accept().await {
+                    let state = state.clone();
+                    tokio::spawn(async move {
+                        let mut buf = Vec::with_capacity(2048);
+                        let mut tmp = [0u8; 1024];
+                        let header_end = loop {
+                            let Ok(n) = stream.read(&mut tmp).await else {
+                                return;
+                            };
+                            if n == 0 {
+                                return;
+                            }
+                            buf.extend_from_slice(&tmp[..n]);
+                            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                break pos;
+                            }
+                        };
+                        let head_str = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                        let mut lines = head_str.split("\r\n");
+                        let req_line = lines.next().unwrap_or("");
+                        let mut parts = req_line.split_whitespace();
+                        let method = parts.next().unwrap_or("").to_string();
+                        let path = parts.next().unwrap_or("").to_string();
+                        let mut auth = String::new();
+                        let mut content_len = 0usize;
+                        for line in lines {
+                            if let Some((k, v)) = line.split_once(':') {
+                                if k.eq_ignore_ascii_case("authorization") {
+                                    auth = v.trim().to_string();
+                                } else if k.eq_ignore_ascii_case("content-length") {
+                                    content_len = v.trim().parse().unwrap_or(0);
+                                }
+                            }
+                        }
+                        let mut body = buf[header_end + 4..].to_vec();
+                        while body.len() < content_len {
+                            let Ok(n) = stream.read(&mut tmp).await else {
+                                return;
+                            };
+                            if n == 0 {
+                                break;
+                            }
+                            body.extend_from_slice(&tmp[..n]);
+                        }
+                        body.truncate(content_len);
+                        let bearer = auth.strip_prefix("Bearer ").unwrap_or("").to_string();
+
+                        let (expected_token, prefix) = {
+                            let st = state.lock().await;
+                            (st.token.clone(), st.prefix.clone())
+                        };
+                        let Some(rest) = path.strip_prefix(&format!("{prefix}/v1/")) else {
+                            write_json_resp(
+                                &mut stream,
+                                404,
+                                "Not Found",
+                                Some(serde_json::json!({"error":"not_found","message":"unknown path"})),
+                            )
+                            .await;
+                            return;
+                        };
+                        let segs: Vec<&str> = rest.split('/').collect();
+                        let realm_id = segs[0].to_string();
+
+                        match (method.as_str(), segs.as_slice()) {
+                            // POST /v1/{id} -> register
+                            ("POST", [_]) => {
+                                if bearer != expected_token {
+                                    write_json_resp(
+                                        &mut stream,
+                                        401,
+                                        "Unauthorized",
+                                        Some(serde_json::json!({"error":"invalid_token","message":"invalid realm token"})),
+                                    )
+                                    .await;
+                                    return;
+                                }
+                                let req: serde_json::Value =
+                                    serde_json::from_slice(&body).unwrap_or_default();
+                                let addrs: Vec<String> = req["addresses"]
+                                    .as_array()
+                                    .map(|a| {
+                                        a.iter()
+                                            .filter_map(|v| v.as_str().map(String::from))
+                                            .collect()
+                                    })
+                                    .unwrap_or_default();
+                                let mut st = state.lock().await;
+                                if st.realms.contains_key(&realm_id) {
+                                    write_json_resp(
+                                        &mut stream,
+                                        409,
+                                        "Conflict",
+                                        Some(serde_json::json!({"error":"realm_taken","message":"realm already registered"})),
+                                    )
+                                    .await;
+                                    return;
+                                }
+                                let sid = format!("sess-{}", st.next_sid);
+                                st.next_sid += 1;
+                                let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+                                st.realms.insert(
+                                    realm_id,
+                                    FakeSession {
+                                        session_id: sid.clone(),
+                                        addresses: addrs,
+                                        sse_tx: tx,
+                                        sse_rx: Some(rx),
+                                        pending: HashMap::new(),
+                                    },
+                                );
+                                drop(st);
+                                write_json_resp(
+                                    &mut stream,
+                                    200,
+                                    "OK",
+                                    Some(serde_json::json!({"session_id": sid, "ttl": 60})),
+                                )
+                                .await;
+                            }
+                            // GET /v1/{id}/events -> SSE chunked stream
+                            ("GET", [_, "events"]) => {
+                                let rx_opt = {
+                                    let mut st = state.lock().await;
+                                    match st.realms.get_mut(&realm_id) {
+                                        Some(s) if s.session_id == bearer => s.sse_rx.take(),
+                                        _ => None,
+                                    }
+                                };
+                                let Some(mut rx) = rx_opt else {
+                                    write_json_resp(
+                                        &mut stream,
+                                        401,
+                                        "Unauthorized",
+                                        Some(serde_json::json!({"error":"invalid_token","message":"invalid session token"})),
+                                    )
+                                    .await;
+                                    return;
+                                };
+                                let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nTransfer-Encoding: chunked\r\n\r\n";
+                                if stream.write_all(hdr.as_bytes()).await.is_err() {
+                                    return;
+                                }
+                                let _ = stream.flush().await;
+                                while let Some((kind, data)) = rx.recv().await {
+                                    let payload = format!("event: {kind}\ndata: {data}\n\n");
+                                    let chunk =
+                                        format!("{:x}\r\n{}\r\n", payload.len(), payload);
+                                    if stream.write_all(chunk.as_bytes()).await.is_err() {
+                                        break;
+                                    }
+                                    let _ = stream.flush().await;
+                                }
+                            }
+                            // POST /v1/{id}/heartbeat
+                            ("POST", [_, "heartbeat"]) => {
+                                let mut st = state.lock().await;
+                                let Some(sess) = st.realms.get_mut(&realm_id) else {
+                                    write_json_resp(
+                                        &mut stream,
+                                        401,
+                                        "Unauthorized",
+                                        Some(serde_json::json!({"error":"invalid_token","message":"invalid session token"})),
+                                    )
+                                    .await;
+                                    return;
+                                };
+                                if sess.session_id != bearer {
+                                    write_json_resp(
+                                        &mut stream,
+                                        401,
+                                        "Unauthorized",
+                                        Some(serde_json::json!({"error":"invalid_token","message":"invalid session token"})),
+                                    )
+                                    .await;
+                                    return;
+                                }
+                                let _ = sess
+                                    .sse_tx
+                                    .send(("heartbeat_ack".into(), r#"{"ttl":60}"#.into()));
+                                drop(st);
+                                write_json_resp(
+                                    &mut stream,
+                                    200,
+                                    "OK",
+                                    Some(serde_json::json!({"ttl": 60})),
+                                )
+                                .await;
+                            }
+                            // DELETE /v1/{id}
+                            ("DELETE", [_]) => {
+                                let mut st = state.lock().await;
+                                let ok = st
+                                    .realms
+                                    .get(&realm_id)
+                                    .is_some_and(|s| s.session_id == bearer);
+                                if !ok {
+                                    write_json_resp(
+                                        &mut stream,
+                                        401,
+                                        "Unauthorized",
+                                        Some(serde_json::json!({"error":"invalid_token","message":"invalid session token"})),
+                                    )
+                                    .await;
+                                    return;
+                                }
+                                st.realms.remove(&realm_id);
+                                drop(st);
+                                write_json_resp(&mut stream, 204, "No Content", None).await;
+                            }
+                            // POST /v1/{id}/connect
+                            ("POST", [_, "connect"]) => {
+                                if bearer != expected_token {
+                                    write_json_resp(
+                                        &mut stream,
+                                        401,
+                                        "Unauthorized",
+                                        Some(serde_json::json!({"error":"invalid_token","message":"invalid realm token"})),
+                                    )
+                                    .await;
+                                    return;
+                                }
+                                let req: serde_json::Value =
+                                    serde_json::from_slice(&body).unwrap_or_default();
+                                let nonce = req["nonce"].as_str().unwrap_or("").to_string();
+                                let obfs = req["obfs"].as_str().unwrap_or("").to_string();
+                                let client_addrs: Vec<String> = req["addresses"]
+                                    .as_array()
+                                    .map(|a| {
+                                        a.iter()
+                                            .filter_map(|v| v.as_str().map(String::from))
+                                            .collect()
+                                    })
+                                    .unwrap_or_default();
+                                let (wait_rx, fallback_addrs) = {
+                                    let mut st = state.lock().await;
+                                    let Some(sess) = st.realms.get_mut(&realm_id) else {
+                                        write_json_resp(
+                                            &mut stream,
+                                            404,
+                                            "Not Found",
+                                            Some(serde_json::json!({"error":"realm_not_found","message":"realm not registered"})),
+                                        )
+                                        .await;
+                                        return;
+                                    };
+                                    let (tx, rx) = tokio::sync::oneshot::channel();
+                                    sess.pending.insert(nonce.clone(), tx);
+                                    let ev_json = serde_json::json!({
+                                        "addresses": client_addrs,
+                                        "nonce": nonce,
+                                        "obfs": obfs,
+                                    })
+                                    .to_string();
+                                    let _ = sess.sse_tx.send(("punch".into(), ev_json));
+                                    (rx, sess.addresses.clone())
+                                };
+                                let server_addrs = match tokio::time::timeout(
+                                    Duration::from_secs(5),
+                                    wait_rx,
+                                )
+                                .await
+                                {
+                                    Ok(Ok(fresh)) if !fresh.is_empty() => fresh,
+                                    _ => fallback_addrs,
+                                };
+                                write_json_resp(
+                                    &mut stream,
+                                    200,
+                                    "OK",
+                                    Some(serde_json::json!({
+                                        "addresses": server_addrs,
+                                        "nonce": nonce,
+                                        "obfs": obfs,
+                                    })),
+                                )
+                                .await;
+                            }
+                            // POST /v1/{id}/connects/{nonce}
+                            ("POST", [_, "connects", nonce]) => {
+                                let req: serde_json::Value =
+                                    serde_json::from_slice(&body).unwrap_or_default();
+                                let addrs: Vec<String> = req["addresses"]
+                                    .as_array()
+                                    .map(|a| {
+                                        a.iter()
+                                            .filter_map(|v| v.as_str().map(String::from))
+                                            .collect()
+                                    })
+                                    .unwrap_or_default();
+                                let mut st = state.lock().await;
+                                let Some(sess) = st.realms.get_mut(&realm_id) else {
+                                    write_json_resp(
+                                        &mut stream,
+                                        401,
+                                        "Unauthorized",
+                                        Some(serde_json::json!({"error":"invalid_token","message":"invalid session token"})),
+                                    )
+                                    .await;
+                                    return;
+                                };
+                                if sess.session_id != bearer {
+                                    write_json_resp(
+                                        &mut stream,
+                                        401,
+                                        "Unauthorized",
+                                        Some(serde_json::json!({"error":"invalid_token","message":"invalid session token"})),
+                                    )
+                                    .await;
+                                    return;
+                                }
+                                if let Some(tx) = sess.pending.remove(*nonce) {
+                                    let _ = tx.send(addrs);
+                                    st.connects_delivered += 1;
+                                    drop(st);
+                                    write_json_resp(&mut stream, 204, "No Content", None).await;
+                                } else {
+                                    drop(st);
+                                    write_json_resp(
+                                        &mut stream,
+                                        404,
+                                        "Not Found",
+                                        Some(serde_json::json!({"error":"attempt_not_found","message":"no pending attempt"})),
+                                    )
+                                    .await;
+                                }
+                            }
+                            _ => {
+                                write_json_resp(
+                                    &mut stream,
+                                    404,
+                                    "Not Found",
+                                    Some(serde_json::json!({"error":"not_found","message":"unknown route"})),
+                                )
+                                .await;
+                            }
+                        }
+                    });
+                }
+            })
+        };
+
+        let (tcp_echo, udp_echo) = echo_servers().await;
+        let server_url = format!("http://{rdv_addr}/custom/prefix");
+
+        // 3. Test both plain and salamander-obfs realm tunnels end-to-end.
+        for (realm_id, obfs_val) in [
+            ("realm-plain", serde_json::Value::Null),
+            (
+                "realm-obfs",
+                serde_json::json!({"type": "salamander", "password": "realm-salamander-pw"}),
+            ),
+        ] {
+            let mut in_cfg = serde_json::json!({
+                "type": "hysteria2",
+                "tag": format!("hy2-in-{realm_id}"),
+                "listen": "127.0.0.1",
+                "listen_port": 0,
+                "password": "secret",
+                "realm": {
+                    "server_url": server_url,
+                    "token": "test-realm-token",
+                    "realm_id": realm_id,
+                    "stun_servers": [stun_addr.to_string()],
+                    "ip_version": 4
+                }
+            });
+            if !obfs_val.is_null() {
+                in_cfg["obfs"] = obfs_val.clone();
+            }
+            let server_task = tokio::spawn(serve_inbound(in_cfg, test_router()));
+
+            // Wait until the inbound has registered AND opened its SSE stream.
+            let registered = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    {
+                        let st = rdv_state.lock().await;
+                        if let Some(sess) = st.realms.get(realm_id) {
+                            if sess.sse_rx.is_none() {
+                                return;
+                            }
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            })
+            .await;
+            assert!(
+                registered.is_ok(),
+                "inbound {realm_id} did not register and open SSE in time"
+            );
+
+            let mut out_cfg = serde_json::json!({
+                "type": "hysteria2",
+                "tag": format!("hy2-out-{realm_id}"),
+                "password": "secret",
+                "realm": {
+                    "server_url": server_url,
+                    "token": "test-realm-token",
+                    "realm_id": realm_id,
+                    "stun_servers": [stun_addr.to_string()],
+                    "ip_version": 4
+                },
+                "tls": {"insecure": true, "server_name": "localhost"}
+            });
+            if !obfs_val.is_null() {
+                out_cfg["obfs"] = obfs_val.clone();
+            }
+            let client: OutboundRef = Arc::new(
+                build_hy2_outbound(&out_cfg, format!("hy2-out-{realm_id}")).unwrap(),
+            );
+
+            // TCP echo through the realm-punched hy2 QUIC tunnel.
+            let mut tcp_s = tokio::time::timeout(
+                Duration::from_secs(10),
+                client.dial_tcp(&Addr::Socket(tcp_echo)),
+            )
+            .await
+            .unwrap()
+            .expect("realm dial_tcp");
+            let payload = format!("hello-{realm_id}");
+            tcp_s.write_all(payload.as_bytes()).await.unwrap();
+            let mut got = vec![0u8; payload.len()];
+            tokio::time::timeout(Duration::from_secs(5), tcp_s.read_exact(&mut got))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(got, payload.as_bytes());
+
+            // UDP echo through the same realm-punched hy2 QUIC tunnel.
+            let udp_s = tokio::time::timeout(
+                Duration::from_secs(5),
+                client.dial_udp(&Addr::Socket(udp_echo)),
+            )
+            .await
+            .unwrap()
+            .expect("realm dial_udp");
+            let udp_msg = format!("udp-{realm_id}");
+            udp_s
+                .send(&Addr::Socket(udp_echo), udp_msg.as_bytes())
+                .await
+                .unwrap();
+            let (_, udp_got) = tokio::time::timeout(Duration::from_secs(5), udp_s.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(udp_got, udp_msg.as_bytes());
+
+            server_task.abort();
+        }
+
+        // Verify fresh-STUN connects/{nonce} delivery actually happened for both runs.
+        {
+            let st = rdv_state.lock().await;
+            assert!(
+                st.connects_delivered >= 2,
+                "expected connects/{{nonce}} deliveries >= 2, got {}",
+                st.connects_delivered
+            );
+        }
+        assert!(
+            stun_hits.load(AtomicOrdering::Relaxed) >= 4,
+            "expected STUN hits for server+client+fresh-STUN"
+        );
+
+        // 4. Negative test: connect to unregistered realm -> 404 realm_not_found.
+        let unreg_client: OutboundRef = Arc::new(
+            build_hy2_outbound(
+                &serde_json::json!({
+                    "type": "hysteria2",
+                    "tag": "hy2-out-unreg",
+                    "password": "secret",
+                    "realm": {
+                        "server_url": server_url,
+                        "token": "test-realm-token",
+                        "realm_id": "no-such-realm",
+                        "stun_servers": [stun_addr.to_string()],
+                        "ip_version": 4
+                    },
+                    "tls": {"insecure": true}
+                }),
+                "hy2-out-unreg".into(),
+            )
+            .unwrap(),
+        );
+        let err_unreg = tokio::time::timeout(
+            Duration::from_secs(8),
+            unreg_client.dial_tcp(&Addr::Socket(tcp_echo)),
+        )
+        .await
+        .unwrap()
+        .err()
+        .expect("unregistered realm must error");
+        let err_unreg_msg = format!("{err_unreg:#}");
+        assert!(
+            err_unreg_msg.contains("404") && err_unreg_msg.contains("realm_not_found"),
+            "unexpected unregistered realm error: {err_unreg_msg}"
+        );
+
+        // 5. Negative test: wrong token -> 401 invalid_token.
+        let bad_tok_client: OutboundRef = Arc::new(
+            build_hy2_outbound(
+                &serde_json::json!({
+                    "type": "hysteria2",
+                    "tag": "hy2-out-bad-tok",
+                    "password": "secret",
+                    "realm": {
+                        "server_url": server_url,
+                        "token": "wrong-token",
+                        "realm_id": "realm-plain",
+                        "stun_servers": [stun_addr.to_string()],
+                        "ip_version": 4
+                    },
+                    "tls": {"insecure": true}
+                }),
+                "hy2-out-bad-tok".into(),
+            )
+            .unwrap(),
+        );
+        let err_tok = tokio::time::timeout(
+            Duration::from_secs(8),
+            bad_tok_client.dial_tcp(&Addr::Socket(tcp_echo)),
+        )
+        .await
+        .unwrap()
+        .err()
+        .expect("wrong token must error");
+        let err_tok_msg = format!("{err_tok:#}");
+        assert!(
+            err_tok_msg.contains("401") && err_tok_msg.contains("invalid_token"),
+            "unexpected wrong token error: {err_tok_msg}"
+        );
+
+        stun_task.abort();
+        rdv_task.abort();
     }
 }

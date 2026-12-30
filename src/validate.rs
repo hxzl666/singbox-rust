@@ -968,6 +968,7 @@ fn wired_field_type(kind: &str, k: &str) -> Option<FieldType> {
         | "transport"
         | "multiplex"
         | "obfs"
+        | "realm"
         | "handshake"
         | "handshake_for_server_name"
         | "extra_headers" => Object,
@@ -2944,6 +2945,7 @@ pub(crate) fn validate_inbound_schema_for_kind(kind: &str, item: &Value, ctx: &s
                     "down_mbps",
                     "ignore_client_bandwidth",
                     "masquerade",
+                    "realm",
                     "tls",
                 ],
                 &[
@@ -3558,6 +3560,7 @@ pub(crate) fn validate_outbound_schema_for_kind(kind: &str, item: &Value, ctx: &
                 "up_mbps",
                 "down_mbps",
                 "disable_chrome_parrot",
+                "realm",
                 "tls",
             ],
             &["network", "brutal_debug", "bbr_profile"],
@@ -3779,8 +3782,12 @@ pub(crate) fn validate_outbound_schema_for_kind(kind: &str, item: &Value, ctx: &
             Value::Array(a) => !a.is_empty(),
             _ => false,
         });
+    let hy2_has_realm = kind == "hysteria2"
+        && obj
+            .get("realm")
+            .is_some_and(|x| x.as_object().is_some_and(|m| !m.is_empty()));
     if item.get("server_port").is_some_and(|x| !x.is_null()) {
-        if ss_detour_no_server || hy2_has_server_ports {
+        if ss_detour_no_server || hy2_has_server_ports || hy2_has_realm {
             crate::core::u16_strict(item, "server_port", ctx)?;
         } else {
             crate::core::u_strict_range(item, "server_port", ctx, 1, u16::MAX as u64)?;
@@ -3790,7 +3797,9 @@ pub(crate) fn validate_outbound_schema_for_kind(kind: &str, item: &Value, ctx: &
     // whitespace/control reject, mirroring
     // `core::server_addr`), except mieru /
     // snell with a detour, whose builders treat an empty
-    // server as omitted. Absent/null is completeness.
+    // server as omitted, and hysteria2 with `realm` (whose empty
+    // zero value is allowed and non-empty server conflicts in
+    // `validate_outbound_semantics`). Absent/null is completeness.
     if wired.contains(&"server") {
         if let Some(server) = obj.get("server").and_then(|x| x.as_str()) {
             let detour_omits_empty = matches!(kind, "mieru" | "snell")
@@ -3799,7 +3808,9 @@ pub(crate) fn validate_outbound_schema_for_kind(kind: &str, item: &Value, ctx: &
                     .get("detour")
                     .and_then(|x| x.as_str())
                     .is_some_and(|s| !s.is_empty());
-            if !detour_omits_empty && !crate::core::is_valid_bare_host(server) {
+            let realm_omits_empty = hy2_has_realm && server.is_empty();
+            if !detour_omits_empty && !realm_omits_empty && !crate::core::is_valid_bare_host(server)
+            {
                 return Err(anyhow!("{ctx}: server '{server}' is not a valid host"));
             }
         }
@@ -4044,6 +4055,7 @@ pub(crate) fn validate_outbound_schema_for(kind: &str, item: &Value, ctx: &str) 
                 "obfs",
                 "up_mbps",
                 "down_mbps",
+                "realm",
                 "tls",
             ],
             &[
@@ -4192,6 +4204,7 @@ pub(crate) fn validate_inbound_schema_for(kind: &str, item: &Value, ctx: &str) -
                 "down_mbps",
                 "ignore_client_bandwidth",
                 "masquerade",
+                "realm",
                 "tls",
             ],
             &[
@@ -7566,5 +7579,301 @@ mod tests {
                 "direct proto_hysteria::validate_inbound must reject {label}"
             );
         }
+    }
+
+    #[test]
+    fn hy2_realm_config_matrix_agrees_all_paths() {
+        let valid_realm = json!({
+            "server_url": "https://realm.example.com:8443/prefix",
+            "token": "my-secret",
+            "realm_id": "my_realm-01",
+            "stun_servers": ["127.0.0.1:3478", "stun.example.com"],
+            "ip_version": 4,
+            "port_mapping": {
+                "enabled": false,
+                "timeout": "10s",
+                "lifetime": "10m"
+            }
+        });
+
+        // ---- Valid outbound realm forms ----
+        let base_out = json!({
+            "type": "hysteria2",
+            "tag": "hy2-realm-out",
+            "password": "secret",
+            "realm": valid_realm,
+            "tls": {"enabled": true, "insecure": true}
+        });
+        assert_all_paths_agree(
+            &json!({"outbounds": [&base_out]}),
+            true,
+            "hy2 realm outbound base",
+        );
+        // Explicit zero values for server/server_port/hop/token/ip_version/http_client
+        let mut out_zeros = base_out.clone();
+        out_zeros["server"] = json!("");
+        out_zeros["server_port"] = json!(0);
+        out_zeros["server_ports"] = json!([]);
+        out_zeros["hop_interval"] = json!("");
+        out_zeros["hop_interval_max"] = json!("");
+        out_zeros["realm"]["token"] = json!("");
+        out_zeros["realm"]["ip_version"] = json!(0);
+        out_zeros["realm"]["http_client"] = json!("");
+        assert_all_paths_agree(
+            &json!({"outbounds": [&out_zeros]}),
+            true,
+            "hy2 realm outbound explicit zeros",
+        );
+        // String stun_servers, IPv6 ip_version, empty string ip_version, omitted token.
+        let mut out_v6 = base_out.clone();
+        out_v6["realm"]["stun_servers"] = json!("[2001:db8::1]:3478");
+        out_v6["realm"]["ip_version"] = json!(6);
+        out_v6["realm"].as_object_mut().unwrap().remove("token");
+        assert_all_paths_agree(
+            &json!({"outbounds": [&out_v6]}),
+            true,
+            "hy2 realm outbound v6 + string stun + omitted token",
+        );
+        let mut out_empty_ipv = base_out.clone();
+        out_empty_ipv["realm"]["ip_version"] = json!("");
+        assert_all_paths_agree(
+            &json!({"outbounds": [&out_empty_ipv]}),
+            true,
+            "hy2 realm outbound empty-string ip_version",
+        );
+        // Explicit realm: null / {} on normal hy2 outbound leaves normal mode intact.
+        for (label, rv) in [("null", json!(null)), ("empty obj", json!({}))] {
+            let cfg = json!({"outbounds": [{
+                "type": "hysteria2",
+                "tag": "hy2-plain",
+                "server": "127.0.0.1",
+                "server_port": 443,
+                "password": "secret",
+                "realm": rv,
+                "tls": {"enabled": true, "insecure": true}
+            }]});
+            assert_all_paths_agree(&cfg, true, &format!("hy2 plain outbound realm {label}"));
+        }
+
+        // ---- Valid inbound realm forms ----
+        let base_in = json!({
+            "type": "hysteria2",
+            "tag": "hy2-realm-in",
+            "users": [{"password": "secret"}],
+            "realm": valid_realm,
+            "tls": {"enabled": true}
+        });
+        assert_all_paths_agree(
+            &json!({"inbounds": [&base_in], "outbounds": [{"type": "direct", "tag": "d"}]}),
+            true,
+            "hy2 realm inbound base (no listen/listen_port)",
+        );
+        let mut in_v6 = base_in.clone();
+        in_v6["listen"] = json!("::1");
+        in_v6["listen_port"] = json!(0);
+        in_v6["realm"]["ip_version"] = json!(6);
+        in_v6["realm"]["stun_domain_resolver"] = json!("");
+        assert_all_paths_agree(
+            &json!({"inbounds": [&in_v6], "outbounds": [{"type": "direct", "tag": "d"}]}),
+            true,
+            "hy2 realm inbound v6 + compatible listen + empty stun_domain_resolver",
+        );
+        for (label, rv) in [("null", json!(null)), ("empty obj", json!({}))] {
+            let cfg = json!({
+                "inbounds": [{
+                    "type": "hysteria2",
+                    "tag": "hy2-plain-in",
+                    "listen": "127.0.0.1",
+                    "listen_port": 24443,
+                    "users": [{"password": "secret"}],
+                    "realm": rv,
+                    "tls": {"enabled": true}
+                }],
+                "outbounds": [{"type": "direct", "tag": "d"}]
+            });
+            assert_all_paths_agree(&cfg, true, &format!("hy2 plain inbound realm {label}"));
+        }
+
+        // ---- Invalid realm subfields (rejected on both inbound and outbound) ----
+        let bad_realm_cases: Vec<(&str, Value)> = vec![
+            (
+                "missing server_url",
+                json!({"realm_id": "r1", "stun_servers": ["127.0.0.1:3478"]}),
+            ),
+            (
+                "missing realm_id",
+                json!({"server_url": "https://a.com", "stun_servers": ["127.0.0.1:3478"]}),
+            ),
+            (
+                "missing stun_servers",
+                json!({"server_url": "https://a.com", "realm_id": "r1"}),
+            ),
+            (
+                "empty stun_servers array",
+                json!({"server_url": "https://a.com", "realm_id": "r1", "stun_servers": []}),
+            ),
+            (
+                "empty stun_servers string",
+                json!({"server_url": "https://a.com", "realm_id": "r1", "stun_servers": ""}),
+            ),
+            (
+                "bad stun server port 0",
+                json!({"server_url": "https://a.com", "realm_id": "r1", "stun_servers": ["127.0.0.1:0"]}),
+            ),
+            (
+                "bad stun server non-string",
+                json!({"server_url": "https://a.com", "realm_id": "r1", "stun_servers": [3478]}),
+            ),
+            (
+                "bad realm_id leading hyphen",
+                json!({"server_url": "https://a.com", "realm_id": "-bad", "stun_servers": ["127.0.0.1:3478"]}),
+            ),
+            (
+                "bad realm_id slash",
+                json!({"server_url": "https://a.com", "realm_id": "a/b", "stun_servers": ["127.0.0.1:3478"]}),
+            ),
+            (
+                "bad realm_id 65 chars",
+                json!({"server_url": "https://a.com", "realm_id": "a".repeat(65), "stun_servers": ["127.0.0.1:3478"]}),
+            ),
+            (
+                "bad server_url scheme ftp",
+                json!({"server_url": "ftp://a.com", "realm_id": "r1", "stun_servers": ["127.0.0.1:3478"]}),
+            ),
+            (
+                "bad server_url no scheme",
+                json!({"server_url": "a.com", "realm_id": "r1", "stun_servers": ["127.0.0.1:3478"]}),
+            ),
+            (
+                "bad server_url missing host",
+                json!({"server_url": "https:///v1", "realm_id": "r1", "stun_servers": ["127.0.0.1:3478"]}),
+            ),
+            (
+                "bad server_url query",
+                json!({"server_url": "https://a.com?x=1", "realm_id": "r1", "stun_servers": ["127.0.0.1:3478"]}),
+            ),
+            (
+                "bad server_url port 0",
+                json!({"server_url": "https://a.com:0", "realm_id": "r1", "stun_servers": ["127.0.0.1:3478"]}),
+            ),
+            (
+                "bad ip_version 5",
+                json!({"server_url": "https://a.com", "realm_id": "r1", "stun_servers": ["127.0.0.1:3478"], "ip_version": 5}),
+            ),
+            (
+                "bad ip_version string",
+                json!({"server_url": "https://a.com", "realm_id": "r1", "stun_servers": ["127.0.0.1:3478"], "ip_version": "ipv4"}),
+            ),
+            (
+                "unknown realm subfield",
+                json!({"server_url": "https://a.com", "realm_id": "r1", "stun_servers": ["127.0.0.1:3478"], "extra": null}),
+            ),
+            (
+                "unknown port_mapping subfield",
+                json!({"server_url": "https://a.com", "realm_id": "r1", "stun_servers": ["127.0.0.1:3478"], "port_mapping": {"enabled": false, "extra": 1}}),
+            ),
+            (
+                "invalid port_mapping timeout even when disabled",
+                json!({"server_url": "https://a.com", "realm_id": "r1", "stun_servers": ["127.0.0.1:3478"], "port_mapping": {"enabled": false, "timeout": "0s"}}),
+            ),
+            (
+                "invalid port_mapping lifetime even when disabled",
+                json!({"server_url": "https://a.com", "realm_id": "r1", "stun_servers": ["127.0.0.1:3478"], "port_mapping": {"enabled": false, "lifetime": "bogus"}}),
+            ),
+            (
+                "loud-fail port_mapping enabled",
+                json!({"server_url": "https://a.com", "realm_id": "r1", "stun_servers": ["127.0.0.1:3478"], "port_mapping": {"enabled": true}}),
+            ),
+            (
+                "loud-fail port_mapping enabled + ip_version 6 conflict",
+                json!({"server_url": "https://a.com", "realm_id": "r1", "stun_servers": ["127.0.0.1:3478"], "ip_version": 6, "port_mapping": {"enabled": true}}),
+            ),
+            (
+                "loud-fail http_client tag",
+                json!({"server_url": "https://a.com", "realm_id": "r1", "stun_servers": ["127.0.0.1:3478"], "http_client": "my-http"}),
+            ),
+            (
+                "loud-fail http_client object",
+                json!({"server_url": "https://a.com", "realm_id": "r1", "stun_servers": ["127.0.0.1:3478"], "http_client": {"detour": "d"}}),
+            ),
+            ("wrong realm json type", json!("realm://example.com/r1")),
+        ];
+        for (label, bad_realm) in bad_realm_cases {
+            let mut ob = base_out.clone();
+            ob["realm"] = bad_realm.clone();
+            assert_all_paths_agree(
+                &json!({"outbounds": [&ob]}),
+                false,
+                &format!("hy2 realm out bad: {label}"),
+            );
+            let mut ib = base_in.clone();
+            ib["realm"] = bad_realm;
+            assert_all_paths_agree(
+                &json!({"inbounds": [&ib], "outbounds": [{"type": "direct", "tag": "d"}]}),
+                false,
+                &format!("hy2 realm in bad: {label}"),
+            );
+        }
+
+        // ---- Direction-specific conflicts & loud-fails ----
+        for (label, key, val) in [
+            ("server conflict", "server", json!("127.0.0.1")),
+            ("server_port conflict", "server_port", json!(443)),
+            ("server_ports conflict", "server_ports", json!(["443-444"])),
+            ("hop_interval conflict", "hop_interval", json!("10s")),
+            ("hop_interval_max conflict", "hop_interval_max", json!("60s")),
+        ] {
+            let mut ob = base_out.clone();
+            ob[key] = val;
+            assert_all_paths_agree(
+                &json!({"outbounds": [&ob]}),
+                false,
+                &format!("hy2 realm out {label}"),
+            );
+        }
+        // stun_domain_resolver is inbound-only (rejected on outbound even if empty).
+        let mut ob_sdr = base_out.clone();
+        ob_sdr["realm"]["stun_domain_resolver"] = json!("");
+        assert_all_paths_agree(
+            &json!({"outbounds": [&ob_sdr]}),
+            false,
+            "hy2 realm out rejects stun_domain_resolver",
+        );
+        // Inbound stun_domain_resolver non-default loud-fails.
+        for (label, val) in [
+            ("tag", json!("dns-local")),
+            ("object", json!({"server": "dns-local"})),
+        ] {
+            let mut ib = base_in.clone();
+            ib["realm"]["stun_domain_resolver"] = val;
+            assert_all_paths_agree(
+                &json!({"inbounds": [&ib], "outbounds": [{"type": "direct", "tag": "d"}]}),
+                false,
+                &format!("hy2 realm in loud-fail stun_domain_resolver {label}"),
+            );
+        }
+        // Inbound listen vs ip_version conflicts.
+        let mut ib_v4_on_v6 = base_in.clone();
+        ib_v4_on_v6["listen"] = json!("127.0.0.1");
+        ib_v4_on_v6["realm"]["ip_version"] = json!(6);
+        assert_all_paths_agree(
+            &json!({"inbounds": [&ib_v4_on_v6], "outbounds": [{"type": "direct", "tag": "d"}]}),
+            false,
+            "hy2 realm in listen v4 conflicts with ip_version 6",
+        );
+        let mut ib_v6_on_v4 = base_in.clone();
+        ib_v6_on_v4["listen"] = json!("::1");
+        ib_v6_on_v4["realm"]["ip_version"] = json!(4);
+        assert_all_paths_agree(
+            &json!({"inbounds": [&ib_v6_on_v4], "outbounds": [{"type": "direct", "tag": "d"}]}),
+            false,
+            "hy2 realm in listen v6 conflicts with ip_version 4",
+        );
+        // hysteria-realm service type remains rejected.
+        let svc_cfg = json!({
+            "services": [{"type": "hysteria-realm", "tag": "rdv"}],
+            "outbounds": [{"type": "direct", "tag": "d"}]
+        });
+        assert_all_paths_agree(&svc_cfg, false, "hysteria-realm service remains ERR");
     }
 }
