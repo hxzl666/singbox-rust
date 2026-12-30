@@ -118,8 +118,30 @@ impl PppEngine {
         self.ipv6cp_result.as_ref()
     }
 
+    pub fn ipv6_rejected(&self) -> bool {
+        self.ipv6_rejected
+    }
+
     pub fn peer_mru(&self) -> u16 {
         self.lcp.peer_mru
+    }
+
+    /// Configure server-side IPCP/IPv6CP parameters after deferred post-auth
+    /// address pool allocation, and immediately enter Network phase if authentication
+    /// has already succeeded.
+    pub fn configure_server_network(
+        &mut self,
+        ipcp_server: IpcpServerConfig,
+        ipv6cp_server: Option<([u8; 8], [u8; 8])>,
+    ) -> Vec<PppEvent> {
+        self.cfg.ipcp_server = Some(ipcp_server);
+        self.cfg.ipv6cp_server = ipv6cp_server;
+        self.cfg.enable_ipv6 = ipv6cp_server.is_some();
+        let mut events = Vec::new();
+        if self.phase == PppPhase::Authenticate && self.auth_result.is_some() {
+            self.enter_network_phase(&mut events);
+        }
+        events
     }
 
     /// Initiate LCP negotiation.
@@ -273,7 +295,12 @@ impl PppEngine {
                     if let Some(res) = outcome.succeeded {
                         self.auth_result = Some(res.clone());
                         events.push(PppEvent::Authenticated(res));
-                        self.enter_network_phase(&mut events);
+                        // When server IP lease allocation is deferred until after authentication
+                        // (`ipcp_server == None`), stay in Authenticate until caller invokes
+                        // `configure_server_network(...)`.
+                        if self.cfg.role == PppRole::Client || self.cfg.ipcp_server.is_some() {
+                            self.enter_network_phase(&mut events);
+                        }
                     }
                 }
             }
@@ -721,5 +748,146 @@ mod tests {
         let ctrl = decode_ctrl(&dec.payload).unwrap();
         assert_eq!(ctrl.code, CODE_PROTO_REJ);
         assert_eq!(u16::from_be_bytes([ctrl.data[0], ctrl.data[1]]), PROTO_CCP);
+    }
+
+    #[test]
+    fn ppp_lcp_rfc1570_identification_ignored_and_unknown_code_returns_code_reject() {
+        let mut client = PppEngine::new(PppConfig {
+            role: PppRole::Client,
+            mru: 1400,
+            auth_policy: LcpAuthPolicy::Auto,
+            credentials: PppCredentials::Client {
+                username: "u".to_string(),
+                password: "p".to_string(),
+            },
+            enable_ipv6: false,
+            ipcp_server: None,
+            ipv6cp_server: None,
+            ccp_policy: CcpPolicy::ProtocolReject,
+        });
+        let _ = client.start();
+
+        // 1. RFC 1570 Code 12 (Identification, e.g. Windows RRAS "MSRASV5.20") -> no Err, no termination
+        let mut id_data = vec![0x11, 0x22, 0x33, 0x44];
+        id_data.extend_from_slice(b"MSRASV5.20");
+        let id_pkt = encode_ctrl(CODE_IDENTIFICATION, 7, &id_data);
+        let id_frame = encode_frame(PROTO_LCP, &id_pkt, false, false);
+        let evs = client.handle_frame(&id_frame).unwrap();
+        assert!(evs.is_empty(), "RFC 1570 Identification should be silently ignored");
+        assert_eq!(client.phase(), PppPhase::Establish);
+
+        // 2. RFC 1570 Code 13 (Time-Remaining) -> no Err, no termination
+        let tr_pkt = encode_ctrl(CODE_TIME_REMAINING, 8, &[0, 0, 0, 0, 0, 0, 0, 60]);
+        let tr_frame = encode_frame(PROTO_LCP, &tr_pkt, false, false);
+        let evs = client.handle_frame(&tr_frame).unwrap();
+        assert!(evs.is_empty());
+        assert_eq!(client.phase(), PppPhase::Establish);
+
+        // 3. Unknown LCP code 99 -> MUST reply RFC 1661 §5.6 Code-Reject(7) without Err
+        let unk_pkt = encode_ctrl(99, 42, &[0xDE, 0xAD, 0xBE, 0xEF]);
+        let unk_frame = encode_frame(PROTO_LCP, &unk_pkt, false, false);
+        let evs = client.handle_frame(&unk_frame).unwrap();
+        assert_eq!(evs.len(), 1);
+        let PppEvent::SendFrame(reply) = &evs[0] else {
+            panic!("expected SendFrame with Code-Reject");
+        };
+        let dec = decode_frame(reply).unwrap();
+        assert_eq!(dec.protocol, PROTO_LCP);
+        let ctrl = decode_ctrl(&dec.payload).unwrap();
+        assert_eq!(ctrl.code, CODE_CODE_REJ);
+        assert_eq!(ctrl.data, unk_pkt);
+        assert_eq!(client.phase(), PppPhase::Establish);
+    }
+
+    #[test]
+    fn ppp_stale_id_conf_nak_rej_ack_does_not_mutate_options_and_chap_checks_pending_id() {
+        // 1. LCP: stale Conf-Nak / Conf-Rej / Conf-Ack must NOT mutate local_mru / propose_* / rx_*
+        let mut lcp = lcp::LcpState::new(PppRole::Client, 1400, LcpAuthPolicy::Auto);
+        let _ = lcp.open();
+        let req_id = lcp.fsm.last_req_id.unwrap();
+        let wrong_id = req_id.wrapping_add(10);
+
+        let nak_mru = encode_ctrl(
+            CODE_CONF_NAK,
+            wrong_id,
+            &encode_options(&[PppOption::new(lcp::OPT_MRU, 900u16.to_be_bytes().to_vec())]),
+        );
+        let out = lcp.handle_payload(&nak_mru).unwrap();
+        assert!(out.outgoing_frames.is_empty());
+        assert_eq!(lcp.local_mru, 1400, "stale LCP Conf-Nak must not mutate local_mru");
+
+        let rej_pfc = encode_ctrl(
+            CODE_CONF_REJ,
+            wrong_id,
+            &encode_options(&[PppOption::new(lcp::OPT_PFC, Vec::new())]),
+        );
+        let out = lcp.handle_payload(&rej_pfc).unwrap();
+        assert!(out.outgoing_frames.is_empty());
+        assert!(lcp.propose_pfc, "stale LCP Conf-Rej must not mutate propose_pfc");
+
+        let ack_wrong = encode_ctrl(CODE_CONF_ACK, wrong_id, &[]);
+        let _ = lcp.handle_payload(&ack_wrong).unwrap();
+        assert!(!lcp.rx_pfc && !lcp.rx_acfc, "stale LCP Conf-Ack must not enable rx_pfc/rx_acfc");
+
+        // 2. IPCP: stale Conf-Nak / Conf-Rej must NOT mutate local_ip / DNS flags
+        let mut ipcp = ipcp::IpcpState::new_client(false, false);
+        let _ = ipcp.open();
+        let wrong_ipcp_id = ipcp.fsm.last_req_id.unwrap().wrapping_add(5);
+        let nak_ip = encode_ctrl(
+            CODE_CONF_NAK,
+            wrong_ipcp_id,
+            &encode_options(&[PppOption::new(
+                ipcp::OPT_IP_ADDR,
+                Ipv4Addr::new(10, 99, 0, 2).octets().to_vec(),
+            )]),
+        );
+        let _ = ipcp.handle_payload(&nak_ip).unwrap();
+        assert_eq!(ipcp.local_ip, Ipv4Addr::UNSPECIFIED);
+
+        // 3. IPv6CP: stale Conf-Nak must NOT mutate local_iid
+        let mut v6cp = ipv6cp::Ipv6cpState::new_client(false, false);
+        let orig_iid = v6cp.local_iid;
+        let _ = v6cp.open();
+        let wrong_v6_id = v6cp.fsm.last_req_id.unwrap().wrapping_add(5);
+        let nak_v6 = encode_ctrl(
+            CODE_CONF_NAK,
+            wrong_v6_id,
+            &encode_options(&[PppOption::new(
+                ipv6cp::OPT_IFACE_ID,
+                vec![0, 0, 0, 0, 0, 0, 0xAA, 0xBB],
+            )]),
+        );
+        let _ = v6cp.handle_payload(&nak_v6).unwrap();
+        assert_eq!(v6cp.local_iid, orig_iid);
+
+        // 4. CHAP-MD5 client: unsolicited CHAP_SUCCESS without prior Challenge (or mismatched id) MUST fail
+        let mut auth = auth::PppAuthState::new(
+            PppRole::Client,
+            PppAuthMethod::ChapMd5,
+            PppCredentials::Client {
+                username: "alice".to_string(),
+                password: "pw".to_string(),
+            },
+            false,
+            false,
+        );
+        let unsolicited_ok = encode_ctrl(CHAP_SUCCESS, 1, b"OK");
+        assert!(
+            auth.handle_frame(PROTO_CHAP, &unsolicited_ok).is_err(),
+            "CHAP-MD5 client must reject unsolicited CHAP_SUCCESS without challenge"
+        );
+        // After a real challenge with id=7, mismatched Success id=8 MUST fail, id=7 MUST succeed
+        let mut ch = vec![16u8];
+        ch.extend_from_slice(&[0x55u8; 16]);
+        let ch_pkt = encode_ctrl(CHAP_CHALLENGE, 7, &ch);
+        let _ = auth.handle_frame(PROTO_CHAP, &ch_pkt).unwrap();
+        assert!(
+            auth.handle_frame(PROTO_CHAP, &encode_ctrl(CHAP_SUCCESS, 8, b"OK"))
+                .is_err()
+        );
+        let ok_out = auth
+            .handle_frame(PROTO_CHAP, &encode_ctrl(CHAP_SUCCESS, 7, b"OK"))
+            .unwrap();
+        assert!(ok_out.succeeded.is_some());
     }
 }

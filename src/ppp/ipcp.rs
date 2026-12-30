@@ -239,12 +239,18 @@ impl IpcpState {
                 }
             }
             CODE_CONF_ACK => {
+                if self.fsm.last_req_id != Some(pkt.id) {
+                    return Ok(out);
+                }
                 let trans = self.fsm.on_rx_conf_ack(pkt.id);
                 if trans == FsmTransition::LayerUp {
                     out.opened = Some(self.current_result());
                 }
             }
             CODE_CONF_NAK => {
+                if self.fsm.last_req_id != Some(pkt.id) {
+                    return Ok(out);
+                }
                 let opts = parse_options(&pkt.data)?;
                 for opt in opts {
                     if opt.data.len() != 4 {
@@ -275,6 +281,9 @@ impl IpcpState {
                 }
             }
             CODE_CONF_REJ => {
+                if self.fsm.last_req_id != Some(pkt.id) {
+                    return Ok(out);
+                }
                 let opts = parse_options(&pkt.data)?;
                 for opt in opts {
                     match opt.opt_type {

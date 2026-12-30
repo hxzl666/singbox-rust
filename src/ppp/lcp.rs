@@ -7,12 +7,12 @@ use super::auth::PppAuthMethod;
 use super::frame::{
     decode_ctrl, encode_ctrl, encode_frame, encode_options, parse_options, PppOption,
     CODE_CODE_REJ, CODE_CONF_ACK, CODE_CONF_NAK, CODE_CONF_REJ, CODE_CONF_REQ, CODE_DISCARD_REQ,
-    CODE_ECHO_REP, CODE_ECHO_REQ, CODE_PROTO_REJ, CODE_TERM_ACK, CODE_TERM_REQ, PROTO_CHAP,
-    PROTO_LCP, PROTO_PAP,
+    CODE_ECHO_REP, CODE_ECHO_REQ, CODE_IDENTIFICATION, CODE_PROTO_REJ, CODE_TERM_ACK,
+    CODE_TERM_REQ, CODE_TIME_REMAINING, PROTO_CHAP, PROTO_LCP, PROTO_PAP,
 };
 use super::fsm::{Fsm, FsmConfig, FsmTransition};
 use super::PppRole;
-use anyhow::{anyhow, Result};
+use anyhow::Result;
 use std::time::Instant;
 
 pub const OPT_MRU: u8 = 1;
@@ -221,6 +221,17 @@ impl LcpState {
         encode_frame(PROTO_LCP, &ctrl, false, false)
     }
 
+    /// Build an RFC 1661 §5.6 LCP Code-Reject (Code 7) carrying the rejected
+    /// LCP packet truncated to fit within peer MRU.
+    pub fn build_code_reject(&mut self, rejected_packet: &[u8]) -> Vec<u8> {
+        let id = self.fsm.next_id();
+        let max_info = (self.peer_mru as usize)
+            .saturating_sub(4)
+            .min(rejected_packet.len());
+        let ctrl = encode_ctrl(CODE_CODE_REJ, id, &rejected_packet[..max_info]);
+        encode_frame(PROTO_LCP, &ctrl, false, false)
+    }
+
     pub fn handle_payload(&mut self, payload: &[u8]) -> Result<LcpOutcome> {
         let pkt = decode_ctrl(payload)?;
         let mut out = LcpOutcome::empty();
@@ -365,7 +376,10 @@ impl LcpState {
                 }
             }
             CODE_CONF_ACK => {
-                // Record accepted receive-side compressions.
+                if self.fsm.last_req_id != Some(pkt.id) {
+                    return Ok(out);
+                }
+                // Record accepted receive-side compressions only after id matches.
                 self.rx_pfc = self.propose_pfc;
                 self.rx_acfc = self.propose_acfc;
                 let trans = self.fsm.on_rx_conf_ack(pkt.id);
@@ -374,6 +388,9 @@ impl LcpState {
                 }
             }
             CODE_CONF_NAK => {
+                if self.fsm.last_req_id != Some(pkt.id) {
+                    return Ok(out);
+                }
                 let opts = parse_options(&pkt.data)?;
                 for opt in opts {
                     match opt.opt_type {
@@ -417,6 +434,9 @@ impl LcpState {
                 }
             }
             CODE_CONF_REJ => {
+                if self.fsm.last_req_id != Some(pkt.id) {
+                    return Ok(out);
+                }
                 let opts = parse_options(&pkt.data)?;
                 for opt in opts {
                     match opt.opt_type {
@@ -468,6 +488,15 @@ impl LcpState {
                     .push(encode_frame(PROTO_LCP, &ctrl, false, false));
             }
             CODE_ECHO_REP | CODE_DISCARD_REQ | CODE_CODE_REJ => {}
+            CODE_IDENTIFICATION | CODE_TIME_REMAINING => {
+                // RFC 1570 §2.2 / §2.3: informational packets commonly sent by Windows RRAS,
+                // SoftEther, and pppd (e.g. MSRASV5.20). Safely ignored without terminating link.
+                tracing::debug!(
+                    "ppp lcp: ignoring RFC 1570 informational code {} ({}B)",
+                    pkt.code,
+                    pkt.data.len()
+                );
+            }
             CODE_PROTO_REJ => {
                 if pkt.data.len() >= 2 {
                     let rej_proto = u16::from_be_bytes([pkt.data[0], pkt.data[1]]);
@@ -475,7 +504,10 @@ impl LcpState {
                 }
             }
             other => {
-                return Err(anyhow!("lcp: unsupported control code {other}"));
+                // RFC 1661 §5.6: reply with Code-Reject(7) for any unrecognized LCP code
+                // instead of terminating the link.
+                tracing::debug!("ppp lcp: sending Code-Reject for unknown control code {other}");
+                out.outgoing_frames.push(self.build_code_reject(payload));
             }
         }
         Ok(out)

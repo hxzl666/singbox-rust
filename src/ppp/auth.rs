@@ -60,7 +60,7 @@ pub struct PppAuthResult {
 // ============================================================================
 
 /// Strip optional `DOMAIN\` prefix per RFC 2759 §8.2 ("excluding any prepended domain name").
-pub fn mschapv2_bare_username(username: &str) -> &str {
+pub(super) fn mschapv2_bare_username(username: &str) -> &str {
     match username.rfind('\\') {
         Some(idx) => &username[idx + 1..],
         None => username,
@@ -68,7 +68,7 @@ pub fn mschapv2_bare_username(username: &str) -> &str {
 }
 
 /// RFC 2759 §8.3: `NtPasswordHash = MD4(UTF16LE(password))`.
-pub fn nt_password_hash(password: &str) -> [u8; 16] {
+pub(super) fn nt_password_hash(password: &str) -> [u8; 16] {
     let mut utf16le = Vec::with_capacity(password.len() * 2);
     for unit in password.encode_utf16() {
         utf16le.extend_from_slice(&unit.to_le_bytes());
@@ -80,7 +80,7 @@ pub fn nt_password_hash(password: &str) -> [u8; 16] {
 }
 
 /// RFC 2759 §8.4: `PasswordHashHash = MD4(NtPasswordHash)`.
-pub fn hash_nt_password_hash(password_hash: &[u8; 16]) -> [u8; 16] {
+pub(super) fn hash_nt_password_hash(password_hash: &[u8; 16]) -> [u8; 16] {
     let digest = Md4::digest(password_hash);
     let mut out = [0u8; 16];
     out.copy_from_slice(&digest);
@@ -88,7 +88,7 @@ pub fn hash_nt_password_hash(password_hash: &[u8; 16]) -> [u8; 16] {
 }
 
 /// RFC 2759 §8.2: `ChallengeHash = SHA1(PeerChallenge || AuthChallenge || UserName)[0..8]`.
-pub fn challenge_hash(
+pub(super) fn challenge_hash(
     peer_challenge: &[u8; 16],
     auth_challenge: &[u8; 16],
     username: &str,
@@ -105,7 +105,7 @@ pub fn challenge_hash(
 }
 
 /// RFC 2759 §8.6: Expand 7-byte key into 8-byte odd-parity DES key and encrypt one 8-byte block.
-pub fn des_encrypt_block(clear: &[u8; 8], key7: &[u8; 7]) -> [u8; 8] {
+pub(super) fn des_encrypt_block(clear: &[u8; 8], key7: &[u8; 7]) -> [u8; 8] {
     let mut key8 = [0u8; 8];
     key8[0] = key7[0] & 0xFE;
     key8[1] = ((key7[0] << 7) | (key7[1] >> 1)) & 0xFE;
@@ -129,7 +129,7 @@ pub fn des_encrypt_block(clear: &[u8; 8], key7: &[u8; 7]) -> [u8; 8] {
 }
 
 /// RFC 2759 §8.5: `ChallengeResponse(Challenge[8], PasswordHash[16]) -> Response[24]`.
-pub fn challenge_response(challenge: &[u8; 8], password_hash: &[u8; 16]) -> [u8; 24] {
+pub(super) fn challenge_response(challenge: &[u8; 8], password_hash: &[u8; 16]) -> [u8; 24] {
     let mut z_hash = [0u8; 21];
     z_hash[..16].copy_from_slice(password_hash);
 
@@ -144,7 +144,8 @@ pub fn challenge_response(challenge: &[u8; 8], password_hash: &[u8; 16]) -> [u8;
 }
 
 /// RFC 2759 §8.1: `GenerateNTResponse`.
-pub fn generate_nt_response(
+#[cfg(test)]
+pub(super) fn generate_nt_response(
     auth_challenge: &[u8; 16],
     peer_challenge: &[u8; 16],
     username: &str,
@@ -159,7 +160,7 @@ const MAGIC_AUTH_RESP_1: &[u8] = b"Magic server to client signing constant";
 const MAGIC_AUTH_RESP_2: &[u8] = b"Pad to make it do more than one iteration";
 
 /// RFC 2759 §8.7: `GenerateAuthenticatorResponse` (returns raw 20-byte digest).
-pub fn generate_authenticator_response(
+pub(super) fn generate_authenticator_response(
     password_hash_hash: &[u8; 16],
     nt_response: &[u8; 24],
     peer_challenge: &[u8; 16],
@@ -184,12 +185,12 @@ pub fn generate_authenticator_response(
 }
 
 /// Format RFC 2759 §8.7 AuthenticatorResponse string `S=<40 UPPERCASE HEX>`.
-pub fn format_authenticator_response(digest: &[u8; 20]) -> String {
+pub(super) fn format_authenticator_response(digest: &[u8; 20]) -> String {
     format!("S={}", hex::encode_upper(digest))
 }
 
 /// Parse `S=<40HEX>` from an MS-CHAPv2 Success message (may include trailing ` M=...`).
-pub fn parse_authenticator_response(msg: &str) -> Result<[u8; 20]> {
+pub(super) fn parse_authenticator_response(msg: &str) -> Result<[u8; 20]> {
     let token = msg
         .split_ascii_whitespace()
         .find(|t| t.starts_with("S=") || t.starts_with("s="))
@@ -215,7 +216,7 @@ const MPPE_MAGIC3: &[u8] =
     b"On the client side, this is the receive key; on the server side, it is the send key.";
 
 /// RFC 3079 §3.3: `GetMasterKey(PasswordHashHash, NTResponse) -> [u8; 16]`.
-pub fn mppe_master_key(password_hash_hash: &[u8; 16], nt_response: &[u8; 24]) -> [u8; 16] {
+pub(super) fn mppe_master_key(password_hash_hash: &[u8; 16], nt_response: &[u8; 24]) -> [u8; 16] {
     let mut h = Sha1::new();
     h.update(password_hash_hash);
     h.update(nt_response);
@@ -242,7 +243,7 @@ pub fn mppe_asymmetric_start_key(master_key: &[u8; 16], magic: &[u8]) -> [u8; 16
 }
 
 /// Derive both 16-byte MPPE keys from `PasswordHashHash` and `NTResponse`.
-pub fn derive_mppe_keys(password_hash_hash: &[u8; 16], nt_response: &[u8; 24]) -> MppeKeys {
+pub(super) fn derive_mppe_keys(password_hash_hash: &[u8; 16], nt_response: &[u8; 24]) -> MppeKeys {
     let master = mppe_master_key(password_hash_hash, nt_response);
     MppeKeys {
         client_send_key: mppe_asymmetric_start_key(&master, MPPE_MAGIC2),
@@ -475,6 +476,13 @@ impl PppAuthState {
                 }
             }
             (PppRole::Client, PAP_AUTH_ACK) => {
+                if self.pending_id != Some(pkt.id) {
+                    return Err(anyhow!(
+                        "pap: unexpected Authenticate-Ack id {} (expected {:?})",
+                        pkt.id,
+                        self.pending_id
+                    ));
+                }
                 let (u, _) = self.client_creds()?;
                 let res = PppAuthResult {
                     username: u.to_string(),
@@ -571,6 +579,13 @@ impl PppAuthState {
                 }
             }
             (PppRole::Client, CHAP_SUCCESS) => {
+                if self.pending_id != Some(pkt.id) {
+                    return Err(anyhow!(
+                        "chap-md5: unexpected Success id {} (expected {:?})",
+                        pkt.id,
+                        self.pending_id
+                    ));
+                }
                 let (u, _) = self.client_creds()?;
                 let res = PppAuthResult {
                     username: u.to_string(),
@@ -694,6 +709,13 @@ impl PppAuthState {
                 }
             }
             (PppRole::Client, CHAP_SUCCESS) => {
+                if self.pending_id != Some(pkt.id) {
+                    return Err(anyhow!(
+                        "mschapv2: unexpected Success id {} (expected {:?})",
+                        pkt.id,
+                        self.pending_id
+                    ));
+                }
                 // Mutual authentication (RFC 2759 §8.7): MUST verify server's S=<40HEX>
                 // in constant time to prevent MITM / rogue server impersonation.
                 let auth_challenge = self

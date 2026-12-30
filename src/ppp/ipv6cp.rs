@@ -198,6 +198,9 @@ impl Ipv6cpState {
                 }
             }
             CODE_CONF_ACK => {
+                if self.fsm.last_req_id != Some(pkt.id) {
+                    return Ok(out);
+                }
                 let trans = self.fsm.on_rx_conf_ack(pkt.id);
                 if trans == FsmTransition::LayerUp {
                     out.opened = Some(Ipv6cpResult {
@@ -207,6 +210,9 @@ impl Ipv6cpState {
                 }
             }
             CODE_CONF_NAK => {
+                if self.fsm.last_req_id != Some(pkt.id) {
+                    return Ok(out);
+                }
                 let opts = parse_options(&pkt.data)?;
                 for opt in opts {
                     if opt.opt_type == OPT_IFACE_ID && opt.data.len() == 8 {
@@ -226,6 +232,9 @@ impl Ipv6cpState {
                 }
             }
             CODE_CONF_REJ => {
+                if self.fsm.last_req_id != Some(pkt.id) {
+                    return Ok(out);
+                }
                 let (_, trans) = self.fsm.on_rx_conf_nak_rej(pkt.id);
                 if trans == FsmTransition::LayerFinished {
                     out.failed = Some("IPv6CP rejected by peer".to_string());

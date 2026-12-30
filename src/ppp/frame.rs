@@ -28,6 +28,9 @@ pub const CODE_PROTO_REJ: u8 = 8;
 pub const CODE_ECHO_REQ: u8 = 9;
 pub const CODE_ECHO_REP: u8 = 10;
 pub const CODE_DISCARD_REQ: u8 = 11;
+/// RFC 1570 LCP Extensions.
+pub const CODE_IDENTIFICATION: u8 = 12;
+pub const CODE_TIME_REMAINING: u8 = 13;
 
 /// Decoded PPP frame.
 #[derive(Clone, Debug, PartialEq, Eq)]
