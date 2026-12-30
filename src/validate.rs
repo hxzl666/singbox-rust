@@ -2040,7 +2040,7 @@ pub(crate) fn validate_tls_with_side(v: &Value, ctx: &str, is_inbound: Option<bo
         .as_object()
         .ok_or_else(|| anyhow!("{ctx} must be a JSON object"))?;
     check_tls_acme_and_provider(v, ctx)?;
-    if !is_inbound && crate::acme::acme_requested_or_active(v, ctx)? {
+    if is_inbound == Some(false) && crate::acme::acme_requested_or_active(v, ctx)? {
         return Err(anyhow!(
             "{ctx}: tls.acme is inbound-only and not supported on outbounds"
         ));

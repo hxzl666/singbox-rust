@@ -3345,41 +3345,6 @@ async fn quic_dial(cfg: &XhttpConfig, tls_cfg: &Value, server: &Addr) -> Result<
 
 fn quic_server_config(cfg: &XhttpConfig, tls_cfg: &Value) -> Result<quinn::ServerConfig> {
     crate::tls_util::validate_server_tls_fields(tls_cfg)?;
-    let cert_pem = crate::tls_util::pem_from_cfg(tls_cfg, "certificate", "certificate_path")?;
-    let key_pem = crate::tls_util::pem_from_cfg(tls_cfg, "key", "key_path")?;
-    let (certs, key) = match (cert_pem, key_pem) {
-        (Some(cp), Some(kp)) => {
-            let certs: Vec<_> = crate::tls_util::parse_pem(&cp)
-                .into_iter()
-                .filter(|(l, _)| l == "CERTIFICATE")
-                .map(|(_, der)| rustls::pki_types::CertificateDer::from(der))
-                .collect();
-            if certs.is_empty() {
-                return Err(anyhow!("tls: no CERTIFICATE block in certificate PEM"));
-            }
-            let key = crate::tls_util::parse_pem(&kp)
-                .into_iter()
-                .find_map(|(l, der)| match l.as_str() {
-                    "PRIVATE KEY" => Some(rustls::pki_types::PrivateKeyDer::Pkcs8(
-                        rustls::pki_types::PrivatePkcs8KeyDer::from(der),
-                    )),
-                    "EC PRIVATE KEY" => Some(rustls::pki_types::PrivateKeyDer::Sec1(
-                        rustls::pki_types::PrivateSec1KeyDer::from(der),
-                    )),
-                    "RSA PRIVATE KEY" => Some(rustls::pki_types::PrivateKeyDer::Pkcs1(
-                        rustls::pki_types::PrivatePkcs1KeyDer::from(der),
-                    )),
-                    _ => None,
-                })
-                .ok_or_else(|| anyhow!("tls: no private key block in key PEM"))?;
-            (certs, key)
-        }
-        _ => {
-            return Err(anyhow!(
-                "tls: certificate and key are required for xhttp h3 inbound (no silent self-signed fallback)"
-            ));
-        }
-    };
     let provider = Arc::new(crate::tls_util::ring_provider());
     let mut config = if let Some(acme_cfg) = crate::acme::AcmeConfig::parse(tls_cfg)? {
         if acme_cfg.disable_http_challenge && acme_cfg.alternative_tls_port == 0 {
