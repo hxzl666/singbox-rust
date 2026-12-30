@@ -272,6 +272,8 @@ async fn handle_socks(mut stream: TcpStream, ctx: Arc<InboundCtx>) -> Result<()>
                     source: peer,
                     sniff_payload,
                     dns_query_type: None,
+                    process_name: None,
+                    process_path: None,
                 };
                 match ctx.router.route_decision(&ctx.tag, &dest, &rctx).await? {
                     RouteDecision::HijackDns { .. } => {
@@ -304,6 +306,8 @@ async fn handle_socks(mut stream: TcpStream, ctx: Arc<InboundCtx>) -> Result<()>
                     source: peer,
                     sniff_payload: None,
                     dns_query_type: None,
+                    process_name: None,
+                    process_path: None,
                 };
                 let decision = match ctx.router.route_decision(&ctx.tag, &dest, &rctx).await {
                     Ok(d) => d,
@@ -528,6 +532,8 @@ async fn handle_socks_udp(mut ctrl: TcpStream, ctx: Arc<InboundCtx>) -> Result<(
                         source: Some(src_cli),
                         sniff_payload: Some(payload.to_vec()),
                         dns_query_type: None,
+                        process_name: None,
+                        process_path: None,
                     };
                     let decision = match ctx.router.route_decision(&ctx.tag, &dest, &rctx).await {
                         Ok(d) => d,
@@ -729,6 +735,8 @@ async fn handle_http(mut stream: TcpStream, ctx: Arc<InboundCtx>) -> Result<()> 
                 source: peer,
                 sniff_payload,
                 dns_query_type: None,
+                process_name: None,
+                process_path: None,
             };
             match ctx.router.route_decision(&ctx.tag, &dest, &rctx).await? {
                 RouteDecision::HijackDns { .. } => {
@@ -764,6 +772,8 @@ async fn handle_http(mut stream: TcpStream, ctx: Arc<InboundCtx>) -> Result<()> 
                 source: peer,
                 sniff_payload: None,
                 dns_query_type: None,
+                process_name: None,
+                process_path: None,
             };
             let decision = match ctx.router.route_decision(&ctx.tag, &dest, &rctx).await {
                 Ok(d) => d,
@@ -877,6 +887,8 @@ async fn handle_http(mut stream: TcpStream, ctx: Arc<InboundCtx>) -> Result<()> 
             source: peer,
             sniff_payload: Some(buf[..hdr_end + 4].to_vec()),
             dns_query_type: None,
+            process_name: None,
+            process_path: None,
         };
         let (ob, final_dest) = match ctx.router.route_decision(&ctx.tag, &dest, &rctx).await {
             Ok(RouteDecision::Outbound { outbound, dest: fd }) => {
