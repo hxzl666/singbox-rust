@@ -713,11 +713,11 @@ fn extract_dns_server_host(obj: &serde_json::Map<String, Value>) -> Option<Strin
 }
 
 /// True if `start_tag` equals `target_tag` or transitively reaches `target_tag` through
-/// `selector` / `urltest` group outbounds.
+/// `selector` / `urltest` group outbounds or chained `outbound.detour` edges.
 fn detour_reaches_outbound(
     start_tag: &str,
     target_tag: &str,
-    group_members: &HashMap<String, Vec<String>>,
+    outbound_edges: &HashMap<String, Vec<String>>,
 ) -> bool {
     let mut stack = vec![start_tag];
     let mut visited = HashSet::new();
@@ -728,8 +728,8 @@ fn detour_reaches_outbound(
         if !visited.insert(cur) {
             continue;
         }
-        if let Some(members) = group_members.get(cur) {
-            for m in members {
+        if let Some(nexts) = outbound_edges.get(cur) {
+            for m in nexts {
                 stack.push(m.as_str());
             }
         }
@@ -740,37 +740,54 @@ fn detour_reaches_outbound(
 /// - `warp.direct_outbound` must reference an existing `type: "direct"` outbound
 /// - `warp.dns_server` (if set) must exist in `dns.servers[]`, and must NOT be `local` in `warp-dual`
 /// - `warp.bootstrap_dns` (if set and not an IP literal) must exist in `dns.servers[]`
-///   and must NOT detour (directly or via selector/urltest) back to this `warp` outbound
+///   and must NOT detour (directly or via selector/urltest/chained outbound.detour) back to this `warp` outbound
 /// - `dns.servers[].detour` targets must exist in `outbounds`/`endpoints`, and any DNS server
-///   whose detour reaches a `warp` outbound (directly or indirectly, whether via explicit
-///   `warp.dns_server`, `dns.final`, `dns.servers[0]`, or `dns.rules[]`) must use an IP literal
-///   host (supporting both modern `server` and legacy `address` syntax) to prevent recursive DNS
+///   whose detour reaches a `warp` outbound (directly or indirectly via selector/urltest/chained
+///   `outbound.detour`, whether via explicit `warp.dns_server`, `dns.final`, `dns.servers[0]`, or
+///   `dns.rules[]`) must use an IP literal host (supporting both modern `server` and legacy
+///   `address` syntax) to prevent recursive DNS
 pub(crate) fn validate_warp_and_dns_cross_refs(
     cfg: &Value,
     outbound_kinds: &HashMap<String, String>,
     outbound_tags: &HashSet<String>,
 ) -> Result<()> {
-    // Collect selector/urltest group membership for transitive cycle detection (A-P1-3).
-    let mut group_members: HashMap<String, Vec<String>> = HashMap::new();
-    if let Some(outbounds) = cfg.get("outbounds").and_then(|x| x.as_array()) {
-        for item in outbounds {
-            let kind = item.get("type").and_then(|x| x.as_str()).unwrap_or("");
-            if matches!(kind, "selector" | "urltest") {
-                if let Some(tag) = item
+    // Collect selector/urltest group membership AND chained `outbound.detour` edges across
+    // `outbounds` and `endpoints` for transitive cycle detection (A-P1-3 + R-P3-1,
+    // isomorphic to `engine::outbound_deps`).
+    let mut outbound_edges: HashMap<String, Vec<String>> = HashMap::new();
+    for section in ["outbounds", "endpoints"] {
+        if let Some(items) = cfg.get(section).and_then(|x| x.as_array()) {
+            for item in items {
+                let Some(tag) = item
                     .get("tag")
                     .and_then(|x| x.as_str())
                     .filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                let mut edges = Vec::new();
+                if let Some(det) = item
+                    .get("detour")
+                    .and_then(|x| x.as_str())
+                    .filter(|s| !s.is_empty())
                 {
-                    let members: Vec<String> = item
-                        .get("outbounds")
-                        .and_then(|x| x.as_array())
-                        .map(|arr| {
-                            arr.iter()
-                                .filter_map(|v| v.as_str().map(str::to_string))
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    group_members.insert(tag.to_string(), members);
+                    edges.push(det.to_string());
+                }
+                let kind = item.get("type").and_then(|x| x.as_str()).unwrap_or("");
+                if matches!(kind, "selector" | "urltest") {
+                    if let Some(arr) = item.get("outbounds").and_then(|x| x.as_array()) {
+                        for m in arr.iter().filter_map(|v| v.as_str()) {
+                            if !m.is_empty() {
+                                edges.push(m.to_string());
+                            }
+                        }
+                    }
+                }
+                if !edges.is_empty() {
+                    outbound_edges
+                        .entry(tag.to_string())
+                        .or_default()
+                        .extend(edges);
                 }
             }
         }
@@ -879,10 +896,10 @@ pub(crate) fn validate_warp_and_dns_cross_refs(
 
             // Anti-recursion check across ALL dns.servers[] (covers explicit warp.dns_server,
             // default dns.final / dns.servers[0], legacy `address` format, and indirect cycles
-            // via selector/urltest groups).
+            // via selector/urltest groups or chained `outbound.detour` edges).
             for (sv_tag, _kind, detour, host) in &dns_server_list {
                 if let Some(ref det) = detour {
-                    if !tag.is_empty() && detour_reaches_outbound(det, tag, &group_members) {
+                    if !tag.is_empty() && detour_reaches_outbound(det, tag, &outbound_edges) {
                         if let Some(h) = host {
                             if h.parse::<IpAddr>().is_err() {
                                 return Err(anyhow!(
@@ -903,7 +920,8 @@ pub(crate) fn validate_warp_and_dns_cross_refs(
                             ));
                         }
                         if let Some(ref det) = detour {
-                            if !tag.is_empty() && detour_reaches_outbound(det, tag, &group_members) {
+                            if !tag.is_empty() && detour_reaches_outbound(det, tag, &outbound_edges)
+                            {
                                 if let Some(h) = host {
                                     if h.parse::<IpAddr>().is_err() {
                                         return Err(anyhow!(
@@ -923,7 +941,7 @@ pub(crate) fn validate_warp_and_dns_cross_refs(
             } else if let Some(ref def_tag) = default_dns_tag {
                 if let Some((_kind, Some(ref det), Some(ref h))) = dns_servers.get(def_tag) {
                     if !tag.is_empty()
-                        && detour_reaches_outbound(det, tag, &group_members)
+                        && detour_reaches_outbound(det, tag, &outbound_edges)
                         && h.parse::<IpAddr>().is_err()
                     {
                         return Err(anyhow!(
@@ -939,7 +957,7 @@ pub(crate) fn validate_warp_and_dns_cross_refs(
                         Some((_kind, detour, _host)) => {
                             if let Some(ref det) = detour {
                                 if !tag.is_empty()
-                                    && detour_reaches_outbound(det, tag, &group_members)
+                                    && detour_reaches_outbound(det, tag, &outbound_edges)
                                 {
                                     return Err(anyhow!(
                                         "{ctx}: bootstrap_dns '{bdns}' cannot detour (via '{det}') back to warp outbound '{tag}'"
@@ -4733,5 +4751,174 @@ mod tests {
             err_resolve.contains("fail-closed for tunnel outbound"),
             "unexpected resolve fail-closed error: {err_resolve}"
         );
+    }
+
+    #[test]
+    fn r_p3_1_detour_chain_edges_caught_in_warp_antiloop_validation() {
+        let mut kinds = HashMap::new();
+        kinds.insert("direct".into(), "direct".into());
+        kinds.insert("warp-out".into(), "warp".into());
+        kinds.insert("ss-out".into(), "shadowsocks".into());
+        kinds.insert("stls-out".into(), "shadowtls".into());
+        kinds.insert("sel-out".into(), "selector".into());
+        kinds.insert("ut-out".into(), "urltest".into());
+        let tags: HashSet<String> = kinds.keys().cloned().collect();
+
+        let warp_obj = || {
+            json!({
+                "type": "warp",
+                "tag": "warp-out",
+                "mode": "warp-dual",
+                "wireguard": {
+                    "private_key": dummy_key(1),
+                    "peer_public_key": dummy_key(2),
+                    "endpoint": "162.159.192.1:2408",
+                    "address": ["172.16.0.2/32", "2606:4700:110::2/128"]
+                }
+            })
+        };
+
+        // 1. Single-hop chained proxy detour: dns(domain) -> ss-out(detour: warp-out)
+        let cfg_chain_1 = json!({
+            "dns": {
+                "servers": [
+                    { "type": "https", "tag": "cf-chain", "server": "cloudflare-dns.com", "detour": "ss-out" }
+                ]
+            },
+            "outbounds": [
+                { "type": "direct", "tag": "direct" },
+                { "type": "shadowsocks", "tag": "ss-out", "detour": "warp-out" },
+                warp_obj()
+            ]
+        });
+        let err1 = validate_warp_and_dns_cross_refs(&cfg_chain_1, &kinds, &tags)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err1.contains("IP literal"),
+            "single-hop chained detour domain DNS bypass not caught: {err1}"
+        );
+
+        // 2. Multi-hop chained proxy detour: dns(legacy address) -> ss-out -> stls-out -> warp-out
+        let cfg_chain_2 = json!({
+            "dns": {
+                "servers": [
+                    { "tag": "cf-multi", "address": "tls://dns.google:853", "detour": "ss-out" }
+                ]
+            },
+            "outbounds": [
+                { "type": "direct", "tag": "direct" },
+                { "type": "shadowsocks", "tag": "ss-out", "detour": "stls-out" },
+                { "type": "shadowtls", "tag": "stls-out", "detour": "warp-out" },
+                warp_obj()
+            ]
+        });
+        let err2 = validate_warp_and_dns_cross_refs(&cfg_chain_2, &kinds, &tags)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err2.contains("IP literal"),
+            "multi-hop chained detour domain DNS bypass not caught: {err2}"
+        );
+
+        // 3. Mixed selector -> ss-out(detour: warp-out) AND ss-out(detour: urltest([warp-out]))
+        let cfg_mixed_a = json!({
+            "dns": {
+                "servers": [
+                    { "type": "tls", "tag": "cf-mixed-a", "server": "one.one.one.one", "detour": "sel-out" }
+                ]
+            },
+            "outbounds": [
+                { "type": "direct", "tag": "direct" },
+                { "type": "selector", "tag": "sel-out", "outbounds": ["ss-out", "direct"] },
+                { "type": "shadowsocks", "tag": "ss-out", "detour": "warp-out" },
+                warp_obj()
+            ]
+        });
+        let err3a = validate_warp_and_dns_cross_refs(&cfg_mixed_a, &kinds, &tags)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err3a.contains("IP literal"),
+            "selector->chained detour bypass not caught: {err3a}"
+        );
+
+        let cfg_mixed_b = json!({
+            "dns": {
+                "servers": [
+                    { "type": "https", "tag": "cf-mixed-b", "server": "cloudflare-dns.com", "detour": "ss-out" }
+                ]
+            },
+            "outbounds": [
+                { "type": "direct", "tag": "direct" },
+                { "type": "urltest", "tag": "ut-out", "outbounds": ["direct", "warp-out"] },
+                { "type": "shadowsocks", "tag": "ss-out", "detour": "ut-out" },
+                warp_obj()
+            ]
+        });
+        let err3b = validate_warp_and_dns_cross_refs(&cfg_mixed_b, &kinds, &tags)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err3b.contains("IP literal"),
+            "chained detour->urltest bypass not caught: {err3b}"
+        );
+
+        // 4. Chained bootstrap_dns cycle even with IP literal server: bootstrap_dns -> ss-out -> warp-out
+        let mut warp_with_boot = warp_obj();
+        warp_with_boot["bootstrap_dns"] = json!("boot-chain");
+        let cfg_boot_chain = json!({
+            "dns": {
+                "servers": [
+                    { "type": "udp", "tag": "boot-chain", "server": "1.1.1.1", "detour": "ss-out" }
+                ]
+            },
+            "outbounds": [
+                { "type": "direct", "tag": "direct" },
+                { "type": "shadowsocks", "tag": "ss-out", "detour": "warp-out" },
+                warp_with_boot
+            ]
+        });
+        let err4 = validate_warp_and_dns_cross_refs(&cfg_boot_chain, &kinds, &tags)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err4.contains("bootstrap_dns"),
+            "chained bootstrap_dns cycle not caught: {err4}"
+        );
+
+        // 5. Controls: IP literal DNS server over ss-out -> warp-out is ALLOWED;
+        //    domain DNS server over ss-out -> direct (not reaching warp-out) is ALLOWED;
+        //    cyclic proxy detours not reaching warp-out terminate cleanly without hang.
+        let cfg_ok_ip = json!({
+            "dns": {
+                "servers": [
+                    { "type": "https", "tag": "cf-ip", "server": "1.1.1.1", "detour": "ss-out" }
+                ]
+            },
+            "outbounds": [
+                { "type": "direct", "tag": "direct" },
+                { "type": "shadowsocks", "tag": "ss-out", "detour": "warp-out" },
+                warp_obj()
+            ]
+        });
+        validate_warp_and_dns_cross_refs(&cfg_ok_ip, &kinds, &tags)
+            .expect("IP literal DNS via chained detour to warp-out must be allowed");
+
+        let cfg_ok_non_warp = json!({
+            "dns": {
+                "servers": [
+                    { "type": "https", "tag": "cf-dom-ok", "server": "cloudflare-dns.com", "detour": "ss-out" }
+                ]
+            },
+            "outbounds": [
+                { "type": "direct", "tag": "direct" },
+                { "type": "shadowsocks", "tag": "ss-out", "detour": "stls-out" },
+                { "type": "shadowtls", "tag": "stls-out", "detour": "ss-out" },
+                warp_obj()
+            ]
+        });
+        validate_warp_and_dns_cross_refs(&cfg_ok_non_warp, &kinds, &tags)
+            .expect("non-warp cyclic detour chain must terminate cleanly and not false-positive");
     }
 }
