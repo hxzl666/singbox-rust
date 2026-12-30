@@ -20,12 +20,13 @@
 use crate::core::{self, Addr, BoxStream, Outbound, OutboundRef, UdpSession};
 use crate::quic_proto::{
     build_client_config, client_config, evict_cached_conn, evict_if_dead, fresh_open_fail,
-    listen_addr, make_endpoint, open_bi_timed, relay_bidi, router_dialers, server_config,
-    shared_open_fail, spawn_auth_deadline, spawn_conn_watchdog, tls_str, transport_config_for,
-    trim_allocator, udp_route_dispatch, udp_route_register, udp_route_unregister,
-    validate_server_tls_fields, write_all_timed, BrutalConfig, CachedConnState, ConnActivity,
-    Hy2CcState, Hy2RateLimiter, ObfsKind, RateLimitedWrite, TcpDialer, UdpDialer, UdpRoutes,
-    QUIC_MAX_UDP_SESSIONS, QUIC_STREAM_IO_TIMEOUT, QUIC_UDP_IDLE, QUIC_UDP_REAP_TICK,
+    listen_addr, log_server_conn_closed, make_endpoint, open_bi_timed, relay_bidi, router_dialers,
+    server_config, shared_open_fail, spawn_auth_deadline, spawn_conn_watchdog, tls_str,
+    transport_config_for, trim_allocator, udp_route_dispatch, udp_route_register,
+    udp_route_unregister, validate_server_tls_fields, write_all_timed, BrutalConfig,
+    CachedConnState, ConnActivity, Hy2CcState, Hy2RateLimiter, ObfsKind, RateLimitedWrite,
+    TcpDialer, UdpDialer, UdpRoutes, QUIC_MAX_UDP_SESSIONS, QUIC_STREAM_IO_TIMEOUT, QUIC_UDP_IDLE,
+    QUIC_UDP_REAP_TICK,
 };
 use anyhow::{anyhow, bail, Result};
 use async_trait::async_trait;
@@ -1419,6 +1420,7 @@ fn allocate_udp_session_id(next: &AtomicU32, map: &HashMap<u32, Hy1ServerUdpEntr
 }
 
 async fn hy1_serve_conn(
+    tag: Arc<str>,
     conn: quinn::Connection,
     srv: Arc<Hy1ServerConfig>,
     tcp_dial: TcpDialer,
@@ -1429,7 +1431,7 @@ async fn hy1_serve_conn(
     let authed = Arc::new(AtomicBool::new(false));
     let activity = ConnActivity::new();
     spawn_auth_deadline(&conn, &authed, None, pending);
-    spawn_conn_watchdog(&conn, &authed, None, &activity);
+    spawn_conn_watchdog(tag.clone(), &conn, &authed, None, &activity);
     let limiter = Hy2RateLimiter::new(cc.clone());
 
     // 1. 第一条 bidi 流 = 控制流（ClientHello / ServerHello）
@@ -1860,6 +1862,13 @@ async fn hy1_serve_conn(
         });
     }
 
+    log_server_conn_closed(
+        "hysteria",
+        &tag,
+        &conn,
+        authed.load(Ordering::Relaxed),
+        &activity,
+    );
     tokio::spawn(async {
         tokio::time::sleep(Duration::from_secs(1)).await;
         trim_allocator();
@@ -1894,6 +1903,7 @@ pub async fn serve_inbound(v: Value, router: Arc<crate::route::Router>) -> Resul
         users,
     });
     let inbound_cfg = v.clone();
+    let inbound_tag: Arc<str> = Arc::from(tag.as_str());
     let (tcp_dial, udp_dial) = router_dialers(router, tag);
 
     while let Some(incoming) = endpoint.accept().await {
@@ -1905,6 +1915,7 @@ pub async fn serve_inbound(v: Value, router: Arc<crate::route::Router>) -> Resul
             incoming.refuse();
             continue;
         };
+        let inbound_tag = inbound_tag.clone();
         let srv = srv.clone();
         let tcp_dial = tcp_dial.clone();
         let udp_dial = udp_dial.clone();
@@ -1917,7 +1928,16 @@ pub async fn serve_inbound(v: Value, router: Arc<crate::route::Router>) -> Resul
             let _conn_permit = conn_permit;
             if let Ok(connecting) = incoming.accept_with(Arc::new(per_conn_cfg)) {
                 if let Ok(conn) = connecting.await {
-                    hy1_serve_conn(conn, srv, tcp_dial, udp_dial, Some(pending), cc).await;
+                    hy1_serve_conn(
+                        inbound_tag,
+                        conn,
+                        srv,
+                        tcp_dial,
+                        udp_dial,
+                        Some(pending),
+                        cc,
+                    )
+                    .await;
                 }
             }
         });

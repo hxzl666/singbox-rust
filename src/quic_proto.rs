@@ -565,7 +565,67 @@ impl Drop for StreamActivityGuard {
     }
 }
 
+fn diag_tag(tag: &str) -> &str {
+    if tag.is_empty() {
+        "-"
+    } else {
+        tag
+    }
+}
+
+fn format_conn_watchdog_reap_msg(
+    tag: &str,
+    peer: SocketAddr,
+    idle_secs: u64,
+    active_streams: usize,
+) -> String {
+    let tag = diag_tag(tag);
+    format!(
+        "quic server conn watchdog reaping idle conn: tag={tag} peer={peer} idle_secs={idle_secs} active_streams={active_streams}"
+    )
+}
+
+fn format_server_conn_closed_msg(
+    proto: &str,
+    tag: &str,
+    peer: SocketAddr,
+    close_reason: Option<&quinn::ConnectionError>,
+    is_authed: bool,
+    active_streams: usize,
+    idle_secs: u64,
+) -> String {
+    let tag = diag_tag(tag);
+    format!(
+        "{proto} server conn closed: tag={tag} peer={peer} reason={close_reason:?} authed={is_authed} active_streams={active_streams} idle_secs={idle_secs}"
+    )
+}
+
+pub(crate) fn log_server_conn_closed(
+    proto: &str,
+    tag: &str,
+    conn: &quinn::Connection,
+    is_authed: bool,
+    activity: &ConnActivity,
+) {
+    let close_reason = conn.close_reason();
+    let msg = format_server_conn_closed_msg(
+        proto,
+        tag,
+        conn.remote_address(),
+        close_reason.as_ref(),
+        is_authed,
+        activity.active_streams(),
+        activity.idle_for().as_secs(),
+    );
+    if is_authed {
+        tracing::info!("{msg}");
+    } else {
+        tracing::debug!("{msg}");
+    }
+}
+
 pub(crate) fn spawn_conn_watchdog(
+    tag: Arc<str>,
     conn: &quinn::Connection,
     authed: &Arc<std::sync::atomic::AtomicBool>,
     masquerade_active: Option<&Arc<std::sync::atomic::AtomicBool>>,
@@ -587,9 +647,13 @@ pub(crate) fn spawn_conn_watchdog(
                     .is_some_and(|m| m.load(Ordering::Relaxed));
             if activity.should_reap(established, QUIC_CONN_IDLE) {
                 tracing::warn!(
-                    "quic server conn watchdog reaping idle conn: idle_secs={} active_streams={}",
-                    activity.idle_for().as_secs(),
-                    activity.active_streams()
+                    "{}",
+                    format_conn_watchdog_reap_msg(
+                        &tag,
+                        conn.remote_address(),
+                        activity.idle_for().as_secs(),
+                        activity.active_streams(),
+                    )
                 );
                 conn.close(0u32.into(), b"idle timeout");
                 // Connection buffers die with the serve tasks;
@@ -3346,11 +3410,19 @@ impl Drop for Hy2ActivityGuard {
     }
 }
 
+fn format_hy2_idle_reaper_msg(tag: &str, peer: SocketAddr, idle_secs: u64) -> String {
+    let tag = diag_tag(tag);
+    format!(
+        "hy2 client idle reaper closing cached conn: tag={tag} peer={peer} idle_secs={idle_secs}"
+    )
+}
+
 /// Close + evict a cached client connection once it has been idle
 /// (no TCP stream / UDP session) past the limit, then return freed
 /// heap pages to the OS. Weak reference: never keeps the state
 /// alive by itself.
 fn spawn_hy2_idle_reaper(
+    tag: Arc<str>,
     cache: Arc<Mutex<Option<Arc<Hy2ConnState>>>>,
     state: &Arc<Hy2ConnState>,
     idle_limit: Duration,
@@ -3371,8 +3443,12 @@ fn spawn_hy2_idle_reaper(
             // being closed under (HY2-02).
             if state.should_idle_close(idle_limit) && state.gate.try_begin_close() {
                 tracing::debug!(
-                    "hy2 client idle reaper closing cached conn: idle_secs={}",
-                    state.idle_for().as_secs()
+                    "{}",
+                    format_hy2_idle_reaper_msg(
+                        &tag,
+                        state.conn.remote_address(),
+                        state.idle_for().as_secs(),
+                    )
                 );
                 state.conn.close(0u32.into(), b"idle timeout");
                 evict_cached_conn(&cache, &state.conn).await;
@@ -3600,7 +3676,12 @@ impl Hy2Outbound {
         let guard = Hy2ActivityGuard::try_new(state.clone())
             .expect("fresh hy2 connection cannot be idle-closing");
         *self.conn.lock().await = Some(state.clone());
-        spawn_hy2_idle_reaper(self.conn.clone(), &state, hy2_client_idle_close());
+        spawn_hy2_idle_reaper(
+            Arc::from(self.tag.as_str()),
+            self.conn.clone(),
+            &state,
+            hy2_client_idle_close(),
+        );
         Ok((state, guard))
     }
 }
@@ -5461,7 +5542,9 @@ struct Hy2ServerNego {
     cc: Arc<Hy2CcState>,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn hy2_serve_conn(
+    tag: Arc<str>,
     conn: quinn::Connection,
     passwords: Arc<Vec<String>>,
     tcp_dial: TcpDialer,
@@ -5474,7 +5557,13 @@ async fn hy2_serve_conn(
     let masquerade_active = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let activity = ConnActivity::new();
     spawn_auth_deadline(&conn, &authed, Some(&masquerade_active), pending);
-    spawn_conn_watchdog(&conn, &authed, Some(&masquerade_active), &activity);
+    spawn_conn_watchdog(
+        tag.clone(),
+        &conn,
+        &authed,
+        Some(&masquerade_active),
+        &activity,
+    );
     // Per-connection send pacer (rate set at auth negotiation;
     // 0/BBR disables metering). Shared by TCP streams and UDP
     // datagram replies on this connection.
@@ -5754,21 +5843,16 @@ async fn hy2_serve_conn(
         });
     }
     // Connection closed (peer close, idle watchdog, auth deadline):
-    // log once per connection with close reason + activity state so
-    // production disconnects can be attributed without per-packet logs.
-    let is_authed = authed.load(Ordering::Relaxed);
-    let close_reason = conn.close_reason();
-    let active_streams = activity.active_streams();
-    let idle_secs = activity.idle_for().as_secs();
-    if is_authed {
-        tracing::info!(
-            "hy2 server conn closed: reason={close_reason:?} authed={is_authed} active_streams={active_streams} idle_secs={idle_secs}"
-        );
-    } else {
-        tracing::debug!(
-            "hy2 server conn closed: reason={close_reason:?} authed={is_authed} active_streams={active_streams} idle_secs={idle_secs}"
-        );
-    }
+    // log once per connection with tag + peer + close reason + activity
+    // state so production disconnects can be attributed without
+    // per-packet logs.
+    log_server_conn_closed(
+        "hy2",
+        &tag,
+        &conn,
+        authed.load(Ordering::Relaxed),
+        &activity,
+    );
     // Stream/datagram tasks drain on their own; return freed pages.
     tokio::spawn(async {
         tokio::time::sleep(Duration::from_secs(1)).await;
@@ -6087,6 +6171,7 @@ impl Outbound for TuicOutbound {
 }
 
 async fn tuic_serve_conn(
+    tag: Arc<str>,
     conn: quinn::Connection,
     users: Arc<Vec<([u8; 16], String)>>,
     tcp_dial: TcpDialer,
@@ -6096,7 +6181,7 @@ async fn tuic_serve_conn(
     let authed = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let activity = ConnActivity::new();
     spawn_auth_deadline(&conn, &authed, None, pending);
-    spawn_conn_watchdog(&conn, &authed, None, &activity);
+    spawn_conn_watchdog(tag.clone(), &conn, &authed, None, &activity);
     let udp_sessions: ServerUdpSessions<u16> = Arc::new(Mutex::new(HashMap::new()));
     spawn_server_udp_reaper(&conn, &udp_sessions);
     // 处理一个 Packet 包并回包（uni 或 datagram 形态由 native 决定）
@@ -6307,6 +6392,13 @@ async fn tuic_serve_conn(
             }
         });
     }
+    log_server_conn_closed(
+        "tuic",
+        &tag,
+        &conn,
+        authed.load(Ordering::Relaxed),
+        &activity,
+    );
 }
 
 // ---------- MASQUE (CONNECT-UDP / connect-tcp / connect-ip) ----------
@@ -7783,6 +7875,7 @@ pub async fn serve_inbound(v: Value, router: Arc<crate::route::Router>) -> Resul
             let nego_down = cfg.down_mbps;
             let nego_ignore = cfg.ignore_client_bandwidth;
             let inbound_cfg = v.clone();
+            let inbound_tag: Arc<str> = Arc::from(tag.as_str());
             let (tcp_dial, udp_dial) = router_dialers(router, tag);
             {
                 let passwords = Arc::new(cfg.passwords);
@@ -7797,6 +7890,7 @@ pub async fn serve_inbound(v: Value, router: Arc<crate::route::Router>) -> Resul
                         incoming.refuse();
                         continue;
                     };
+                    let inbound_tag = inbound_tag.clone();
                     let passwords = passwords.clone();
                     let tcp_dial = tcp_dial.clone();
                     let udp_dial = udp_dial.clone();
@@ -7818,6 +7912,7 @@ pub async fn serve_inbound(v: Value, router: Arc<crate::route::Router>) -> Resul
                         if let Ok(connecting) = incoming.accept_with(Arc::new(per_conn_cfg)) {
                             if let Ok(conn) = connecting.await {
                                 hy2_serve_conn(
+                                    inbound_tag,
                                     conn,
                                     passwords,
                                     tcp_dial,
@@ -7842,6 +7937,7 @@ pub async fn serve_inbound(v: Value, router: Arc<crate::route::Router>) -> Resul
                 Some(server_config(&v, "h3", "tuic inbound")?),
                 None,
             )?;
+            let inbound_tag: Arc<str> = Arc::from(tag.as_str());
             let (tcp_dial, udp_dial) = router_dialers(router, tag);
             {
                 let users = Arc::new(cfg.users);
@@ -7854,13 +7950,22 @@ pub async fn serve_inbound(v: Value, router: Arc<crate::route::Router>) -> Resul
                         incoming.refuse();
                         continue;
                     };
+                    let inbound_tag = inbound_tag.clone();
                     let users = users.clone();
                     let tcp_dial = tcp_dial.clone();
                     let udp_dial = udp_dial.clone();
                     tokio::spawn(async move {
                         let _conn_permit = conn_permit;
                         if let Ok(conn) = incoming.await {
-                            tuic_serve_conn(conn, users, tcp_dial, udp_dial, Some(pending)).await;
+                            tuic_serve_conn(
+                                inbound_tag,
+                                conn,
+                                users,
+                                tcp_dial,
+                                udp_dial,
+                                Some(pending),
+                            )
+                            .await;
                         }
                     });
                 }
@@ -9488,6 +9593,137 @@ mod tests {
         assert!(
             !activity.should_reap(true, Duration::from_secs(900)),
             "stream end refreshes activity"
+        );
+    }
+
+    #[test]
+    fn quic_disconnect_diag_log_format() {
+        let peer_v4: SocketAddr = "198.51.100.10:54321".parse().unwrap();
+        let peer_v6: SocketAddr = "[2001:db8::1]:44321".parse().unwrap();
+        let reason = quinn::ConnectionError::TimedOut;
+
+        let hy2_line =
+            format_server_conn_closed_msg("hy2", "hy2-hk2", peer_v4, Some(&reason), true, 0, 33);
+        assert_eq!(
+            hy2_line,
+            "hy2 server conn closed: tag=hy2-hk2 peer=198.51.100.10:54321 reason=Some(TimedOut) authed=true active_streams=0 idle_secs=33"
+        );
+
+        let tuic_line =
+            format_server_conn_closed_msg("tuic", "tuic-hk2", peer_v6, Some(&reason), true, 2, 5);
+        assert_eq!(
+            tuic_line,
+            "tuic server conn closed: tag=tuic-hk2 peer=[2001:db8::1]:44321 reason=Some(TimedOut) authed=true active_streams=2 idle_secs=5"
+        );
+
+        let untagged_line =
+            format_server_conn_closed_msg("hysteria", "", peer_v4, None, false, 0, 10);
+        assert_eq!(
+            untagged_line,
+            "hysteria server conn closed: tag=- peer=198.51.100.10:54321 reason=None authed=false active_streams=0 idle_secs=10"
+        );
+
+        let watchdog_line = format_conn_watchdog_reap_msg("hy2-hk2", peer_v4, 900, 0);
+        assert_eq!(
+            watchdog_line,
+            "quic server conn watchdog reaping idle conn: tag=hy2-hk2 peer=198.51.100.10:54321 idle_secs=900 active_streams=0"
+        );
+        assert_eq!(
+            format_conn_watchdog_reap_msg("", peer_v6, 901, 0),
+            "quic server conn watchdog reaping idle conn: tag=- peer=[2001:db8::1]:44321 idle_secs=901 active_streams=0"
+        );
+
+        let reaper_line = format_hy2_idle_reaper_msg("hy2-out", peer_v4, 60);
+        assert_eq!(
+            reaper_line,
+            "hy2 client idle reaper closing cached conn: tag=hy2-out peer=198.51.100.10:54321 idle_secs=60"
+        );
+        assert_eq!(
+            format_hy2_idle_reaper_msg("", peer_v6, 61),
+            "hy2 client idle reaper closing cached conn: tag=- peer=[2001:db8::1]:44321 idle_secs=61"
+        );
+    }
+
+    #[tokio::test]
+    async fn quic_disconnect_diag_log_emits_tag_and_peer_on_real_conn() {
+        struct SharedBuf(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl io::Write for SharedBuf {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let srv_cfg_json = serde_json::json!({"type": "hysteria2", "tag": "hy2-diag-in"});
+        let cli_cfg_json = serde_json::json!({
+            "type": "hysteria2",
+            "tls": {"insecure": true, "server_name": "localhost"}
+        });
+        let srv_cfg = server_config(&srv_cfg_json, "h3", "test hy2").unwrap();
+        let (cli_cfg, _) = client_config(&cli_cfg_json, "h3", "test hy2").unwrap();
+
+        let srv_ep = make_endpoint("127.0.0.1:0".parse().unwrap(), Some(srv_cfg), None).unwrap();
+        let srv_addr = srv_ep.local_addr().unwrap();
+        let cli_ep = make_endpoint("127.0.0.1:0".parse().unwrap(), None, None).unwrap();
+        let cli_addr = cli_ep.local_addr().unwrap();
+
+        let accept_task = tokio::spawn(async move {
+            let incoming = srv_ep.accept().await.unwrap();
+            incoming.await.unwrap()
+        });
+        let cli_conn = cli_ep
+            .connect_with(cli_cfg, srv_addr, "localhost")
+            .unwrap()
+            .await
+            .unwrap();
+        let srv_conn = accept_task.await.unwrap();
+
+        cli_conn.close(0u32.into(), b"peer bye");
+        let _ = srv_conn.closed().await;
+
+        let activity = ConnActivity::new();
+        let info_buf = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let info_writer = info_buf.clone();
+        let info_sub = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::INFO)
+            .with_ansi(false)
+            .with_writer(move || SharedBuf(info_writer.clone()))
+            .finish();
+        tracing::subscriber::with_default(info_sub, || {
+            log_server_conn_closed("hy2", "hy2-diag-in", &srv_conn, true, &activity);
+            log_server_conn_closed("tuic", "tuic-unauthed", &srv_conn, false, &activity);
+        });
+        let info_out = String::from_utf8(info_buf.lock().unwrap().clone()).unwrap();
+        assert!(
+            info_out.contains(&format!(
+                "hy2 server conn closed: tag=hy2-diag-in peer={cli_addr} reason=Some("
+            )),
+            "expected hy2 info disconnect log with tag+peer, got: {info_out}"
+        );
+        assert!(
+            !info_out.contains("tuic-unauthed"),
+            "unauthenticated close must not log at INFO: {info_out}"
+        );
+
+        let debug_buf = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let debug_writer = debug_buf.clone();
+        let debug_sub = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::DEBUG)
+            .with_ansi(false)
+            .with_writer(move || SharedBuf(debug_writer.clone()))
+            .finish();
+        tracing::subscriber::with_default(debug_sub, || {
+            log_server_conn_closed("tuic", "tuic-diag-in", &srv_conn, false, &activity);
+        });
+        let debug_out = String::from_utf8(debug_buf.lock().unwrap().clone()).unwrap();
+        assert!(
+            debug_out.contains(&format!(
+                "tuic server conn closed: tag=tuic-diag-in peer={cli_addr} reason=Some("
+            )) && debug_out.contains("authed=false"),
+            "expected tuic debug disconnect log with tag+peer, got: {debug_out}"
         );
     }
 
