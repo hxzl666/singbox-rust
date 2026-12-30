@@ -2420,7 +2420,7 @@ fn validate_udp_over_tcp(v: &Value, ctx: &str, kind: &str) -> Result<()> {
     }
 }
 
-/// Hysteria2 bandwidth fields are wired in quic_proto (Brutal-like
+/// Hysteria2 bandwidth fields are wired in quic_proto (Brutal
 /// fixed-rate CC + auth negotiation). Upstream sing-box semantics:
 /// `up_mbps`/`down_mbps` are max bandwidth in Mbps from this side's
 /// point of view, empty/0 = not limited (BBR); `ignore_client_bandwidth`

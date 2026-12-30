@@ -1,9 +1,14 @@
-# Hysteria2 congestion control in this kernel (self-developed, not official Brutal)
+# Hysteria2 Brutal congestion control in this kernel
 
-This is a Brutal-*like* fixed-rate controller written for this kernel on
-quinn's `congestion::Controller` interface. It is **not** equivalent to
-upstream Hysteria Brutal and no such claim is made. This document states
-the semantics, the derivation, and the known boundaries.
+This kernel ports upstream Hysteria Brutal (`apernet/hysteria`
+`brutal.go` / `sing-quic`) state-for-state onto a minimally patched
+vendored `quinn-proto 0.11.19` (`crates/quinn-proto`, wired via
+`[patch.crates-io]`). The transport layer exposes an independent
+`Controller::pacing_rate()` and exact ack-eliciting loss counting via
+`Controller::on_lost_packets()`, removing both the old single-knob
+`0.8 * BDP` compromise and the application-layer `Hy2RateLimiter`. This
+document records the semantics, state-by-state alignment with upstream
+Brutal, and remaining boundaries.
 
 ## Bandwidth semantics (official sing-box field meanings)
 
@@ -18,7 +23,7 @@ Negotiation (per connection, at auth):
 
 | Case | Server send CC | Auth reply CC-RX | Client send CC |
 |---|---|---|---|
-| Client CC-RX > 0 | Brutal-like at min(client CC-RX, server `up_mbps` if set) | server `down_mbps` in bytes/s (`0` = unlimited) | min(client `up_mbps`, reply) if reply > 0, else client `up_mbps`; BBR if client `up_mbps` unset |
+| Client CC-RX > 0 | Brutal at min(client CC-RX, server `up_mbps` if set) | server `down_mbps` in bytes/s (`0` = unlimited) | min(client `up_mbps`, reply) if reply > 0, else client `up_mbps`; BBR if client `up_mbps` unset |
 | Client CC-RX = 0/absent | BBR | `auto` | BBR (even if `up_mbps` set) |
 | `ignore_client_bandwidth`, `down_mbps` unset | BBR (client rate ignored, `up_mbps` no effect) | `auto` | BBR |
 | `ignore_client_bandwidth`, `down_mbps` set, client CC-RX = 0 | — | — | auth rejected (non-233): BBR clients denied |
@@ -35,97 +40,94 @@ Note: before this fix the inbound direction was swapped (server send used
 `down_mbps`, the advertised CC-RX used `up_mbps`) and
 `ignore_client_bandwidth` was parsed but had no behavior.
 
-## Rate control derivation
+## Rate control and transport pacing
 
-Negotiated rate = target goodput. Loss compensation
-`comp = 1 / ack_rate`, with `ack_rate` floored at 0.8, so `comp <= 1.25`.
+Negotiated rate = target goodput (`bps = rate_bps / 8` bytes/s). Loss
+compensation is `comp = 1 / ack_rate`, with `ack_rate` floored at `0.8`,
+so `comp <= 1.25`.
 
-quinn couples pacing and window into the single `window()` knob: its
-pacer refills tokens at `1.25 * window / smoothed_rtt` bytes/s, and
-`ControllerMetrics::pacing_rate` is qlog-only (not used for pacing).
-Upstream Brutal has an independent token-bucket pacer; quinn does not
-expose one. Therefore:
+The vendored `crates/quinn-proto` (`0.11.19`, patched with ~50 lines,
+100% compatible with stock `quinn 0.11.12`) decouples transport pacing
+from `window()`:
 
-```
-pacing refill = 1.25 * cwnd / RTT  must equal  rate * comp / 8
-=> cwnd = rate / 8 * RTT * comp / 1.25
-```
-
-The previous formula omitted `/1.25`, so pacing refill ran at
-`1.25 * rate * comp` — a systematic ~25% overshoot above the negotiated
-rate (before compensation). `metrics().pacing_rate` now reports
-`rate * comp`, matching the actual refill.
-
-Trade-off of the single knob: the in-flight cap is `0.8 * BDP * comp`, so
-under ideal ACK clocking throughput can undershoot the target by up to
-~20%. That is the price of never pacing above `rate * comp` with quinn
-(switching to upstream's `2 * BDP` cwnd would drive quinn's pacer at
-`2.5x` the negotiated rate).
-A floor of `4 * mtu` prevents starvation at very low rate×RTT; there
-the floor, not the formula, bounds the burst. On near-zero-RTT paths
-(loopback) that floor plus quinn's 10*MTU minimum pacer burst made
-every low-rate config run at tens of Mbps (measured ~33Mbps for
-cfg 1/5/10Mbps), because expressing 1Mbps at 0.15ms RTT would need a
-window of a few dozen bytes. Writes into QUIC streams/datagrams are
-therefore also metered by a per-connection application-layer token
-bucket at `rate * comp` (shared across streams/sessions, same loss
-compensation as the controller; burst `10ms` of rate clamped to
-`[8KiB, 256KiB]`; disabled at rate 0/BBR). At higher
-RTT the in-flight cap binds first and the bucket stays full, so the
-50ms-RTT behaviour is unchanged (cfg 10Mbps @25ms one-way delay:
-7.29Mbps goodput, inside the previous 65-75% band; cfg 1/5Mbps at
-zero delay: 1.01/5.03Mbps).
-
-Initial window (pre-RTT-sample, using a 100ms initial RTT assumption):
-`cwnd().clamp(4 * mtu, 256KiB)` (previously capped at `64KiB`, which was
-only ~5% of BDP at 100Mbps/100ms and under-utilised the first RTT;
-`256KiB` remains well below BDP and `Hy2RateLimiter`'s burst still gates
-application writes).
-
-RTT for the window is quinn's smoothed estimate taken directly per ACK
-(no slow EWMA from a 100ms initial guess inflating low-RTT paths),
-clamped to [1ms, 2s].
+- **`pacing_rate()`** (bytes/s): returns `Some(round(bps / ack_rate))`
+  in Brutal mode (`None` in BBR mode). `quinn-proto`'s `Pacer::delay`
+  refills tokens directly at `rate * elapsed` with **no** `1.25×`
+  multiplier, **no** `4/5` delay scaling, and **no** `smoothed_rtt == 0`
+  exemption. Burst capacity is `clamp(rate * 2ms, 2 * mtu, 256 * mtu)`
+  (the `2 * mtu` lower bound guarantees `bytes_to_send <= capacity`
+  without livelock while preventing `10 * mtu` bursts at low rates).
+  Because pacing lives inside `quinn-proto`, it meters all QUIC packets
+  uniformly — streams, datagrams, headers, AEAD overhead, and
+  retransmissions — with no application-layer rate limiter (`Hy2RateLimiter`
+  has been removed).
+- **`cwnd()`**: `max(4 * mtu, floor(bps * smoothed_rtt * 2 / ack_rate))`
+  (i.e. `2 * BDP * comp`). Because pacing no longer derives from `cwnd`,
+  even when a low `rate * RTT` path hits the `4 * mtu` floor, the
+  transport pacer still holds the negotiated `bps / ack_rate` rate, and
+  `metrics().pacing_rate` (`rate_bps * comp` bits/s) matches actual
+  pacer refill across all rate/RTT regimes.
+- **No slow start**: `initial_window()` returns `cwnd()` directly in
+  Brutal mode (delegating to BBR when `rate == 0`), with no artificial
+  `256 KiB` cap.
+- **RTT**: uses quinn's smoothed RTT (`rtt.get()`) directly per ACK with
+  no artificial `1ms` lower clamp (pre-sample fallback `100ms`, upper
+  safety cap `10s`).
+- **Hot-path locking**: `Hy2CcState` holds only atomic `rate_bps` and
+  `generation`; `Brutal` owns `AckRateEstimator` and cached `ack_rate`
+  locally, so `window()`, `pacing_rate()`, and `metrics()` perform zero
+  mutex acquisitions and zero clock syscalls.
 
 ## ACK-rate estimator
 
-5 slots × 1s sliding window, **packet-count approximation**: quinn's
-`Controller` interface only reports acked/lost bytes (not packet counts),
-so `on_ack` and `on_congestion_event` convert each byte count into
-`ceil(bytes / mtu)` packets (at least 1 packet for non-zero bytes, using
-the controller's current `mtu`). Because multiple small packets coalesced
-into one byte count produce fewer estimated packets than actual packets,
-small packets can be under-weighted compared to upstream Brutal's pure
-packet counting.
+5 slots × 1s circular sliding window (`sec % 5`), **exact ack-eliciting
+packet counting**:
 
-Samples older than 5s expire; an idle gap > 5s resets the estimate
-naturally. Below the minimum sample (**50 packets**) compensation is 1.0.
-`ack_rate` is floored at `0.8` (`comp <= 1.25`). Changing the negotiated
-rate via `Hy2CcState::set` resets the estimator (same-rate `set` keeps
-it), and client reconnects reset the estimator before handshake so prior
-connections cannot leak loss history. Persistent congestion also resets
-the estimator (intentional divergence from upstream Brutal, where RTO is
-a no-op, to avoid compensating into a stalled/dead path).
+- `on_ack` increments `acked` by `1` per acknowledged ack-eliciting
+  packet (matching `quinn-proto`'s per-packet `on_packet_acked` callback).
+- `on_lost_packets` (added in vendored `quinn-proto`) increments `lost`
+  by the exact count of lost ack-eliciting packets in the batch,
+  excluding ACK-only packets so ACK and LOSS denominators are strictly
+  symmetric and small packets are never undercounted.
+- Samples older than 5s expire naturally; below **50 packets**
+  (`ACK_RATE_MIN_SAMPLE_PACKETS`) compensation stays `1.0`.
+- `ack_rate` is floored at `0.8` (`comp <= 1.25`).
+- Changing the negotiated rate via `Hy2CcState::set` (or explicit
+  reconnect `reset_estimator()`) bumps `generation`, immediately
+  resetting `ack_rate = 1.0` and clearing the 5s slots (same-rate `set`
+  preserves the window).
+- **RTO / persistent congestion is a no-op** on Brutal (matching
+  upstream `OnRetransmissionTimeout`): `on_congestion_event` only
+  delegates to BBR, while `on_lost_packets` still accounts the lost
+  packets without resetting the estimator.
 
 ## Parameter comparison vs upstream Brutal (`apernet/hysteria`)
 
-| 参数 | 上游 Brutal | 本实现（自研近似） | 差异原因 |
+| 参数 | 上游 Brutal（`apernet/hysteria` / `sing-quic`） | 本实现（`src/quic_proto.rs` + `crates/quinn-proto`） | 状态 |
 |---|---|---|---|
-| 初始速率 / 初始窗口 | 无慢启动，首包满速（独立 pacer 直接按目标速率发包） | `initial_window = cwnd().clamp(4*mtu, 256KiB)`（预采样 RTT 按 100ms 估算）；应用层 limiter 桶初值为 0 按目标速率填充 | quinn 需通过 `initial_window` 放行首 RTT；64KiB 在 100Mbps 下仅约 5% BDP，提高到 256KiB 仍远低于 BDP 且受 limiter burst 约束 |
-| ACK 采样 | 5 槽 × 1s 滑动窗，按精确包计数 | 5 槽 × 1s 滑动窗，按包数近似：`ceil(bytes / mtu)`（非零至少 1 包） | quinn `Controller` 回调仅提供字节数而非包数；近似导致小包权重偏低 |
-| `cwnd` 系数 | `bps * RTT * 2 / ackRate`（即 `2 * BDP * comp`） | `0.8 * BDP * comp`（底线 `4 * mtu`） | quinn pacer 固定以 `1.25 * cwnd / RTT` 补桶，与 `cwnd` 耦合；若照搬 `2 * BDP` 会导致 pacing 超速 2.5 倍 |
-| pacing burst | 独立 token-bucket pacer，burst 约 10 包或 delay-based burst | quinn 内置 pacer + 连接级应用层 token bucket，burst = `10ms * rate` 钳制在 `[8KiB, 256KiB]` | 弥补低 RTT 下 quinn `4*MTU` 窗口下限与 `10*MTU` pacer 最小 burst 造成的低速配置超速 |
-| 最小样本 | 50 包（不足时不补偿，ackRate=1） | 50 近似包（不足时不补偿，ackRate=1） | 与上游阈值对齐，单位随采样改为近似包数 |
-| `ackRate` 下限 (`floor`) | `0.8`（最大补偿 `1.25x`） | `0.8`（最大补偿 `1.25x`） | 与上游一致 |
-| 速率变更重置 | 协商后安装新 Brutal 实例（`ackRate = 1`） | `Hy2CcState::set` 在速率实际变化时重置 estimator（同值不重置）；客户端新建连接前重置 | 避免握手/旧连接丢包历史污染新协商速率 |
-| 持久拥塞 / RTO 重置 | RTO 为 no-op（不重置 estimator） | `is_persistent_congestion` 重置 estimator（**有意偏离**） | 避免在断流/死路径上继续维持高补偿，恢复后由滑动窗重新采样 |
+| 滑动窗结构 | 5 槽 × 1s 环形时间窗（`sec % 5`） | 5 槽 × 1s 环形时间窗（`BRUTAL_PKT_INFO_SLOT_COUNT = 5`） | 对齐 |
+| 包计数精度 | ACK/LOSS 均精确 +1/包 | `on_ack` 逐 ack-eliciting 包 +1，`on_lost_packets` 精确统计 ack-eliciting 丢包数（排除 ACK-only） | 对齐 |
+| 最小样本 | 50 精确包（不足时 `ackRate = 1.0`） | `ACK_RATE_MIN_SAMPLE_PACKETS = 50` 精确包 | 对齐 |
+| `ackRate` 下限 / `comp` | `0.8`（最大补偿 `1.25x`） | `ACK_RATE_FLOOR = 0.8`（最大补偿 `1.25x`） | 对齐 |
+| `cwnd` 公式 | `bps * smoothed_rtt * 2 / ackRate`（`2 * BDP * comp`，底线防零 RTT 饿死） | `max(4 * mtu, 2 * bps * smoothed_rtt / ack_rate)`（无 1ms 下限钳制；首采样前 100ms 兜底） | 对齐 |
+| Pacer 速率 | 独立 token-bucket pacer，`bps / ackRate`（无 `1.25x` 耦合） | vendored `quinn-proto` 独立 `Pacer`，`pacing_rate = round(bps / ack_rate)` 字节/秒（覆盖重传与 0-RTT 路径；已移除应用层 `Hy2RateLimiter`） | 对齐 |
+| Pacer burst | `max(10 * mtu, pacing_rate * 1ms)` | `clamp(pacing_rate * 2ms, 2 * mtu, 256 * mtu)`（低速避免 10*MTU 大突发且满足 `bytes_to_send <= capacity`） | 标注微调 |
+| 初始无慢启动 | `InSlowStart() = false`，首包按 `cwnd` + pacer 发送 | `initial_window() = cwnd()`（无 256KiB 限帽、无慢启动） | 对齐 |
+| RTO / 持久拥塞 | `OnRetransmissionTimeout` 为 no-op（不缩窗、不重置、不丢 lost） | `on_congestion_event` 对 Brutal 为 no-op；`on_lost_packets` 照常记账不重置 estimator | 对齐 |
+| 速率变更重置 | 协商后安装新实例或重置 `ackRate = 1.0` | `Hy2CcState::set` 变更速率或客户端重连时 bump `generation`，重置 `ack_rate = 1.0` 与 5s 槽（同值不重置） | 对齐 |
+| BBR 回退（`rate = 0`） | `quic-go` / `sing-quic` BBR | 委托 `quinn::congestion::BbrConfig`（`pacing_rate() = None` 走默认耦合 pacer） | 标注差异 |
 
-## Boundaries / not claimed
+## Boundaries / remaining differences
 
-- Not official Brutal equivalence: different pacer structure (quinn
-  coupling above), byte-to-packet approximation (`ceil(bytes / mtu)`)
-  rather than exact packet counting, intentional persistent-congestion
-  reset, no `brutal_debug` (configuring it is a loud error), BBR
-  fallback is quinn's experimental BBR, not upstream BBR.
+- Retained differences vs upstream `apernet/hysteria` / `sing-quic`:
+  - Transport pacer burst window is `clamp(rate * 2ms, 2 * mtu, 256 * mtu)`
+    (vs upstream `max(10 * mtu, rate * 1ms)`).
+  - `brutal_debug` is unsupported and fails loudly if configured.
+  - BBR fallback (`rate == 0` / `"auto"`) delegates to quinn's
+    experimental BBR rather than `quic-go` BBR.
+  - Real `tc netem` WAN/loss benchmark against official sing-box is
+    tracked separately (the historical 2026-12-29 table below predates
+    this port and used the old userspace impairment proxy).
 - Outbound port hopping (`server_ports` / `hop_interval` /
   `hop_interval_max`) is wired in `src/quic_proto.rs` (`HopSocket`,
   outbound-only; inbound non-zero values loud-fail while explicit zero
@@ -228,8 +230,8 @@ Interop vs official sing-box 1.14.11 (same harness):
 | Stream / conn flow-control window | 8 MiB / 20 MiB | **8 MiB / 20 MiB** default (aligned with Concord / official; env `SINGBOX_HY2_STREAM_WINDOW` / `SINGBOX_HY2_CONN_WINDOW` tunable down to 64 KiB, upper clamp 8 / 20 MiB) | Keeps 2:5 ratio and aligns defaults with Concord / official Hysteria2 for full high-BDP headroom without single-stream stalls. **RSS risk:** on small-memory hosts (~488 MB RAM, e.g. HK2), larger windows increase materialized receive-buffer risk under multiple concurrent slow-reading connections; monitor RSS after deployment and tune down via env vars if needed. |
 | QUIC `max_idle_timeout` | 30s | **60s** local (`min(local, peer)` effective) | More tolerant for peers pinging slower; against a 30s peer effective idle is 30s anyway while 10s keep-alive still satisfies `<= peer_idle / 3`. |
 | QUIC `keep_alive_interval` | 10s | **10s** (was 15s) | Matches Concord's 1/3 ratio against 30s peer idle and refreshes ~30s NAT mappings; applies to all QUIC kinds sharing `transport_config_for` (hy2/hysteria/tuic/masque). |
-| Brutal `ack_rate` floor / min sample | 0.8 / 50 packets | **0.8 / 50 approx packets** | Same thresholds (`comp <= 1.25`). |
-| Brutal `cwnd` coefficient | `2.0 * BDP * comp` | **`0.8 * BDP * comp`** (kept intentionally) | quinn's pacer refills at `1.25 * cwnd / RTT`; adopting `2.0` would pace at `2.5x` the target rate (burst/queueing risk even though the app limiter caps sustained writes). |
+| Brutal `ack_rate` floor / min sample | 0.8 / 50 packets | **0.8 / 50 exact ack-eliciting packets** | Aligned with upstream (`comp <= 1.25`, `on_ack` + `on_lost_packets`). |
+| Brutal `cwnd` coefficient | `2.0 * BDP * comp` | **`2.0 * BDP * comp`** (independent transport pacer) | Aligned with upstream via vendored `quinn-proto` `Controller::pacing_rate()`; `Hy2RateLimiter` removed. |
 | Outbound port hopping | Supported | **Wired** (`HopSocket`, 5s floor) | Already present in baseline; unchanged. |
 
 ### RSS assessment

@@ -5,7 +5,8 @@
 //! - Hysteria2：HTTP/3 auth（QPACK 含 Huffman/静态表）、TCP stream、UDP datagram、
 //!   salamander obfs（自定义 UDP socket 包装）。salamander 细节（salt8 + BLAKE2b-256(password||salt)
 //!   循环 XOR）未经与上游 hysteria 互通验证。窗口默认 8/20MiB（与 Concord/官方一致，env 可调小，小内存机需盯 RSS）；
-//!   带宽字段接自研 Brutal-like 固定速率 CC（非官方 Brutal 等价，推导/边界见
+//!   带宽字段接按上游 `apernet/hysteria` / `sing-quic` 逐状态移植的 Brutal CC
+//!   （vendored `quinn-proto` 独立传输层 pacer + 精确包计数，见
 //!   docs/hysteria2-brutal.md），无带宽/协商为 auto 时回退 quinn BBR（experimental）。
 //! - TUIC v5：auth/Connect/Packet/Dissociate/Heartbeat。token 派生为
 //!   HMAC-SHA256(password, uuid || TLS exporter)，与上游 TUIC 的 exporter 用法可能不一致，未互通验证。
@@ -20,7 +21,6 @@ use anyhow::{anyhow, bail, Result};
 use async_trait::async_trait;
 use serde_json::Value;
 use std::collections::HashMap;
-use std::future::Future;
 use std::io::{self, IoSliceMut};
 use std::net::SocketAddr;
 use std::pin::Pin;
@@ -1060,57 +1060,48 @@ fn hy2_window(env_key: &str, default: u64, max: u64) -> u64 {
     hy2_window_env(env_key, max).unwrap_or(default)
 }
 
-/// Per-connection hy2 congestion-control state shared between the
-/// transport config (controller factory) and the auth handler.
-/// `rate_bps == 0` means BBR ("auto"); `> 0` means Brutal-like fixed
-/// rate at that many bits/s. Server connections start at 0 (BBR) and
-/// only switch after successful auth negotiation, so an unauthenticated
-/// peer never gets an unnegotiated fixed rate. Client connections start
-/// at the configured `up_mbps` and are adjusted by the server's
-/// Hysteria-CC-RX reply. See docs/hysteria2-brutal.md.
+/// Per-connection hy2/hy1 congestion-control state shared between the
+/// transport config (`BrutalConfig`) and the auth handler.
+/// `rate_bps == 0` means BBR ("auto"); `> 0` means Brutal at that many
+/// bits/s. Server connections start at 0 (BBR) and only switch after
+/// successful auth negotiation, so an unauthenticated peer never gets
+/// an unnegotiated fixed rate. Client connections start at the
+/// configured `up_mbps` and are adjusted by the server's
+/// `Hysteria-CC-RX` reply. See `docs/hysteria2-brutal.md`.
+///
+/// Lock-free: `rate_bps` and `generation` are atomics; `Brutal` owns
+/// its `AckRateEstimator` and cached `ack_rate` locally so hot-path
+/// `window()` / `pacing_rate()` calls never take a mutex or read the
+/// system clock.
 pub(crate) struct Hy2CcState {
     rate_bps: std::sync::atomic::AtomicU64,
-    /// ACK-rate estimator shared between the Brutal controller
-    /// (cwnd derivation) and the application-layer rate limiter
-    /// (token refill), so both apply the same loss compensation.
-    estimator: std::sync::Mutex<AckRateEstimator>,
+    /// Monotonic generation bumped whenever `rate_bps` changes or
+    /// `reset_estimator()` is called (e.g. client reconnect), signalling
+    /// `Brutal` to clear its local 5s sliding window and reset
+    /// `ack_rate` to `1.0`.
+    generation: std::sync::atomic::AtomicU64,
 }
 impl Hy2CcState {
     pub(crate) fn new(rate_bps: u64) -> Arc<Self> {
         Arc::new(Self {
             rate_bps: std::sync::atomic::AtomicU64::new(rate_bps),
-            estimator: std::sync::Mutex::new(AckRateEstimator::new(std::time::Instant::now())),
+            generation: std::sync::atomic::AtomicU64::new(0),
         })
     }
     pub(crate) fn rate(&self) -> u64 {
-        self.rate_bps.load(Ordering::Relaxed)
+        self.rate_bps.load(Ordering::Acquire)
+    }
+    fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
     }
     pub(crate) fn set(&self, rate_bps: u64) {
-        let prev = self.rate_bps.swap(rate_bps, Ordering::Relaxed);
+        let prev = self.rate_bps.swap(rate_bps, Ordering::AcqRel);
         if prev != rate_bps {
-            self.reset_estimator();
+            self.generation.fetch_add(1, Ordering::Release);
         }
     }
-    fn record(&self, now: std::time::Instant, acked_pkts: u64, lost_pkts: u64) {
-        self.estimator
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .record(now, acked_pkts, lost_pkts);
-    }
-    fn reset_estimator(&self) {
-        self.estimator
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .reset();
-    }
-    /// Loss compensation `1 / ack_rate`, capped at 1.25 by the
-    /// estimator's ack-rate floor.
-    fn loss_comp(&self) -> f64 {
-        1.0 / self
-            .estimator
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .ack_rate(std::time::Instant::now())
+    pub(crate) fn reset_estimator(&self) {
+        self.generation.fetch_add(1, Ordering::Release);
     }
 }
 
@@ -1122,36 +1113,34 @@ impl std::fmt::Debug for Hy2CcState {
     }
 }
 
-/// Sliding-window ACK-rate estimator: 5 slots x 1s, packet-count
-/// approximation. quinn's `Controller` API reports acked/lost bytes
-/// rather than packet counts, so callers approximate packet counts as
-/// `ceil(bytes / mtu)` (min 1 when `bytes > 0`); small packets are
-/// therefore under-weighted compared to upstream Brutal's exact packet
-/// counting. Samples older than 5s expire, so a loss burst stops
-/// inflating compensation once it leaves the window; an idle gap > 5s
-/// resets the estimate naturally. Below the minimum sample (50 packets)
-/// the estimate is 1.0 (no compensation) to avoid acting on noise.
+/// Sliding-window ACK-rate estimator matching upstream Hysteria Brutal
+/// (`apernet/hysteria` / `sing-quic`): 5 slots x 1s circular window
+/// indexed by `sec % 5`, counting exact ack-eliciting packets (`+1` per
+/// `on_ack`, `+lost_packets` per `on_lost_packets`). Samples older than
+/// 5s expire naturally; below `ACK_RATE_MIN_SAMPLE_PACKETS` (50) the
+/// estimate stays `1.0` (no compensation). `ack_rate` is floored at
+/// `ACK_RATE_FLOOR` (`0.8`), capping loss compensation `1 / ack_rate`
+/// at `1.25`.
+const BRUTAL_PKT_INFO_SLOT_COUNT: usize = 5;
+const ACK_RATE_MIN_SAMPLE_PACKETS: u64 = 50;
+const ACK_RATE_FLOOR: f64 = 0.8;
+const BRUTAL_CWND_MULTIPLIER: f64 = 2.0;
+const BRUTAL_MIN_CWND_MTUS: u64 = 4;
+const BRUTAL_INITIAL_RTT: Duration = Duration::from_millis(100);
+const BRUTAL_MAX_RTT: Duration = Duration::from_secs(10);
+
 #[derive(Clone)]
 struct AckRateEstimator {
     epoch: std::time::Instant,
     // (second index, acked packets, lost packets) per slot
-    slots: [(u64, u64, u64); 5],
-}
-const ACK_RATE_MIN_SAMPLE_PACKETS: u64 = 50;
-const ACK_RATE_FLOOR: f64 = 0.8;
-
-fn bytes_to_packets(bytes: u64, mtu: u64) -> u64 {
-    if bytes == 0 {
-        return 0;
-    }
-    bytes.div_ceil(mtu.max(1)).max(1)
+    slots: [(u64, u64, u64); BRUTAL_PKT_INFO_SLOT_COUNT],
 }
 
 impl AckRateEstimator {
     fn new(now: std::time::Instant) -> Self {
         Self {
             epoch: now,
-            slots: [(u64::MAX, 0, 0); 5],
+            slots: [(u64::MAX, 0, 0); BRUTAL_PKT_INFO_SLOT_COUNT],
         }
     }
     fn second(&self, now: std::time::Instant) -> u64 {
@@ -1162,7 +1151,7 @@ impl AckRateEstimator {
             return;
         }
         let sec = self.second(now);
-        let slot = &mut self.slots[(sec % 5) as usize];
+        let slot = &mut self.slots[(sec % BRUTAL_PKT_INFO_SLOT_COUNT as u64) as usize];
         if slot.0 != sec {
             *slot = (sec, 0, 0);
         }
@@ -1173,7 +1162,8 @@ impl AckRateEstimator {
         let sec = self.second(now);
         let (mut acked, mut lost) = (0u64, 0u64);
         for &(slot_sec, a, l) in &self.slots {
-            if slot_sec != u64::MAX && sec.saturating_sub(slot_sec) < 5 {
+            if slot_sec != u64::MAX && sec.saturating_sub(slot_sec) < BRUTAL_PKT_INFO_SLOT_COUNT as u64
+            {
                 acked = acked.saturating_add(a);
                 lost = lost.saturating_add(l);
             }
@@ -1185,38 +1175,45 @@ impl AckRateEstimator {
         (acked as f64 / total as f64).clamp(ACK_RATE_FLOOR, 1.0)
     }
     fn reset(&mut self) {
-        self.slots = [(u64::MAX, 0, 0); 5];
+        self.slots = [(u64::MAX, 0, 0); BRUTAL_PKT_INFO_SLOT_COUNT];
     }
 }
 
-/// Self-developed Brutal-like fixed-rate congestion control on quinn's
-/// Controller interface. NOT equivalent to upstream Hysteria Brutal:
-/// quinn couples pacing and window into the single `window()` knob
-/// (its pacer refills tokens at 1.25 * window / smoothed_rtt, and
-/// `ControllerMetrics::pacing_rate` is qlog-only), whereas upstream
-/// has an independent token-bucket pacer.
+/// Upstream-aligned Hysteria Brutal congestion controller ported
+/// state-for-state from `apernet/hysteria` (`brutal.go`) / `sing-quic`
+/// onto vendored `quinn-proto 0.11.19` (`Controller::pacing_rate` +
+/// `Controller::on_lost_packets`).
 ///
-/// Derivation (negotiated rate = target goodput, loss compensation
-/// `comp = 1 / ack_rate`, ack_rate floored at 0.8 so comp <= 1.25):
-///   pacing refill = 1.25 * cwnd / RTT  must equal  rate * comp / 8
-///   => cwnd = rate / 8 * RTT * comp / 1.25
-/// The previous formula omitted the /1.25, so pacing refill ran at
-/// 1.25 * rate * comp, systematically overshooting the negotiated
-/// rate. Trade-off of the single knob: the in-flight cap is then
-/// 0.8 * BDP * comp, so under ideal ACK clocking throughput can
-/// undershoot the target by up to ~20%; that is the price of never
-/// pacing above rate * comp with quinn. A floor of 10 * mtu keeps
-/// very low rate*RTT paths from starving; at such paths the floor
-/// (not the formula) bounds the burst, documented in
-/// docs/hysteria2-brutal.md.
+/// State & formulas (in Brutal mode, `rate_bps > 0`):
+/// - `ack_rate`: cached effective ack rate in `[0.8, 1.0]` from the
+///   5x1s exact packet-count sliding window (min sample 50 packets;
+///   initial `1.0`), updated on `on_ack` (`+1` ack-eliciting packet)
+///   and `on_lost_packets` (`+lost_packets` ack-eliciting packets).
+/// - `cwnd = max(4 * mtu, 2 * (rate_bps / 8) * smoothed_rtt / ack_rate)`
+///   (`2 * BDP * comp`, pre-sample RTT fallback `100ms`).
+/// - `pacing_rate = (rate_bps / 8) / ack_rate` bytes/s, fed directly
+///   to `quinn-proto`'s transport `Pacer` (decoupled from `cwnd` and
+///   from RTT, covering all streams, datagrams, headers, and QUIC
+///   retransmissions with no application-layer limiter).
+/// - No slow start: `initial_window()` returns `cwnd()` directly.
+/// - RTO / persistent congestion: no-op on Brutal (`on_congestion_event`
+///   delegates only to BBR; `on_lost_packets` still records the lost
+///   packets without resetting the estimator).
+/// - Rate change (`Hy2CcState::set` to a different value): bumps
+///   `generation`, resetting `estimator` and `ack_rate = 1.0`.
 ///
-/// When the shared rate is 0 the controller delegates to quinn BBR
-/// (experimental). BBR and the estimator are fed events in both
-/// modes so a post-auth mode switch starts from warm state.
+/// When `rate_bps == 0` ("auto"), the controller delegates `window()`,
+/// `initial_window()`, `pacing_rate()` (`None`), and `metrics()` to
+/// quinn's BBR controller. BBR and `self.rtt` are updated in both modes
+/// so a post-auth mode switch starts with warm BBR/RTT state, while
+/// Brutal's `estimator` resets cleanly on every rate change.
 struct Brutal {
     cc: Arc<Hy2CcState>,
     mtu: u64,
     rtt: Option<Duration>,
+    estimator: AckRateEstimator,
+    ack_rate: f64,
+    seen_gen: u64,
     bbr: Box<dyn quinn::congestion::Controller>,
 }
 impl Brutal {
@@ -1226,36 +1223,58 @@ impl Brutal {
             now,
             mtu,
         );
-        let _ = now;
+        let seen_gen = cc.generation();
         Self {
             cc,
             mtu: mtu as u64,
             rtt: None,
+            estimator: AckRateEstimator::new(now),
+            ack_rate: 1.0,
+            seen_gen,
             bbr,
         }
     }
-    fn loss_comp(&self) -> f64 {
-        self.cc.loss_comp()
+    fn sync_generation(&mut self) {
+        let gen = self.cc.generation();
+        if gen != self.seen_gen {
+            self.seen_gen = gen;
+            self.estimator.reset();
+            self.ack_rate = 1.0;
+        }
     }
-    fn record_ack_bytes(&self, now: std::time::Instant, bytes: u64) {
-        self.cc.record(now, bytes_to_packets(bytes, self.mtu), 0);
+    fn effective_ack_rate(&self) -> f64 {
+        if self.cc.generation() != self.seen_gen {
+            1.0
+        } else {
+            self.ack_rate
+        }
+    }
+    fn loss_comp(&self) -> f64 {
+        1.0 / self.effective_ack_rate()
+    }
+    fn record_ack_packet(&mut self, now: std::time::Instant) {
+        self.sync_generation();
+        if self.cc.rate() > 0 {
+            // quinn-proto invokes on_ack once per newly acknowledged
+            // ack-eliciting packet (connection/mod.rs:on_packet_acked).
+            self.estimator.record(now, 1, 0);
+            self.ack_rate = self.estimator.ack_rate(now);
+        }
     }
     fn cwnd(&self) -> u64 {
-        let rate = self.cc.rate() as f64; // bits/s, >0 in Brutal mode
-                                          // Before the first RTT sample use 100ms; initial_window()
-                                          // caps the pre-sample burst. Clamp keeps a bogus sample from
-                                          // collapsing or exploding the window.
+        let rate_bytes = self.cc.rate() as f64 / 8.0; // bytes/s, >0 in Brutal mode
         let rtt = self
             .rtt
-            .unwrap_or(Duration::from_millis(100))
-            .clamp(Duration::from_millis(1), Duration::from_secs(2));
-        let bdp = rate / 8.0 * rtt.as_secs_f64() * self.loss_comp() / 1.25;
-        (bdp as u64).max(4 * self.mtu)
+            .unwrap_or(BRUTAL_INITIAL_RTT)
+            .min(BRUTAL_MAX_RTT);
+        let cwnd = rate_bytes * rtt.as_secs_f64() * BRUTAL_CWND_MULTIPLIER * self.loss_comp();
+        (cwnd as u64).max(BRUTAL_MIN_CWND_MTUS * self.mtu)
     }
 }
 impl quinn::congestion::Controller for Brutal {
     fn on_sent(&mut self, now: std::time::Instant, bytes: u64, last_packet_number: u64) {
         self.bbr.on_sent(now, bytes, last_packet_number);
+        self.sync_generation();
     }
     fn on_ack(
         &mut self,
@@ -1266,12 +1285,10 @@ impl quinn::congestion::Controller for Brutal {
         rtt: &quinn_proto::RttEstimator,
     ) {
         self.bbr.on_ack(now, sent, bytes, app_limited, rtt);
-        self.record_ack_bytes(now, bytes);
+        self.record_ack_packet(now);
         let r = rtt.get();
         if !r.is_zero() {
-            // rtt.get() is already quinn's smoothed estimate; taking
-            // it directly avoids the old slow EWMA from a 100ms
-            // initial guess inflating the window on low-RTT paths.
+            // rtt.get() is already quinn's smoothed RTT estimate.
             self.rtt = Some(r);
         }
     }
@@ -1292,17 +1309,25 @@ impl quinn::congestion::Controller for Brutal {
         is_persistent_congestion: bool,
         lost_bytes: u64,
     ) {
+        // Upstream Brutal treats RTO / persistent congestion as a no-op
+        // (no cwnd cut, no estimator reset). Lost packets are accounted
+        // accurately via `on_lost_packets`. Only delegate to BBR here.
         self.bbr
             .on_congestion_event(now, sent, is_persistent_congestion, lost_bytes);
-        if is_persistent_congestion {
-            // Persistent congestion: forget the loss history rather
-            // than keep compensating into a dead path. The sliding
-            // window re-estimates from fresh samples. (Intentional
-            // divergence from upstream Brutal where RTO is a no-op.)
-            self.cc.reset_estimator();
-        } else {
-            self.cc
-                .record(now, 0, bytes_to_packets(lost_bytes, self.mtu));
+    }
+    fn on_lost_packets(
+        &mut self,
+        now: std::time::Instant,
+        lost_packets: u64,
+        _lost_bytes: u64,
+        _is_persistent_congestion: bool,
+    ) {
+        self.sync_generation();
+        if self.cc.rate() > 0 && lost_packets > 0 {
+            // Symmetric with on_ack: exact ack-eliciting packet count,
+            // never reset or dropped on persistent congestion / RTO.
+            self.estimator.record(now, 0, lost_packets);
+            self.ack_rate = self.estimator.ack_rate(now);
         }
     }
     fn on_mtu_update(&mut self, new_mtu: u16) {
@@ -1316,6 +1341,17 @@ impl quinn::congestion::Controller for Brutal {
             self.cwnd()
         }
     }
+    fn pacing_rate(&self) -> Option<u64> {
+        let rate = self.cc.rate();
+        if rate == 0 {
+            None
+        } else {
+            // Bytes/s for quinn-proto's independent transport pacer:
+            // rate_bytes * comp = (rate_bps / 8) / ack_rate.
+            let bytes_per_sec = (rate as f64 / 8.0) * self.loss_comp();
+            Some((bytes_per_sec.round() as u64).max(1))
+        }
+    }
     fn metrics(&self) -> quinn::congestion::ControllerMetrics {
         let rate = self.cc.rate();
         if rate == 0 {
@@ -1323,9 +1359,10 @@ impl quinn::congestion::Controller for Brutal {
         }
         let mut m = quinn::congestion::ControllerMetrics::default();
         m.congestion_window = self.cwnd();
-        // Matches the actual pacer refill derived above:
-        // 1.25 * cwnd / RTT * 8 = rate * comp (above the mtu floor).
-        m.pacing_rate = Some((rate as f64 * self.loss_comp()) as u64);
+        // ControllerMetrics::pacing_rate is in bits/s; matches the
+        // independent transport pacer rate across all RTT/rate regimes,
+        // including the 4*mtu cwnd floor.
+        m.pacing_rate = Some(((rate as f64) * self.loss_comp()).round() as u64);
         m
     }
     fn clone_box(&self) -> Box<dyn quinn::congestion::Controller> {
@@ -1333,6 +1370,9 @@ impl quinn::congestion::Controller for Brutal {
             cc: self.cc.clone(),
             mtu: self.mtu,
             rtt: self.rtt,
+            estimator: self.estimator.clone(),
+            ack_rate: self.ack_rate,
+            seen_gen: self.seen_gen,
             bbr: self.bbr.clone_box(),
         })
     }
@@ -1340,11 +1380,9 @@ impl quinn::congestion::Controller for Brutal {
         if self.cc.rate() == 0 {
             self.bbr.initial_window()
         } else {
-            // Upstream Brutal has no slow start. The old 64KiB cap was
-            // only ~5% of BDP at 100Mbps/100ms, under-utilising the
-            // first RTT; 256KiB stays well below BDP while
-            // Hy2RateLimiter's burst still gates application writes.
-            self.cwnd().clamp(4 * self.mtu, 256 * 1024)
+            // Upstream Brutal has no slow start: start directly at cwnd
+            // while the independent transport pacer governs send rate.
+            self.cwnd()
         }
     }
     fn into_any(self: Box<Self>) -> Box<dyn std::any::Any> {
@@ -1362,179 +1400,6 @@ impl quinn::congestion::ControllerFactory for BrutalConfig {
         current_mtu: u16,
     ) -> Box<dyn quinn::congestion::Controller> {
         Box::new(Brutal::new(self.cc.clone(), now, current_mtu))
-    }
-}
-
-/// Application-layer token-bucket pacer for hy2 data writes.
-///
-/// Why this exists on top of the Brutal controller: quinn's pacer
-/// refills at `1.25 * window / smoothed_rtt` with a minimum burst
-/// capacity of 10*MTU, and the controller's window has a 4*MTU
-/// floor. On a near-zero-RTT path (loopback) a 1-10Mbps negotiation
-/// would need a window of a few dozen bytes to pace at rate; the
-/// floor instead lets every config run at tens of Mbps (measured
-/// ~33Mbps for cfg 1/5/10Mbps on loopback). The single `window()`
-/// knob cannot express a low rate at low RTT, so writes into QUIC
-/// streams/datagrams are metered here at `rate * loss_comp` (the
-/// same target the controller derives its window from), shared per
-/// connection across all streams/sessions like upstream Brutal's
-/// pacer. At higher RTT the controller's in-flight cap
-/// (0.8*BDP*comp) binds first and this bucket stays full, so the
-/// 50ms behaviour is unchanged. Rate 0 (BBR/"auto") disables it.
-pub(crate) struct Hy2RateLimiter {
-    cc: Arc<Hy2CcState>,
-    bucket: std::sync::Mutex<Hy2TokenBucket>,
-}
-struct Hy2TokenBucket {
-    tokens: f64,
-    last: std::time::Instant,
-}
-impl Hy2RateLimiter {
-    pub(crate) fn new(cc: Arc<Hy2CcState>) -> Arc<Self> {
-        Arc::new(Self {
-            cc,
-            bucket: std::sync::Mutex::new(Hy2TokenBucket {
-                // Start empty: no initial burst credit beyond what
-                // the first refill interval earns.
-                tokens: 0.0,
-                last: std::time::Instant::now(),
-            }),
-        })
-    }
-    /// Metered send rate in bytes/s; 0 = unlimited (BBR mode).
-    fn rate_bytes(&self) -> f64 {
-        let rate = self.cc.rate();
-        if rate == 0 {
-            0.0
-        } else {
-            rate as f64 / 8.0 * self.cc.loss_comp()
-        }
-    }
-    /// Burst capacity: ~10ms of rate, clamped so tiny rates still
-    /// emit MTU-ish chunks and huge rates cannot dump megabytes.
-    fn burst_bytes(rate_bytes: f64) -> f64 {
-        (rate_bytes * 0.01).clamp(8192.0, 262_144.0)
-    }
-    fn refill(bucket: &mut Hy2TokenBucket, rate_bytes: f64) {
-        let now = std::time::Instant::now();
-        let elapsed = now.saturating_duration_since(bucket.last).as_secs_f64();
-        bucket.last = now;
-        if elapsed > 0.0 {
-            bucket.tokens =
-                (bucket.tokens + elapsed * rate_bytes).min(Self::burst_bytes(rate_bytes));
-        }
-    }
-    /// Try to take up to `want` bytes of credit. `Ok(n)` = may write
-    /// n bytes now; `Err(wait)` = retry after `wait`.
-    fn try_take(&self, want: usize) -> std::result::Result<usize, Duration> {
-        let rate = self.rate_bytes();
-        if rate <= 0.0 || want == 0 {
-            return Ok(want);
-        }
-        // Wait for an MTU-ish chunk (or the whole write if smaller)
-        // instead of dribbling a few bytes per wakeup.
-        let threshold = (want as f64).min((rate * 0.002).clamp(1200.0, 8192.0));
-        let mut bucket = self.bucket.lock().unwrap_or_else(|e| e.into_inner());
-        Self::refill(&mut bucket, rate);
-        if bucket.tokens >= threshold {
-            let n = (bucket.tokens.floor() as usize).min(want);
-            bucket.tokens -= n as f64;
-            Ok(n)
-        } else {
-            Err(Duration::from_secs_f64((threshold - bucket.tokens) / rate))
-        }
-    }
-    fn refund(&self, n: usize) {
-        let rate = self.rate_bytes();
-        if rate <= 0.0 {
-            return;
-        }
-        let mut bucket = self.bucket.lock().unwrap_or_else(|e| e.into_inner());
-        bucket.tokens = (bucket.tokens + n as f64).min(Self::burst_bytes(rate));
-    }
-    /// Async credit for one datagram. A datagram larger than the
-    /// burst capacity is allowed to drive the bucket negative
-    /// (debt) once some credit exists, so it can never deadlock.
-    pub(crate) async fn acquire(&self, n: usize) {
-        loop {
-            let rate = self.rate_bytes();
-            if rate <= 0.0 || n == 0 {
-                return;
-            }
-            let wait = {
-                let mut bucket = self.bucket.lock().unwrap_or_else(|e| e.into_inner());
-                Self::refill(&mut bucket, rate);
-                let threshold = (n as f64).min(Self::burst_bytes(rate));
-                if bucket.tokens >= threshold {
-                    bucket.tokens -= n as f64;
-                    return;
-                }
-                Duration::from_secs_f64((threshold - bucket.tokens) / rate)
-            };
-            tokio::time::sleep(wait).await;
-        }
-    }
-}
-
-/// AsyncWrite wrapper metering writes through a shared
-/// [`Hy2RateLimiter`]. Flush/shutdown pass through unmetered (the
-/// bytes were already credited when written).
-pub(crate) struct RateLimitedWrite<W> {
-    inner: W,
-    limiter: Arc<Hy2RateLimiter>,
-    sleep: Option<Pin<Box<tokio::time::Sleep>>>,
-}
-impl<W> RateLimitedWrite<W> {
-    pub(crate) fn new(inner: W, limiter: Arc<Hy2RateLimiter>) -> Self {
-        Self {
-            inner,
-            limiter,
-            sleep: None,
-        }
-    }
-}
-impl<W: AsyncWrite + Unpin> AsyncWrite for RateLimitedWrite<W> {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        match self.limiter.try_take(buf.len()) {
-            Ok(n) => {
-                self.sleep = None;
-                let r = tokio::io::AsyncWrite::poll_write(Pin::new(&mut self.inner), cx, &buf[..n]);
-                // Refund credit the inner writer did not consume
-                // (Pending / short write), else flow-control stalls
-                // would double-charge and under-run the rate.
-                let consumed = match &r {
-                    Poll::Ready(Ok(m)) => *m,
-                    _ => 0,
-                };
-                if consumed < n {
-                    self.limiter.refund(n - consumed);
-                }
-                r
-            }
-            Err(wait) => {
-                let sleep = self
-                    .sleep
-                    .get_or_insert_with(|| Box::pin(tokio::time::sleep(wait)));
-                match sleep.as_mut().poll(cx) {
-                    Poll::Ready(()) => {
-                        self.sleep = None;
-                        cx.waker().wake_by_ref();
-                        Poll::Pending
-                    }
-                    Poll::Pending => Poll::Pending,
-                }
-            }
-        }
-    }
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        tokio::io::AsyncWrite::poll_flush(Pin::new(&mut self.inner), cx)
-    }
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        tokio::io::AsyncWrite::poll_shutdown(Pin::new(&mut self.inner), cx)
     }
 }
 
@@ -3026,7 +2891,7 @@ struct Hy2TcpStream {
     _state: Arc<Hy2ConnState>,
     _permit: tokio::sync::OwnedSemaphorePermit,
     _activity: Hy2ActivityGuard,
-    send: RateLimitedWrite<quinn::SendStream>,
+    send: quinn::SendStream,
     recv: quinn::RecvStream,
     head: Vec<u8>,
     head_done: bool,
@@ -3278,7 +3143,6 @@ fn try_acquire_hy2_stream(
 
 struct Hy2ConnState {
     conn: quinn::Connection,
-    limiter: Arc<Hy2RateLimiter>,
     stream_sem: Arc<tokio::sync::Semaphore>,
     gate: Hy2IdleGate,
     last_activity: std::sync::Mutex<std::time::Instant>,
@@ -3661,10 +3525,6 @@ impl Hy2Outbound {
         }
         let state = Arc::new(Hy2ConnState {
             conn,
-            // cc is always Some for hy2 (transport_config_for
-            // installs the delegating controller); the fallback
-            // only disables metering, never panics.
-            limiter: Hy2RateLimiter::new(self.cc.clone().unwrap_or_else(|| Hy2CcState::new(0))),
             stream_sem: Arc::new(tokio::sync::Semaphore::new(HY2_MAX_TCP_STREAMS_PER_CONN)),
             gate: Hy2IdleGate::default(),
             last_activity: std::sync::Mutex::new(std::time::Instant::now()),
@@ -3765,7 +3625,6 @@ impl UdpSession for Hy2UdpSession {
     async fn send(&self, dest: &Addr, data: &[u8]) -> Result<()> {
         let pkt = self.packet.fetch_add(1, Ordering::Relaxed);
         let buf = hy2_udp_encode(self.session, pkt, dest, data);
-        self.state.limiter.acquire(buf.len()).await;
         self.state.touch();
         self.state
             .conn
@@ -3817,12 +3676,11 @@ impl Outbound for Hy2Outbound {
             return Err(e);
         }
         // Do not wait for the response head here (see Hy2TcpStream).
-        let limiter = state.limiter.clone();
         Ok(Box::pin(Hy2TcpStream {
             _activity: activity,
             _state: state,
             _permit: permit,
-            send: RateLimitedWrite::new(send, limiter),
+            send,
             recv,
             head: Vec::new(),
             head_done: false,
@@ -5564,19 +5422,15 @@ async fn hy2_serve_conn(
         Some(&masquerade_active),
         &activity,
     );
-    // Per-connection send pacer (rate set at auth negotiation;
-    // 0/BBR disables metering). Shared by TCP streams and UDP
-    // datagram replies on this connection.
-    let limiter = Hy2RateLimiter::new(nego.cc.clone());
     // datagram 转发: capped + idle-reaped session table, each
     // session with its own reply pump (datagram loop never blocks
-    // 5s waiting for one session's reply).
+    // 5s waiting for one session's reply). Pacing is handled in
+    // quinn-proto's transport Pacer via Brutal::pacing_rate().
     {
         let conn = conn.clone();
         let authed = authed.clone();
         let activity = activity.clone();
         let udp_dial = udp_dial.clone();
-        let limiter = limiter.clone();
         let sessions: ServerUdpSessions<u32> = Arc::new(Mutex::new(HashMap::new()));
         spawn_server_udp_reaper(&conn, &sessions);
         tokio::spawn(async move {
@@ -5591,7 +5445,6 @@ async fn hy2_serve_conn(
                 let reply_conn = conn.clone();
                 let reply_sessions = sessions.clone();
                 let reply_activity = activity.clone();
-                let reply_limiter = limiter.clone();
                 server_udp_session(
                     &sessions,
                     sid,
@@ -5604,7 +5457,6 @@ async fn hy2_serve_conn(
                                 sess_activity.touch();
                                 reply_activity.touch();
                                 let out = hy2_udp_encode(sid, 0, &src, &data);
-                                reply_limiter.acquire(out.len()).await;
                                 if reply_conn.send_datagram(bytes::Bytes::from(out)).is_err() {
                                     break;
                                 }
@@ -5666,7 +5518,6 @@ async fn hy2_serve_conn(
         let masquerade = masquerade.clone();
         let activity = activity.clone();
         let nego = nego.clone();
-        let limiter = limiter.clone();
         tokio::spawn(async move {
             // 首字节区分：H3 HEADERS 帧 0x01 vs hy2 TCP 请求 varint 0x401(编码 0x44 0x01)
             // Bounded head read: an authed peer opening streams and
@@ -5826,8 +5677,7 @@ async fn hy2_serve_conn(
                     Ok(upstream) => {
                         let _ = write_all_timed(&mut send, &[0, 0, 0], "hy2 tcp resp").await; // status ok
                         activity.stream_started();
-                        relay_bidi(RateLimitedWrite::new(send, limiter.clone()), recv, upstream)
-                            .await;
+                        relay_bidi(send, recv, upstream).await;
                         activity.stream_ended();
                     }
                     Err(e) => {
@@ -7372,8 +7222,8 @@ impl UdpSession for MasqueUdpSession {
 /// 出站端口跳跃（`server_ports` / `hop_interval` / `hop_interval_max`）
 /// 已接线（outbound-only，入站非零值 loud fail）；inbound `masquerade`
 /// （file/proxy/string）与 `ignore_client_bandwidth` 已按官方语义接线
-/// （见 parse_hy2_masquerade、hy2_server_negotiate 与 docs/hysteria2-brutal.md），
-/// CC 本身为自研非官方等价。
+/// （见 parse_hy2_masquerade、hy2_server_negotiate 与 docs/hysteria2-brutal.md）；
+/// Brutal 状态机已按上游 `apernet/hysteria` / `sing-quic` 逐状态移植。
 fn validate_hy2_fields(v: &Value, inbound: bool) -> Result<()> {
     if !v.is_object() {
         bail!("hysteria2 must be an object, got {v}");
@@ -8385,16 +8235,18 @@ mod tests {
         let now = std::time::Instant::now();
         let mut b = Brutal::new(Hy2CcState::new(rate_bps), now, 1200);
         b.rtt = Some(Duration::from_millis(rtt_ms));
-        b.cc.record(now, acked_pkts, lost_pkts);
+        b.estimator.record(now, acked_pkts, lost_pkts);
+        b.ack_rate = b.estimator.ack_rate(now);
         b
     }
 
     #[test]
-    fn brutal_pacing_never_exceeds_rate_times_capped_comp() {
+    fn brutal_cwnd_and_independent_pacing_rate_matrix() {
         use quinn::congestion::Controller as _;
-        // quinn pacer refill = 1.25 * window / RTT (bytes/s). For
-        // every rate/RTT/loss cell it must equal rate*comp/8 (comp
-        // capped at 1.25), never the old 1.25*rate*comp overshoot.
+        // Upstream Brutal formulas:
+        //   cwnd        = max(4 * mtu, 2 * BDP * comp)
+        //   pacing_rate = (rate_bps / 8) * comp  (bytes/s, decoupled from cwnd & RTT)
+        // where comp = 1 / ack_rate and ack_rate is floored at 0.8 (comp <= 1.25).
         for mbps in [10u64, 50, 100] {
             for rtt_ms in [10u64, 100, 200] {
                 for loss_pct in [0u64, 1, 3, 5, 10, 20, 50] {
@@ -8404,42 +8256,67 @@ mod tests {
                     let ack_rate = (1.0 - loss_pct as f64 / 100.0).clamp(0.8, 1.0);
                     let comp = 1.0 / ack_rate;
                     assert!(comp <= 1.25 + 1e-9, "comp cap {comp}");
-                    let refill_bps = 1.25 * b.window() as f64 / (rtt_ms as f64 / 1000.0) * 8.0;
-                    let target = mbps as f64 * 1e6 * comp;
+                    let expected_cwnd =
+                        (mbps as f64 * 1e6 / 8.0 * (rtt_ms as f64 / 1000.0) * 2.0 * comp) as u64;
+                    let expected_cwnd = expected_cwnd.max(4 * 1200);
                     assert!(
-                        refill_bps <= target * 1.001,
-                        "{mbps}Mbps rtt{rtt_ms} loss{loss_pct}%: refill {refill_bps} > {target}"
+                        b.window().abs_diff(expected_cwnd) <= 2,
+                        "{mbps}Mbps rtt{rtt_ms} loss{loss_pct}%: cwnd {} != {expected_cwnd}",
+                        b.window()
                     );
-                    assert!(
-                        refill_bps >= target * 0.99,
-                        "{mbps}Mbps rtt{rtt_ms} loss{loss_pct}%: refill {refill_bps} << {target}"
+                    let target_bps = mbps as f64 * 1e6 * comp;
+                    let expected_pacing_bytes = (target_bps / 8.0).round() as u64;
+                    assert_eq!(
+                        b.pacing_rate(),
+                        Some(expected_pacing_bytes),
+                        "{mbps}Mbps rtt{rtt_ms} loss{loss_pct}%: pacing_rate mismatch"
                     );
-                    let pacing = b.metrics().pacing_rate.unwrap() as f64;
-                    assert!((pacing - target).abs() <= target * 0.001);
+                    let metrics_bps = b.metrics().pacing_rate.unwrap() as f64;
+                    assert!((metrics_bps - target_bps).abs() <= target_bps * 0.001 + 1.0);
                 }
             }
         }
         // Exact anchor: 100Mbps, 100ms, no loss ->
-        // cwnd = 100e6/8 * 0.1 / 1.25 = 1_000_000 (old code: 1_250_000,
-        // pacing refill 125Mbps for a 100Mbps negotiation).
+        //   cwnd        = 100e6 / 8 * 0.1 * 2 = 2_500_000 (2 * BDP)
+        //   pacing_rate = 12_500_000 bytes/s (100Mbps)
         let b = brutal_at(100_000_000, 100, 0, 0);
-        assert_eq!(b.window(), 1_000_000);
+        assert_eq!(b.window(), 2_500_000);
+        assert_eq!(b.pacing_rate(), Some(12_500_000));
         assert_eq!(b.metrics().pacing_rate, Some(100_000_000));
-        // 10% loss (9000 acked / 1000 lost packets) -> comp 1/0.9, pacing = rate/0.9.
+
+        // 10% loss (9000 acked / 1000 lost) -> comp = 1/0.9.
         let b = brutal_at(100_000_000, 100, 9_000, 1_000);
-        assert!((b.window() as f64 - 1_000_000.0 / 0.9).abs() < 2.0);
-        // 90% loss (1000 acked / 9000 lost packets) -> ack_rate floored at 0.8, comp capped 1.25 (not 2x).
+        assert!((b.window() as f64 - 2_500_000.0 / 0.9).abs() < 2.0);
+        assert!((b.pacing_rate().unwrap() as f64 - 12_500_000.0 / 0.9).abs() <= 1.0);
+
+        // 90% loss (1000 acked / 9000 lost) -> ack_rate floored at 0.8, comp = 1.25.
         let b = brutal_at(100_000_000, 100, 1_000, 9_000);
-        assert_eq!(b.window(), 1_250_000);
+        assert_eq!(b.window(), 3_125_000);
+        assert_eq!(b.pacing_rate(), Some(15_625_000));
         assert_eq!(b.metrics().pacing_rate, Some(125_000_000));
-        // Low rate*RTT: 4*mtu floor bounds the burst (documented
-        // exception to the pacing formula at tiny BDP).
+
+        // Low rate*RTT floor: cwnd hits 4*mtu (4800B), yet independent
+        // pacing_rate stays strictly at 1Mbps (125_000 B/s), never 48Mbps.
         let b = brutal_at(1_000_000, 1, 0, 0);
         assert_eq!(b.window(), 4 * 1200);
+        assert_eq!(b.pacing_rate(), Some(125_000));
+        assert_eq!(b.metrics().pacing_rate, Some(1_000_000));
+
+        // Sub-millisecond RTT (0.15ms loopback at 100Mbps): no artificial
+        // 1ms lower RTT clamp inflating cwnd to 25_000B.
+        let mut b_subms = Brutal::new(Hy2CcState::new(100_000_000), std::time::Instant::now(), 1200);
+        b_subms.rtt = Some(Duration::from_micros(150));
+        // 12.5e6 * 0.00015 * 2 = 3750 -> floored to 4 * 1200 = 4800.
+        assert_eq!(b_subms.window(), 4 * 1200);
+        assert_eq!(b_subms.pacing_rate(), Some(12_500_000));
+
+        // BBR mode (rate == 0) disables independent pacing_rate.
+        let b_bbr = Brutal::new(Hy2CcState::new(0), std::time::Instant::now(), 1200);
+        assert_eq!(b_bbr.pacing_rate(), None);
     }
 
     #[test]
-    fn ack_rate_estimator_sliding_window_and_reset() {
+    fn ack_rate_estimator_sliding_window_and_rto_noop() {
         use quinn::congestion::Controller as _;
         let t0 = std::time::Instant::now();
         let mut est = AckRateEstimator::new(t0);
@@ -8450,9 +8327,9 @@ mod tests {
         let mut est = AckRateEstimator::new(t0);
         est.record(t0, 900, 100);
         assert!((est.ack_rate(t0) - 0.9).abs() < 1e-9);
-        // Still counted 4s later, expired after the 5s window: old
-        // loss no longer inflates compensation (lifetime stats did).
+        // Still counted 4s later, expired after the 5s window.
         assert!((est.ack_rate(t0 + Duration::from_secs(4)) - 0.9).abs() < 1e-9);
+        assert_eq!(est.ack_rate(t0 + Duration::from_secs(5)), 1.0);
         assert_eq!(est.ack_rate(t0 + Duration::from_secs(6)), 1.0);
         // Fresh clean traffic after expiry: ack_rate back to 1.
         est.record(t0 + Duration::from_secs(6), 100, 0);
@@ -8461,78 +8338,100 @@ mod tests {
         let mut est = AckRateEstimator::new(t0);
         est.record(t0, 10, 90);
         assert_eq!(est.ack_rate(t0), 0.8);
-        // Persistent congestion resets the estimator via the controller.
+
+        // Upstream RTO / persistent congestion is a strict no-op:
+        // must NOT reset estimator, must NOT shrink cwnd, and must still
+        // account the triggering lost packets via on_lost_packets.
         let mut b = brutal_at(100_000_000, 100, 100, 900);
+        assert_eq!(b.window(), 3_125_000);
+        assert_eq!(b.pacing_rate(), Some(15_625_000));
+        b.on_congestion_event(t0, t0, true, 12_000);
+        b.on_lost_packets(t0, 10, 12_000, true);
+        assert_eq!(b.window(), 3_125_000);
+        assert_eq!(b.pacing_rate(), Some(15_625_000));
         assert_eq!(b.metrics().pacing_rate, Some(125_000_000));
-        b.on_congestion_event(t0, t0, true, 1200);
-        assert_eq!(b.metrics().pacing_rate, Some(100_000_000));
-        assert_eq!(b.window(), 1_000_000);
+
+        // Verify lost packets in a persistent-congestion event are recorded
+        // (not dropped): 45 acks + 5 persistent-congestion losses = 50 pkts -> 0.9.
+        let cc = Hy2CcState::new(100_000_000);
+        let mut b2 = Brutal::new(cc, t0, 1200);
+        for _ in 0..45 {
+            b2.record_ack_packet(t0);
+        }
+        assert!((b2.loss_comp() - 1.0).abs() < 1e-9);
+        b2.on_congestion_event(t0, t0, true, 6_000);
+        b2.on_lost_packets(t0, 5, 6_000, true);
+        assert!((b2.loss_comp() - 1.0 / 0.9).abs() < 1e-9);
     }
 
     #[test]
-    fn brutal_initial_window_packet_conversion_and_rate_change_reset() {
+    fn brutal_initial_window_exact_packet_counting_and_rate_change_reset() {
         use quinn::congestion::Controller as _;
         let now = std::time::Instant::now();
-        // initial_window: cwnd().clamp(4*mtu, 256KiB) under 100ms pre-sample RTT.
+        // No slow start, no 256KiB cap: initial_window() == cwnd() directly
+        // under the 100ms pre-sample RTT fallback.
         let b_high = Brutal::new(Hy2CcState::new(100_000_000), now, 1200);
-        assert_eq!(b_high.initial_window(), 256 * 1024);
+        // 100Mbps / 8 * 0.1s * 2 = 2_500_000
+        assert_eq!(b_high.initial_window(), 2_500_000);
         let b_mid = Brutal::new(Hy2CcState::new(10_000_000), now, 1200);
-        // 10Mbps * 0.1s / 8 / 1.25 = 100_000 (between 4*1200 and 256KiB)
-        assert_eq!(b_mid.initial_window(), 100_000);
+        // 10Mbps / 8 * 0.1s * 2 = 250_000
+        assert_eq!(b_mid.initial_window(), 250_000);
         let b_low = Brutal::new(Hy2CcState::new(100_000), now, 1200);
+        // 100kbps / 8 * 0.1s * 2 = 2_500 -> floored to 4 * 1200
         assert_eq!(b_low.initial_window(), 4 * 1200);
         // BBR mode (rate 0) delegates to quinn BBR initial_window.
         let b_bbr = Brutal::new(Hy2CcState::new(0), now, 1200);
         assert_eq!(b_bbr.initial_window(), b_bbr.bbr.initial_window());
 
-        // bytes_to_packets: ceil(bytes / mtu), 0 -> 0, small packet -> 1.
-        assert_eq!(bytes_to_packets(0, 1200), 0);
-        assert_eq!(bytes_to_packets(1, 1200), 1);
-        assert_eq!(bytes_to_packets(1200, 1200), 1);
-        assert_eq!(bytes_to_packets(1201, 1200), 2);
-        assert_eq!(bytes_to_packets(2500, 1200), 3);
-
-        // Controller converts bytes to packets via current mtu: 45 acks of 100B
-        // + 5 losses of 100B = 50 packets -> 10% loss (ack_rate 0.9, comp 1/0.9).
+        // Exact ACK/LOSS packet counting symmetry for small packets (eliminates
+        // P2-1 ceil(lost_bytes/mtu) undercounting):
+        // 40 acked 200B packets + 1 batch of 10 lost 200B packets (lost_bytes=2000,
+        // mtu=1200) must count as 40 acked / 10 lost = 50 total -> ack_rate = 0.8
+        // (comp = 1.25). Under the old ceil(2000/1200)=2 approximation it would
+        // have counted 42 < 50 packets and stayed at comp = 1.0.
         let cc = Hy2CcState::new(100_000_000);
         let mut b = Brutal::new(cc.clone(), now, 1200);
-        for _ in 0..45 {
-            b.record_ack_bytes(now, 100);
+        for _ in 0..40 {
+            b.record_ack_packet(now);
         }
-        for _ in 0..4 {
-            b.on_congestion_event(now, now, false, 100);
-        }
-        // 49 packets total: still below 50-packet minimum sample.
-        assert!((cc.loss_comp() - 1.0).abs() < 1e-9);
-        // 50th packet tips over threshold -> 45/50 = 0.9 -> comp = 1/0.9.
-        b.on_congestion_event(now, now, false, 100);
-        assert!((cc.loss_comp() - 1.0 / 0.9).abs() < 1e-9);
+        // 9 lost packets -> 49 total < 50 min sample -> comp still 1.0.
+        b.on_lost_packets(now, 9, 1_800, false);
+        assert!((b.loss_comp() - 1.0).abs() < 1e-9);
+        // 1 more lost packet -> 50 total (40/50 = 0.8) -> comp = 1.25.
+        b.on_lost_packets(now, 1, 200, false);
+        assert!((b.loss_comp() - 1.25).abs() < 1e-9);
 
-        // MTU update affects byte-to-packet conversion: 2400B @ mtu=600 -> 4 pkts.
+        // MTU update adjusts cwnd floor without altering packet counting.
+        let mut b_mtu = Brutal::new(Hy2CcState::new(50_000), now, 1200);
+        // 50kbps / 8 * 0.1s * 2 = 1250 -> floored to 4 * 1200 = 4800, then 4 * 600 = 2400.
+        assert_eq!(b_mtu.window(), 4 * 1200);
+        b_mtu.on_mtu_update(600);
+        assert_eq!(b_mtu.window(), 4 * 600);
         b.on_mtu_update(600);
         cc.reset_estimator();
-        // 20 * 2400B @ mtu=600 = 80 acked packets; 5 * 2400B @ mtu=600 = 20 lost packets
-        // -> 80/100 = 0.8 -> comp = 1.25.
-        for _ in 0..20 {
-            b.record_ack_bytes(now, 2400);
+        // Immediate visibility even before next on_ack/on_lost_packets.
+        assert!((b.loss_comp() - 1.0).abs() < 1e-9);
+
+        // Re-populate 100 packets (80 acked + 20 lost) at mtu=600 -> comp = 1.25.
+        for _ in 0..80 {
+            b.record_ack_packet(now);
         }
-        for _ in 0..5 {
-            b.on_congestion_event(now, now, false, 2400);
-        }
-        assert!((cc.loss_comp() - 1.25).abs() < 1e-9);
+        b.on_lost_packets(now, 20, 4_000, false);
+        assert!((b.loss_comp() - 1.25).abs() < 1e-9);
 
         // Hy2CcState::set: same value keeps estimator; changed rate resets it.
         cc.set(100_000_000);
         assert!(
-            (cc.loss_comp() - 1.25).abs() < 1e-9,
+            (b.loss_comp() - 1.25).abs() < 1e-9,
             "same-rate set must not reset estimator"
         );
         cc.set(50_000_000);
         assert_eq!(cc.rate(), 50_000_000);
         assert!(
-            (cc.loss_comp() - 1.0).abs() < 1e-9,
-            "rate change must reset estimator"
+            (b.loss_comp() - 1.0).abs() < 1e-9,
+            "rate change must reset estimator immediately"
         );
+        assert_eq!(b.pacing_rate(), Some(6_250_000));
     }
 
     #[test]
@@ -8576,39 +8475,6 @@ mod tests {
         assert_eq!(hy2_client_negotiate(50, Some("0")), 50_000_000); // unlimited
         assert_eq!(hy2_client_negotiate(50, None), 50_000_000);
         assert_eq!(hy2_client_negotiate(50, Some("garbage")), 50_000_000);
-    }
-
-    #[tokio::test]
-    async fn hy2_rate_limiter_meters_writes_at_negotiated_rate() {
-        // 8Mbps = 1MB/s: 256KiB must take ~0.25s, not line rate.
-        // This is the low-RTT pacing bound quinn's window knob
-        // cannot express (4*MTU floor + 10*MTU min burst).
-        let cc = Hy2CcState::new(8_000_000);
-        let limiter = Hy2RateLimiter::new(cc);
-        let mut w = RateLimitedWrite::new(tokio::io::sink(), limiter.clone());
-        let data = vec![0u8; 256 * 1024];
-        let t0 = std::time::Instant::now();
-        w.write_all(&data).await.unwrap();
-        let elapsed = t0.elapsed();
-        assert!(
-            elapsed >= Duration::from_millis(180),
-            "256KiB at 8Mbps finished too fast: {elapsed:?} (pacing overshoot)"
-        );
-        assert!(
-            elapsed < Duration::from_secs(5),
-            "256KiB at 8Mbps took too long: {elapsed:?}"
-        );
-        // Datagram acquire shares the bucket and cannot deadlock
-        // on a packet larger than the burst capacity.
-        tokio::time::timeout(Duration::from_secs(2), limiter.acquire(64 * 1024))
-            .await
-            .expect("acquire larger than burst deadlocked");
-        // Rate 0 (BBR) disables metering entirely.
-        let cc0 = Hy2CcState::new(0);
-        let mut w0 = RateLimitedWrite::new(tokio::io::sink(), Hy2RateLimiter::new(cc0));
-        let t0 = std::time::Instant::now();
-        w0.write_all(&data).await.unwrap();
-        assert!(t0.elapsed() < Duration::from_millis(100));
     }
 
     #[test]
