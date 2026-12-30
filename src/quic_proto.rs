@@ -4,7 +4,7 @@
 //! 完成度说明：
 //! - Hysteria2：HTTP/3 auth（QPACK 含 Huffman/静态表）、TCP stream、UDP datagram、
 //!   salamander obfs（自定义 UDP socket 包装）。salamander 细节（salt8 + BLAKE2b-256(password||salt)
-//!   循环 XOR）未经与上游 hysteria 互通验证。窗口默认 4/10MiB（env 可调至官方 8/20MiB）；
+//!   循环 XOR）未经与上游 hysteria 互通验证。窗口默认 8/20MiB（与 Concord/官方一致，env 可调小，小内存机需盯 RSS）；
 //!   带宽字段接自研 Brutal-like 固定速率 CC（非官方 Brutal 等价，推导/边界见
 //!   docs/hysteria2-brutal.md），无带宽/协商为 auto 时回退 quinn BBR（experimental）。
 //! - TUIC v5：auth/Connect/Packet/Dissociate/Heartbeat。token 派生为
@@ -932,15 +932,15 @@ pub(crate) fn client_config(
 
 // ---------- Hysteria2 窗口 / 拥塞控制 ----------
 //
-// 窗口：默认 stream 4MiB / conn 10MiB（保持 2:5 比例），
-// env SINGBOX_HY2_STREAM_WINDOW / SINGBOX_HY2_CONN_WINDOW（字节）可调，
-// 上限对齐官方 8/20MiB。sing-box hy2 配置本身无窗口字段，故不发明
-// 配置字段、只走 env 内部调优。窗口是流控上限不是预分配：quinn
-// 仅按在途/慢读积压字节物化缓冲区；单连接最坏物化占用受 conn
-// 窗口 10MiB 封顶（相对 Concord/官方 20MiB 的折中，兼顾 512MB
-// RSS 设备），4MiB stream 窗口可覆盖 350Mbps@~95ms BDP。
-const HY2_STREAM_WINDOW_DEFAULT: u64 = 4 << 20; // 4MiB
-const HY2_CONN_WINDOW_DEFAULT: u64 = 10 << 20; // 10MiB
+// 窗口：默认 stream 8MiB / conn 20MiB（保持 2:5 比例，与 Concord/官方一致），
+// env SINGBOX_HY2_STREAM_WINDOW / SINGBOX_HY2_CONN_WINDOW（字节）仍可调
+// （下限 64KiB、上限 8/20MiB clamp，即默认=上限，可按需调小）。sing-box
+// hy2 配置本身无窗口字段，故不发明配置字段、只走 env 内部调优。窗口是流控
+// 上限而非预分配：quinn 仅按在途/慢读积压字节物化缓冲区；单连接最坏物化占用
+// = conn 窗口 20MiB。RSS 风险：香港2 等 488MB 内存小机在大窗口下多连接慢读时
+// 物化占用风险上升，部署后需盯 RSS，必要时用 env 调小。
+const HY2_STREAM_WINDOW_DEFAULT: u64 = 8 << 20; // 8MiB
+const HY2_CONN_WINDOW_DEFAULT: u64 = 20 << 20; // 20MiB
 const HY2_STREAM_WINDOW_MAX: u64 = 8 << 20;
 const HY2_CONN_WINDOW_MAX: u64 = 20 << 20;
 
@@ -1541,10 +1541,10 @@ pub(crate) fn transport_config_for(
     t.max_concurrent_bidi_streams(512u32.into());
     t.max_concurrent_uni_streams(256u32.into());
     // Aggregate bound: datagram 128KiB/conn. hy2 窗口默认
-    // 4/10MiB（env 可调至官方 8/20MiB）是流控上限非预分配，quinn
-    // 仅物化在途/慢读字节；单连接最坏物化占用 = conn 窗口 10MiB
-    // （相对 Concord/官方 20MiB 的折中，兼顾 512MB RSS 设备），
-    // 4MiB stream 窗口覆盖 350Mbps@~95ms BDP，入站配额 + RSS 压测封顶。
+    // 8/20MiB（与 Concord/官方一致，env 可在 64KiB..=8/20MiB 内调小）
+    // 是流控上限非预分配，quinn 仅物化在途/慢读字节；单连接最坏物化占用
+    // = conn 窗口 20MiB。RSS 风险：香港2 等 488MB 内存小机大窗口下多连接
+    // 慢读时物化占用风险上升，部署后需盯 RSS，必要时用 env 调小。
     t.datagram_receive_buffer_size(Some(QUIC_DATAGRAM_RECV_BUFFER));
     let mut brutal_rate = None;
     let kind = core::s_strict(v, "type", "quic")?.unwrap_or("");
@@ -7948,8 +7948,8 @@ mod tests {
         let _sw_guard = EnvVarGuard::unset("SINGBOX_HY2_STREAM_WINDOW");
         let _cw_guard = EnvVarGuard::unset("SINGBOX_HY2_CONN_WINDOW");
 
-        assert_eq!(HY2_STREAM_WINDOW_DEFAULT, 4 << 20);
-        assert_eq!(HY2_CONN_WINDOW_DEFAULT, 10 << 20);
+        assert_eq!(HY2_STREAM_WINDOW_DEFAULT, 8 << 20);
+        assert_eq!(HY2_CONN_WINDOW_DEFAULT, 20 << 20);
         assert_eq!(HY2_STREAM_WINDOW_MAX, 8 << 20);
         assert_eq!(HY2_CONN_WINDOW_MAX, 20 << 20);
         // 2:5 比例
@@ -8064,8 +8064,8 @@ mod tests {
         // least 3 PINGs per 30s peer idle window and local max idle.
         assert!(QUIC_KEEP_ALIVE * 3 <= Duration::from_secs(30));
         assert!(QUIC_KEEP_ALIVE * 3 <= QUIC_MAX_IDLE);
-        assert_eq!(HY2_STREAM_WINDOW_DEFAULT, 4 << 20);
-        assert_eq!(HY2_CONN_WINDOW_DEFAULT, 10 << 20);
+        assert_eq!(HY2_STREAM_WINDOW_DEFAULT, 8 << 20);
+        assert_eq!(HY2_CONN_WINDOW_DEFAULT, 20 << 20);
         assert_eq!(HY2_CONN_WINDOW_DEFAULT * 2, HY2_STREAM_WINDOW_DEFAULT * 5);
         const {
             assert!(HY2_STREAM_WINDOW_DEFAULT <= HY2_STREAM_WINDOW_MAX);
@@ -8084,11 +8084,11 @@ mod tests {
                     "stream_receive_window: {}",
                     HY2_STREAM_WINDOW_DEFAULT
                 )),
-                "hy2(server={server}) missing 4MiB stream window: {dbg}"
+                "hy2(server={server}) missing 8MiB stream window: {dbg}"
             );
             assert!(
                 dbg.contains(&format!("receive_window: {}", HY2_CONN_WINDOW_DEFAULT)),
-                "hy2(server={server}) missing 10MiB conn window: {dbg}"
+                "hy2(server={server}) missing 20MiB conn window: {dbg}"
             );
             assert!(
                 dbg.contains("keep_alive_interval: Some(10s)"),
@@ -9414,7 +9414,7 @@ mod tests {
         assert_eq!(&probe, b"after-idle!");
 
         // Transfer 4MiB over the same stream after idle to exercise
-        // the enlarged 4MiB stream / 10MiB conn flow-control windows.
+        // the 8MiB stream / 20MiB conn flow-control windows.
         // Split read/write concurrently so echo backpressure cannot stall.
         const TRANSFER_BYTES: usize = 4 * 1024 * 1024;
         let payload: Vec<u8> = (0..TRANSFER_BYTES)

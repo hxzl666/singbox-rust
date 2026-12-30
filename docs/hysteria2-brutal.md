@@ -225,7 +225,7 @@ Interop vs official sing-box 1.14.11 (same harness):
 
 | Parameter | Concord / official Hysteria2 | This kernel | Notes / rationale |
 |---|---|---|---|
-| Stream / conn flow-control window | 8 MiB / 20 MiB | **4 MiB / 10 MiB** default (env `SINGBOX_HY2_STREAM_WINDOW` / `SINGBOX_HY2_CONN_WINDOW` up to 8 / 20 MiB) | Keeps 2:5 ratio. Raised from 1 / 2.5 MiB: at 350 Mbps × 50–100 ms RTT, BDP is 2.2–4.4 MB, which stalled a single stream on the old 1 MiB window (stall → silence → peer/relay timeouts). 4 MiB covers 350 Mbps @ ~95 ms BDP. |
+| Stream / conn flow-control window | 8 MiB / 20 MiB | **8 MiB / 20 MiB** default (aligned with Concord / official; env `SINGBOX_HY2_STREAM_WINDOW` / `SINGBOX_HY2_CONN_WINDOW` tunable down to 64 KiB, upper clamp 8 / 20 MiB) | Keeps 2:5 ratio and aligns defaults with Concord / official Hysteria2 for full high-BDP headroom without single-stream stalls. **RSS risk:** on small-memory hosts (~488 MB RAM, e.g. HK2), larger windows increase materialized receive-buffer risk under multiple concurrent slow-reading connections; monitor RSS after deployment and tune down via env vars if needed. |
 | QUIC `max_idle_timeout` | 30s | **60s** local (`min(local, peer)` effective) | More tolerant for peers pinging slower; against a 30s peer effective idle is 30s anyway while 10s keep-alive still satisfies `<= peer_idle / 3`. |
 | QUIC `keep_alive_interval` | 10s | **10s** (was 15s) | Matches Concord's 1/3 ratio against 30s peer idle and refreshes ~30s NAT mappings; applies to all QUIC kinds sharing `transport_config_for` (hy2/hysteria/tuic/masque). |
 | Brutal `ack_rate` floor / min sample | 0.8 / 50 packets | **0.8 / 50 approx packets** | Same thresholds (`comp <= 1.25`). |
@@ -234,7 +234,7 @@ Interop vs official sing-box 1.14.11 (same harness):
 
 ### RSS assessment
 
-QUIC receive windows are flow-control caps, **not** preallocated buffers: quinn materializes bytes only for in-flight, out-of-order, or slow-reader data. Worst-case materialized receive memory per connection is bounded by the connection window: **10 MiB** (half of Concord's 20 MiB), chosen as a compromise for 512 MB RSS hosts while giving a single stream 4 MiB BDP headroom (~350 Mbps @ 95 ms). Existing inbound connection quotas, client 60s idle-close (when `active == 0`), and post-close `malloc_trim` remain unchanged.
+QUIC receive windows are flow-control caps, **not** preallocated buffers: quinn materializes bytes only for in-flight, out-of-order, or slow-reader data. Worst-case materialized receive memory per connection is bounded by the connection window: **20 MiB** (aligned with Concord / official Hysteria2, with an 8 MiB stream window). **RSS risk:** on small-memory hosts (~488 MB RAM, e.g. HK2), larger default windows increase worst-case materialized memory when multiple connections read slowly or stall; monitor RSS after deployment and lower via `SINGBOX_HY2_STREAM_WINDOW` / `SINGBOX_HY2_CONN_WINDOW` (64 KiB floor, 8 / 20 MiB cap) if needed. Existing inbound connection quotas, client 60s idle-close (when `active == 0`), and post-close `malloc_trim` remain unchanged.
 
 ### What is NOT proven yet
 
