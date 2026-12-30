@@ -152,11 +152,104 @@ fn read_bounded_reader<R: std::io::Read>(
     Ok(body)
 }
 
+#[cfg(unix)]
+fn open_verified_ui_file(root_c: &Path, file_c: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+
+    // Caller must pass canonicalized paths with `file_c` contained in `root_c`.
+    if !file_c.starts_with(root_c) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "ui file outside root",
+        ));
+    }
+
+    // Record (dev, ino) via lstat before opening. Because `file_c` is already
+    // canonical, a legitimate target has no symlink at the leaf; reject early
+    // if the path was swapped to a symlink or non-regular file.
+    let pre_meta = std::fs::symlink_metadata(file_c)?;
+    if pre_meta.file_type().is_symlink() || !pre_meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "ui target is not a regular file",
+        ));
+    }
+    let pre_id = (pre_meta.dev(), pre_meta.ino());
+
+    // Open with O_NOFOLLOW | O_NONBLOCK:
+    // - O_NOFOLLOW atomically refuses a symlink planted at the final component.
+    // - O_NONBLOCK avoids blocking if a FIFO was swapped in.
+    // Once opened, the fd is permanently bound to its inode, so verifying the
+    // opened fd below closes the TOCTOU window: any later path/symlink swaps
+    // on disk cannot redirect reads from this fd.
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(file_c)?;
+
+    // Verify the opened fd via fstat: must be a regular file and match the
+    // pre-open (dev, ino) so any leaf swap between lstat and open is rejected.
+    let fd_meta = file.metadata()?;
+    if !fd_meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "opened ui fd is not a regular file",
+        ));
+    }
+    let fd_id = (fd_meta.dev(), fd_meta.ino());
+    if fd_id != pre_id {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "ui file changed before open",
+        ));
+    }
+
+    // Close the intermediate-directory-swap window: even with O_NOFOLLOW on the
+    // leaf, an ancestor component under `root_c` could be replaced with a
+    // symlink outside `root_c` before lstat/open.
+    // On Linux, /proc/self/fd/<fd> reports the kernel dentry path of the opened
+    // fd directly, so checking containment in `root_c` defeats swap-and-swap-back.
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::io::AsRawFd as _;
+        let fd_link = format!("/proc/self/fd/{}", file.as_raw_fd());
+        let resolved_fd_path = std::fs::read_link(&fd_link)?;
+        if !resolved_fd_path.starts_with(root_c) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "opened ui fd escaped root",
+            ));
+        }
+    }
+
+    // Re-canonicalize `file_c` and confirm it still stays under `root_c` with
+    // the exact same (dev, ino) as the opened fd. This protects non-Linux Unix
+    // (without /proc) and adds defense-in-depth on Linux: if an intermediate
+    // directory was swapped out before open, either `post_c` now resolves
+    // outside `root_c` (rejected), or if swapped back after open, the in-root
+    // target has a different (dev, ino) than `fd_id` (rejected).
+    let post_c = file_c.canonicalize()?;
+    if !post_c.starts_with(root_c) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "re-canonicalized ui path escaped root",
+        ));
+    }
+    let post_meta = std::fs::symlink_metadata(&post_c)?;
+    if !post_meta.is_file() || (post_meta.dev(), post_meta.ino()) != fd_id {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "opened ui fd does not match canonical target",
+        ));
+    }
+
+    Ok(file)
+}
+
 fn read_ui_file_bounded(
-    path: &Path,
+    file: std::fs::File,
     max_bytes: usize,
 ) -> std::result::Result<Vec<u8>, UiReadError> {
-    let file = std::fs::File::open(path).map_err(UiReadError::Io)?;
     let meta = file.metadata().map_err(UiReadError::Io)?;
     if !meta.is_file() {
         return Err(UiReadError::Io(std::io::Error::new(
@@ -644,12 +737,59 @@ pub struct CacheNamespace {
     pub dns: Option<Value>,
 }
 
+const CACHE_TMP_FILE_MAX_ATTEMPTS: usize = 32;
+
+struct TempFileGuard(Option<PathBuf>);
+
+impl TempFileGuard {
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+fn create_private_cache_tmp_file(target: &Path) -> Result<(PathBuf, std::fs::File)> {
+    for _ in 0..CACHE_TMP_FILE_MAX_ATTEMPTS {
+        let mut rand_bytes = [0u8; 16];
+        rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut rand_bytes);
+        let mut candidate_os = target.as_os_str().to_os_string();
+        candidate_os.push(".tmp-");
+        candidate_os.push(hex::encode(rand_bytes));
+        let candidate = PathBuf::from(candidate_os);
+
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+        match opts.open(&candidate) {
+            Ok(file) => return Ok((candidate, file)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Err(anyhow!(
+        "failed to create unique cache temp file for '{}' after {} attempts",
+        target.display(),
+        CACHE_TMP_FILE_MAX_ATTEMPTS
+    ))
+}
+
 pub struct CacheStore {
     path: PathBuf,
     cache_id: String,
     inner: Mutex<HashMap<String, CacheNamespace>>,
-    /// Serializes flush(): concurrent flushes sharing one .tmp path
-    /// would otherwise interleave writes / rename a torn file.
+    /// Serializes flush(): preserves write/rename ordering so concurrent
+    /// updates cannot race and overwrite a newer snapshot with an older one.
     flush_lock: Mutex<()>,
 }
 
@@ -718,8 +858,9 @@ impl CacheStore {
         self.update(|ns| ns.dns = Some(snapshot))
     }
 
-    /// Atomic write: serialize all namespaces to `<path>.tmp`, fsync,
-    /// rename over `<path>`.
+    /// Atomic write: serialize all namespaces to a freshly created random
+    /// sibling `<path>.tmp-<hex>` (`O_EXCL` + `O_NOFOLLOW` + `0600` on Unix),
+    /// fsync, and atomically rename over `<path>`.
     pub fn flush(&self) -> Result<()> {
         let _flush_guard = self.flush_lock.lock().unwrap();
         let data = {
@@ -746,14 +887,16 @@ impl CacheStore {
                 std::fs::create_dir_all(parent)?;
             }
         }
-        let tmp = format!("{}.tmp", self.path.display());
+        let (tmp_path, file) = create_private_cache_tmp_file(&self.path)?;
+        let mut tmp_guard = TempFileGuard(Some(tmp_path.clone()));
         {
             use std::io::Write;
-            let mut f = std::fs::File::create(&tmp)?;
+            let mut f = file;
             f.write_all(&data)?;
             f.sync_all()?;
         }
-        std::fs::rename(&tmp, &self.path)?;
+        std::fs::rename(&tmp_path, &self.path)?;
+        tmp_guard.disarm();
         Ok(())
     }
 }
@@ -1917,7 +2060,17 @@ impl ClashApi {
                 &json!({ "message": "too many concurrent external_ui file reads" }),
             );
         };
-        let body = match read_ui_file_bounded(&file_c, max_file_bytes) {
+        #[cfg(unix)]
+        let opened = match open_verified_ui_file(&root_c, &file_c) {
+            Ok(f) => f,
+            Err(_) => return HttpResponse::not_found("not found"),
+        };
+        #[cfg(not(unix))]
+        let opened = match std::fs::File::open(&file_c) {
+            Ok(f) => f,
+            Err(e) => return HttpResponse::bad_request(&format!("external_ui read: {e}")),
+        };
+        let body = match read_ui_file_bounded(opened, max_file_bytes) {
             Ok(b) => b,
             Err(UiReadError::TooLarge { max_bytes }) => {
                 return HttpResponse::json(
@@ -4615,6 +4768,176 @@ mod tests {
             assert!(live_link.symlink_metadata().is_ok());
             assert_eq!(std::fs::read(&sentinel).unwrap(), b"untouched");
         }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cache_flush_ignores_preexisting_tmp_symlink_and_writes_0600() {
+        use std::os::unix::fs::{symlink, PermissionsExt as _};
+
+        let base = std::env::temp_dir().join(format!(
+            "sb-cache-flush-sec-{}-{}",
+            std::process::id(),
+            UI_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+
+        let victim = base.join("victim.txt");
+        let victim_bytes = b"victim-content-must-stay-intact";
+        std::fs::write(&victim, victim_bytes).unwrap();
+
+        let cache_path = base.join("cache.db");
+        let fixed_tmp_link = base.join("cache.db.tmp");
+        symlink(&victim, &fixed_tmp_link).unwrap();
+
+        let cache_path_s = cache_path.to_string_lossy().to_string();
+        let store = CacheStore::open(&cache_path_s, "sec-ns").unwrap();
+        store.set_mode("global").unwrap();
+        store.flush().unwrap();
+
+        // Pre-existing `<cache>.tmp` symlink must not be followed or deleted; victim is intact.
+        assert_eq!(std::fs::read(&victim).unwrap(), victim_bytes);
+        assert!(std::fs::symlink_metadata(&fixed_tmp_link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+
+        // Cache file itself is written with mode 0600 and reloads cleanly.
+        let cache_meta = std::fs::symlink_metadata(&cache_path).unwrap();
+        assert!(cache_meta.is_file() && !cache_meta.file_type().is_symlink());
+        assert_eq!(cache_meta.permissions().mode() & 0o777, 0o600);
+
+        let reopened = CacheStore::open(&cache_path_s, "sec-ns").unwrap();
+        assert_eq!(reopened.namespace().mode.as_deref(), Some("global"));
+
+        // No stray `.tmp-*` temp files left behind.
+        let leftover_random_tmp = std::fs::read_dir(&base).unwrap().any(|entry| {
+            entry
+                .ok()
+                .and_then(|e| e.file_name().into_string().ok())
+                .is_some_and(|n| n.starts_with("cache.db.tmp-"))
+        });
+        assert!(!leftover_random_tmp, "random temp file must be cleaned up");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn serve_ui_rejects_outside_symlink_but_serves_inside_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let base = std::env::temp_dir().join(format!(
+            "sb-ui-symlink-sec-{}-{}",
+            std::process::id(),
+            UI_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let ui_root = base.join("ui");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&ui_root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let secret = b"OUTSIDE_SECRET_CONTENT_DO_NOT_LEAK";
+        let outside_file = outside.join("secret.txt");
+        std::fs::write(&outside_file, secret).unwrap();
+
+        let inside_file = ui_root.join("real.html");
+        std::fs::write(&inside_file, b"<h1>inside ok</h1>").unwrap();
+
+        symlink(&outside_file, ui_root.join("escape.txt")).unwrap();
+        symlink(&inside_file, ui_root.join("inside-link.html")).unwrap();
+        symlink(Path::new("real.html"), ui_root.join("rel-link.html")).unwrap();
+
+        let cfg = json!({
+            "experimental": {
+                "clash_api": {
+                    "external_controller": "127.0.0.1:0",
+                    "external_ui": ui_root.to_str().unwrap()
+                }
+            },
+            "outbounds": [{ "type": "direct", "tag": "direct" }]
+        });
+        let api = ClashApi::from_config(&cfg, Registry::default())
+            .unwrap()
+            .unwrap();
+
+        let resp_escape = api.serve_ui("/ui/escape.txt");
+        assert_eq!(resp_escape.status, 404);
+        let escape_body = String::from_utf8_lossy(resp_escape.body.as_deref().unwrap_or(&[]));
+        assert!(!escape_body.contains("OUTSIDE_SECRET_CONTENT_DO_NOT_LEAK"));
+
+        for path in ["/ui/inside-link.html", "/ui/rel-link.html"] {
+            let resp_ok = api.serve_ui(path);
+            assert_eq!(resp_ok.status, 200, "inside symlink {path} should serve");
+            assert_eq!(
+                resp_ok.body.as_deref(),
+                Some(b"<h1>inside ok</h1>".as_slice())
+            );
+            assert_eq!(resp_ok.content_type, Some("text/html; charset=utf-8"));
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_verified_ui_file_blocks_toctou_symlink_swap() {
+        use std::os::unix::fs::symlink;
+
+        let base = std::env::temp_dir().join(format!(
+            "sb-ui-toctou-sec-{}-{}",
+            std::process::id(),
+            UI_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let ui_root = base.join("ui");
+        let ui_sub = ui_root.join("sub");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&ui_sub).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let outside_leaf = outside.join("secret.txt");
+        std::fs::write(&outside_leaf, b"TOCTOU_OUTSIDE_SECRET_LEAF").unwrap();
+        let outside_nested = outside.join("nested.txt");
+        std::fs::write(&outside_nested, b"TOCTOU_OUTSIDE_SECRET_NESTED").unwrap();
+
+        let real_leaf = ui_root.join("page.txt");
+        std::fs::write(&real_leaf, b"safe-leaf-content").unwrap();
+        let real_nested = ui_sub.join("nested.txt");
+        std::fs::write(&real_nested, b"safe-nested-content").unwrap();
+
+        let root_c = ui_root.canonicalize().unwrap();
+        let leaf_c = real_leaf.canonicalize().unwrap();
+        let nested_c = real_nested.canonicalize().unwrap();
+
+        // Legitimate canonical paths open and read cleanly before any swap.
+        let ok_leaf = open_verified_ui_file(&root_c, &leaf_c).unwrap();
+        assert_eq!(
+            read_ui_file_bounded(ok_leaf, 1024).unwrap(),
+            b"safe-leaf-content"
+        );
+        let ok_nested = open_verified_ui_file(&root_c, &nested_c).unwrap();
+        assert_eq!(
+            read_ui_file_bounded(ok_nested, 1024).unwrap(),
+            b"safe-nested-content"
+        );
+
+        // 1. Leaf TOCTOU: replace canonical file path with symlink pointing outside root_c.
+        std::fs::remove_file(&leaf_c).unwrap();
+        symlink(&outside_leaf, &leaf_c).unwrap();
+        assert!(
+            open_verified_ui_file(&root_c, &leaf_c).is_err(),
+            "leaf symlink swap after canonicalize must be rejected"
+        );
+
+        // 2. Intermediate-directory TOCTOU: replace canonical subdir with symlink to outside dir.
+        std::fs::remove_dir_all(&ui_sub).unwrap();
+        symlink(&outside, &ui_sub).unwrap();
+        assert!(
+            open_verified_ui_file(&root_c, &nested_c).is_err(),
+            "intermediate dir symlink swap after canonicalize must be rejected"
+        );
 
         let _ = std::fs::remove_dir_all(&base);
     }
