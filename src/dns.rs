@@ -30,7 +30,9 @@ use rand::Rng;
 use regex::Regex;
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, RootCertStore};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex, Once};
@@ -181,7 +183,7 @@ impl HostsTable {
 }
 
 /// EDNS0 Client Subnet (RFC 7871) option payload.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 struct ClientSubnet {
     family: u16, // 1 = IPv4, 2 = IPv6
     source_prefix: u8,
@@ -261,10 +263,124 @@ type WireCacheKey = (
     bool,
 );
 
+/// On-disk DNS cache snapshot version (`experimental.cache_file.store_dns`).
+const DNS_CACHE_PERSIST_VERSION: u32 = 1;
+
+#[derive(Clone, Serialize, Deserialize)]
+struct PersistedLookupKey {
+    server_key: String,
+    strategy: String,
+    host: String,
+    ecs: Option<ClientSubnet>,
+    rewrite_ttl: Option<u32>,
+}
+
+impl PersistedLookupKey {
+    fn from_key(key: &LookupCacheKey) -> Self {
+        Self {
+            server_key: key.0.clone(),
+            strategy: key.1.clone(),
+            host: key.2.clone(),
+            ecs: key.3.clone(),
+            rewrite_ttl: key.4,
+        }
+    }
+
+    fn into_key(self) -> LookupCacheKey {
+        (
+            self.server_key,
+            self.strategy,
+            self.host,
+            self.ecs,
+            self.rewrite_ttl,
+        )
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct PersistedWireKey {
+    server_key: String,
+    qtype: u16,
+    qclass: u16,
+    qname: String,
+    ecs: Option<ClientSubnet>,
+    rewrite_ttl: Option<u32>,
+    edns: Option<(bool, u16)>,
+    rd: bool,
+    ad: bool,
+    cd: bool,
+}
+
+impl PersistedWireKey {
+    fn from_key(key: &WireCacheKey) -> Self {
+        Self {
+            server_key: key.0.clone(),
+            qtype: key.1,
+            qclass: key.2,
+            qname: key.3.clone(),
+            ecs: key.4.clone(),
+            rewrite_ttl: key.5,
+            edns: key.6,
+            rd: key.7,
+            ad: key.8,
+            cd: key.9,
+        }
+    }
+
+    fn into_key(self) -> WireCacheKey {
+        (
+            self.server_key,
+            self.qtype,
+            self.qclass,
+            self.qname,
+            self.ecs,
+            self.rewrite_ttl,
+            self.edns,
+            self.rd,
+            self.ad,
+            self.cd,
+        )
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct PersistedLookupEntry {
+    key: PersistedLookupKey,
+    ips: Vec<IpAddr>,
+    inserted_at_ms: u64,
+    expires_at_ms: u64,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct PersistedWireEntry {
+    key: PersistedWireKey,
+    response: Vec<u8>,
+    inserted_at_ms: u64,
+    expires_at_ms: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+struct PersistedDnsCache {
+    version: u32,
+    lookup: Vec<PersistedLookupEntry>,
+    wire: Vec<PersistedWireEntry>,
+}
+
+fn unix_time_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis().min(u64::MAX as u128) as u64)
+        .unwrap_or(0)
+}
+
 struct TimedEntry<V> {
     value: V,
     inserted_at: Instant,
     expires_at: Instant,
+    /// Age inherited from a restored persistent entry. Kept separately so
+    /// restored entries do not require `Instant` to represent process
+    /// downtime (which would underflow after a reboot).
+    age_offset: Duration,
     seq: u64,
 }
 
@@ -312,7 +428,12 @@ impl<K: Eq + std::hash::Hash + Clone, V: Clone> BoundedCache<K, V> {
         let (val, age) = {
             let entry = self.map.get_mut(key)?;
             entry.seq = seq;
-            (entry.value.clone(), now.duration_since(entry.inserted_at))
+            (
+                entry.value.clone(),
+                entry
+                    .age_offset
+                    .saturating_add(now.duration_since(entry.inserted_at)),
+            )
         };
         self.order.push_back((seq, key.clone()));
         let len = self.map.len();
@@ -326,18 +447,61 @@ impl<K: Eq + std::hash::Hash + Clone, V: Clone> BoundedCache<K, V> {
         }
         let inserted_at = Instant::now();
         let expires_at = inserted_at + ttl;
+        self.insert_entry(
+            key,
+            TimedEntry {
+                value,
+                inserted_at,
+                expires_at,
+                age_offset: Duration::ZERO,
+                seq: 0,
+            },
+            capacity,
+        );
+    }
+
+    /// Restore an entry persisted with wall-clock timestamps. `expired` is
+    /// preserved as an immediately-expired entry for `disable_expire=true`.
+    fn insert_restored(
+        &mut self,
+        key: K,
+        value: V,
+        age: Duration,
+        remaining: Duration,
+        expired: bool,
+        capacity: usize,
+    ) {
+        if capacity == 0 {
+            return;
+        }
+        let now = Instant::now();
+        let expires_at = if expired {
+            now
+        } else {
+            // Cap restored TTL so crafted/corrupt timestamps (e.g. u64::MAX)
+            // never panic Instant::add.
+            let capped = remaining.min(Duration::from_secs(i32::MAX as u64));
+            now.checked_add(capped).unwrap_or(now)
+        };
+        self.insert_entry(
+            key,
+            TimedEntry {
+                value,
+                inserted_at: now,
+                expires_at,
+                age_offset: age,
+                seq: 0,
+            },
+            capacity,
+        );
+    }
+
+    fn insert_entry(&mut self, key: K, mut entry: TimedEntry<V>, capacity: usize) {
         self.use_seq = self.use_seq.wrapping_add(1);
         let seq = self.use_seq;
+        entry.seq = seq;
         if self.map.contains_key(&key) {
-            self.map.insert(
-                key.clone(),
-                TimedEntry {
-                    value,
-                    inserted_at,
-                    expires_at,
-                    seq,
-                },
-            );
+            self.map.insert(key.clone(), entry);
             self.order.push_back((seq, key));
             self.compact(capacity);
             return;
@@ -352,15 +516,7 @@ impl<K: Eq + std::hash::Hash + Clone, V: Clone> BoundedCache<K, V> {
             }
         }
         self.order.push_back((seq, key.clone()));
-        self.map.insert(
-            key,
-            TimedEntry {
-                value,
-                inserted_at,
-                expires_at,
-                seq,
-            },
-        );
+        self.map.insert(key, entry);
         self.compact(capacity);
     }
 }
@@ -372,6 +528,11 @@ struct DnsCache {
     capacity: usize,
     lookup: Mutex<BoundedCache<LookupCacheKey, Vec<IpAddr>>>,
     wire: Mutex<BoundedCache<WireCacheKey, Vec<u8>>>,
+    /// `experimental.cache_file.store_dns` sink. Writes are coalesced by the
+    /// Clash API saver; mutations only mark dirty + wake it.
+    persist_enabled: AtomicBool,
+    persist_generation: AtomicU64,
+    persist_notify: tokio::sync::Notify,
 }
 
 impl DnsCache {
@@ -388,7 +549,137 @@ impl DnsCache {
             capacity,
             lookup: Mutex::new(BoundedCache::default()),
             wire: Mutex::new(BoundedCache::default()),
+            persist_enabled: AtomicBool::new(false),
+            persist_generation: AtomicU64::new(0),
+            persist_notify: tokio::sync::Notify::new(),
         }
+    }
+
+    fn enable_persistence(&self) {
+        self.persist_enabled.store(true, Ordering::SeqCst);
+    }
+
+    fn mark_dirty(&self) {
+        if self.persist_enabled.load(Ordering::SeqCst) {
+            self.persist_generation.fetch_add(1, Ordering::SeqCst);
+            self.persist_notify.notify_one();
+        }
+    }
+
+    fn snapshot(&self) -> PersistedDnsCache {
+        let now_i = Instant::now();
+        let now_ms = unix_time_ms();
+        let mut lookup = Vec::new();
+        let mut wire = Vec::new();
+        if !self.disable_cache {
+            for (key, entry) in &self
+                .lookup
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .map
+            {
+                if !self.disable_expire && now_i >= entry.expires_at {
+                    continue;
+                }
+                let age = entry
+                    .age_offset
+                    .saturating_add(now_i.saturating_duration_since(entry.inserted_at));
+                let age_ms = age.as_millis().min(u64::MAX as u128) as u64;
+                let remaining = entry.expires_at.saturating_duration_since(now_i);
+                let remaining_ms = remaining.as_millis().min(u64::MAX as u128) as u64;
+                lookup.push(PersistedLookupEntry {
+                    key: PersistedLookupKey::from_key(key),
+                    ips: entry.value.clone(),
+                    inserted_at_ms: now_ms.saturating_sub(age_ms),
+                    expires_at_ms: now_ms.saturating_add(remaining_ms),
+                });
+            }
+            for (key, entry) in &self.wire.lock().unwrap_or_else(|e| e.into_inner()).map {
+                if !self.disable_expire && now_i >= entry.expires_at {
+                    continue;
+                }
+                let age = entry
+                    .age_offset
+                    .saturating_add(now_i.saturating_duration_since(entry.inserted_at));
+                let age_ms = age.as_millis().min(u64::MAX as u128) as u64;
+                let remaining = entry.expires_at.saturating_duration_since(now_i);
+                let remaining_ms = remaining.as_millis().min(u64::MAX as u128) as u64;
+                wire.push(PersistedWireEntry {
+                    key: PersistedWireKey::from_key(key),
+                    response: entry.value.clone(),
+                    inserted_at_ms: now_ms.saturating_sub(age_ms),
+                    expires_at_ms: now_ms.saturating_add(remaining_ms),
+                });
+            }
+        }
+        PersistedDnsCache {
+            version: DNS_CACHE_PERSIST_VERSION,
+            lookup,
+            wire,
+        }
+    }
+
+    fn restore(&self, snap: &PersistedDnsCache) -> Result<usize> {
+        if snap.version != DNS_CACHE_PERSIST_VERSION {
+            return Err(anyhow!(
+                "cache_file dns snapshot version {} unsupported (expected {DNS_CACHE_PERSIST_VERSION})",
+                snap.version
+            ));
+        }
+        if self.disable_cache || self.capacity == 0 {
+            return Ok(0);
+        }
+        let now_ms = unix_time_ms();
+        let mut restored = 0usize;
+        {
+            let mut guard = self.lookup.lock().unwrap_or_else(|e| e.into_inner());
+            for entry in &snap.lookup {
+                if entry.inserted_at_ms > entry.expires_at_ms {
+                    continue;
+                }
+                let expired = entry.expires_at_ms <= now_ms;
+                if expired && !self.disable_expire {
+                    continue;
+                }
+                let age = Duration::from_millis(now_ms.saturating_sub(entry.inserted_at_ms));
+                let remaining =
+                    Duration::from_millis(entry.expires_at_ms.saturating_sub(now_ms));
+                guard.insert_restored(
+                    entry.key.clone().into_key(),
+                    entry.ips.clone(),
+                    age,
+                    remaining,
+                    expired,
+                    self.capacity,
+                );
+                restored += 1;
+            }
+        }
+        {
+            let mut guard = self.wire.lock().unwrap_or_else(|e| e.into_inner());
+            for entry in &snap.wire {
+                if entry.inserted_at_ms > entry.expires_at_ms {
+                    continue;
+                }
+                let expired = entry.expires_at_ms <= now_ms;
+                if expired && !self.disable_expire {
+                    continue;
+                }
+                let age = Duration::from_millis(now_ms.saturating_sub(entry.inserted_at_ms));
+                let remaining =
+                    Duration::from_millis(entry.expires_at_ms.saturating_sub(now_ms));
+                guard.insert_restored(
+                    entry.key.clone().into_key(),
+                    entry.response.clone(),
+                    age,
+                    remaining,
+                    expired,
+                    self.capacity,
+                );
+                restored += 1;
+            }
+        }
+        Ok(restored)
     }
 
     fn server_key(&self, server_tag: &str) -> String {
@@ -412,12 +703,17 @@ impl DnsCache {
             return;
         }
         let mut guard = self.lookup.lock().unwrap_or_else(|e| e.into_inner());
+        if self.capacity == 0 {
+            return;
+        }
         guard.insert(
             key,
             ips,
             Duration::from_secs(ttl_secs as u64),
             self.capacity,
         );
+        drop(guard);
+        self.mark_dirty();
     }
 
     fn get_wire(&self, key: &WireCacheKey) -> Option<(Vec<u8>, Duration)> {
@@ -433,12 +729,17 @@ impl DnsCache {
             return;
         }
         let mut guard = self.wire.lock().unwrap_or_else(|e| e.into_inner());
+        if self.capacity == 0 {
+            return;
+        }
         guard.insert(
             key,
             resp,
             Duration::from_secs(ttl_secs as u64),
             self.capacity,
         );
+        drop(guard);
+        self.mark_dirty();
     }
 }
 
@@ -1191,6 +1492,67 @@ impl DnsClient {
             }
         }
         n
+    }
+
+    /// Serialize the DNS response caches for `experimental.cache_file.store_dns`.
+    pub(crate) fn dns_cache_snapshot_json(&self) -> Result<Value> {
+        serde_json::to_value(self.cache.snapshot())
+            .map_err(|e| anyhow!("cache_file: serialize dns cache: {e}"))
+    }
+
+    /// Restore DNS response caches persisted by `store_dns`. Returns the number
+    /// of restored (non-expired, or retained when `disable_expire`) entries.
+    pub(crate) fn restore_dns_cache_json(&self, value: &Value) -> Result<usize> {
+        let snap: PersistedDnsCache = serde_json::from_value(value.clone())
+            .map_err(|e| anyhow!("cache_file: invalid dns cache snapshot: {e}"))?;
+        self.cache.restore(&snap)
+    }
+
+    /// Enable DNS cache persistence notifications; subsequent inserts wake the saver.
+    pub(crate) fn enable_cache_persistence(&self) {
+        self.cache.enable_persistence();
+    }
+
+    pub(crate) fn dns_cache_generation(&self) -> u64 {
+        self.cache.persist_generation.load(Ordering::SeqCst)
+    }
+
+    /// Wait until the DNS cache generation moves past `last`.
+    pub(crate) async fn wait_dns_cache_generation(&self, last: u64) -> u64 {
+        loop {
+            let notified = self.cache.persist_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let current = self.cache.persist_generation.load(Ordering::SeqCst);
+            if current != last {
+                return current;
+            }
+            notified.await;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seed_lookup_cache_for_test(&self, host: &str, ips: Vec<IpAddr>, ttl_secs: u32) {
+        let key: LookupCacheKey = (
+            String::new(),
+            self.default_strategy.clone(),
+            host.to_string(),
+            None,
+            None,
+        );
+        self.cache.put_lookup(key, ips, ttl_secs);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn get_lookup_cache_for_test(&self, host: &str) -> Option<Vec<IpAddr>> {
+        let key: LookupCacheKey = (
+            String::new(),
+            self.default_strategy.clone(),
+            host.to_string(),
+            None,
+            None,
+        );
+        self.cache.get_lookup(&key)
     }
 
     pub async fn lookup(&self, host: &str) -> Result<Vec<IpAddr>> {
@@ -6348,5 +6710,101 @@ mod tests {
             err.to_string().contains("unsupported dns server type"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn store_dns_snapshot_round_trip_restores_lookup_cache() {
+        let cfg = json!({
+            "dns": {
+                "servers": [{ "tag": "x", "address": "127.0.0.1" }]
+            }
+        });
+        let first = DnsClient::new(&cfg).unwrap();
+        let key: LookupCacheKey = (
+            String::new(),
+            first.default_strategy.clone(),
+            "store-dns.example".to_string(),
+            None,
+            None,
+        );
+        let ips: Vec<IpAddr> = vec!["192.0.2.7".parse().unwrap()];
+        first.cache.put_lookup(key.clone(), ips.clone(), 300);
+        let snap = first.dns_cache_snapshot_json().unwrap();
+        assert_eq!(snap["version"], 1);
+        assert_eq!(snap["lookup"].as_array().unwrap().len(), 1);
+
+        let second = DnsClient::new(&cfg).unwrap();
+        assert_eq!(second.restore_dns_cache_json(&snap).unwrap(), 1);
+        assert_eq!(second.cache.get_lookup(&key), Some(ips.clone()));
+
+        let mut stale = snap;
+        // Both timestamps in the past with inserted_at_ms <= expires_at_ms
+        // (inverted timestamps are rejected as corrupt even when disable_expire=true).
+        stale["lookup"][0]["inserted_at_ms"] = json!(1);
+        stale["lookup"][0]["expires_at_ms"] = json!(2);
+        let third = DnsClient::new(&cfg).unwrap();
+        // Default config has disable_expire=false, so expired entries are dropped.
+        assert_eq!(third.restore_dns_cache_json(&stale).unwrap(), 0);
+        assert!(third.cache.get_lookup(&key).is_none());
+
+        // disable_expire=true retains expired entries on restore.
+        let cfg_no_expire = json!({
+            "dns": {
+                "servers": [{ "tag": "x", "address": "127.0.0.1" }],
+                "disable_expire": true
+            }
+        });
+        let fourth = DnsClient::new(&cfg_no_expire).unwrap();
+        assert_eq!(fourth.restore_dns_cache_json(&stale).unwrap(), 1);
+        assert_eq!(fourth.cache.get_lookup(&key), Some(ips));
+    }
+
+    #[test]
+    fn store_dns_wire_cache_round_trip_and_corrupt_snapshots_do_not_panic() {
+        let cfg = json!({
+            "dns": {
+                "servers": [{ "tag": "x", "address": "127.0.0.1" }]
+            }
+        });
+        let first = DnsClient::new(&cfg).unwrap();
+        let wkey: WireCacheKey = (
+            String::new(),
+            1,
+            1,
+            "wire.example.".to_string(),
+            None,
+            None,
+            None,
+            true,
+            false,
+            false,
+        );
+        let resp_bytes = vec![0x12, 0x34, 0x81, 0x80, 0x00, 0x01, 0x00, 0x01];
+        first.cache.put_wire(wkey.clone(), resp_bytes.clone(), 600);
+        let mut snap = first.dns_cache_snapshot_json().unwrap();
+        assert_eq!(snap["wire"].as_array().unwrap().len(), 1);
+
+        let second = DnsClient::new(&cfg).unwrap();
+        assert_eq!(second.restore_dns_cache_json(&snap).unwrap(), 1);
+        let (restored_bytes, _age) = second.cache.get_wire(&wkey).expect("wire entry restored");
+        assert_eq!(restored_bytes, resp_bytes);
+
+        // Extreme expires_at_ms (u64::MAX) must not panic Instant::add.
+        snap["wire"][0]["expires_at_ms"] = json!(u64::MAX);
+        let third = DnsClient::new(&cfg).unwrap();
+        assert_eq!(third.restore_dns_cache_json(&snap).unwrap(), 1);
+        assert!(third.cache.get_wire(&wkey).is_some());
+
+        // Inverted timestamps (inserted > expires) are silently skipped.
+        snap["wire"][0]["inserted_at_ms"] = json!(u64::MAX);
+        snap["wire"][0]["expires_at_ms"] = json!(100);
+        let fourth = DnsClient::new(&cfg).unwrap();
+        assert_eq!(fourth.restore_dns_cache_json(&snap).unwrap(), 0);
+
+        // Unsupported version / malformed JSON return Err without panicking.
+        assert!(fourth
+            .restore_dns_cache_json(&json!({"version": 99, "lookup": [], "wire": []}))
+            .is_err());
+        assert!(fourth.restore_dns_cache_json(&json!("corrupt")).is_err());
     }
 }

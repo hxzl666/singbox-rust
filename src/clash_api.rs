@@ -31,8 +31,11 @@
 //! - `DELETE /connections/{id}` — closes a single live metered relay (204,
 //!   or 404 if not found)
 //! - `GET /ui/*` — static `external_ui` directory (traversal-guarded,
-//!   served without auth like mihomo; download is not implemented and
-//!   `external_ui_download_url` is rejected at config time)
+//!   served without auth like mihomo; when `external_ui` is missing or empty,
+//!   auto-downloads and extracts `external_ui_download_url` or default
+//!   metacubexd `gh-pages.zip` over direct HTTP/HTTPS with zip-slip/zip-bomb
+//!   guards; `external_ui_download_detour` and `external_ui_http_client`
+//!   remain explicit rejections)
 //! - `OPTIONS *` — CORS preflight honoring `access_control_allow_origin` and
 //!   `access_control_allow_private_network`
 //!
@@ -53,9 +56,10 @@
 //!
 //! Cache file (`experimental.cache_file`, incl. legacy `clash_api`
 //! store_*/cache_file/cache_id migration via `crate::compat`): atomic
-//! JSON store namespaced by `cache_id`, persisting mode, selector choices
-//! and FakeIP mappings. Corrupt files are moved aside, never silently
-//! discarded. On-disk format is this kernel's JSON, not upstream bbolt.
+//! JSON store namespaced by `cache_id`, persisting mode, selector choices,
+//! FakeIP mappings, and DNS cache (`store_dns`). Corrupt files are moved
+//! aside, never silently discarded. On-disk format is this kernel's JSON,
+//! not upstream bbolt.
 //!
 //! Explicitly unimplemented (`501 Not Implemented` JSON, never fake success):
 //! - `PUT /configs` — config reload not implemented (API-01; was unconditional 204)
@@ -87,6 +91,404 @@ const MAX_WS_CLIENT_FRAME: usize = 64 * 1024;
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Default upstream sing-box 1.14 `external_ui_download_url` (metacubexd).
+pub const DEFAULT_EXTERNAL_UI_DOWNLOAD_URL: &str =
+    "https://github.com/MetaCubeX/metacubexd/archive/refs/heads/gh-pages.zip";
+const MAX_UI_ZIP_BYTES: usize = 32 * 1024 * 1024;
+const MAX_UI_ZIP_ENTRIES: usize = 4096;
+const MAX_UI_SINGLE_FILE_BYTES: usize = 32 * 1024 * 1024;
+const MAX_UI_TOTAL_UNCOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
+
+// ---------------------------------------------------------------------------
+// External UI auto-download & safe pure-Rust ZIP extraction
+// ---------------------------------------------------------------------------
+
+fn read_u16_le(data: &[u8], off: usize) -> u16 {
+    u16::from_le_bytes([data[off], data[off + 1]])
+}
+
+fn read_u32_le(data: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes([data[off], data[off + 1], data[off + 2], data[off + 3]])
+}
+
+fn find_zip_eocd(data: &[u8]) -> Result<usize> {
+    if data.len() < 22 {
+        return Err(anyhow!("invalid zip: archive too short ({} bytes)", data.len()));
+    }
+    let min_off = data.len().saturating_sub(22 + 65_535);
+    for i in (min_off..=data.len() - 22).rev() {
+        if &data[i..i + 4] == b"PK\x05\x06" {
+            let comment_len = read_u16_le(data, i + 20) as usize;
+            if i + 22 + comment_len == data.len() {
+                return Ok(i);
+            }
+        }
+    }
+    Err(anyhow!(
+        "invalid zip: end of central directory record not found"
+    ))
+}
+
+/// Validate a ZIP entry path and convert it into a safe relative `PathBuf`.
+/// Rejects parent traversal (`..`), absolute paths, backslashes, NUL bytes,
+/// and Windows drive prefixes.
+fn sanitize_zip_entry_path(name: &str) -> Result<(PathBuf, bool)> {
+    if name.is_empty() {
+        return Err(anyhow!("invalid zip: empty entry name"));
+    }
+    if name.contains('\0') {
+        return Err(anyhow!("zip slip rejected: entry name contains NUL byte"));
+    }
+    if name.contains('\\') {
+        return Err(anyhow!(
+            "zip slip rejected: entry '{name}' contains backslash"
+        ));
+    }
+    if name.starts_with('/') {
+        return Err(anyhow!(
+            "zip slip rejected: entry '{name}' is an absolute path"
+        ));
+    }
+    if name.len() >= 2 && name.as_bytes()[1] == b':' {
+        return Err(anyhow!(
+            "zip slip rejected: entry '{name}' contains drive prefix"
+        ));
+    }
+    let is_dir = name.ends_with('/');
+    let mut rel = PathBuf::new();
+    for seg in name.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            return Err(anyhow!(
+                "zip slip rejected: entry '{name}' contains parent directory traversal"
+            ));
+        }
+        let mut comps = Path::new(seg).components();
+        match (comps.next(), comps.next()) {
+            (Some(std::path::Component::Normal(_)), None) => rel.push(seg),
+            _ => {
+                return Err(anyhow!(
+                    "zip slip rejected: entry '{name}' contains non-normal path segment '{seg}'"
+                ));
+            }
+        }
+    }
+    Ok((rel, is_dir))
+}
+
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+static UI_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn extract_zip_to_dir(data: &[u8], target_dir: &Path) -> Result<usize> {
+    extract_zip_to_dir_with_limits(
+        data,
+        target_dir,
+        MAX_UI_ZIP_ENTRIES,
+        MAX_UI_SINGLE_FILE_BYTES,
+        MAX_UI_TOTAL_UNCOMPRESSED_BYTES,
+    )
+}
+
+fn extract_zip_to_dir_with_limits(
+    data: &[u8],
+    target_dir: &Path,
+    max_entries: usize,
+    max_single_file: usize,
+    max_total_uncompressed: usize,
+) -> Result<usize> {
+    use std::io::Read as _;
+
+    let eocd_pos = find_zip_eocd(data)?;
+    let disk_num = read_u16_le(data, eocd_pos + 4);
+    let cd_disk = read_u16_le(data, eocd_pos + 6);
+    let entries_disk = read_u16_le(data, eocd_pos + 8);
+    let total_entries = read_u16_le(data, eocd_pos + 10);
+    let cd_size = read_u32_le(data, eocd_pos + 12) as usize;
+    let cd_offset = read_u32_le(data, eocd_pos + 16) as usize;
+
+    if disk_num != 0 || cd_disk != 0 || entries_disk != total_entries {
+        return Err(anyhow!("invalid zip: multi-disk archives are not supported"));
+    }
+    if total_entries == u16::MAX || cd_size == u32::MAX as usize || cd_offset == u32::MAX as usize {
+        return Err(anyhow!("invalid zip: ZIP64 archives are not supported"));
+    }
+    if (total_entries as usize) > max_entries {
+        return Err(anyhow!(
+            "zip bomb rejected: {total_entries} entries exceeds limit ({max_entries})"
+        ));
+    }
+    let cd_end = cd_offset
+        .checked_add(cd_size)
+        .filter(|&end| end <= eocd_pos)
+        .ok_or_else(|| anyhow!("invalid zip: central directory out of bounds"))?;
+
+    let resolved_target = if target_dir.exists() {
+        target_dir
+            .canonicalize()
+            .unwrap_or_else(|_| target_dir.to_path_buf())
+    } else {
+        target_dir.to_path_buf()
+    };
+    let parent = match resolved_target.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
+    std::fs::create_dir_all(&parent)?;
+    let base_name = resolved_target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty())
+        .unwrap_or("external_ui");
+    let seq = UI_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp_dir = parent.join(format!(".{base_name}.tmp-{}-{seq}", std::process::id()));
+    std::fs::create_dir_all(&tmp_dir)?;
+    let _cleanup = TempDirGuard(tmp_dir.clone());
+
+    let mut pos = cd_offset;
+    let mut total_uncompressed: usize = 0;
+    let mut extracted_files: usize = 0;
+
+    for _ in 0..total_entries {
+        if pos.checked_add(46).is_none_or(|end| end > cd_end) {
+            return Err(anyhow!("invalid zip: truncated central directory entry"));
+        }
+        if &data[pos..pos + 4] != b"PK\x01\x02" {
+            return Err(anyhow!(
+                "invalid zip: bad central directory header signature"
+            ));
+        }
+        let version_made_by = read_u16_le(data, pos + 4);
+        let flags = read_u16_le(data, pos + 8);
+        let method = read_u16_le(data, pos + 10);
+        let expected_crc = read_u32_le(data, pos + 16);
+        let comp_size = read_u32_le(data, pos + 20) as usize;
+        let uncomp_size = read_u32_le(data, pos + 24) as usize;
+        let name_len = read_u16_le(data, pos + 28) as usize;
+        let extra_len = read_u16_le(data, pos + 30) as usize;
+        let comment_len = read_u16_le(data, pos + 32) as usize;
+        let ext_attr = read_u32_le(data, pos + 38);
+        let lh_offset = read_u32_le(data, pos + 42) as usize;
+
+        let name_start = pos + 46;
+        let name_end = name_start
+            .checked_add(name_len)
+            .filter(|&e| e <= cd_end)
+            .ok_or_else(|| anyhow!("invalid zip: entry name out of bounds"))?;
+        let next_pos = name_end
+            .checked_add(extra_len)
+            .and_then(|v| v.checked_add(comment_len))
+            .filter(|&e| e <= cd_end)
+            .ok_or_else(|| anyhow!("invalid zip: entry extra/comment out of bounds"))?;
+        let name = std::str::from_utf8(&data[name_start..name_end])
+            .map_err(|_| anyhow!("invalid zip: entry name is not valid UTF-8"))?;
+        pos = next_pos;
+
+        if (flags & 0x0001) != 0 {
+            return Err(anyhow!(
+                "invalid zip: encrypted entry '{name}' is not supported"
+            ));
+        }
+        // Reject Unix symlinks (host OS 3, mode S_IFLNK = 0o120000).
+        if (version_made_by >> 8) == 3 && ((ext_attr >> 16) & 0o170000) == 0o120000 {
+            return Err(anyhow!(
+                "zip slip rejected: entry '{name}' is a symbolic link"
+            ));
+        }
+
+        let (rel, is_dir) = sanitize_zip_entry_path(name)?;
+        if is_dir {
+            if !rel.as_os_str().is_empty() {
+                std::fs::create_dir_all(tmp_dir.join(&rel))?;
+            }
+            continue;
+        }
+        if rel.as_os_str().is_empty() {
+            continue;
+        }
+
+        if uncomp_size > max_single_file {
+            return Err(anyhow!(
+                "zip bomb rejected: entry '{name}' ({uncomp_size} bytes) exceeds single-file limit ({max_single_file})"
+            ));
+        }
+        if total_uncompressed
+            .checked_add(uncomp_size)
+            .is_none_or(|t| t > max_total_uncompressed)
+        {
+            return Err(anyhow!(
+                "zip bomb rejected: archive uncompressed size exceeds limit ({max_total_uncompressed} bytes)"
+            ));
+        }
+
+        if lh_offset.checked_add(30).is_none_or(|e| e > cd_offset) {
+            return Err(anyhow!(
+                "invalid zip: local file header out of bounds for '{name}'"
+            ));
+        }
+        if &data[lh_offset..lh_offset + 4] != b"PK\x03\x04" {
+            return Err(anyhow!(
+                "invalid zip: bad local file header signature for '{name}'"
+            ));
+        }
+        let lh_name_len = read_u16_le(data, lh_offset + 26) as usize;
+        let lh_extra_len = read_u16_le(data, lh_offset + 28) as usize;
+        let data_start = lh_offset
+            .checked_add(30)
+            .and_then(|v| v.checked_add(lh_name_len))
+            .and_then(|v| v.checked_add(lh_extra_len))
+            .ok_or_else(|| anyhow!("invalid zip: local data offset overflow for '{name}'"))?;
+        let data_end = data_start
+            .checked_add(comp_size)
+            .filter(|&e| e <= cd_offset)
+            .ok_or_else(|| anyhow!("invalid zip: compressed data out of bounds for '{name}'"))?;
+        let compressed = &data[data_start..data_end];
+
+        let remaining_budget = max_total_uncompressed - total_uncompressed;
+        let entry_limit = max_single_file.min(remaining_budget);
+
+        let content: Vec<u8> = match method {
+            0 => {
+                if comp_size != uncomp_size {
+                    return Err(anyhow!(
+                        "invalid zip: stored entry '{name}' size mismatch ({comp_size} vs {uncomp_size})"
+                    ));
+                }
+                if comp_size > entry_limit {
+                    return Err(anyhow!(
+                        "zip bomb rejected: entry '{name}' exceeds size limit"
+                    ));
+                }
+                compressed.to_vec()
+            }
+            8 => {
+                // Bound actual decompressed bytes regardless of declared header size.
+                let mut dec = flate2::read::DeflateDecoder::new(compressed)
+                    .take((entry_limit as u64).saturating_add(1));
+                let mut out = Vec::with_capacity(uncomp_size.min(entry_limit).min(64 * 1024));
+                dec.read_to_end(&mut out)
+                    .map_err(|e| anyhow!("invalid zip: deflate failed for '{name}': {e}"))?;
+                if out.len() > entry_limit {
+                    return Err(anyhow!(
+                        "zip bomb rejected: deflated entry '{name}' exceeds size limit ({entry_limit} bytes)"
+                    ));
+                }
+                if out.len() != uncomp_size {
+                    return Err(anyhow!(
+                        "invalid zip: entry '{name}' uncompressed size mismatch (got {}, expected {uncomp_size})",
+                        out.len()
+                    ));
+                }
+                out
+            }
+            other => {
+                return Err(anyhow!(
+                    "invalid zip: entry '{name}' uses unsupported compression method {other}"
+                ));
+            }
+        };
+
+        let mut crc = flate2::Crc::new();
+        crc.update(&content);
+        if crc.sum() != expected_crc {
+            return Err(anyhow!(
+                "invalid zip: CRC-32 mismatch for entry '{name}'"
+            ));
+        }
+
+        total_uncompressed += content.len();
+        extracted_files += 1;
+
+        let dst = tmp_dir.join(&rel);
+        if let Some(dst_parent) = dst.parent() {
+            std::fs::create_dir_all(dst_parent)?;
+        }
+        std::fs::write(&dst, &content)?;
+    }
+
+    if extracted_files == 0 {
+        return Err(anyhow!("invalid zip: archive contains no files"));
+    }
+
+    // Unwrap a single top-level directory (GitHub archive zip convention, e.g.
+    // `metacubexd-gh-pages/index.html` -> `external_ui/index.html`).
+    let top_entries: Vec<std::fs::DirEntry> = std::fs::read_dir(&tmp_dir)?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let src_dir = if top_entries.len() == 1 && top_entries[0].file_type()?.is_dir() {
+        top_entries[0].path()
+    } else {
+        tmp_dir.clone()
+    };
+
+    if let Err(first_err) = std::fs::rename(&src_dir, &resolved_target) {
+        // Fallback when target is an existing empty directory on filesystems
+        // where rename over an existing directory is disallowed.
+        let still_empty = resolved_target.is_dir()
+            && std::fs::read_dir(&resolved_target)
+                .map(|mut d| d.next().is_none())
+                .unwrap_or(false);
+        if still_empty {
+            std::fs::remove_dir(&resolved_target)?;
+            std::fs::rename(&src_dir, &resolved_target)?;
+        } else {
+            return Err(first_err.into());
+        }
+    }
+
+    Ok(extracted_files)
+}
+
+fn dir_needs_ui_download(target: &Path) -> Result<bool> {
+    match std::fs::symlink_metadata(target) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(true),
+        Err(e) => Err(anyhow!("stat '{}': {e}", target.display())),
+        Ok(meta) => {
+            let is_dir = if meta.file_type().is_symlink() {
+                std::fs::metadata(target)
+                    .map_err(|e| anyhow!("stat symlink '{}': {e}", target.display()))?
+                    .is_dir()
+            } else {
+                meta.is_dir()
+            };
+            if !is_dir {
+                return Err(anyhow!(
+                    "external_ui '{}' exists and is not a directory",
+                    target.display()
+                ));
+            }
+            let mut entries = std::fs::read_dir(target)
+                .map_err(|e| anyhow!("read_dir '{}': {e}", target.display()))?;
+            Ok(entries.next().is_none())
+        }
+    }
+}
+
+fn download_and_extract_external_ui(target: &Path, url: &str) -> Result<bool> {
+    if !dir_needs_ui_download(target)? {
+        return Ok(false);
+    }
+    tracing::info!(
+        "clash_api: downloading external_ui from '{url}' to '{}'",
+        target.display()
+    );
+    let zip_bytes = crate::route::fetch_http_url_blocking(url, MAX_UI_ZIP_BYTES)
+        .map_err(|e| anyhow!("fetch '{url}': {e}"))?;
+    let files = extract_zip_to_dir(&zip_bytes, target)?;
+    tracing::info!(
+        "clash_api: extracted {files} external_ui files to '{}'",
+        target.display()
+    );
+    Ok(true)
+}
+
 // ---------------------------------------------------------------------------
 // Cache store
 // ---------------------------------------------------------------------------
@@ -96,6 +498,8 @@ pub struct CacheNamespace {
     pub mode: Option<String>,
     pub selected: HashMap<String, String>,
     pub fakeip: HashMap<String, String>,
+    /// `experimental.cache_file.store_dns` snapshot (versioned JSON value).
+    pub dns: Option<Value>,
 }
 
 pub struct CacheStore {
@@ -168,6 +572,9 @@ impl CacheStore {
     pub fn set_fakeip(&self, map: HashMap<String, String>) -> Result<()> {
         self.update(|ns| ns.fakeip = map)
     }
+    pub fn set_dns_cache(&self, snapshot: Value) -> Result<()> {
+        self.update(|ns| ns.dns = Some(snapshot))
+    }
 
     /// Atomic write: serialize all namespaces to `<path>.tmp`, fsync,
     /// rename over `<path>`.
@@ -185,6 +592,7 @@ impl CacheStore {
                         "mode": ns.mode,
                         "selected": ns.selected,
                         "fakeip": ns.fakeip,
+                        "dns": ns.dns,
                     }),
                 );
             }
@@ -218,6 +626,7 @@ fn parse_cache(raw: &[u8]) -> Result<HashMap<String, CacheNamespace>> {
                     .get("mode")
                     .and_then(|x| x.as_str())
                     .map(|x| x.to_string()),
+                dns: ns.get("dns").filter(|x| !x.is_null()).cloned(),
                 ..Default::default()
             };
             for (field, target) in [
@@ -258,6 +667,7 @@ pub const CLASH_API_KEYS: &[&str] = &[
 #[derive(Clone, Debug)]
 pub struct ClashApiConfig {
     pub external_controller: Option<String>,
+    pub external_ui_download_url: Option<String>,
     pub secret: Option<String>,
     pub default_mode: String,
     pub allow_origin: Vec<String>,
@@ -346,18 +756,35 @@ pub fn parse_and_validate(v: &Value) -> Result<ClashApiConfig> {
             _ => crate::validate::FieldType::Str,
         };
         crate::validate::check_field_type("experimental.clash_api", ks, val, ty)?;
-        // external_ui static serving and cache persistence are wired;
-        // only UI auto-download remains unimplemented (loud, not faked).
+        // external_ui static serving, UI auto-download via direct HTTP/HTTPS,
+        // and cache persistence are wired; custom download detour / http_client
+        // remain unimplemented (loud, not faked).
         if matches!(
             ks,
-            "external_ui_download_url" | "external_ui_download_detour" | "external_ui_http_client"
+            "external_ui_download_detour" | "external_ui_http_client"
         ) && is_non_default(val)
         {
             return Err(anyhow!(
-                "experimental.clash_api.{k} is not implemented in this kernel (UI auto-download; pre-populate external_ui directory)"
+                "experimental.clash_api.{k} is not implemented in this kernel (UI auto-download uses direct built-in HTTP/HTTPS only)"
             ));
         }
     }
+
+    let external_ui_download_url = match obj.get("external_ui_download_url") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if s.trim().is_empty() => None,
+        Some(Value::String(s)) => {
+            crate::route::validate_http_url(s).map_err(|e| {
+                anyhow!("experimental.clash_api.external_ui_download_url: {e}")
+            })?;
+            Some(s.clone())
+        }
+        Some(_) => {
+            return Err(anyhow!(
+                "experimental.clash_api.external_ui_download_url must be a string"
+            ))
+        }
+    };
 
     let external_controller = match obj.get("external_controller") {
         None | Some(Value::Null) => None,
@@ -436,6 +863,7 @@ pub fn parse_and_validate(v: &Value) -> Result<ClashApiConfig> {
 
     Ok(ClashApiConfig {
         external_controller,
+        external_ui_download_url,
         secret,
         default_mode,
         allow_origin,
@@ -547,6 +975,7 @@ pub struct ClashApi {
     rules: Vec<Value>,
     final_outbound: String,
     rate_sampler: crate::traffic::RateSampler,
+    ui_download_done: tokio::sync::watch::Sender<bool>,
 }
 
 impl ClashApi {
@@ -603,6 +1032,7 @@ impl ClashApi {
             Some(raw) => parse_and_validate(raw)?,
             None => ClashApiConfig {
                 external_controller: None,
+                external_ui_download_url: None,
                 secret: None,
                 default_mode: "rule".to_string(),
                 allow_origin: Vec::new(),
@@ -675,8 +1105,30 @@ impl ClashApi {
                     ),
                 }
             }
+            if compat.cache.store_dns {
+                match &router {
+                    Some(r) => {
+                        let dns = r.dns_client();
+                        if let Some(snapshot) = &ns.dns {
+                            match dns.restore_dns_cache_json(snapshot) {
+                                Ok(n) => tracing::debug!(
+                                    "cache_file: restored {n} dns cache entries"
+                                ),
+                                Err(e) => tracing::warn!(
+                                    "cache_file: ignored stored dns cache: {e}"
+                                ),
+                            }
+                        }
+                        dns.enable_cache_persistence();
+                    }
+                    None => tracing::warn!(
+                        "cache_file: store_dns set but no router wired; dns cache not persisted"
+                    ),
+                }
+            }
         }
         *mode.write().unwrap() = initial_mode;
+        let (ui_download_done, _) = tokio::sync::watch::channel(false);
         Ok(Some(Arc::new(Self {
             cfg: parsed,
             compat,
@@ -688,6 +1140,7 @@ impl ClashApi {
             rules,
             final_outbound,
             rate_sampler: crate::traffic::RateSampler::new(),
+            ui_download_done,
         })))
     }
 
@@ -696,6 +1149,7 @@ impl ClashApi {
     pub fn needs_serve(&self) -> bool {
         self.listen_addr().is_some()
             || (self.compat.cache.store_fakeip && self.store.is_some() && self.router.is_some())
+            || (self.compat.cache.store_dns && self.store.is_some() && self.router.is_some())
     }
 
     fn spawn_fakeip_saver(self: &Arc<Self>) {
@@ -716,6 +1170,109 @@ impl ClashApi {
         });
     }
 
+    fn spawn_dns_saver(self: &Arc<Self>) {
+        if !(self.compat.cache.store_dns && self.store.is_some() && self.router.is_some()) {
+            return;
+        }
+        let store = self.store.clone().unwrap();
+        let dns = self.router.clone().unwrap().dns_client();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval_at(
+                tokio::time::Instant::now() + Duration::from_secs(30),
+                Duration::from_secs(30),
+            );
+            let mut last_generation = dns.dns_cache_generation();
+            loop {
+                tokio::select! {
+                    _ = dns.wait_dns_cache_generation(last_generation) => {
+                        // Coalesce bursts into one write and absorb all changes
+                        // that arrive during the debounce window.
+                        tokio::time::sleep(Duration::from_millis(500)).await;
+                        last_generation = dns.dns_cache_generation();
+                    }
+                    _ = tick.tick() => {
+                        last_generation = dns.dns_cache_generation();
+                    }
+                }
+                match dns.dns_cache_snapshot_json() {
+                    Ok(snapshot) => {
+                        if let Err(e) = store.set_dns_cache(snapshot) {
+                            tracing::warn!("cache_file: persist dns cache: {e}");
+                        }
+                    }
+                    Err(e) => tracing::warn!("cache_file: snapshot dns cache: {e}"),
+                }
+            }
+        });
+    }
+
+    /// Write pending persisted cache state immediately (used on graceful shutdown).
+    pub fn flush_persisted_cache(&self) {
+        let (Some(store), Some(router)) = (&self.store, &self.router) else {
+            return;
+        };
+        if self.compat.cache.store_fakeip {
+            let snap = router.dns_client().fakeip_snapshot();
+            if !snap.is_empty() {
+                if let Err(e) = store.set_fakeip(snap) {
+                    tracing::warn!("cache_file: flush fakeip cache: {e}");
+                }
+            }
+        }
+        if self.compat.cache.store_dns {
+            match router.dns_client().dns_cache_snapshot_json() {
+                Ok(snapshot) => {
+                    if let Err(e) = store.set_dns_cache(snapshot) {
+                        tracing::warn!("cache_file: flush dns cache: {e}");
+                    }
+                }
+                Err(e) => tracing::warn!("cache_file: snapshot dns cache: {e}"),
+            }
+        }
+    }
+
+    /// Download and extract `external_ui` if configured and missing or empty.
+    /// Returns `Ok(true)` if downloaded and extracted, `Ok(false)` if skipped.
+    pub async fn ensure_external_ui(&self) -> Result<bool> {
+        if self.compat.external_ui.is_empty() {
+            return Ok(false);
+        }
+        let target = PathBuf::from(&self.compat.external_ui);
+        let url = if self.compat.external_ui_download_url.is_empty() {
+            DEFAULT_EXTERNAL_UI_DOWNLOAD_URL.to_string()
+        } else {
+            self.compat.external_ui_download_url.clone()
+        };
+        tokio::task::spawn_blocking(move || download_and_extract_external_ui(&target, &url))
+            .await
+            .map_err(|e| anyhow!("external_ui download task panicked: {e}"))?
+    }
+
+    fn spawn_ui_downloader(self: &Arc<Self>) {
+        if self.compat.external_ui.is_empty() {
+            let _ = self.ui_download_done.send(true);
+            return;
+        }
+        let api = self.clone();
+        tokio::spawn(async move {
+            if let Err(e) = api.ensure_external_ui().await {
+                tracing::error!(
+                    "clash_api: external_ui download failed (continuing startup): {e}"
+                );
+            }
+            let _ = api.ui_download_done.send(true);
+        });
+    }
+
+    #[cfg(test)]
+    async fn wait_external_ui_ready(&self) {
+        let mut rx = self.ui_download_done.subscribe();
+        if *rx.borrow() {
+            return;
+        }
+        let _ = rx.wait_for(|done| *done).await;
+    }
+
     pub fn listen_addr(&self) -> Option<&str> {
         self.cfg.external_controller.as_deref()
     }
@@ -727,6 +1284,7 @@ impl ClashApi {
     /// Bind the configured `external_controller` address and serve HTTP/1.1 requests.
     pub async fn serve(self: Arc<Self>) -> Result<()> {
         self.spawn_fakeip_saver();
+        self.spawn_dns_saver();
         let Some(addr) = self.cfg.external_controller.as_deref() else {
             // Cache-only mode: keep the saver alive, nothing to listen on.
             std::future::pending::<()>().await;
@@ -737,6 +1295,7 @@ impl ClashApi {
             .map_err(|e| anyhow!("clash_api: bind '{addr}': {e}"))?;
         let local = listener.local_addr()?;
         tracing::info!("clash_api listening on {local}");
+        self.spawn_ui_downloader();
         self.serve_listener(listener).await
     }
 
@@ -744,6 +1303,7 @@ impl ClashApi {
     /// the bound local `SocketAddr` (useful with port `0` in tests) and task handle.
     pub async fn spawn(self: Arc<Self>) -> Result<(SocketAddr, JoinHandle<Result<()>>)> {
         self.spawn_fakeip_saver();
+        self.spawn_dns_saver();
         let addr = self
             .cfg
             .external_controller
@@ -753,6 +1313,7 @@ impl ClashApi {
             .await
             .map_err(|e| anyhow!("clash_api: bind '{addr}': {e}"))?;
         let local = listener.local_addr()?;
+        self.spawn_ui_downloader();
         let handle = tokio::spawn(async move { self.serve_listener(listener).await });
         Ok((local, handle))
     }
@@ -2838,5 +3399,720 @@ mod tests {
         assert_eq!(rules_resp.status, 200);
         let rules_body: Value = serde_json::from_slice(rules_resp.body.as_ref().unwrap()).unwrap();
         assert_eq!(rules_body["rules"].as_array().unwrap().len(), 1);
+    }
+
+    // -----------------------------------------------------------------------
+    // store_dns persistence, cache_id isolation, corrupt recovery, coexistence
+    // -----------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn store_dns_persist_restore_cache_id_isolation_and_coexistence() {
+        let dir = std::env::temp_dir().join(format!(
+            "sb-store-dns-coexist-{}-{}",
+            std::process::id(),
+            UI_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cache_path = dir.join("cache.db");
+
+        let make_cfg = |cache_id: &str| {
+            json!({
+                "dns": {
+                    "servers": [
+                        { "tag": "fake", "type": "fakeip", "inet4_range": "198.18.0.0/16" }
+                    ],
+                    "final": "fake"
+                },
+                "experimental": {
+                    "cache_file": {
+                        "enabled": true,
+                        "path": cache_path.to_str().unwrap(),
+                        "cache_id": cache_id,
+                        "store_fakeip": true,
+                        "store_dns": true
+                    },
+                    "clash_api": {
+                        "external_controller": "127.0.0.1:0",
+                        "default_mode": "rule"
+                    }
+                },
+                "outbounds": [
+                    { "type": "direct", "tag": "direct1" },
+                    { "type": "direct", "tag": "direct2" },
+                    {
+                        "type": "selector",
+                        "tag": "sel",
+                        "outbounds": ["direct1", "direct2"],
+                        "default": "direct1"
+                    }
+                ]
+            })
+        };
+
+        let ips_a: Vec<std::net::IpAddr> = vec!["192.0.2.11".parse().unwrap()];
+        let fake_ip: std::net::IpAddr;
+        {
+            let eng = crate::engine::Engine::new(&make_cfg("ns-a")).unwrap();
+            let api = eng.clash_api().unwrap();
+            // Switch mode and selector via Clash API.
+            assert_eq!(
+                api.dispatch(&req("PATCH", "/configs", &[], b"{\"mode\":\"global\"}")).status,
+                204
+            );
+            assert_eq!(
+                api.dispatch(&req("PUT", "/proxies/sel", &[], b"{\"name\":\"direct2\"}")).status,
+                204
+            );
+            // Allocate a FakeIP and seed a DNS cache entry.
+            let dns = eng.router.dns_client();
+            let fake_ips = dns.lookup("fake-coexist.example").await.unwrap();
+            assert_eq!(fake_ips.len(), 1);
+            fake_ip = fake_ips[0];
+            dns.seed_lookup_cache_for_test("dns-a.example", ips_a.clone(), 600);
+            api.flush_persisted_cache();
+        }
+
+        // Restart with the same cache_id ("ns-a"): mode, selector, fakeip, and dns
+        // must all be restored without overwriting one another.
+        {
+            let eng2 = crate::engine::Engine::new(&make_cfg("ns-a")).unwrap();
+            let api2 = eng2.clash_api().unwrap();
+            assert_eq!(api2.mode(), "global");
+            let sel_resp = api2.dispatch(&req("GET", "/proxies/sel", &[], b""));
+            let sel_json: Value =
+                serde_json::from_slice(sel_resp.body.as_ref().unwrap()).unwrap();
+            assert_eq!(sel_json["now"], "direct2");
+            let dns2 = eng2.router.dns_client();
+            assert_eq!(
+                dns2.reverse_fakeip(fake_ip).as_deref(),
+                Some("fake-coexist.example")
+            );
+            assert_eq!(
+                dns2.get_lookup_cache_for_test("dns-a.example"),
+                Some(ips_a.clone())
+            );
+        }
+
+        // Open with a different cache_id ("ns-b") on the same cache.db: isolated!
+        let ips_b: Vec<std::net::IpAddr> = vec!["192.0.2.22".parse().unwrap()];
+        {
+            let eng_b = crate::engine::Engine::new(&make_cfg("ns-b")).unwrap();
+            let api_b = eng_b.clash_api().unwrap();
+            assert_eq!(api_b.mode(), "rule");
+            let dns_b = eng_b.router.dns_client();
+            assert!(dns_b.get_lookup_cache_for_test("dns-a.example").is_none());
+            assert!(dns_b.reverse_fakeip(fake_ip).is_none());
+            dns_b.seed_lookup_cache_for_test("dns-b.example", ips_b.clone(), 600);
+            api_b.flush_persisted_cache();
+        }
+
+        // Re-open "ns-a": flushing "ns-b" must not clobber "ns-a".
+        {
+            let eng_a2 = crate::engine::Engine::new(&make_cfg("ns-a")).unwrap();
+            assert_eq!(
+                eng_a2
+                    .router
+                    .dns_client()
+                    .get_lookup_cache_for_test("dns-a.example"),
+                Some(ips_a)
+            );
+            assert!(eng_a2
+                .router
+                .dns_client()
+                .get_lookup_cache_for_test("dns-b.example")
+                .is_none());
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn store_dns_false_no_write_and_corrupt_or_expired_safe_startup() {
+        let dir = std::env::temp_dir().join(format!(
+            "sb-store-dns-edge-{}-{}",
+            std::process::id(),
+            UI_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cache_path = dir.join("cache.db");
+
+        // 1. store_dns=false must not write cache.db on flush.
+        let cfg_off = json!({
+            "dns": { "servers": [{ "tag": "x", "address": "127.0.0.1" }] },
+            "experimental": {
+                "cache_file": {
+                    "enabled": true,
+                    "path": cache_path.to_str().unwrap(),
+                    "store_dns": false
+                },
+                "clash_api": { "external_controller": "127.0.0.1:0" }
+            },
+            "outbounds": [{ "type": "direct", "tag": "direct" }]
+        });
+        {
+            let eng = crate::engine::Engine::new(&cfg_off).unwrap();
+            eng.router.dns_client().seed_lookup_cache_for_test(
+                "no-persist.example",
+                vec!["192.0.2.33".parse().unwrap()],
+                300,
+            );
+            eng.clash_api().unwrap().flush_persisted_cache();
+            assert!(
+                !cache_path.exists(),
+                "store_dns=false must not write cache.db"
+            );
+        }
+
+        // 2. Corrupt dns subfield inside valid cache.db does not panic or block startup,
+        //    and preserves other fields (mode).
+        let corrupt_dns_db = json!({
+            "version": 1,
+            "namespaces": {
+                "": {
+                    "mode": "direct",
+                    "selected": {},
+                    "fakeip": {},
+                    "dns": { "version": 999, "lookup": "bad" }
+                }
+            }
+        });
+        std::fs::write(&cache_path, serde_json::to_vec(&corrupt_dns_db).unwrap()).unwrap();
+        let cfg_on = json!({
+            "dns": { "servers": [{ "tag": "x", "address": "127.0.0.1" }] },
+            "experimental": {
+                "cache_file": {
+                    "enabled": true,
+                    "path": cache_path.to_str().unwrap(),
+                    "store_dns": true
+                },
+                "clash_api": { "external_controller": "127.0.0.1:0" }
+            },
+            "outbounds": [{ "type": "direct", "tag": "direct" }]
+        });
+        {
+            let eng = crate::engine::Engine::new(&cfg_on).unwrap();
+            assert_eq!(eng.clash_api().unwrap().mode(), "direct");
+        }
+
+        // 3. Expired DNS entry on disk is dropped on startup.
+        let expired_db = json!({
+            "version": 1,
+            "namespaces": {
+                "": {
+                    "mode": "rule",
+                    "selected": {},
+                    "fakeip": {},
+                    "dns": {
+                        "version": 1,
+                        "lookup": [{
+                            "key": {
+                                "server_key": "",
+                                "strategy": "prefer_ipv4",
+                                "host": "expired.example",
+                                "ecs": null,
+                                "rewrite_ttl": null
+                            },
+                            "ips": ["192.0.2.44"],
+                            "inserted_at_ms": 1,
+                            "expires_at_ms": 2
+                        }],
+                        "wire": []
+                    }
+                }
+            }
+        });
+        std::fs::write(&cache_path, serde_json::to_vec(&expired_db).unwrap()).unwrap();
+        {
+            let eng = crate::engine::Engine::new(&cfg_on).unwrap();
+            assert!(eng
+                .router
+                .dns_client()
+                .get_lookup_cache_for_test("expired.example")
+                .is_none());
+        }
+
+        // 4. Completely corrupt (non-JSON) cache.db does not panic or block startup.
+        std::fs::write(&cache_path, b"{{not valid json!!!").unwrap();
+        {
+            let eng = crate::engine::Engine::new(&cfg_on).unwrap();
+            assert_eq!(eng.clash_api().unwrap().mode(), "rule");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // -----------------------------------------------------------------------
+    // external_ui_download loopback + zip slip + zip bomb tests
+    // -----------------------------------------------------------------------
+
+    struct TestZipEntry<'a> {
+        name: &'a str,
+        data: &'a [u8],
+        deflate: bool,
+        unix_symlink: bool,
+        spoof_uncomp_size: Option<u32>,
+    }
+
+    fn build_test_zip(entries: &[TestZipEntry<'_>]) -> Vec<u8> {
+        use std::io::Write as _;
+
+        let mut out = Vec::new();
+        let mut cd = Vec::new();
+
+        for entry in entries {
+            let lh_offset = out.len() as u32;
+            let mut crc = flate2::Crc::new();
+            crc.update(entry.data);
+            let crc32 = crc.sum();
+
+            let (method, compressed): (u16, Vec<u8>) = if entry.deflate {
+                let mut enc =
+                    flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+                enc.write_all(entry.data).unwrap();
+                (8, enc.finish().unwrap())
+            } else {
+                (0, entry.data.to_vec())
+            };
+
+            let comp_size = compressed.len() as u32;
+            let uncomp_size = entry.spoof_uncomp_size.unwrap_or(entry.data.len() as u32);
+            let name_bytes = entry.name.as_bytes();
+            let name_len = name_bytes.len() as u16;
+
+            // Local File Header (30 bytes + name + compressed data)
+            out.extend_from_slice(b"PK\x03\x04");
+            out.extend_from_slice(&20u16.to_le_bytes()); // version needed
+            out.extend_from_slice(&0u16.to_le_bytes()); // flags
+            out.extend_from_slice(&method.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes()); // mod time
+            out.extend_from_slice(&0u16.to_le_bytes()); // mod date
+            out.extend_from_slice(&crc32.to_le_bytes());
+            out.extend_from_slice(&comp_size.to_le_bytes());
+            out.extend_from_slice(&uncomp_size.to_le_bytes());
+            out.extend_from_slice(&name_len.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes()); // extra len
+            out.extend_from_slice(name_bytes);
+            out.extend_from_slice(&compressed);
+
+            // Central Directory File Header (46 bytes + name)
+            let version_made_by: u16 = if entry.unix_symlink { (3 << 8) | 20 } else { 20 };
+            let ext_attr: u32 = if entry.unix_symlink {
+                0o120777u32 << 16
+            } else {
+                0
+            };
+            cd.extend_from_slice(b"PK\x01\x02");
+            cd.extend_from_slice(&version_made_by.to_le_bytes());
+            cd.extend_from_slice(&20u16.to_le_bytes()); // version needed
+            cd.extend_from_slice(&0u16.to_le_bytes()); // flags
+            cd.extend_from_slice(&method.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes()); // mod time
+            cd.extend_from_slice(&0u16.to_le_bytes()); // mod date
+            cd.extend_from_slice(&crc32.to_le_bytes());
+            cd.extend_from_slice(&comp_size.to_le_bytes());
+            cd.extend_from_slice(&uncomp_size.to_le_bytes());
+            cd.extend_from_slice(&name_len.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes()); // extra len
+            cd.extend_from_slice(&0u16.to_le_bytes()); // comment len
+            cd.extend_from_slice(&0u16.to_le_bytes()); // disk number start
+            cd.extend_from_slice(&0u16.to_le_bytes()); // internal attrs
+            cd.extend_from_slice(&ext_attr.to_le_bytes());
+            cd.extend_from_slice(&lh_offset.to_le_bytes());
+            cd.extend_from_slice(name_bytes);
+        }
+
+        let cd_offset = out.len() as u32;
+        let cd_size = cd.len() as u32;
+        out.extend_from_slice(&cd);
+
+        // End of Central Directory (22 bytes)
+        let count = entries.len() as u16;
+        out.extend_from_slice(b"PK\x05\x06");
+        out.extend_from_slice(&0u16.to_le_bytes()); // disk number
+        out.extend_from_slice(&0u16.to_le_bytes()); // cd start disk
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_offset.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes()); // comment len
+        out
+    }
+
+    async fn spawn_loopback_http_server(
+        zip_body: Vec<u8>,
+        status: &'static str,
+        redirect_from: Option<&'static str>,
+    ) -> (
+        SocketAddr,
+        Arc<std::sync::atomic::AtomicUsize>,
+        JoinHandle<()>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_bg = hits.clone();
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    break;
+                };
+                hits_bg.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let body = zip_body.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let req_line = std::str::from_utf8(&buf[..n])
+                        .unwrap_or("")
+                        .lines()
+                        .next()
+                        .unwrap_or("");
+                    let path = req_line.split_whitespace().nth(1).unwrap_or("/");
+                    if let Some(redir) = redirect_from {
+                        if path == redir {
+                            let resp = "HTTP/1.1 302 Found\r\nLocation: /final.zip\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                            let _ = s.write_all(resp.as_bytes()).await;
+                            return;
+                        }
+                    }
+                    let head = format!(
+                        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = s.write_all(head.as_bytes()).await;
+                    let _ = s.write_all(&body).await;
+                });
+            }
+        });
+        (addr, hits, handle)
+    }
+
+    async fn http_get_local(addr: SocketAddr, path: &str) -> (u16, String, Vec<u8>) {
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        let req = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut raw = Vec::new();
+        tokio::time::timeout(Duration::from_secs(3), s.read_to_end(&mut raw))
+            .await
+            .unwrap()
+            .unwrap();
+        let sep = find_header_end(&raw).expect("valid http response");
+        let head = String::from_utf8(raw[..sep].to_vec()).unwrap();
+        let status: u16 = head
+            .lines()
+            .next()
+            .unwrap_or("")
+            .split_whitespace()
+            .nth(1)
+            .unwrap_or("0")
+            .parse()
+            .unwrap_or(0);
+        (status, head, raw[sep + 4..].to_vec())
+    }
+
+    #[tokio::test]
+    async fn external_ui_download_extracts_and_serves_ui_from_loopback() {
+        let base = std::env::temp_dir().join(format!(
+            "sb-ui-dl-{}-{}",
+            std::process::id(),
+            UI_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+
+        // 1. GitHub-style single-top-level-dir archive with Deflate + 302 redirect.
+        let gh_zip = build_test_zip(&[
+            TestZipEntry {
+                name: "metacubexd-gh-pages/",
+                data: b"",
+                deflate: false,
+                unix_symlink: false,
+                spoof_uncomp_size: None,
+            },
+            TestZipEntry {
+                name: "metacubexd-gh-pages/index.html",
+                data: b"<html><body>hello clash ui</body></html>",
+                deflate: true,
+                unix_symlink: false,
+                spoof_uncomp_size: None,
+            },
+            TestZipEntry {
+                name: "metacubexd-gh-pages/assets/app.js",
+                data: b"console.log('ui-ready');",
+                deflate: true,
+                unix_symlink: false,
+                spoof_uncomp_size: None,
+            },
+        ]);
+        let (zip_addr, hits, zip_srv) =
+            spawn_loopback_http_server(gh_zip, "200 OK", Some("/archive.zip")).await;
+
+        let ui_dir = base.join("ui-nonexistent");
+        let cfg = json!({
+            "experimental": {
+                "clash_api": {
+                    "external_controller": "127.0.0.1:0",
+                    "external_ui": ui_dir.to_str().unwrap(),
+                    "external_ui_download_url": format!("http://{zip_addr}/archive.zip")
+                }
+            },
+            "outbounds": [{ "type": "direct", "tag": "direct" }]
+        });
+        let api = ClashApi::from_config(&cfg, Registry::default())
+            .unwrap()
+            .unwrap();
+        let (api_addr, api_handle) = api.clone().spawn().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), api.wait_external_ui_ready())
+            .await
+            .expect("ui download must finish promptly");
+        assert!(
+            hits.load(std::sync::atomic::Ordering::SeqCst) >= 2,
+            "expected redirect + zip fetch"
+        );
+
+        let (st, head, body) = http_get_local(api_addr, "/ui/").await;
+        assert_eq!(st, 200);
+        assert!(head.contains("text/html"));
+        assert_eq!(body, b"<html><body>hello clash ui</body></html>");
+
+        let (st_js, head_js, body_js) = http_get_local(api_addr, "/ui/assets/app.js").await;
+        assert_eq!(st_js, 200);
+        assert!(head_js.contains("application/javascript"));
+        assert_eq!(body_js, b"console.log('ui-ready');");
+        api_handle.abort();
+        zip_srv.abort();
+
+        // 2. Existing non-empty external_ui must NOT re-download.
+        let replacement_zip = build_test_zip(&[TestZipEntry {
+            name: "index.html",
+            data: b"SHOULD NOT OVERWRITE",
+            deflate: false,
+            unix_symlink: false,
+            spoof_uncomp_size: None,
+        }]);
+        let (zip_addr2, hits2, zip_srv2) =
+            spawn_loopback_http_server(replacement_zip, "200 OK", None).await;
+        let cfg2 = json!({
+            "experimental": {
+                "clash_api": {
+                    "external_controller": "127.0.0.1:0",
+                    "external_ui": ui_dir.to_str().unwrap(),
+                    "external_ui_download_url": format!("http://{zip_addr2}/ui.zip")
+                }
+            },
+            "outbounds": [{ "type": "direct", "tag": "direct" }]
+        });
+        let api2 = ClashApi::from_config(&cfg2, Registry::default())
+            .unwrap()
+            .unwrap();
+        let (api_addr2, api_handle2) = api2.clone().spawn().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), api2.wait_external_ui_ready())
+            .await
+            .unwrap();
+        assert_eq!(
+            hits2.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "populated external_ui must not trigger re-download"
+        );
+        let (st2, _, body2) = http_get_local(api_addr2, "/ui/index.html").await;
+        assert_eq!(st2, 200);
+        assert_eq!(body2, b"<html><body>hello clash ui</body></html>");
+        api_handle2.abort();
+        zip_srv2.abort();
+
+        // 3. Existing EMPTY external_ui directory DOES download (flat Stored zip).
+        let empty_ui_dir = base.join("ui-empty");
+        std::fs::create_dir_all(&empty_ui_dir).unwrap();
+        let flat_zip = build_test_zip(&[TestZipEntry {
+            name: "index.html",
+            data: b"<h1>flat ui</h1>",
+            deflate: false,
+            unix_symlink: false,
+            spoof_uncomp_size: None,
+        }]);
+        let (zip_addr3, hits3, zip_srv3) =
+            spawn_loopback_http_server(flat_zip, "200 OK", None).await;
+        let cfg3 = json!({
+            "experimental": {
+                "clash_api": {
+                    "external_controller": "127.0.0.1:0",
+                    "external_ui": empty_ui_dir.to_str().unwrap(),
+                    "external_ui_download_url": format!("http://{zip_addr3}/flat.zip")
+                }
+            },
+            "outbounds": [{ "type": "direct", "tag": "direct" }]
+        });
+        let api3 = ClashApi::from_config(&cfg3, Registry::default())
+            .unwrap()
+            .unwrap();
+        let (api_addr3, api_handle3) = api3.clone().spawn().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), api3.wait_external_ui_ready())
+            .await
+            .unwrap();
+        assert_eq!(hits3.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let (st3, _, body3) = http_get_local(api_addr3, "/ui/").await;
+        assert_eq!(st3, 200);
+        assert_eq!(body3, b"<h1>flat ui</h1>");
+        api_handle3.abort();
+        zip_srv3.abort();
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn external_ui_download_failure_does_not_block_startup() {
+        let base = std::env::temp_dir().join(format!(
+            "sb-ui-fail-{}-{}",
+            std::process::id(),
+            UI_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+
+        // 1. HTTP 500 from server: logs error, Clash API still serves /version.
+        let (err_addr, _, err_srv) =
+            spawn_loopback_http_server(b"boom".to_vec(), "500 Internal Server Error", None).await;
+        let ui_dir = base.join("ui-500");
+        let cfg = json!({
+            "experimental": {
+                "clash_api": {
+                    "external_controller": "127.0.0.1:0",
+                    "external_ui": ui_dir.to_str().unwrap(),
+                    "external_ui_download_url": format!("http://{err_addr}/ui.zip")
+                }
+            },
+            "outbounds": [{ "type": "direct", "tag": "direct" }]
+        });
+        let api = ClashApi::from_config(&cfg, Registry::default())
+            .unwrap()
+            .unwrap();
+        let (api_addr, handle) = api.clone().spawn().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), api.wait_external_ui_ready())
+            .await
+            .unwrap();
+        let (st_ver, _, _) = http_get_local(api_addr, "/version").await;
+        assert_eq!(st_ver, 200, "download failure must not break Clash API");
+        let (st_ui, _, _) = http_get_local(api_addr, "/ui/").await;
+        assert_eq!(st_ui, 404);
+        assert!(!ui_dir.exists());
+        handle.abort();
+        err_srv.abort();
+
+        // 2. Unreachable loopback port (connection refused): still does not crash.
+        let dead_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_addr = dead_listener.local_addr().unwrap();
+        drop(dead_listener);
+        let ui_dir2 = base.join("ui-refused");
+        let cfg2 = json!({
+            "experimental": {
+                "clash_api": {
+                    "external_controller": "127.0.0.1:0",
+                    "external_ui": ui_dir2.to_str().unwrap(),
+                    "external_ui_download_url": format!("http://{dead_addr}/ui.zip")
+                }
+            },
+            "outbounds": [{ "type": "direct", "tag": "direct" }]
+        });
+        let api2 = ClashApi::from_config(&cfg2, Registry::default())
+            .unwrap()
+            .unwrap();
+        let (api_addr2, handle2) = api2.clone().spawn().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), api2.wait_external_ui_ready())
+            .await
+            .unwrap();
+        let (st_ver2, _, _) = http_get_local(api_addr2, "/version").await;
+        assert_eq!(st_ver2, 200);
+        handle2.abort();
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn external_ui_zip_slip_and_zip_bomb_rejected() {
+        let base = std::env::temp_dir().join(format!(
+            "sb-ui-sec-{}-{}",
+            std::process::id(),
+            UI_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+
+        // Zip slip cases (parent traversal, nested traversal, absolute path, backslash, symlink).
+        for (label, name, symlink) in [
+            ("dotdot", "../escaped.txt", false),
+            ("nested-dotdot", "dir/../../escaped.txt", false),
+            ("absolute", "/tmp/escaped.txt", false),
+            ("backslash", "..\\escaped.txt", false),
+            ("symlink", "evil-link", true),
+        ] {
+            let zip = build_test_zip(&[TestZipEntry {
+                name,
+                data: b"pwned",
+                deflate: false,
+                unix_symlink: symlink,
+                spoof_uncomp_size: None,
+            }]);
+            let target = base.join(format!("target-{label}"));
+            let err = extract_zip_to_dir(&zip, &target)
+                .err()
+                .unwrap_or_else(|| panic!("zip slip '{label}' must fail"))
+                .to_string();
+            assert!(
+                err.contains("zip slip"),
+                "expected zip slip error for '{label}', got: {err}"
+            );
+            assert!(!base.join("escaped.txt").exists());
+            assert!(!target.exists());
+        }
+
+        // Zip bomb: entry count exceeds limit.
+        let many_names: Vec<String> = (0..=MAX_UI_ZIP_ENTRIES)
+            .map(|i| format!("f{i}.txt"))
+            .collect();
+        let many_entries: Vec<TestZipEntry<'_>> = many_names
+            .iter()
+            .map(|n| TestZipEntry {
+                name: n.as_str(),
+                data: b"a",
+                deflate: false,
+                unix_symlink: false,
+                spoof_uncomp_size: None,
+            })
+            .collect();
+        let many_zip = build_test_zip(&many_entries);
+        let err = extract_zip_to_dir(&many_zip, &base.join("many"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("zip bomb"), "expected zip bomb error: {err}");
+
+        // Zip bomb: deflate stream expands beyond limit even with spoofed small header size.
+        let bomb_payload = vec![0u8; 128 * 1024];
+        let bomb_zip = build_test_zip(&[TestZipEntry {
+            name: "bomb.bin",
+            data: &bomb_payload,
+            deflate: true,
+            unix_symlink: false,
+            spoof_uncomp_size: Some(16),
+        }]);
+        let target_bomb = base.join("bomb");
+        let err = extract_zip_to_dir_with_limits(&bomb_zip, &target_bomb, 64, 4096, 4096)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("zip bomb"), "expected zip bomb error: {err}");
+        assert!(!target_bomb.exists());
+
+        // Invalid external_ui_download_url loud-fails at parse_and_validate.
+        for bad in [
+            "ftp://example.com/ui.zip",
+            "not-a-url",
+            "http://127.0.0.1/has space.zip",
+            "http://127.0.0.1/a\r\nX: 1",
+        ] {
+            let err = parse_and_validate(&json!({ "external_ui_download_url": bad }))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("external_ui_download_url"),
+                "expected field name for '{bad}', got: {err}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

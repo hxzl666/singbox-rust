@@ -176,7 +176,7 @@ fn reject_13_experimental_v2ray_api_listen() {
 #[test]
 fn reject_14_experimental_cache_file_enabled() {
     // cache_file is implemented (single Clash API graft): enabled is
-    // accepted; store_dns/store_rdrc remain explicit rejections.
+    // accepted; store_dns is implemented, store_rdrc remains an explicit rejection.
     let dir = std::env::temp_dir().join(format!("sb-strict-cache-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let cfg = json!({
@@ -188,11 +188,79 @@ fn reject_14_experimental_cache_file_enabled() {
     assert!(check(&cfg).is_ok(), "cache_file enabled must be accepted");
     let cfg_dns = json!({
         "experimental": {
-            "cache_file": { "enabled": true, "store_dns": true }
+            "cache_file": {
+                "enabled": true,
+                "path": dir.join("cache-dns.db").to_str().unwrap(),
+                "store_dns": true
+            }
         },
         "outbounds": [{ "type": "direct", "tag": "direct" }]
     });
-    assert_reject(&cfg_dns, "store_dns");
+    assert!(check(&cfg_dns).is_ok(), "cache_file store_dns must be accepted");
+    let cfg_rdrc = json!({
+        "experimental": {
+            "cache_file": { "enabled": true, "store_rdrc": true }
+        },
+        "outbounds": [{ "type": "direct", "tag": "direct" }]
+    });
+    assert_reject(&cfg_rdrc, "store_rdrc");
+}
+
+#[test]
+fn clash_api_external_ui_download_and_store_dns_validation() {
+    let dir = std::env::temp_dir().join(format!("sb-strict-clash-ui-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // Valid external_ui_download_url accepted (no network I/O during check).
+    let ok_ui = json!({
+        "experimental": {
+            "clash_api": {
+                "external_controller": "127.0.0.1:0",
+                "external_ui": dir.join("ui").to_str().unwrap(),
+                "external_ui_download_url": "https://example.com/ui.zip"
+            }
+        },
+        "outbounds": [{ "type": "direct", "tag": "direct" }]
+    });
+    assert!(
+        check(&ok_ui).is_ok(),
+        "valid external_ui_download_url must be accepted"
+    );
+
+    // Invalid URL schemes / malformed hosts loud-fail.
+    for bad_url in [
+        "ftp://example.com/ui.zip",
+        "not-a-url",
+        "http://127.0.0.1/bad path.zip",
+        "http://:80/ui.zip",
+    ] {
+        let cfg = json!({
+            "experimental": {
+                "clash_api": {
+                    "external_ui_download_url": bad_url
+                }
+            },
+            "outbounds": [{ "type": "direct", "tag": "direct" }]
+        });
+        assert_reject(&cfg, "external_ui_download_url");
+    }
+
+    // Unimplemented detour / http_client / 1.15-only update_interval loud-fail.
+    for (field, val) in [
+        ("external_ui_download_detour", json!("direct")),
+        ("external_ui_http_client", json!("custom")),
+        ("external_ui_update_interval", json!("1d")),
+    ] {
+        let mut clash = serde_json::Map::new();
+        clash.insert(field.to_string(), val);
+        let cfg = json!({
+            "experimental": { "clash_api": Value::Object(clash) },
+            "outbounds": [{ "type": "direct", "tag": "direct" }]
+        });
+        assert_reject(&cfg, field);
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
