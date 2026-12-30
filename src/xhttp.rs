@@ -2136,7 +2136,8 @@ pub fn validate(transport_cfg: &Value, tls_cfg: &Value) -> Result<XhttpConfig> {
 /// Rejects client-only fields (`downloadSettings`).
 pub fn validate_inbound(transport_cfg: &Value, tls_cfg: &Value) -> Result<XhttpConfig> {
     crate::tls_util::validate_server_tls_fields(tls_cfg)?;
-    let cfg = validate(transport_cfg, tls_cfg)?;
+    let cfg = parse_config(transport_cfg)?;
+    let _ = decide_version_for(tls_cfg, true)?;
     if cfg.download_settings.is_some() {
         return Err(anyhow!(
             "xhttp inbound: downloadSettings is client-only and not supported on inbounds"
