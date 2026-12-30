@@ -774,7 +774,6 @@ fn specific_unwired_field_type(k: &str) -> Option<FieldType> {
         | "managed"
         | "wildcard_sni"
         | "brutal_debug"
-        | "disable_chrome_parrot"
         | "zero_rtt_handshake"
         | "udp_over_stream"
         | "interrupt_exist_connections"
@@ -3924,11 +3923,6 @@ pub(crate) fn validate_outbound_schema_for_kind(kind: &str, item: &Value, ctx: &
         crate::proto_hysteria::validate_hysteria_fields(item, ctx, false)?;
     }
     if kind == "hysteria2" {
-        if obj.get("disable_chrome_parrot") == Some(&Value::Bool(false)) {
-            return Err(anyhow!(
-                "{ctx}: Chrome QUIC parrot unsupported feature (disable_chrome_parrot=false requests Chrome handshake parroting; set disable_chrome_parrot=true)"
-            ));
-        }
         validate_hy2_bandwidth(obj, ctx, false)?;
         if let Some(obfs) = obj.get("obfs").filter(|x| !x.is_null()) {
             validate_obfs(obfs, &format!("{ctx}.obfs"))?;
@@ -4141,15 +4135,11 @@ pub(crate) fn validate_outbound_schema_for(kind: &str, item: &Value, ctx: &str) 
                 "obfs",
                 "up_mbps",
                 "down_mbps",
+                "disable_chrome_parrot",
                 "realm",
                 "tls",
             ],
-            &[
-                "network",
-                "brutal_debug",
-                "bbr_profile",
-                "disable_chrome_parrot",
-            ],
+            &["network", "brutal_debug", "bbr_profile"],
         ),
         "tuic" => (
             &[
@@ -4236,15 +4226,6 @@ pub(crate) fn validate_outbound_schema_for(kind: &str, item: &Value, ctx: &str) 
             continue;
         }
         if unwired_specific.contains(&ks) {
-            if kind == "hysteria2" && ks == "disable_chrome_parrot" {
-                check_field_type(ctx, ks, val, FieldType::Bool)?;
-                if val == &Value::Bool(false) {
-                    return Err(anyhow!(
-                        "{ctx}: Chrome QUIC parrot unsupported (disable_chrome_parrot=false; set disable_chrome_parrot=true)"
-                    ));
-                }
-                continue;
-            }
             if typed_is_non_default(ctx, ks, val, specific_unwired_field_type(ks))? {
                 return Err(anyhow!("{ctx}: field '{k}' is not implemented"));
             }
@@ -8019,5 +8000,63 @@ mod tests {
             "outbounds": [{"type": "direct", "tag": "d"}]
         });
         assert_all_paths_agree(&svc_cfg, false, "hysteria-realm service remains ERR");
+    }
+
+    #[test]
+    fn hy2_disable_chrome_parrot_all_paths_agree() {
+        let base_out = json!({
+            "type": "hysteria2",
+            "tag": "hy2-out",
+            "server": "127.0.0.1",
+            "server_port": 443,
+            "password": "secret",
+            "tls": {"enabled": true, "server_name": "example.com", "insecure": true}
+        });
+        // Outbound: absent, null, false (parrot ON), true (parrot OFF) all accepted.
+        assert_all_paths_agree(
+            &json!({"outbounds": [&base_out]}),
+            true,
+            "hy2 out disable_chrome_parrot absent",
+        );
+        for (label, val) in [
+            ("null", json!(null)),
+            ("false", json!(false)),
+            ("true", json!(true)),
+        ] {
+            let mut ob = base_out.clone();
+            ob["disable_chrome_parrot"] = val;
+            assert_all_paths_agree(
+                &json!({"outbounds": [&ob]}),
+                true,
+                &format!("hy2 out disable_chrome_parrot={label}"),
+            );
+        }
+        // Outbound non-bool loud-fails across all paths.
+        for (label, val) in [("string", json!("false")), ("int", json!(1))] {
+            let mut ob = base_out.clone();
+            ob["disable_chrome_parrot"] = val;
+            assert_all_paths_agree(
+                &json!({"outbounds": [&ob]}),
+                false,
+                &format!("hy2 out disable_chrome_parrot non-bool {label}"),
+            );
+        }
+        // Inbound disable_chrome_parrot remains loud-fail.
+        for (label, val) in [("false", json!(false)), ("true", json!(true))] {
+            let ib = json!({
+                "type": "hysteria2",
+                "tag": "hy2-in",
+                "listen": "127.0.0.1",
+                "listen_port": 14443,
+                "users": [{"password": "secret"}],
+                "disable_chrome_parrot": val,
+                "tls": {"enabled": true, "server_name": "example.com"}
+            });
+            assert_all_paths_agree(
+                &json!({"inbounds": [&ib], "outbounds": [{"type": "direct", "tag": "d"}]}),
+                false,
+                &format!("hy2 in disable_chrome_parrot={label} rejected"),
+            );
+        }
     }
 }

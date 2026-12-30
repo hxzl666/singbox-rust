@@ -17,7 +17,6 @@
 use crate::core::{arr_strict, kind_of, s_strict, tag_of};
 use anyhow::{anyhow, Result};
 use serde_json::Value;
-use std::sync::Once;
 
 pub const UPSTREAM_LOCK: &str =
     "sing-box v1.14.11 (revision dd41fd809165ededc39f55d8017713cc7a223b30)";
@@ -25,6 +24,7 @@ pub const UPSTREAM_LOCK: &str =
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SupportStatus {
     Implemented,
+    Approximate,
     DeprecatedButSupported,
     UnsupportedPlatform,
     UnsupportedFeature,
@@ -54,9 +54,9 @@ pub const UNSUPPORTED: &[FieldSupport] = &[
         note: "gVisor is a Go userspace stack; smoltcp here is not behaviour-equivalent",
     },
     FieldSupport {
-        field: "outbounds[type=hysteria2].disable_chrome_parrot=false",
-        status: SupportStatus::UnsupportedFeature,
-        note: "Chrome QUIC parrot not implemented; plain Quinn QUIC only, never claimed as Chrome",
+        field: "outbounds[type=hysteria2].disable_chrome_parrot",
+        status: SupportStatus::Approximate,
+        note: "approximate stock quinn/rustls Chrome QUIC shaping (idle 30s, 6/15MiB windows, 100/103 streams, 1250 MTU, 8B random initial dst CID, 0-len src CID, TLS 1.3 cipher/kx/8-scheme sigalgs order, no 0-RTT/resumption); NOT byte-identical or JA4-equivalent (missing Initial packet chaos/split, Chrome TP encoding/GREASE, X25519MLKEM768 key share, ALPS, trust_anchors, ECH GREASE, extension shuffling, Brotli cert compression, rsa_pkcs1_sha1)",
     },
     FieldSupport {
         field: "experimental.cache_file.store_rdrc",
@@ -301,8 +301,6 @@ pub(crate) fn parse_experimental_section(exp: &Value) -> Result<Option<ClashApiC
 // Explicit rejection of assessed-but-unsupported features
 // ---------------------------------------------------------------------------
 
-static PARROT_WARN: Once = Once::new();
-
 /// Validate the whole config for features this kernel explicitly does not
 /// implement as upstream equivalents. Called from `Engine::new` so `check`
 /// and `run` agree.
@@ -347,34 +345,11 @@ pub fn validate_unsupported(cfg: &Value) -> Result<()> {
         }
     }
     for v in arr_strict(cfg, "outbounds", "config")? {
-        if kind_of(v) == "hysteria2" {
-            match v.get("disable_chrome_parrot") {
-                Some(Value::Bool(false)) => {
-                    return Err(anyhow!(
-                        "outbound {}: Chrome QUIC parrot unsupported feature (disable_chrome_parrot=false requests Chrome handshake parroting; this kernel speaks plain Quinn QUIC and does not claim a Chrome fingerprint — set disable_chrome_parrot=true)",
-                        tag_of(v)
-                    ))
-                }
-                Some(Value::Bool(true)) | None | Some(Value::Null) => {
-                    if v.get("disable_chrome_parrot").is_none() {
-                        // Upstream 1.14 defaults parrot ON. Absence keeps
-                        // existing configs running but must never be silent.
-                        PARROT_WARN.call_once(|| {
-                            tracing::warn!(
-                                "hysteria2: Chrome QUIC parrot is not implemented in this kernel; \
-                                 using plain Quinn QUIC (upstream {UPSTREAM_LOCK} parrots Chrome by default). \
-                                 Set disable_chrome_parrot=true to acknowledge."
-                            );
-                        });
-                    }
-                }
-                Some(other) => {
-                    return Err(anyhow!(
-                        "outbound {}: disable_chrome_parrot must be bool, got {other}",
-                        tag_of(v)
-                    ))
-                }
-            }
+        if kind_of(v) == "hysteria2"
+            && crate::chrome_parrot::parse_hy2_outbound_enabled(v)
+                .map_err(|e| anyhow!("outbound {}: {e}", tag_of(v)))?
+        {
+            crate::chrome_parrot::warn_approx_once();
         }
         if kind_of(v) == "tailscale" {
             return Err(anyhow!(
@@ -490,12 +465,23 @@ mod tests {
         assert!(validate_unsupported(
             &json!({"outbounds":[{"type":"hysteria2","tag":"h","disable_chrome_parrot":false}]})
         )
-        .unwrap_err()
-        .to_string()
-        .contains("Chrome QUIC parrot unsupported"));
+        .is_ok());
         assert!(validate_unsupported(
             &json!({"outbounds":[{"type":"hysteria2","tag":"h","disable_chrome_parrot":true}]})
         )
         .is_ok());
+        assert!(validate_unsupported(
+            &json!({"outbounds":[{"type":"hysteria2","tag":"h","disable_chrome_parrot":null}]})
+        )
+        .is_ok());
+        assert!(
+            validate_unsupported(&json!({"outbounds":[{"type":"hysteria2","tag":"h"}]})).is_ok()
+        );
+        assert!(validate_unsupported(
+            &json!({"outbounds":[{"type":"hysteria2","tag":"h","disable_chrome_parrot":"false"}]})
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("disable_chrome_parrot"));
     }
 }

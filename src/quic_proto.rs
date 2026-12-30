@@ -894,15 +894,46 @@ pub(crate) fn build_client_config(
     } else {
         false
     };
+    let kind = core::s_strict(v, "type", ctx)?.unwrap_or("");
+    let parrot = if kind == "hysteria2" {
+        crate::chrome_parrot::parse_hy2_outbound_enabled(v)?
+    } else {
+        false
+    };
+    if parrot && warn_utls {
+        crate::chrome_parrot::warn_approx_once();
+    }
     let tls_val = tls.unwrap_or(&Value::Null);
-    let provider = quic_provider();
+    let provider = if parrot {
+        crate::chrome_parrot::crypto_provider()
+    } else {
+        quic_provider()
+    };
     let builder = crate::ech::client_builder_with_ech_or_versions(
-        provider,
+        provider.clone(),
         tls_val,
         &tctx,
         Some(&[&rustls::version::TLS13]),
     )?;
-    let mut cfg = if insecure {
+    let mut cfg = if parrot {
+        let base_verifier: Arc<dyn rustls::client::danger::ServerCertVerifier> = if insecure {
+            crate::tls_util::validate_client_ca(tls_val)?;
+            Arc::new(InsecureVerifier)
+        } else {
+            let roots = crate::tls_util::client_root_cert_store(tls_val)?;
+            rustls::client::WebPkiServerVerifier::builder_with_provider(
+                Arc::new(roots),
+                provider.clone(),
+            )
+            .build()
+            .map_err(|e| anyhow!("{tctx} verifier: {e}"))?
+        };
+        let verifier = crate::chrome_parrot::wrap_verifier(base_verifier, &provider);
+        builder
+            .dangerous()
+            .with_custom_certificate_verifier(verifier)
+            .with_no_client_auth()
+    } else if insecure {
         crate::tls_util::validate_client_ca(tls_val)?;
         builder
             .dangerous()
@@ -913,10 +944,20 @@ pub(crate) fn build_client_config(
         builder.with_root_certificates(roots).with_no_client_auth()
     };
     cfg.alpn_protocols = alpn_list(v, default_alpn, ctx)?;
-    cfg.enable_early_data = true;
+    if parrot {
+        // ChromeParrot disables 0-RTT and session resumption (matching
+        // apernet/quic-go ChromeParrot / uTLS Chrome QUIC spec).
+        cfg.enable_early_data = false;
+        cfg.resumption = rustls::client::Resumption::disabled();
+    } else {
+        cfg.enable_early_data = true;
+    }
     let quic_cfg = quinn::crypto::rustls::QuicClientConfig::try_from(cfg)
         .map_err(|e| anyhow!("quic client config: {e}"))?;
     let mut cc = quinn::ClientConfig::new(Arc::new(quic_cfg));
+    if parrot {
+        crate::chrome_parrot::apply_client_config(&mut cc);
+    }
     let (tc, brutal_rate) = transport_config_for(v, false, None)?;
     cc.transport_config(Arc::new(tc));
     Ok((cc, brutal_rate))
@@ -944,12 +985,15 @@ const HY2_CONN_WINDOW_DEFAULT: u64 = 20 << 20; // 20MiB
 const HY2_STREAM_WINDOW_MAX: u64 = 8 << 20;
 const HY2_CONN_WINDOW_MAX: u64 = 20 << 20;
 
-fn hy2_window(env_key: &str, default: u64, max: u64) -> u64 {
+fn hy2_window_env(env_key: &str, max: u64) -> Option<u64> {
     std::env::var(env_key)
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())
         .map(|v| v.clamp(64 << 10, max))
-        .unwrap_or(default)
+}
+
+fn hy2_window(env_key: &str, default: u64, max: u64) -> u64 {
+    hy2_window_env(env_key, max).unwrap_or(default)
 }
 
 /// Per-connection hy2 congestion-control state shared between the
@@ -1546,22 +1590,64 @@ pub(crate) fn transport_config_for(
     // = conn 窗口 20MiB。RSS 风险：香港2 等 488MB 内存小机大窗口下多连接
     // 慢读时物化占用风险上升，部署后需盯 RSS，必要时用 env 调小。
     t.datagram_receive_buffer_size(Some(QUIC_DATAGRAM_RECV_BUFFER));
+    // Keep-alive on both sides for all QUIC kinds sharing
+    // transport_config_for (hysteria2, hysteria, tuic, masque):
+    // RFC 9000 negotiates effective idle timeout as min(local, peer).
+    // Official hy2/Concord peers (and Chrome QUIC parrot clients)
+    // advertise ~30s, so effective idle can be 30s even though non-parrot
+    // local QUIC_MAX_IDLE is kept at 60s (more tolerant for slower-pinging
+    // peers). QUIC_KEEP_ALIVE=10s (<= 30s/3) gives 3 PINGs per 30s window
+    // instead of 15s (idle/2, where one lost/delayed PING raced idle
+    // expiry) and 3 chances to refresh short carrier/campus NAT UDP
+    // mappings (~30s). Disabling keep-alive server-side also dropped
+    // authenticated idle connections whose clients do not ping. Lifetime
+    // is bounded at the application layer instead: unauthenticated
+    // connections die at the 10s auth deadline, authenticated connections
+    // with no active stream/datagram activity die at the 900s watchdog,
+    // and active streams are bounded by the relay clocks. A silently dead
+    // peer still hits effective QUIC idle timeout when PINGs go
+    // unanswered.
+    t.keep_alive_interval(Some(QUIC_KEEP_ALIVE));
+    if let Ok(idle) = quinn::IdleTimeout::try_from(QUIC_MAX_IDLE) {
+        t.max_idle_timeout(Some(idle));
+    }
     let mut brutal_rate = None;
     let kind = core::s_strict(v, "type", "quic")?.unwrap_or("");
     if kind == "hysteria2" {
-        let sw = hy2_window(
-            "SINGBOX_HY2_STREAM_WINDOW",
-            HY2_STREAM_WINDOW_DEFAULT,
-            HY2_STREAM_WINDOW_MAX,
-        );
-        let cw = hy2_window(
-            "SINGBOX_HY2_CONN_WINDOW",
-            HY2_CONN_WINDOW_DEFAULT,
-            HY2_CONN_WINDOW_MAX,
-        )
-        .max(sw);
-        t.stream_receive_window((sw as u32).into());
-        t.receive_window((cw as u32).into());
+        let parrot = !server && crate::chrome_parrot::parse_hy2_outbound_enabled(v)?;
+        if parrot {
+            // Chrome QUIC parrot (client-only): 30s idle, 6MiB/15MiB windows,
+            // 100 bidi / 103 uni streams, 1250 initial/min MTU. Keep-alive
+            // stays at 10s (<= 30s / 3).
+            crate::chrome_parrot::apply_transport(&mut t);
+            // Explicit env overrides take precedence for internal tuning
+            // (intentionally deviating from the Chrome receive-window
+            // fingerprint when set).
+            let env_sw = hy2_window_env("SINGBOX_HY2_STREAM_WINDOW", HY2_STREAM_WINDOW_MAX);
+            let env_cw = hy2_window_env("SINGBOX_HY2_CONN_WINDOW", HY2_CONN_WINDOW_MAX);
+            if env_sw.is_some() || env_cw.is_some() {
+                let sw = env_sw.unwrap_or(crate::chrome_parrot::INITIAL_STREAM_RECEIVE_WINDOW);
+                let cw = env_cw
+                    .unwrap_or(crate::chrome_parrot::INITIAL_CONNECTION_RECEIVE_WINDOW)
+                    .max(sw);
+                t.stream_receive_window((sw as u32).into());
+                t.receive_window((cw as u32).into());
+            }
+        } else {
+            let sw = hy2_window(
+                "SINGBOX_HY2_STREAM_WINDOW",
+                HY2_STREAM_WINDOW_DEFAULT,
+                HY2_STREAM_WINDOW_MAX,
+            );
+            let cw = hy2_window(
+                "SINGBOX_HY2_CONN_WINDOW",
+                HY2_CONN_WINDOW_DEFAULT,
+                HY2_CONN_WINDOW_MAX,
+            )
+            .max(sw);
+            t.stream_receive_window((sw as u32).into());
+            t.receive_window((cw as u32).into());
+        }
         // Always install the delegating controller for hy2 so the
         // mode can switch after auth negotiation. Client starts at
         // its configured up_mbps (0 = BBR); server starts at 0 (BBR)
@@ -1580,27 +1666,6 @@ pub(crate) fn transport_config_for(
     } else {
         t.receive_window((1u32 << 20).into());
         t.stream_receive_window((128u32 << 10).into());
-    }
-    // Keep-alive on both sides for all QUIC kinds sharing
-    // transport_config_for (hysteria2, hysteria, tuic, masque):
-    // RFC 9000 negotiates effective idle timeout as min(local, peer).
-    // Official hy2/Concord peers advertise ~30s, so effective idle can
-    // be 30s even though local QUIC_MAX_IDLE is kept at 60s (more
-    // tolerant for slower-pinging peers). QUIC_KEEP_ALIVE=10s
-    // (<= peer_30s/3) gives 3 PINGs per 30s window instead of 15s
-    // (idle/2, where one lost/delayed PING raced idle expiry) and 3
-    // chances to refresh short carrier/campus NAT UDP mappings (~30s).
-    // Disabling keep-alive server-side also dropped authenticated idle
-    // connections whose clients do not ping. Lifetime is bounded at
-    // the application layer instead: unauthenticated connections die
-    // at the 10s auth deadline, authenticated connections with no
-    // active stream/datagram activity die at the 900s watchdog, and
-    // active streams are bounded by the relay clocks. A silently dead
-    // peer still hits effective QUIC idle timeout when PINGs go
-    // unanswered.
-    t.keep_alive_interval(Some(QUIC_KEEP_ALIVE));
-    if let Ok(idle) = quinn::IdleTimeout::try_from(QUIC_MAX_IDLE) {
-        t.max_idle_timeout(Some(idle));
     }
     Ok((t, brutal_rate))
 }
@@ -2718,10 +2783,11 @@ fn make_base_udp_socket(
     }))
 }
 
-fn make_endpoint_from_socket(
+fn make_endpoint_from_socket_with_config(
     base: Arc<dyn quinn::AsyncUdpSocket>,
     server_cfg: Option<quinn::ServerConfig>,
     obfs: Option<ObfsKind>,
+    endpoint_cfg: quinn::EndpointConfig,
 ) -> Result<quinn::Endpoint> {
     let runtime = quinn::default_runtime().ok_or_else(|| anyhow!("no quinn runtime"))?;
     let socket: Arc<dyn quinn::AsyncUdpSocket> = match obfs {
@@ -2729,11 +2795,19 @@ fn make_endpoint_from_socket(
         Some(kind) => Arc::new(ObfsSocket { inner: base, kind }),
     };
     Ok(quinn::Endpoint::new_with_abstract_socket(
-        quinn::EndpointConfig::default(),
+        endpoint_cfg,
         server_cfg,
         socket,
         runtime,
     )?)
+}
+
+fn make_endpoint_from_socket(
+    base: Arc<dyn quinn::AsyncUdpSocket>,
+    server_cfg: Option<quinn::ServerConfig>,
+    obfs: Option<ObfsKind>,
+) -> Result<quinn::Endpoint> {
+    make_endpoint_from_socket_with_config(base, server_cfg, obfs, quinn::EndpointConfig::default())
 }
 
 pub(crate) fn make_endpoint(
@@ -2741,14 +2815,21 @@ pub(crate) fn make_endpoint(
     server_cfg: Option<quinn::ServerConfig>,
     obfs: Option<ObfsKind>,
 ) -> Result<quinn::Endpoint> {
-    make_endpoint_with_hop(bind, server_cfg, obfs, None)
+    make_endpoint_with_hop_and_config(
+        bind,
+        server_cfg,
+        obfs,
+        None,
+        quinn::EndpointConfig::default(),
+    )
 }
 
-fn make_endpoint_with_hop(
+fn make_endpoint_with_hop_and_config(
     bind: SocketAddr,
     server_cfg: Option<quinn::ServerConfig>,
     obfs: Option<ObfsKind>,
     hop: Option<(Hy2HopConfig, SocketAddr)>,
+    endpoint_cfg: quinn::EndpointConfig,
 ) -> Result<quinn::Endpoint> {
     // 无 obfs 的服务端走 quinn 标准 socket：自定义 FallbackUdpSocket 与
     // quic-go 客户端握手不兼容（ServerHello 后无 Handshake flight）。
@@ -2820,7 +2901,7 @@ fn make_endpoint_with_hop(
         }),
     };
     Ok(quinn::Endpoint::new_with_abstract_socket(
-        quinn::EndpointConfig::default(),
+        endpoint_cfg,
         server_cfg,
         socket,
         runtime,
@@ -3076,6 +3157,7 @@ struct Hy2Outbound {
     password: String,
     sni: String,
     client_cfg: quinn::ClientConfig,
+    chrome_parrot: bool,
     obfs: Option<ObfsKind>,
     up_mbps: u64,
     down_mbps: u64,
@@ -3341,6 +3423,11 @@ impl Hy2Outbound {
             cc.set(self.up_mbps.saturating_mul(1_000_000));
             cc.reset_estimator();
         }
+        let ep_cfg = if self.chrome_parrot {
+            crate::chrome_parrot::endpoint_config()
+        } else {
+            quinn::EndpointConfig::default()
+        };
         let (endpoint, addr) = if let Some(realm_cfg) = &self.realm {
             let bind = crate::hy2_realm::choose_outbound_realm_bind(realm_cfg).await;
             let base_sock = match make_base_udp_socket(bind, None) {
@@ -3355,7 +3442,8 @@ impl Hy2Outbound {
             };
             let punched_peer =
                 crate::hy2_realm::dial_outbound_realm(realm_cfg, base_sock.as_ref()).await?;
-            let endpoint = make_endpoint_from_socket(base_sock, None, self.obfs.clone())?;
+            let endpoint =
+                make_endpoint_from_socket_with_config(base_sock, None, self.obfs.clone(), ep_cfg)?;
             (endpoint, punched_peer)
         } else {
             let server = self
@@ -3376,7 +3464,8 @@ impl Hy2Outbound {
                 }
                 None => (resolved, None),
             };
-            let endpoint = make_endpoint_with_hop(bind, None, self.obfs.clone(), hop_arg)?;
+            let endpoint =
+                make_endpoint_with_hop_and_config(bind, None, self.obfs.clone(), hop_arg, ep_cfg)?;
             (endpoint, addr)
         };
         let conn = tokio::time::timeout(
@@ -7281,17 +7370,7 @@ fn validate_hy2_fields(v: &Value, inbound: bool) -> Result<()> {
         bail!("hysteria2 disable_chrome_parrot is not a hysteria2 inbound field");
     }
     if !inbound {
-        match v.get("disable_chrome_parrot") {
-            None | Some(Value::Null) | Some(Value::Bool(true)) => {}
-            Some(Value::Bool(false)) => {
-                bail!(
-                    "hysteria2 Chrome QUIC parrot unsupported (disable_chrome_parrot=false; set disable_chrome_parrot=true)"
-                );
-            }
-            Some(other) => {
-                bail!("hysteria2 disable_chrome_parrot must be a boolean, got {other}");
-            }
-        }
+        let _ = crate::chrome_parrot::parse_hy2_outbound_enabled(v)?;
     }
     Ok(())
 }
@@ -7394,6 +7473,7 @@ fn build_hy2_outbound(v: &Value, tag: String) -> Result<Hy2Outbound> {
     let down_mbps =
         core::u_strict_range(v, "down_mbps", "hysteria2", 0, HY2_MAX_MBPS)?.unwrap_or(0);
     let _ = core::s_strict(v, "network", "hysteria2")?;
+    let chrome_parrot = crate::chrome_parrot::parse_hy2_outbound_enabled(v)?;
     let (client_cfg, cc) = client_config(v, "h3", "hysteria2")?;
     Ok(Hy2Outbound {
         tag,
@@ -7403,6 +7483,7 @@ fn build_hy2_outbound(v: &Value, tag: String) -> Result<Hy2Outbound> {
         password,
         sni,
         client_cfg,
+        chrome_parrot,
         obfs,
         up_mbps,
         down_mbps,
@@ -8072,31 +8153,83 @@ mod tests {
             assert!(HY2_CONN_WINDOW_DEFAULT <= HY2_CONN_WINDOW_MAX);
         }
 
-        // Verify transport_config_for actually wires default windows,
-        // keep-alive (10s), and max_idle_timeout (60s) on both client
-        // and server sides for hysteria2.
-        let hy2_cfg = serde_json::json!({"type": "hysteria2"});
-        for server in [false, true] {
-            let (t, _) = transport_config_for(&hy2_cfg, server, None).unwrap();
+        // Verify transport_config_for wires Chrome QUIC parrot defaults on
+        // hysteria2 client when disable_chrome_parrot is absent/false/null
+        // (Chrome 6MiB/15MiB = 6291456/15728640 windows + 30s idle + 100/103
+        // streams + 1250 MTU), and keeps hy2 default 8/20MiB windows + 60s
+        // idle + 512/256 streams on server and when disable_chrome_parrot=true
+        // (explicit env overrides take precedence).
+        let hy2_default = serde_json::json!({"type": "hysteria2"});
+        let (t_parrot, _) = transport_config_for(&hy2_default, false, None).unwrap();
+        let dbg_parrot = format!("{t_parrot:?}");
+        assert!(
+            dbg_parrot.contains(&format!(
+                "stream_receive_window: {}",
+                crate::chrome_parrot::INITIAL_STREAM_RECEIVE_WINDOW
+            )),
+            "hy2 client (parrot default) missing Chrome 6MiB stream window: {dbg_parrot}"
+        );
+        assert!(
+            dbg_parrot.contains(&format!(
+                "receive_window: {}",
+                crate::chrome_parrot::INITIAL_CONNECTION_RECEIVE_WINDOW
+            )),
+            "hy2 client (parrot default) missing Chrome 15MiB conn window: {dbg_parrot}"
+        );
+        assert!(
+            dbg_parrot.contains("max_concurrent_bidi_streams: 100"),
+            "hy2 client (parrot default) missing Chrome 100 bidi streams: {dbg_parrot}"
+        );
+        assert!(
+            dbg_parrot.contains("max_concurrent_uni_streams: 103"),
+            "hy2 client (parrot default) missing Chrome 103 uni streams: {dbg_parrot}"
+        );
+        assert!(
+            dbg_parrot.contains("initial_mtu: 1250") && dbg_parrot.contains("min_mtu: 1250"),
+            "hy2 client (parrot default) missing Chrome 1250 initial/min MTU: {dbg_parrot}"
+        );
+        assert!(
+            dbg_parrot.contains("keep_alive_interval: Some(10s)"),
+            "hy2 client (parrot default) missing 10s keep_alive_interval: {dbg_parrot}"
+        );
+        assert!(
+            dbg_parrot.contains("max_idle_timeout: Some(30000)"),
+            "hy2 client (parrot default) missing Chrome 30s max_idle_timeout: {dbg_parrot}"
+        );
+
+        let hy2_disabled = serde_json::json!({"type": "hysteria2", "disable_chrome_parrot": true});
+        for (label, cfg, server) in [
+            ("hy2 client (parrot disabled)", &hy2_disabled, false),
+            ("hy2 server", &hy2_default, true),
+        ] {
+            let (t, _) = transport_config_for(cfg, server, None).unwrap();
             let dbg = format!("{t:?}");
             assert!(
                 dbg.contains(&format!(
                     "stream_receive_window: {}",
                     HY2_STREAM_WINDOW_DEFAULT
                 )),
-                "hy2(server={server}) missing 8MiB stream window: {dbg}"
+                "{label} missing 8MiB stream window: {dbg}"
             );
             assert!(
                 dbg.contains(&format!("receive_window: {}", HY2_CONN_WINDOW_DEFAULT)),
-                "hy2(server={server}) missing 20MiB conn window: {dbg}"
+                "{label} missing 20MiB conn window: {dbg}"
+            );
+            assert!(
+                dbg.contains("max_concurrent_bidi_streams: 512"),
+                "{label} missing 512 bidi streams: {dbg}"
+            );
+            assert!(
+                dbg.contains("max_concurrent_uni_streams: 256"),
+                "{label} missing 256 uni streams: {dbg}"
             );
             assert!(
                 dbg.contains("keep_alive_interval: Some(10s)"),
-                "hy2(server={server}) missing 10s keep_alive_interval: {dbg}"
+                "{label} missing 10s keep_alive_interval: {dbg}"
             );
             assert!(
                 dbg.contains("max_idle_timeout: Some(60000)"),
-                "hy2(server={server}) missing 60s max_idle_timeout: {dbg}"
+                "{label} missing 60s max_idle_timeout: {dbg}"
             );
         }
 
@@ -12890,5 +13023,137 @@ mod tests {
 
         stun_task.abort();
         rdv_task.abort();
+    }
+
+    #[test]
+    fn hy2_chrome_parrot_config_env_and_validation() {
+        let _lock = HY2_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _sw_guard = EnvVarGuard::unset("SINGBOX_HY2_STREAM_WINDOW");
+        let _cw_guard = EnvVarGuard::unset("SINGBOX_HY2_CONN_WINDOW");
+
+        // Outbound accepts absent, null, false (parrot ON) and true (parrot OFF).
+        for cfg in [
+            serde_json::json!({"type": "hysteria2", "tls": {"insecure": true}}),
+            serde_json::json!({"type": "hysteria2", "disable_chrome_parrot": null, "tls": {"insecure": true}}),
+            serde_json::json!({"type": "hysteria2", "disable_chrome_parrot": false, "tls": {"insecure": true}}),
+            serde_json::json!({"type": "hysteria2", "disable_chrome_parrot": true, "tls": {"insecure": true}}),
+        ] {
+            assert!(
+                validate_hy2_fields(&cfg, false).is_ok(),
+                "outbound validate_hy2_fields must accept {cfg}"
+            );
+            assert!(
+                build_client_config(&cfg, "h3", "hysteria2", false).is_ok(),
+                "build_client_config must accept {cfg}"
+            );
+        }
+
+        // Non-bool outbound value must loud-fail.
+        let bad_out = serde_json::json!({
+            "type": "hysteria2",
+            "disable_chrome_parrot": "false",
+            "tls": {"insecure": true}
+        });
+        assert!(validate_hy2_fields(&bad_out, false).is_err());
+        assert!(build_client_config(&bad_out, "h3", "hysteria2", false).is_err());
+
+        // Inbound disable_chrome_parrot must still loud-fail.
+        for val in [serde_json::json!(true), serde_json::json!(false)] {
+            let err = validate_hy2_fields(
+                &serde_json::json!({"type": "hysteria2", "disable_chrome_parrot": val}),
+                true,
+            )
+            .expect_err("inbound disable_chrome_parrot must fail")
+            .to_string();
+            assert!(err.contains("disable_chrome_parrot"), "got: {err}");
+        }
+
+        // Explicit env window overrides take precedence even when Chrome parrot is ON,
+        // while keeping Chrome idle/streams/MTU.
+        let _sw_override = EnvVarGuard::set("SINGBOX_HY2_STREAM_WINDOW", "8388608");
+        let _cw_override = EnvVarGuard::set("SINGBOX_HY2_CONN_WINDOW", "20971520");
+        let cfg = serde_json::json!({"type": "hysteria2", "disable_chrome_parrot": false});
+        let (t, _) = transport_config_for(&cfg, false, None).unwrap();
+        let dbg = format!("{t:?}");
+        assert!(
+            dbg.contains("stream_receive_window: 8388608")
+                && dbg.contains("receive_window: 20971520"),
+            "env window override must win over Chrome windows: {dbg}"
+        );
+        assert!(
+            dbg.contains("max_idle_timeout: Some(30000)")
+                && dbg.contains("max_concurrent_bidi_streams: 100")
+                && dbg.contains("max_concurrent_uni_streams: 103")
+                && dbg.contains("initial_mtu: 1250")
+                && dbg.contains("min_mtu: 1250"),
+            "Chrome non-window transport params must stay active: {dbg}"
+        );
+    }
+
+    #[tokio::test]
+    async fn hy2_chrome_parrot_loopback_handshake() {
+        let (tcp_echo, _udp_echo) = echo_servers().await;
+        let port = free_udp_port();
+        let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let cert_pem = certified.cert.pem();
+        let key_pem = certified.key_pair.serialize_pem();
+
+        let server_task = tokio::spawn(serve_inbound(
+            serde_json::json!({
+                "type": "hysteria2",
+                "tag": "hy2-parrot-in",
+                "listen": "127.0.0.1",
+                "listen_port": port,
+                "password": "parrot-secret",
+                "tls": {
+                    "enabled": true,
+                    "server_name": "localhost",
+                    "certificate": cert_pem,
+                    "key": key_pem
+                }
+            }),
+            test_router(),
+        ));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        for (label, extra, payload) in [
+            ("default_on", None, b"parrot-default!!"),
+            ("explicit_on", Some(false), b"parrot-explicit!"),
+            ("disabled", Some(true), b"parrot-disabled!"),
+        ] {
+            let mut out_cfg = serde_json::json!({
+                "type": "hysteria2",
+                "tag": format!("hy2-parrot-{label}"),
+                "server": "127.0.0.1",
+                "server_port": port,
+                "password": "parrot-secret",
+                "tls": {
+                    "enabled": true,
+                    "insecure": false,
+                    "server_name": "localhost",
+                    "certificate": cert_pem
+                }
+            });
+            if let Some(disabled) = extra {
+                out_cfg["disable_chrome_parrot"] = serde_json::json!(disabled);
+            }
+            let ob = build_outbound(&out_cfg).unwrap().unwrap();
+            let mut s = tokio::time::timeout(
+                Duration::from_secs(10),
+                ob.dial_tcp(&Addr::Socket(tcp_echo)),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("{label}: dial_tcp timed out"))
+            .unwrap_or_else(|e| panic!("{label}: dial_tcp failed: {e}"));
+            s.write_all(payload).await.unwrap();
+            let mut got = vec![0u8; payload.len()];
+            tokio::time::timeout(Duration::from_secs(5), s.read_exact(&mut got))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(got.as_slice(), payload, "{label}: echo mismatch");
+        }
+
+        server_task.abort();
     }
 }
