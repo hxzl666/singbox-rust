@@ -172,7 +172,7 @@ const DETOUR_OUTBOUND_TYPES: &[&str] =
     &["shadowsocks", "shadowtls", "snell", "mieru", "naive", "ssh"];
 
 /// Route-level wired fields.
-const ROUTE_WIRED_KEYS: &[&str] = &["final", "rules", "rule_set"];
+const ROUTE_WIRED_KEYS: &[&str] = &["final", "rules", "rule_set", "find_process"];
 
 /// Route-level upstream fields not implemented in this kernel (error if set non-default).
 const ROUTE_UNWIRED_KEYS: &[&str] = &[
@@ -185,7 +185,6 @@ const ROUTE_UNWIRED_KEYS: &[&str] = &[
     "default_network_type",
     "default_fallback_network_type",
     "default_fallback_delay",
-    "find_process",
     "geoip",
     "geosite",
     "network_strategy",
@@ -213,6 +212,9 @@ const ROUTE_RULE_MATCHER_KEYS: &[&str] = &[
     "source_port_range",
     "network",
     "query_type",
+    "process_name",
+    "process_path",
+    "process_path_regex",
     "rule_set",
     "clash_mode",
 ];
@@ -232,9 +234,6 @@ const ROUTE_RULE_ACTION_KEYS: &[&str] = &[
 
 /// Never-match OS/device/session metadata matchers that must explicitly error.
 pub const ROUTE_UNSUPPORTED_METADATA_MATCHERS: &[&str] = &[
-    "process_name",
-    "process_path",
-    "process_path_regex",
     "package_name",
     "wifi_ssid",
     "wifi_bssid",
@@ -678,7 +677,7 @@ fn acme_field_type(k: &str) -> Option<FieldType> {
 fn route_unwired_field_type(k: &str) -> Option<FieldType> {
     use FieldType::*;
     Some(match k {
-        "auto_detect_interface" | "override_android_vpn" | "find_process" => Bool,
+        "auto_detect_interface" | "override_android_vpn" => Bool,
         "default_interface"
         | "default_network_strategy"
         | "default_fallback_delay"
@@ -721,10 +720,7 @@ pub(crate) fn metadata_matcher_type(k: &str) -> Option<FieldType> {
     Some(match k {
         "network_is_expensive" | "network_is_constrained" => Bool,
         "user_id" => UintOrList,
-        "process_name"
-        | "process_path"
-        | "process_path_regex"
-        | "package_name"
+        "package_name"
         | "wifi_ssid"
         | "wifi_bssid"
         | "network_type"
@@ -1645,6 +1641,11 @@ pub fn validate_route_section(v: &Value) -> Result<()> {
             return Err(anyhow!("route.final must be a string"));
         }
     }
+    if let Some(fp) = obj.get("find_process").filter(|x| !x.is_null()) {
+        if !fp.is_boolean() {
+            return Err(anyhow!("route.find_process must be a boolean"));
+        }
+    }
     let mut seen_rs = HashSet::new();
     if let Some(rs_val) = obj.get("rule_set").filter(|x| !x.is_null()) {
         let arr = rs_val
@@ -1883,7 +1884,8 @@ fn validate_route_rule_with_sets(
                 }
                 "inbound" | "protocol" | "domain" | "domain_suffix" | "domain_keyword"
                 | "domain_regex" | "ip_cidr" | "source_ip_cidr" | "port_range"
-                | "source_port_range" | "network" | "rule_set" => {
+                | "source_port_range" | "network" | "rule_set" | "process_name"
+                | "process_path" | "process_path_regex" => {
                     validate_str_or_str_array(val, &format!("{ctx}.{k}"))?;
                 }
                 "port" | "source_port" => {
@@ -7834,7 +7836,11 @@ mod tests {
             ("server_port conflict", "server_port", json!(443)),
             ("server_ports conflict", "server_ports", json!(["443-444"])),
             ("hop_interval conflict", "hop_interval", json!("10s")),
-            ("hop_interval_max conflict", "hop_interval_max", json!("60s")),
+            (
+                "hop_interval_max conflict",
+                "hop_interval_max",
+                json!("60s"),
+            ),
         ] {
             let mut ob = base_out.clone();
             ob[key] = val;

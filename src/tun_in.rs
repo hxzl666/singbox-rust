@@ -737,6 +737,8 @@ pub(crate) async fn tun_packet_loop_opts(
                                 source: Some(client),
                                 sniff_payload: Some(data.clone()),
                                 dns_query_type: None,
+                                process_name: None,
+                                process_path: None,
                             };
                             match router.route_decision(&tag, &dest, &rctx).await {
                                 Ok(crate::route::RouteDecision::HijackDns { .. }) => {
@@ -899,11 +901,24 @@ pub(crate) async fn tun_packet_loop_opts(
                                 let result = tokio::time::timeout(
                                     std::time::Duration::from_secs(70),
                                     async {
-                                        match router.route(&tag, &dest).await {
-                                            Ok(ob) => ob
-                                                .dial_tcp(&dest)
+                                        let rctx = crate::route::RouteContext {
+                                            network: "tcp".into(),
+                                            source: Some(client),
+                                            ..Default::default()
+                                        };
+                                        match router.route_decision(&tag, &dest, &rctx).await {
+                                            Ok(crate::route::RouteDecision::Outbound {
+                                                outbound: ob,
+                                                dest: final_dest,
+                                            }) => ob
+                                                .dial_tcp(&final_dest)
                                                 .await
                                                 .map_err(|e| e.to_string()),
+                                            Ok(crate::route::RouteDecision::HijackDns { dest }) => {
+                                                Err(format!(
+                                                    "route matched hijack-dns for {dest}; caller must use route_decision() and DNS hijack path"
+                                                ))
+                                            }
                                             Err(e) => Err(e.to_string()),
                                         }
                                     },
@@ -2096,8 +2111,20 @@ async fn handle_transparent_tcp(
     let Some(permit) = crate::relay::try_acquire_established() else {
         return; // quota full: refuse-new before dialling
     };
-    let upstream = match router.route(&tag, &dest_addr).await {
-        Ok(ob) => ob.dial_tcp(&dest_addr).await,
+    let peer = stream.peer_addr().ok();
+    let rctx = crate::route::RouteContext {
+        network: "tcp".into(),
+        source: peer,
+        ..Default::default()
+    };
+    let upstream = match router.route_decision(&tag, &dest_addr, &rctx).await {
+        Ok(crate::route::RouteDecision::Outbound {
+            outbound: ob,
+            dest: final_dest,
+        }) => ob.dial_tcp(&final_dest).await,
+        Ok(crate::route::RouteDecision::HijackDns { dest }) => Err(anyhow!(
+            "route matched hijack-dns for {dest}; caller must use route_decision() and DNS hijack path"
+        )),
         Err(e) => Err(e),
     };
     match upstream {
@@ -2372,9 +2399,17 @@ async fn serve_tproxy_udp(listen: SocketAddr, router: Arc<crate::route::Router>,
         let sock2 = sock.clone();
         tokio::spawn(async move {
             let dest = Addr::Socket(orig_dst);
-            let sess = match router2.route(&tag2, &dest).await {
-                Ok(ob) => ob.dial_udp(&dest).await.ok(),
-                Err(_) => None,
+            let rctx = crate::route::RouteContext {
+                network: "udp".into(),
+                source: Some(src),
+                ..Default::default()
+            };
+            let sess = match router2.route_decision(&tag2, &dest, &rctx).await {
+                Ok(crate::route::RouteDecision::Outbound {
+                    outbound: ob,
+                    dest: final_dest,
+                }) => ob.dial_udp(&final_dest).await.ok(),
+                _ => None,
             };
             let Some(sess) = sess else {
                 let mut map = sessions2.lock().await;

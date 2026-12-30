@@ -14,7 +14,9 @@
 //! - Matchers: `inbound`, `protocol`, `domain`, `domain_suffix`, `domain_keyword`,
 //!   `domain_regex`, `ip_cidr`, `ip_is_private`, `source_ip_cidr`, `source_ip_is_private`,
 //!   `port`, `port_range`, `source_port`, `source_port_range`, `network`, `query_type`,
-//!   `rule_set`, `invert`, recursive `logical` (`and`/`or`) rules in both route & rule_set.
+//!   `process_name`, `process_path`, `process_path_regex` (Linux procfs lookup, see
+//!   [`crate::process`]; JSON and `.srs` item types 11/12/17), `rule_set`, `invert`,
+//!   recursive `logical` (`and`/`or`) rules in both route & rule_set.
 //! - Binary `.srs` (v1..=4, zlib, uvarint, IPSet, succinct domain trie with 12-candidate
 //!   layout backtracking, logical rules, bounds/count limits).
 //! - Remote `http://` & `https://` (rustls + webpki-roots, optional `tls.insecure`
@@ -34,10 +36,17 @@
 //!   failing the route (minor divergence from official sing-box depending on error policy).
 //! - `remote` rule_set: `download_detour` returns an explicit unsupported error; ETag /
 //!   on-disk cache file is not implemented.
-//! - OS/device metadata matchers (`process_name`, `process_path`, `process_path_regex`,
-//!   `package_name`, `wifi_ssid`, `wifi_bssid`, `network_type`, `network_is_expensive`,
-//!   `network_is_constrained`, `default_interface_address`, `clash_mode`, `auth_user`,
-//!   `source_mac_address`, `source_hostname`, `preferred_by`, etc.) return explicit errors.
+//! - Process rules require Linux procfs access to the source socket and process
+//!   (`/proc/net/*` + `/proc/<pid>/fd` + `/proc/<pid>/exe`, offloaded via
+//!   `spawn_blocking` with a bounded short-TTL inode cache); lookup failures simply do not
+//!   match. On non-Linux platforms the lookup warns once and returns `None`. Process
+//!   lookup runs automatically when any route rule or rule_set references a process field,
+//!   or unconditionally when `route.find_process: true` (matching upstream sing-box).
+//!   Approximation: uses procfs scan rather than netlink `SOCK_DIAG`.
+//! - Other OS/device metadata matchers (`package_name`, `wifi_ssid`, `wifi_bssid`,
+//!   `network_type`, `network_is_expensive`, `network_is_constrained`,
+//!   `default_interface_address`, `auth_user`, `source_mac_address`,
+//!   `source_hostname`, `preferred_by`, etc.) return explicit errors.
 
 use crate::core::*;
 use crate::dns::DnsClient;
@@ -72,6 +81,11 @@ pub struct RouteContext {
     pub source: Option<SocketAddr>,
     pub sniff_payload: Option<Vec<u8>>,
     pub dns_query_type: Option<u16>,
+    /// Optional pre-resolved process metadata. When both are `None` and the
+    /// route needs process data, the router resolves them from `source` on
+    /// Linux (see [`crate::process`]).
+    pub process_name: Option<String>,
+    pub process_path: Option<String>,
 }
 
 impl Default for RouteContext {
@@ -81,6 +95,8 @@ impl Default for RouteContext {
             source: None,
             sniff_payload: None,
             dns_query_type: None,
+            process_name: None,
+            process_path: None,
         }
     }
 }
@@ -114,6 +130,10 @@ pub struct Router {
     rules: Vec<Rule>,
     rule_sets: Arc<RwLock<HashMap<String, Vec<HeadlessRule>>>>,
     clash_mode: Arc<RwLock<String>>,
+    /// Upstream `route.find_process`: force process lookup even when no
+    /// process rule exists (used there for logging). Process rules enable the
+    /// lookup automatically.
+    find_process: bool,
     bg_stop: Arc<(Mutex<bool>, Condvar)>,
 }
 
@@ -265,11 +285,16 @@ struct DefaultRuleMatcher {
     source_port_range: Vec<(u16, u16)>,
     network: Vec<String>,
     query_type: Vec<u16>,
+    /// Exact executable basenames.
+    process_name: Vec<String>,
+    /// Exact executable paths.
+    process_path: Vec<String>,
+    process_path_regex: Vec<Regex>,
     clash_mode: Vec<String>,
     rule_set: Vec<String>,
     /// True when any unsupported OS/device metadata filter is specified
-    /// (`process_name`, `process_path`, `package_name`, `wifi_ssid`, `wifi_bssid`,
-    /// `network_type`, `network_is_expensive`, `network_is_constrained`, etc.).
+    /// (`package_name`, `wifi_ssid`, `wifi_bssid`, `network_type`,
+    /// `network_is_expensive`, `network_is_constrained`, etc.).
     /// Because this router has no OS metadata, such rules never match.
     has_unmatchable_filter: bool,
     invert: bool,
@@ -284,6 +309,8 @@ struct EvalState<'a> {
     domain_hint: Option<String>,
     protocol: Option<String>,
     dns_query_type: Option<u16>,
+    process_name: Option<String>,
+    process_path: Option<String>,
     clash_mode: &'a str,
 }
 
@@ -363,6 +390,13 @@ impl HeadlessRule {
         }
     }
 
+    fn needs_process(&self) -> bool {
+        match self {
+            HeadlessRule::Default(m) => m.needs_process(),
+            HeadlessRule::Logical { rules, .. } => rules.iter().any(|r| r.needs_process()),
+        }
+    }
+
     fn matches(
         &self,
         eval: &EvalState<'_>,
@@ -390,6 +424,12 @@ impl HeadlessRule {
 }
 
 impl DefaultRuleMatcher {
+    fn needs_process(&self) -> bool {
+        !self.process_name.is_empty()
+            || !self.process_path.is_empty()
+            || !self.process_path_regex.is_empty()
+    }
+
     fn from_value(v: &Value) -> Result<Self> {
         let inbound = str_list(v, "inbound")?;
         let protocol = str_list(v, "protocol")?
@@ -449,6 +489,20 @@ impl DefaultRuleMatcher {
             .collect();
 
         let query_type = parse_query_type_list(v, "query_type")?;
+        let process_name = str_list(v, "process_name")?
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect();
+        let process_path = str_list(v, "process_path")?
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect();
+        let mut process_path_regex = Vec::new();
+        for pat in str_list(v, "process_path_regex")? {
+            let re =
+                Regex::new(&pat).map_err(|e| anyhow!("invalid process_path_regex '{pat}': {e}"))?;
+            process_path_regex.push(re);
+        }
         let clash_mode = match s_strict(v, "clash_mode", "route rule")? {
             Some(m) if !m.is_empty() => vec![m.to_ascii_lowercase()],
             _ => Vec::new(),
@@ -491,6 +545,9 @@ impl DefaultRuleMatcher {
             source_port_range,
             network,
             query_type,
+            process_name,
+            process_path,
+            process_path_regex,
             clash_mode,
             rule_set,
             has_unmatchable_filter,
@@ -535,6 +592,29 @@ impl DefaultRuleMatcher {
         if matched && !self.query_type.is_empty() {
             match eval.dns_query_type {
                 Some(qt) if self.query_type.contains(&qt) => {}
+                _ => matched = false,
+            }
+        }
+
+        // Process fields are independent AND conditions (each list is OR
+        // within itself), matching sing-box DefaultRule behavior.
+        if matched && !self.process_name.is_empty() {
+            match eval.process_name.as_deref() {
+                Some(name) if self.process_name.iter().any(|x| x == name) => {}
+                _ => matched = false,
+            }
+        }
+
+        if matched && !self.process_path.is_empty() {
+            match eval.process_path.as_deref() {
+                Some(path) if self.process_path.iter().any(|x| x == path) => {}
+                _ => matched = false,
+            }
+        }
+
+        if matched && !self.process_path_regex.is_empty() {
+            match eval.process_path.as_deref() {
+                Some(path) if self.process_path_regex.iter().any(|re| re.is_match(path)) => {}
                 _ => matched = false,
             }
         }
@@ -749,11 +829,13 @@ impl Router {
                 rules: Vec::new(),
                 rule_sets: Arc::new(RwLock::new(HashMap::new())),
                 clash_mode,
+                find_process: false,
                 bg_stop,
             });
         };
 
         crate::validate::validate_route_section(route_cfg)?;
+        let find_process = b_strict(route_cfg, "find_process", "route")?;
 
         let final_tag = s_strict(route_cfg, "final", "route")?
             .filter(|t| !t.is_empty())
@@ -823,8 +905,23 @@ impl Router {
             rules,
             rule_sets,
             clash_mode,
+            find_process,
             bg_stop,
         })
+    }
+
+    /// Process lookup runs automatically when any route/rule_set matcher
+    /// references process fields, or when `route.find_process` is enabled.
+    pub fn needs_process(&self) -> bool {
+        if self.find_process {
+            return true;
+        }
+        if self.rules.iter().any(|r| r.matcher.needs_process()) {
+            return true;
+        }
+        let sets = self.rule_sets.read().unwrap();
+        sets.values()
+            .any(|list| list.iter().any(|r| r.needs_process()))
     }
 
     pub fn clash_mode(&self) -> Arc<RwLock<String>> {
@@ -876,13 +973,48 @@ impl Router {
         ctx: &RouteContext,
     ) -> Result<RouteDecision> {
         let current_mode = self.clash_mode.read().unwrap().clone();
+        let network = if ctx.network.is_empty() {
+            "tcp".to_string()
+        } else {
+            ctx.network.to_ascii_lowercase()
+        };
+        let mut process_name = ctx.process_name.clone();
+        let mut process_path = ctx.process_path.clone();
+        if (process_name.is_none() || process_path.is_none()) && self.needs_process() {
+            if let Some(source) = ctx.source {
+                if !source.ip().is_unspecified() && source.port() != 0 {
+                    let net_owned = network.clone();
+                    let dest_owned = dest.clone();
+                    let found = tokio::task::spawn_blocking(move || {
+                        crate::process::find_process_info(&net_owned, source, Some(&dest_owned))
+                    })
+                    .await
+                    .ok()
+                    .flatten();
+                    if let Some(info) = found {
+                        if self.find_process {
+                            tracing::debug!(
+                                inbound = %inbound,
+                                network = %network,
+                                source = %source,
+                                process_name = %info.name,
+                                process_path = %info.path,
+                                "resolved connection process"
+                            );
+                        }
+                        if process_name.is_none() {
+                            process_name = Some(info.name);
+                        }
+                        if process_path.is_none() {
+                            process_path = Some(info.path);
+                        }
+                    }
+                }
+            }
+        }
         let mut eval = EvalState {
             inbound,
-            network: if ctx.network.is_empty() {
-                "tcp".to_string()
-            } else {
-                ctx.network.to_ascii_lowercase()
-            },
+            network,
             source: ctx.source,
             dest: dest.clone(),
             domain_hint: match dest {
@@ -891,6 +1023,8 @@ impl Router {
             },
             protocol: None,
             dns_query_type: ctx.dns_query_type,
+            process_name,
+            process_path,
             clash_mode: current_mode.as_str(),
         };
 
@@ -1948,8 +2082,29 @@ fn parse_srs_default_items(
                     m.port_range.push(parse_port_range(&pr)?);
                 }
             }
-            11 | 12 | 13 | 14 | 15 | 17 => {
-                // process_name, process_path, package_name, wifi_ssid, wifi_bssid, process_path_regex
+            11 => {
+                for name in r.read_string_slice()? {
+                    if !name.is_empty() {
+                        m.process_name.push(name);
+                    }
+                }
+            }
+            12 => {
+                for path in r.read_string_slice()? {
+                    if !path.is_empty() {
+                        m.process_path.push(path);
+                    }
+                }
+            }
+            17 => {
+                for pat in r.read_string_slice()? {
+                    let re = Regex::new(&pat)
+                        .map_err(|e| anyhow!("srs: invalid process_path_regex '{pat}': {e}"))?;
+                    m.process_path_regex.push(re);
+                }
+            }
+            13..=15 => {
+                // package_name, wifi_ssid, wifi_bssid
                 let items = r.read_string_slice()?;
                 if !items.is_empty() {
                     m.has_unmatchable_filter = true;
@@ -3185,6 +3340,8 @@ mod tests {
             source: Some("192.168.1.10:50000".parse().unwrap()),
             sniff_payload: Some(ch.clone()),
             dns_query_type: None,
+            process_name: None,
+            process_path: None,
         };
         let dec = router
             .route_decision(
@@ -3214,6 +3371,8 @@ mod tests {
             source: None,
             sniff_payload: Some(http_req.clone()),
             dns_query_type: None,
+            process_name: None,
+            process_path: None,
         };
         let dec = router
             .route_decision(
@@ -3241,6 +3400,8 @@ mod tests {
             source: Some("127.0.0.1:45678".parse().unwrap()),
             sniff_payload: Some(dns_q.clone()),
             dns_query_type: None,
+            process_name: None,
+            process_path: None,
         };
         let dec = router
             .route_decision(
@@ -3273,6 +3434,8 @@ mod tests {
             source: None,
             sniff_payload: Some(quic_pkt.clone()),
             dns_query_type: None,
+            process_name: None,
+            process_path: None,
         };
         let dec = router
             .route_decision(
@@ -3483,6 +3646,8 @@ mod tests {
             source: None,
             sniff_payload: None,
             dns_query_type: Some(28),
+            process_name: None,
+            process_path: None,
         };
         let dec = router
             .route_decision("in", &Addr::Domain("x.com".into(), 80), &ctx_q)
@@ -3510,6 +3675,8 @@ mod tests {
             source: Some("10.2.3.4:45000".parse().unwrap()),
             sniff_payload: None,
             dns_query_type: None,
+            process_name: None,
+            process_path: None,
         };
         let dec = router
             .route_decision("in", &Addr::Domain("ok.com".into(), 443), &ctx_src)
@@ -3526,6 +3693,8 @@ mod tests {
             source: Some("192.168.1.5:12345".parse().unwrap()),
             sniff_payload: None,
             dns_query_type: None,
+            process_name: None,
+            process_path: None,
         };
         let dec = router
             .route_decision(
@@ -3700,6 +3869,8 @@ mod tests {
             source: None,
             sniff_payload: None,
             dns_query_type: Some(1),
+            process_name: None,
+            process_path: None,
         };
         match router
             .route_decision(
@@ -3928,5 +4099,373 @@ mod tests {
             r#"{"version": 2, "rules": [{"domain_suffix": ["example.com"]}]}"#,
         );
         assert!(ok.is_ok());
+    }
+
+    #[test]
+    fn process_rule_matchers_are_exact_and_case_sensitive() {
+        use serde_json::json;
+
+        let empty = HashMap::new();
+        let m = DefaultRuleMatcher::from_value(&json!({
+            "process_name": ["curl", "wget"],
+            "process_path": ["/usr/bin/curl"],
+            "process_path_regex": ["^/usr/bin/cur[l]$"]
+        }))
+        .unwrap();
+        let eval = |name: Option<&str>, path: Option<&str>| EvalState {
+            inbound: "in",
+            network: "tcp".to_string(),
+            source: None,
+            dest: Addr::Domain("example.com".to_string(), 443),
+            domain_hint: None,
+            protocol: None,
+            dns_query_type: None,
+            process_name: name.map(str::to_string),
+            process_path: path.map(str::to_string),
+            clash_mode: "",
+        };
+        assert!(m.matches(&eval(Some("curl"), Some("/usr/bin/curl")), &empty));
+        assert!(!m.matches(&eval(Some("Curl"), Some("/usr/bin/curl")), &empty));
+        assert!(!m.matches(&eval(None, None), &empty));
+
+        // process_name still matches, but path/regex are ANDed and the regex
+        // anchors both ends, so the rule must not match.
+        assert!(!m.matches(
+            &eval(Some("curl"), Some("/usr/bin/curl-impersonate")),
+            &empty
+        ));
+
+        // Invert flips non-match (including missing process info) into a match.
+        let inv = DefaultRuleMatcher::from_value(&json!({
+            "process_name": ["curl"],
+            "invert": true
+        }))
+        .unwrap();
+        assert!(!inv.matches(&eval(Some("curl"), Some("/usr/bin/curl")), &empty));
+        assert!(inv.matches(&eval(Some("wget"), Some("/usr/bin/wget")), &empty));
+        assert!(inv.matches(&eval(None, None), &empty));
+
+        // Invalid regex must be rejected loudly at parse time.
+        let bad = DefaultRuleMatcher::from_value(&json!({
+            "process_path_regex": ["("]
+        }));
+        assert!(bad.is_err(), "invalid regex must be rejected at parse time");
+    }
+
+    #[test]
+    fn process_rule_fields_are_accepted_by_route_validation() {
+        let rule = serde_json::json!({
+            "process_name": "curl",
+            "process_path": "/usr/bin/curl",
+            "process_path_regex": "^/usr/bin/",
+            "outbound": "direct"
+        });
+        validate_route_rule_semantics(&rule, true, None).unwrap();
+
+        let bad_rule = serde_json::json!({
+            "process_path_regex": "[unclosed",
+            "outbound": "direct"
+        });
+        let err = validate_route_rule_semantics(&bad_rule, true, None).unwrap_err();
+        assert!(err.to_string().contains("process_path_regex"), "{err}");
+    }
+
+    fn make_reg_with_proxy() -> Registry {
+        let mut reg = make_reg();
+        let ob = outbound_basic::build(&json!({"type": "direct", "tag": "proxy"}), &reg)
+            .unwrap()
+            .unwrap();
+        reg.order.push("proxy".into());
+        reg.outbounds.insert("proxy".into(), ob);
+        reg
+    }
+
+    #[tokio::test]
+    async fn process_route_find_process_and_decision_semantics() {
+        use serde_json::json;
+
+        // 1. Default router without process rules or find_process -> needs_process = false.
+        let r_none = Router::new(
+            &json!({
+                "route": {
+                    "final": "direct",
+                    "rules": [{ "domain": "example.com", "outbound": "proxy" }]
+                }
+            }),
+            make_reg_with_proxy(),
+        )
+        .unwrap();
+        assert!(!r_none.needs_process());
+
+        // 2. route.find_process = true forces needs_process even without process rules.
+        let r_fp = Router::new(
+            &json!({
+                "route": {
+                    "find_process": true,
+                    "final": "direct",
+                    "rules": [{ "domain": "example.com", "outbound": "proxy" }]
+                }
+            }),
+            make_reg_with_proxy(),
+        )
+        .unwrap();
+        assert!(r_fp.needs_process());
+
+        // 3. Process rules enable needs_process automatically even when find_process is false,
+        //    and route_decision matches process_name, process_path, process_path_regex,
+        //    and logical rules cleanly.
+        let r_rules = Router::new(
+            &json!({
+                "route": {
+                    "find_process": false,
+                    "final": "direct",
+                    "rules": [
+                        { "process_name": ["curl", "httpie"], "outbound": "proxy" },
+                        { "process_path": "/opt/tools/syncer", "outbound": "block" },
+                        {
+                            "type": "logical",
+                            "mode": "and",
+                            "rules": [
+                                { "network": "tcp" },
+                                { "process_path_regex": ["^/usr/local/bin/app-[0-9]+$"] }
+                            ],
+                            "outbound": "proxy"
+                        }
+                    ]
+                }
+            }),
+            make_reg_with_proxy(),
+        )
+        .unwrap();
+        assert!(r_rules.needs_process());
+
+        let dest = Addr::Domain("example.com".into(), 443);
+        let mk_ctx = |name: Option<&str>, path: Option<&str>| RouteContext {
+            network: "tcp".into(),
+            source: None,
+            sniff_payload: None,
+            dns_query_type: None,
+            process_name: name.map(str::to_string),
+            process_path: path.map(str::to_string),
+        };
+
+        // process_name match (OR within list)
+        match r_rules
+            .route_decision(
+                "in",
+                &dest,
+                &mk_ctx(Some("httpie"), Some("/usr/bin/httpie")),
+            )
+            .await
+            .unwrap()
+        {
+            RouteDecision::Outbound { outbound, .. } => assert_eq!(outbound.tag(), "proxy"),
+            _ => panic!("expected proxy"),
+        }
+
+        // process_path exact match
+        match r_rules
+            .route_decision(
+                "in",
+                &dest,
+                &mk_ctx(Some("syncer"), Some("/opt/tools/syncer")),
+            )
+            .await
+            .unwrap()
+        {
+            RouteDecision::Outbound { outbound, .. } => assert_eq!(outbound.tag(), "block"),
+            _ => panic!("expected block"),
+        }
+
+        // logical AND + process_path_regex match
+        match r_rules
+            .route_decision(
+                "in",
+                &dest,
+                &mk_ctx(Some("app-42"), Some("/usr/local/bin/app-42")),
+            )
+            .await
+            .unwrap()
+        {
+            RouteDecision::Outbound { outbound, .. } => assert_eq!(outbound.tag(), "proxy"),
+            _ => panic!("expected proxy"),
+        }
+
+        // Non-matching process falls through to final ("direct")
+        match r_rules
+            .route_decision(
+                "in",
+                &dest,
+                &mk_ctx(Some("app-abc"), Some("/usr/local/bin/app-abc")),
+            )
+            .await
+            .unwrap()
+        {
+            RouteDecision::Outbound { outbound, .. } => assert_eq!(outbound.tag(), "direct"),
+            _ => panic!("expected direct"),
+        }
+
+        // Missing process info falls through to final ("direct")
+        match r_rules
+            .route_decision("in", &dest, &mk_ctx(None, None))
+            .await
+            .unwrap()
+        {
+            RouteDecision::Outbound { outbound, .. } => assert_eq!(outbound.tag(), "direct"),
+            _ => panic!("expected direct"),
+        }
+    }
+
+    #[tokio::test]
+    async fn process_srs_binary_items_11_12_17_and_invalid_regex() {
+        // Construct a .srs containing:
+        // Rule 0: item 11 (process_name = ["curl"])
+        // Rule 1: item 12 (process_path = ["/opt/custom/bin"])
+        // Rule 2: item 17 (process_path_regex = ["^/srv/workers/w[0-9]+$"])
+        let mut raw = Vec::new();
+        put_uvarint(&mut raw, 3);
+
+        // Rule 0: process_name (item 11)
+        raw.push(0); // default
+        raw.push(11);
+        put_str_slice(&mut raw, &["curl"]);
+        raw.push(0xFF);
+        raw.push(0);
+
+        // Rule 1: process_path (item 12)
+        raw.push(0); // default
+        raw.push(12);
+        put_str_slice(&mut raw, &["/opt/custom/bin"]);
+        raw.push(0xFF);
+        raw.push(0);
+
+        // Rule 2: process_path_regex (item 17)
+        raw.push(0); // default
+        raw.push(17);
+        put_str_slice(&mut raw, &["^/srv/workers/w[0-9]+$"]);
+        raw.push(0xFF);
+        raw.push(0);
+
+        let srs_bytes = wrap_srs(3, &raw);
+        let tmp_path = std::env::temp_dir().join(format!(
+            "singbox_native_proc_srs_{}.srs",
+            std::process::id()
+        ));
+        std::fs::write(&tmp_path, &srs_bytes).unwrap();
+
+        let cfg = json!({
+            "route": {
+                "final": "direct",
+                "rule_set": [
+                    { "tag": "proc-srs", "type": "local", "path": tmp_path.to_str().unwrap() }
+                ],
+                "rules": [
+                    { "rule_set": "proc-srs", "outbound": "proxy" }
+                ]
+            }
+        });
+        let router = Router::new(&cfg, make_reg_with_proxy()).unwrap();
+        let _ = std::fs::remove_file(&tmp_path);
+
+        // Router detects process matchers inside binary .srs rule_sets automatically.
+        assert!(router.needs_process());
+
+        let dest = Addr::Domain("example.com".into(), 443);
+        let route_for = |name: Option<&str>, path: Option<&str>| {
+            let r = &router;
+            let d = &dest;
+            let ctx = RouteContext {
+                network: "tcp".into(),
+                process_name: name.map(str::to_string),
+                process_path: path.map(str::to_string),
+                ..Default::default()
+            };
+            async move {
+                match r.route_decision("in", d, &ctx).await.unwrap() {
+                    RouteDecision::Outbound { outbound, .. } => outbound.tag().to_string(),
+                    _ => panic!("expected outbound"),
+                }
+            }
+        };
+
+        assert_eq!(
+            route_for(Some("curl"), Some("/usr/bin/curl")).await,
+            "proxy"
+        );
+        assert_eq!(
+            route_for(Some("bin"), Some("/opt/custom/bin")).await,
+            "proxy"
+        );
+        assert_eq!(
+            route_for(Some("w7"), Some("/srv/workers/w7")).await,
+            "proxy"
+        );
+        assert_eq!(
+            route_for(Some("wget"), Some("/usr/bin/wget")).await,
+            "direct"
+        );
+        assert_eq!(route_for(None, None).await, "direct");
+
+        // Invalid regex in item 17 must fail loudly.
+        let mut bad_raw = Vec::new();
+        put_uvarint(&mut bad_raw, 1);
+        bad_raw.push(0);
+        bad_raw.push(17);
+        put_str_slice(&mut bad_raw, &["(unclosed"]);
+        bad_raw.push(0xFF);
+        bad_raw.push(0);
+        let bad_srs = wrap_srs(3, &bad_raw);
+        let err = parse_srs_binary("bad-proc-srs", &bad_srs).unwrap_err();
+        assert!(err.to_string().contains("process_path_regex"), "{err}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn process_route_decision_live_loopback_socket_matches_self() {
+        use std::net::{TcpListener, TcpStream};
+
+        let exe_path = std::env::current_exe()
+            .expect("current_exe")
+            .to_string_lossy()
+            .into_owned();
+        let exe_name = std::path::Path::new(&exe_path)
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let server_addr = listener.local_addr().unwrap();
+        let client = TcpStream::connect(server_addr).expect("connect loopback");
+        let (_accepted, client_src) = listener.accept().expect("accept loopback");
+        assert_eq!(client_src, client.local_addr().unwrap());
+
+        let router = Router::new(
+            &json!({
+                "route": {
+                    "final": "direct",
+                    "rules": [
+                        { "process_name": [&exe_name], "outbound": "proxy" }
+                    ]
+                }
+            }),
+            make_reg_with_proxy(),
+        )
+        .unwrap();
+
+        // Do NOT pre-populate process_name/process_path: let Router resolve via Linux procfs.
+        let ctx = RouteContext {
+            network: "tcp".into(),
+            source: Some(client_src),
+            ..Default::default()
+        };
+        match router
+            .route_decision("socks-in", &Addr::Socket(server_addr), &ctx)
+            .await
+            .unwrap()
+        {
+            RouteDecision::Outbound { outbound, .. } => assert_eq!(outbound.tag(), "proxy"),
+            _ => panic!("expected proxy via live procfs process lookup"),
+        }
     }
 }

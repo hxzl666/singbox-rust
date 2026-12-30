@@ -310,9 +310,6 @@ fn reject_22_route_unknown_action() {
 #[test]
 fn reject_23_route_metadata_matchers_never_match_error() {
     let cases: &[(&str, Value)] = &[
-        ("process_name", json!("curl")),
-        ("process_path", json!("/usr/bin/curl")),
-        ("process_path_regex", json!("^/usr/bin/.*")),
         ("package_name", json!("com.example.app")),
         ("wifi_ssid", json!("CorpWiFi")),
         ("wifi_bssid", json!("00:11:22:33:44:55")),
@@ -352,6 +349,73 @@ fn reject_24_route_unknown_rule_field() {
         }
     });
     assert_reject(&cfg, "bogus_matcher");
+}
+
+#[test]
+fn accept_23b_process_rules_and_find_process() {
+    let cfg = json!({
+        "outbounds": [{ "type": "direct", "tag": "direct" }],
+        "route": {
+            "find_process": true,
+            "final": "direct",
+            "rule_set": [
+                {
+                    "tag": "proc-rs",
+                    "type": "inline",
+                    "rules": [
+                        { "process_name": "firefox" },
+                        { "process_path": "/usr/bin/firefox" },
+                        { "process_path_regex": "^/usr/lib/firefox/.*$" }
+                    ]
+                }
+            ],
+            "rules": [
+                { "process_name": ["curl"], "outbound": "direct" },
+                { "process_name": "wget", "outbound": "direct" },
+                { "process_path": ["/usr/bin/curl"], "outbound": "direct" },
+                { "process_path_regex": ["^/usr/bin/.+$"], "outbound": "direct" },
+                { "rule_set": "proc-rs", "outbound": "direct" }
+            ]
+        }
+    });
+    check(&cfg).expect("process rules and find_process should be accepted");
+
+    let cfg_false = json!({
+        "outbounds": [{ "type": "direct", "tag": "direct" }],
+        "route": { "find_process": false, "final": "direct" }
+    });
+    check(&cfg_false).expect("find_process: false should be accepted");
+
+    let bad_cfg = json!({
+        "outbounds": [{ "type": "direct", "tag": "direct" }],
+        "route": { "find_process": "true" }
+    });
+    assert_reject(&bad_cfg, "find_process");
+
+    let bad_regex_cfg = json!({
+        "outbounds": [{ "type": "direct", "tag": "direct" }],
+        "route": {
+            "rules": [
+                { "process_path_regex": ["[unclosed"], "outbound": "direct" }
+            ]
+        }
+    });
+    assert_reject(&bad_regex_cfg, "process_path_regex");
+
+    let bad_rs_regex_cfg = json!({
+        "outbounds": [{ "type": "direct", "tag": "direct" }],
+        "route": {
+            "rule_set": [
+                {
+                    "tag": "bad-proc-rs",
+                    "type": "inline",
+                    "rules": [{ "process_path_regex": "(" }]
+                }
+            ],
+            "rules": [{ "rule_set": "bad-proc-rs", "outbound": "direct" }]
+        }
+    });
+    assert_reject(&bad_rs_regex_cfg, "process_path_regex");
 }
 
 #[test]

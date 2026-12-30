@@ -1542,6 +1542,9 @@ fn build_rules_list(route: &Value) -> Result<Vec<Value>> {
         "protocol",
         "network",
         "query_type",
+        "process_name",
+        "process_path",
+        "process_path_regex",
         "rule_set",
         "clash_mode",
     ];

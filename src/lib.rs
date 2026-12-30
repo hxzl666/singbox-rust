@@ -13,6 +13,7 @@ pub mod http_types;
 pub mod hy2_realm;
 pub mod inbound_local;
 pub mod outbound_basic;
+pub mod process;
 pub mod proto_hysteria;
 pub mod proto_mieru;
 pub mod proto_naive;
