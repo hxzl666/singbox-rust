@@ -167,6 +167,7 @@ pub const SUPPORTED_OUTBOUND_TYPES: &[&str] = &[
     "psiphon",
     "ssh",
     "warp",
+    "tor",
 ];
 
 const DETOUR_OUTBOUND_TYPES: &[&str] =
@@ -3351,6 +3352,9 @@ pub(crate) fn validate_outbound_schema_for_kind(kind: &str, item: &Value, ctx: &
     if kind == "warp" {
         return crate::warp::validate_warp_outbound(item, ctx);
     }
+    if kind == "tor" {
+        return crate::proto_tor::validate_tor_outbound(item, ctx);
+    }
 
     let (wired, unwired_specific, has_dial, has_tls, has_transport_obj, has_multiplex): (
         &[&str],
@@ -4039,7 +4043,7 @@ fn validate_outbounds(v: &Value, seen_tags: &mut HashSet<String>) -> Result<()> 
         if kind != "naive" {
             crate::reality::validate_outbound(item)?;
         }
-        if kind == "wireguard" || kind == "warp" {
+        if kind == "wireguard" || kind == "warp" || kind == "tor" {
             continue;
         }
         // Protocol semantics + builder-equivalent required-field checks via

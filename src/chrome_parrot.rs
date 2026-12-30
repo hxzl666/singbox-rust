@@ -389,7 +389,7 @@ mod tests {
         let c2 = random_initial_dst_cid();
         assert_eq!(c1.len(), INITIAL_CONNECTION_ID_LEN);
         assert_eq!(c2.len(), INITIAL_CONNECTION_ID_LEN);
-        assert_ne!(c1.as_ref(), c2.as_ref());
+        assert_ne!(&*c1, &*c2);
 
         let mut empty = EmptyConnectionId;
         assert_eq!(empty.cid_len(), 0);

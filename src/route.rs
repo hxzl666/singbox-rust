@@ -300,7 +300,7 @@ fn build_dial_context(
         "direct" => EgressConstraint::DirectOnly {
             tag: outbound.tag().to_string(),
         },
-        "warp" | "wireguard" | "openvpn" | "psiphon" => EgressConstraint::TunnelOnly {
+        "warp" | "wireguard" | "openvpn" | "psiphon" | "tor" => EgressConstraint::TunnelOnly {
             tag: outbound.tag().to_string(),
         },
         _ => EgressConstraint::Unconstrained,
@@ -1341,6 +1341,13 @@ impl Router {
                     disable_cache,
                 } => {
                     if let Addr::Domain(host, port) = eval.dest.clone() {
+                        if crate::proto_tor::is_onion_host(&host) {
+                            tracing::debug!(
+                                host = %host,
+                                "route resolve skipped for .onion domain to prevent local DNS leak"
+                            );
+                            continue;
+                        }
                         let strat = strategy.as_deref().unwrap_or("");
                         let resolve_ctx = DialContext {
                             constraint: EgressConstraint::Unconstrained,

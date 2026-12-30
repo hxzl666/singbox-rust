@@ -23,6 +23,7 @@ pub mod proto_shadowtls;
 pub mod proto_snell;
 pub mod proto_ss;
 pub mod proto_ssh;
+pub mod proto_tor;
 pub mod proto_vless_trojan;
 pub mod proto_vmess;
 pub mod proto_vmess_legacy;

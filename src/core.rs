@@ -304,6 +304,11 @@ pub trait Outbound: Send + Sync {
     fn check_summary(&self) -> Option<String> {
         None
     }
+    /// Optional per-outbound TCP dial timeout override. `None` uses the default 60s
+    /// caller-side bound; `TorOutbound` overrides this to cover `bootstrap_timeout`.
+    fn dial_timeout(&self) -> Option<std::time::Duration> {
+        None
+    }
 }
 
 #[async_trait]
@@ -660,7 +665,10 @@ pub async fn connect_tcp(addr: SocketAddr) -> Result<tokio::net::TcpStream> {
 /// permit and handler task are always released. Generous enough for
 /// QUIC connect+auth and chained detours.
 pub async fn dial_tcp_timed(ob: &OutboundRef, dest: &Addr) -> Result<BoxStream> {
-    tokio::time::timeout(std::time::Duration::from_secs(60), ob.dial_tcp(dest))
+    let timeout = ob
+        .dial_timeout()
+        .unwrap_or(std::time::Duration::from_secs(60));
+    tokio::time::timeout(timeout, ob.dial_tcp(dest))
         .await
         .map_err(|_| anyhow!("dial_tcp timeout via {} to {dest}", ob.tag()))?
 }
@@ -670,12 +678,12 @@ pub async fn dial_tcp_ctx_timed(
     dest: &Addr,
     ctx: &DialContext,
 ) -> Result<BoxStream> {
-    tokio::time::timeout(
-        std::time::Duration::from_secs(60),
-        ob.dial_tcp_ctx(dest, ctx),
-    )
-    .await
-    .map_err(|_| anyhow!("dial_tcp timeout via {} to {dest}", ob.tag()))?
+    let timeout = ob
+        .dial_timeout()
+        .unwrap_or(std::time::Duration::from_secs(60));
+    tokio::time::timeout(timeout, ob.dial_tcp_ctx(dest, ctx))
+        .await
+        .map_err(|_| anyhow!("dial_tcp timeout via {} to {dest}", ob.tag()))?
 }
 
 pub async fn dial_udp_timed(ob: &OutboundRef, dest: &Addr) -> Result<Box<dyn UdpSession>> {
@@ -742,6 +750,9 @@ impl Outbound for TimedOutbound {
     }
     fn check_summary(&self) -> Option<String> {
         self.0.check_summary()
+    }
+    fn dial_timeout(&self) -> Option<std::time::Duration> {
+        self.0.dial_timeout()
     }
 }
 

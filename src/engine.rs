@@ -397,6 +397,9 @@ fn build_outbound(v: &Value, reg: &Registry) -> Result<OutboundRef> {
     if let Some(o) = crate::warp::build_outbound(v, reg)? {
         return Ok(o);
     }
+    if let Some(o) = crate::proto_tor::build_outbound(v)? {
+        return Ok(o);
+    }
     Err(anyhow!("unsupported outbound type: {kind}"))
 }
 

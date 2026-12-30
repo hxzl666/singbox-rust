@@ -73,6 +73,11 @@ pub const UNSUPPORTED: &[FieldSupport] = &[
         status: SupportStatus::UnsupportedFeature,
         note: "gRPC stats service not implemented",
     },
+    FieldSupport {
+        field: "outbounds[type=tor].executable_path|extra_args|torrc",
+        status: SupportStatus::UnsupportedFeature,
+        note: "embedded pure-Rust arti-client does not spawn an external tor binary or parse tor CLI flags/torrc directives",
+    },
 ];
 
 // Clash mode lives on the Router (Arc<RwLock<String>>, shared with the
@@ -357,6 +362,10 @@ pub fn validate_unsupported(cfg: &Value) -> Result<()> {
                 tag_of(v)
             ));
         }
+        if kind_of(v) == "tor" {
+            let ctx = format!("outbound '{}' (tor)", tag_of(v));
+            crate::proto_tor::validate_unsupported_tor_fields(v, &ctx)?;
+        }
     }
     // Typed experimental AST (also rejects v2ray_api/debug/unknown fields).
     parse_experimental(cfg)?;
@@ -483,5 +492,37 @@ mod tests {
         .unwrap_err()
         .to_string()
         .contains("disable_chrome_parrot"));
+        // Tor unsupported upstream process-wrapper fields: zero-values ok, non-empty loud fail
+        assert!(validate_unsupported(&json!({"outbounds":[{
+            "type":"tor","tag":"t","data_directory":"/tmp/t",
+            "executable_path":"","extra_args":[],"torrc":{}
+        }]}))
+        .is_ok());
+        assert!(validate_unsupported(&json!({"outbounds":[{
+            "type":"tor","tag":"t","data_directory":"/tmp/t",
+            "executable_path":null,"extra_args":null,"torrc":null
+        }]}))
+        .is_ok());
+        assert!(validate_unsupported(&json!({"outbounds":[{
+            "type":"tor","tag":"t","data_directory":"/tmp/t",
+            "executable_path":"/usr/bin/tor"
+        }]}))
+        .unwrap_err()
+        .to_string()
+        .contains("executable_path is unsupported"));
+        assert!(validate_unsupported(&json!({"outbounds":[{
+            "type":"tor","tag":"t","data_directory":"/tmp/t",
+            "extra_args":["--SocksPort","0"]
+        }]}))
+        .unwrap_err()
+        .to_string()
+        .contains("extra_args is unsupported"));
+        assert!(validate_unsupported(&json!({"outbounds":[{
+            "type":"tor","tag":"t","data_directory":"/tmp/t",
+            "torrc":{"ExitNodes":"{us}"}
+        }]}))
+        .unwrap_err()
+        .to_string()
+        .contains("torrc is unsupported"));
     }
 }
