@@ -1083,6 +1083,7 @@ impl WgOutbound {
                 udp_timeout: self.udp_timeout,
                 endpoint_independent_nat: false,
                 dns_hijack_addrs: Vec::new(),
+                mtu: None,
             };
             tokio::spawn(crate::tun_in::tun_packet_loop_opts(
                 fwd_in_rx, fwd_out_tx, router, tag, opts,

@@ -437,10 +437,27 @@ struct TcpFlow {
     fin_acked: bool,
     last_fin_sent: Option<tokio::time::Instant>,
     shared: Arc<FlowShared>,
+    budget: Arc<TunBudget>,
+    budget_released: bool,
     reader_task: tokio::task::JoinHandle<()>,
     writer_task: tokio::task::JoinHandle<()>,
     /// Established-connection quota slot, taken before dialling.
     _permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl Drop for TcpFlow {
+    fn drop(&mut self) {
+        if !self.budget_released {
+            self.budget_released = true;
+            let n = self.sent_unacked.len();
+            if n > 0 {
+                self.shared.sub(n);
+                self.budget.release(n);
+            }
+        }
+        self.reader_task.abort();
+        self.writer_task.abort();
+    }
 }
 
 impl TcpFlow {
@@ -457,6 +474,10 @@ pub(crate) struct TunOptions {
     pub udp_timeout: std::time::Duration,
     pub endpoint_independent_nat: bool,
     pub dns_hijack_addrs: Vec<IpAddr>,
+    /// Optional link MTU (bytes). When set, downstream TCP payload segments are
+    /// bounded so IP header (20B v4 / 40B v6) + 20B TCP header + payload <= mtu.
+    /// `None` preserves the legacy 1400B TCP segment payload size.
+    pub mtu: Option<u16>,
 }
 impl Default for TunOptions {
     fn default() -> Self {
@@ -464,7 +485,18 @@ impl Default for TunOptions {
             udp_timeout: TUN_UDP_IDLE,
             endpoint_independent_nat: false,
             dns_hijack_addrs: Vec::new(),
+            mtu: None,
         }
+    }
+}
+
+fn tun_tcp_mss(is_ipv6: bool, mtu: Option<u16>) -> usize {
+    match mtu {
+        Some(m) => {
+            let hdr_overhead = if is_ipv6 { 60 } else { 40 };
+            (m as usize).saturating_sub(hdr_overhead).clamp(256, 1400)
+        }
+        None => 1400,
     }
 }
 
@@ -475,6 +507,13 @@ struct TunUdpSession {
     recv_task: tokio::task::JoinHandle<()>,
     send_task: tokio::task::JoinHandle<()>,
     _permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl Drop for TunUdpSession {
+    fn drop(&mut self) {
+        self.recv_task.abort();
+        self.send_task.abort();
+    }
 }
 
 struct TunTcpEngine {
@@ -490,9 +529,12 @@ impl TunTcpEngine {
     /// upstream tasks (reader reservation guard releases any
     /// in-flight chunk), return the flow for FIN construction.
     fn remove_flow(&mut self, budget: &TunBudget, key: &FlowKey) -> Option<TcpFlow> {
-        let flow = self.flows.remove(key)?;
-        flow.shared.sub(flow.sent_unacked.len());
-        budget.release(flow.sent_unacked.len());
+        let mut flow = self.flows.remove(key)?;
+        if !flow.budget_released {
+            flow.budget_released = true;
+            flow.shared.sub(flow.sent_unacked.len());
+            budget.release(flow.sent_unacked.len());
+        }
         flow.reader_task.abort();
         flow.writer_task.abort();
         Some(flow)
@@ -994,10 +1036,11 @@ pub(crate) async fn tun_packet_loop_opts(
                                     if due {
                                         flow.dup_ack_count = 0;
                                         flow.last_retransmit = Some(now);
+                                        let mss = tun_tcp_mss(client.is_ipv6(), opts.mtu);
                                         let chunk: Vec<u8> = flow
                                             .sent_unacked
                                             .iter()
-                                            .take(1400)
+                                            .take(mss)
                                             .copied()
                                             .collect();
                                         let pkt = build_tcp(
@@ -1180,6 +1223,8 @@ pub(crate) async fn tun_packet_loop_opts(
                                     fin_acked: false,
                                     last_fin_sent: None,
                                     shared,
+                                    budget: budget.clone(),
+                                    budget_released: false,
                                     reader_task,
                                     writer_task,
                                     _permit: permit,
@@ -1246,17 +1291,20 @@ pub(crate) async fn tun_packet_loop_opts(
                                                     p,
                                                 ),
                                             };
-                                            if ev_tx
-                                                .try_send(TunEvent::UdpReply {
-                                                    key: Some(key),
-                                                    generation,
-                                                    client,
-                                                    src: src_sa,
-                                                    data,
-                                                })
-                                                .is_err()
-                                            {
-                                                continue; // drop datagram, not session
+                                            match ev_tx.try_send(TunEvent::UdpReply {
+                                                key: Some(key),
+                                                generation,
+                                                client,
+                                                src: src_sa,
+                                                data,
+                                            }) {
+                                                Ok(()) => {}
+                                                Err(mpsc::error::TrySendError::Full(_)) => {
+                                                    continue; // drop datagram, not session
+                                                }
+                                                Err(mpsc::error::TrySendError::Closed(_)) => {
+                                                    break; // packet loop closed; release UdpSession
+                                                }
                                             }
                                         }
                                         Err(_) => {
@@ -1287,7 +1335,8 @@ pub(crate) async fn tun_packet_loop_opts(
                             Some(flow) if flow.generation == generation => {
                                 flow.last_active = tokio::time::Instant::now();
                                 flow.sent_unacked.reserve_exact(data.len());
-                                for chunk in data.chunks(1400) {
+                                let mss = tun_tcp_mss(client.is_ipv6(), opts.mtu);
+                                for chunk in data.chunks(mss) {
                                     let seq = flow.next_seq();
                                     flow.sent_unacked.extend(chunk.iter().copied());
                                     let pkt = build_tcp(server, client, seq, flow.client_next,
@@ -1729,6 +1778,7 @@ fn parse_tun_config_inner(v: &Value, require_address: bool) -> Result<TunConfig>
             udp_timeout,
             endpoint_independent_nat: core::b_strict(v, "endpoint_independent_nat", "tun")?,
             dns_hijack_addrs,
+            mtu: None,
         },
     })
 }

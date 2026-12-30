@@ -2354,6 +2354,7 @@ pub(crate) async fn handle_sstp_server_session(
                     } else {
                         Vec::new()
                     },
+                    mtu: Some(cfg.mtu.min(ppp.peer_mru().max(576))),
                 };
                 let handle = tokio::spawn(crate::tun_in::tun_packet_loop_opts(
                     in_rx,
@@ -2377,6 +2378,7 @@ pub(crate) async fn handle_sstp_server_session(
     drop(sess_out_rx);
     if let Some(h) = tun_task {
         h.abort();
+        let _ = h.await;
     }
     drop(lease);
     result
