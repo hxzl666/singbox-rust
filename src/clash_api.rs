@@ -98,6 +98,77 @@ const MAX_UI_ZIP_BYTES: usize = 32 * 1024 * 1024;
 const MAX_UI_ZIP_ENTRIES: usize = 4096;
 const MAX_UI_SINGLE_FILE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_UI_TOTAL_UNCOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
+const MAX_UI_CONCURRENT_READS: usize = 8;
+
+/// RAII concurrency permit backed by an `AtomicUsize` counter to bound
+/// simultaneous `/ui/*` static file reads and avoid RSS spikes.
+struct UiReadPermit<'a>(&'a std::sync::atomic::AtomicUsize);
+
+impl<'a> UiReadPermit<'a> {
+    fn try_acquire(counter: &'a std::sync::atomic::AtomicUsize, limit: usize) -> Option<Self> {
+        use std::sync::atomic::Ordering;
+        let mut cur = counter.load(Ordering::Acquire);
+        loop {
+            if cur >= limit {
+                return None;
+            }
+            match counter.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return Some(Self(counter)),
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+}
+
+impl Drop for UiReadPermit<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::Release);
+    }
+}
+
+#[derive(Debug)]
+enum UiReadError {
+    TooLarge { max_bytes: usize },
+    Io(std::io::Error),
+}
+
+fn read_bounded_reader<R: std::io::Read>(
+    reader: R,
+    max_bytes: usize,
+    initial_cap: usize,
+) -> std::result::Result<Vec<u8>, UiReadError> {
+    use std::io::Read as _;
+
+    let mut body = Vec::with_capacity(initial_cap.min(max_bytes));
+    let limit = (max_bytes as u64).saturating_add(1);
+    reader
+        .take(limit)
+        .read_to_end(&mut body)
+        .map_err(UiReadError::Io)?;
+    if body.len() > max_bytes {
+        return Err(UiReadError::TooLarge { max_bytes });
+    }
+    Ok(body)
+}
+
+fn read_ui_file_bounded(
+    path: &Path,
+    max_bytes: usize,
+) -> std::result::Result<Vec<u8>, UiReadError> {
+    let file = std::fs::File::open(path).map_err(UiReadError::Io)?;
+    let meta = file.metadata().map_err(UiReadError::Io)?;
+    if !meta.is_file() {
+        return Err(UiReadError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        )));
+    }
+    if meta.len() > max_bytes as u64 {
+        return Err(UiReadError::TooLarge { max_bytes });
+    }
+    let cap = usize::try_from(meta.len()).unwrap_or(max_bytes);
+    read_bounded_reader(file, max_bytes, cap)
+}
 
 // ---------------------------------------------------------------------------
 // External UI auto-download & safe pure-Rust ZIP extraction
@@ -978,6 +1049,7 @@ pub struct ClashApi {
     final_outbound: String,
     rate_sampler: crate::traffic::RateSampler,
     ui_download_done: tokio::sync::watch::Sender<bool>,
+    ui_inflight_reads: std::sync::atomic::AtomicUsize,
 }
 
 impl ClashApi {
@@ -1143,6 +1215,7 @@ impl ClashApi {
             final_outbound,
             rate_sampler: crate::traffic::RateSampler::new(),
             ui_download_done,
+            ui_inflight_reads: std::sync::atomic::AtomicUsize::new(0),
         })))
     }
 
@@ -1734,6 +1807,15 @@ impl ClashApi {
     }
 
     fn serve_ui(&self, path: &str) -> HttpResponse {
+        self.serve_ui_with_limits(path, MAX_UI_SINGLE_FILE_BYTES, MAX_UI_CONCURRENT_READS)
+    }
+
+    fn serve_ui_with_limits(
+        &self,
+        path: &str,
+        max_file_bytes: usize,
+        max_concurrent_reads: usize,
+    ) -> HttpResponse {
         if self.compat.external_ui.is_empty() {
             return HttpResponse::not_found("external_ui not configured");
         }
@@ -1759,9 +1841,31 @@ impl ClashApi {
         if !file_c.starts_with(&root_c) || !file_c.is_file() {
             return HttpResponse::not_found("not found");
         }
-        let body = match std::fs::read(&file_c) {
+        let Some(_permit) =
+            UiReadPermit::try_acquire(&self.ui_inflight_reads, max_concurrent_reads)
+        else {
+            return HttpResponse::json(
+                503,
+                "Service Unavailable",
+                &json!({ "message": "too many concurrent external_ui file reads" }),
+            );
+        };
+        let body = match read_ui_file_bounded(&file_c, max_file_bytes) {
             Ok(b) => b,
-            Err(e) => return HttpResponse::bad_request(&format!("external_ui read: {e}")),
+            Err(UiReadError::TooLarge { max_bytes }) => {
+                return HttpResponse::json(
+                    413,
+                    "Payload Too Large",
+                    &json!({
+                        "message": format!(
+                            "external_ui file exceeds maximum allowed size ({max_bytes} bytes)"
+                        )
+                    }),
+                );
+            }
+            Err(UiReadError::Io(e)) => {
+                return HttpResponse::bad_request(&format!("external_ui read: {e}"));
+            }
         };
         let ctype: &'static str = match file_c.extension().and_then(|e| e.to_str()).unwrap_or("") {
             "html" => "text/html; charset=utf-8",
@@ -4120,6 +4224,85 @@ mod tests {
                 "expected field name for '{bad}', got: {err}"
             );
         }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn serve_ui_enforces_size_limit_toctou_bound_and_concurrency_limit() {
+        let base = std::env::temp_dir().join(format!(
+            "sb-ui-bounds-{}-{}",
+            std::process::id(),
+            UI_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+
+        let ok_file = base.join("ok.txt");
+        std::fs::write(&ok_file, vec![b'a'; 64]).unwrap();
+
+        let over_small = base.join("over-small.txt");
+        std::fs::write(&over_small, vec![b'b'; 65]).unwrap();
+
+        // Sparse file strictly larger than MAX_UI_SINGLE_FILE_BYTES (metadata fast-reject).
+        let sparse_huge = base.join("huge.bin");
+        let f = std::fs::File::create(&sparse_huge).unwrap();
+        f.set_len(MAX_UI_SINGLE_FILE_BYTES as u64 + 1).unwrap();
+        drop(f);
+
+        let cfg = json!({
+            "experimental": {
+                "clash_api": {
+                    "external_controller": "127.0.0.1:0",
+                    "external_ui": base.to_str().unwrap()
+                }
+            },
+            "outbounds": [{ "type": "direct", "tag": "direct" }]
+        });
+        let api = ClashApi::from_config(&cfg, Registry::default())
+            .unwrap()
+            .unwrap();
+
+        // Exact limit succeeds.
+        let resp_ok = api.serve_ui_with_limits("/ui/ok.txt", 64, MAX_UI_CONCURRENT_READS);
+        assert_eq!(resp_ok.status, 200);
+        assert_eq!(resp_ok.body.as_deref(), Some([b'a'; 64].as_slice()));
+
+        // Exceeding injected limit is rejected with 413.
+        let resp_small_over =
+            api.serve_ui_with_limits("/ui/over-small.txt", 64, MAX_UI_CONCURRENT_READS);
+        assert_eq!(resp_small_over.status, 413);
+        let msg = String::from_utf8(resp_small_over.body.unwrap_or_default()).unwrap();
+        assert!(msg.contains("64 bytes"), "unexpected 413 body: {msg}");
+
+        // Exceeding production MAX_UI_SINGLE_FILE_BYTES (32MiB) via sparse file is rejected with 413.
+        let resp_huge = api.serve_ui("/ui/huge.bin");
+        assert_eq!(resp_huge.status, 413);
+
+        // Bounded reader guards against TOCTOU file growth beyond max_bytes (take(max + 1)).
+        let growing = vec![b'x'; 80];
+        let toctou_err = read_bounded_reader(growing.as_slice(), 64, 16);
+        assert!(matches!(
+            toctou_err,
+            Err(UiReadError::TooLarge { max_bytes: 64 })
+        ));
+        let exact_reader = read_bounded_reader(&growing[..64], 64, 16).unwrap();
+        assert_eq!(exact_reader.len(), 64);
+
+        // Concurrency limit: saturating permits returns 503, dropping one restores 200.
+        let p1 = UiReadPermit::try_acquire(&api.ui_inflight_reads, 2).expect("permit 1");
+        let p2 = UiReadPermit::try_acquire(&api.ui_inflight_reads, 2).expect("permit 2");
+        assert!(UiReadPermit::try_acquire(&api.ui_inflight_reads, 2).is_none());
+        let resp_busy = api.serve_ui_with_limits("/ui/ok.txt", 64, 2);
+        assert_eq!(resp_busy.status, 503);
+        drop(p2);
+        let resp_after_release = api.serve_ui_with_limits("/ui/ok.txt", 64, 2);
+        assert_eq!(resp_after_release.status, 200);
+        drop(p1);
+        assert_eq!(
+            api.ui_inflight_reads
+                .load(std::sync::atomic::Ordering::Acquire),
+            0
+        );
 
         let _ = std::fs::remove_dir_all(&base);
     }

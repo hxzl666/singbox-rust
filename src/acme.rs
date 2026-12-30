@@ -1400,7 +1400,12 @@ fn ensure_dir_0700(path: &Path) -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).map_err(|e| {
+            anyhow!(
+                "set ACME directory permissions 0700 on {}: {e}",
+                path.display()
+            )
+        })?;
     }
     Ok(())
 }
@@ -3389,6 +3394,42 @@ mod tests {
         assert!(dbg.contains("<redacted>"));
         assert!(!dbg.contains("BEGIN PRIVATE KEY"));
         assert!(!dbg.contains(&B64_URL.encode(b"top-secret-mac-value")));
+    }
+
+    #[test]
+    fn ensure_dir_0700_enforces_mode_on_new_and_existing_dirs() {
+        let seq = TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let base = std::env::temp_dir().join(format!(
+            "singbox-acme-dir-perms-{}-{seq}",
+            std::process::id()
+        ));
+        let fresh = base.join("fresh");
+        let existing = base.join("existing");
+
+        ensure_dir_0700(&fresh).unwrap();
+        assert!(fresh.is_dir());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&fresh).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700);
+        }
+
+        std::fs::create_dir_all(&existing).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&existing, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        ensure_dir_0700(&existing).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&existing).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700);
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

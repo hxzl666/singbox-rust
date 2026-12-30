@@ -249,13 +249,30 @@ mod linux {
         source: Endpoint,
         dest: Option<Endpoint>,
     ) -> Option<(u64, u8)> {
-        // sl local_address rem_address st tx:rx tr:tm->when retrnsmt uid timeout inode ...
+        // `/proc/net/{tcp,tcp6,udp,udp6}` data-row whitespace token layout:
+        //   0: sl
+        //   1: local_address
+        //   2: rem_address
+        //   3: st
+        //   4: tx_queue:rx_queue (colon-joined single token; header prints two words `tx_queue rx_queue`)
+        //   5: tr:tm->when       (colon-joined single token; header prints two words `tr tm->when`)
+        //   6: retrnsmt
+        //   7: uid
+        //   8: timeout
+        //   9: inode
+        // Because columns 4 and 5 are colon-joined in data rows, `inode` is
+        // whitespace token index 9 (not 11 as counting header words naively would suggest).
         let mut cols = line.split_whitespace();
-        let _sl = cols.next()?;
-        let local_str = cols.next()?;
-        let rem_str = cols.next()?;
-        let state = cols.next()?;
-        let inode_str = cols.nth(5)?;
+        let _sl = cols.next()?; // 0: sl
+        let local_str = cols.next()?; // 1: local_address
+        let rem_str = cols.next()?; // 2: rem_address
+        let state = cols.next()?; // 3: st
+        let _tx_rx_queue = cols.next()?; // 4: tx_queue:rx_queue (colon-joined)
+        let _tr_tm_when = cols.next()?; // 5: tr:tm->when (colon-joined)
+        let _retrnsmt = cols.next()?; // 6: retrnsmt
+        let _uid = cols.next()?; // 7: uid
+        let _timeout = cols.next()?; // 8: timeout
+        let inode_str = cols.next()?; // 9: inode
 
         // 0x0A is TCP_LISTEN; a listening socket is never the client owner.
         if !is_udp && state == "0A" {
@@ -537,7 +554,8 @@ mod tests {
 
         // Synthetic /proc/net/tcp:
         // - line 0: 127.0.0.1:40000 listening (0A) -> must be ignored
-        // - line 1: 127.0.0.1:40000 -> 10.0.0.1:443 (inode 111) -> score 3
+        // - line 1: 127.0.0.1:40000 -> 10.0.0.1:443 (timeout 7, inode 111) -> score 3
+        //   (non-zero timeout=7 distinct from inode=111 proves index 9 is parsed, not timeout)
         // - line 2: 127.0.0.1:40000 -> 127.0.0.1:1080 (inode 222) -> score 4 (exact 4-tuple)
         // - line 3: 127.0.0.1:40000 -> 127.0.0.1:1080 (inode 0, TIME_WAIT) -> ignored
         // - line 4: 0.0.0.0:40000 -> 0.0.0.0:0 (state 07, inode 333) -> ignored for TCP
@@ -545,7 +563,7 @@ mod tests {
         let tcp_table = "\
   sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
    0: 0100007F:9C40 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 100 1 0
-   1: 0100007F:9C40 0100000A:01BB 01 00000000:00000000 00:00000000 00000000  1000        0 111 1 0
+   1: 0100007F:9C40 0100000A:01BB 01 00000000:00000000 00:00000000 00000000  1000        7 111 1 0
    2: 0100007F:9C40 0100007F:0438 01 00000000:00000000 00:00000000 00000000  1000        0 222 1 0
    3: 0100007F:9C40 0100007F:0438 06 00000000:00000000 00:00000000 00000000     0        0 0 1 0
    4: 00000000:9C40 00000000:0000 07 00000000:00000000 00:00000000 00000000  1000        0 333 1 0
