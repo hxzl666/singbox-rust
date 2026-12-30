@@ -1,7 +1,9 @@
 //! Pure-Rust RFC 9180 Base-Mode HPKE + TLS ECH (Encrypted Client Hello) helpers.
 //!
 //! Supported HPKE suites for `rustls::crypto::hpke::Hpke`:
-//! - KEM: `DHKEM(X25519, HKDF-SHA256)` (`0x0020`)
+//! - KEMs:
+//!   - `DHKEM(X25519, HKDF-SHA256)` (`0x0020`)
+//!   - `DHKEM(P-256, HKDF-SHA256)` (`0x0010`)
 //! - KDF: `HKDF-SHA256` (`0x0001`)
 //! - AEAD:
 //!   - `AES-128-GCM` (`0x0001`)
@@ -10,6 +12,10 @@
 //!
 //! Client-side `tls.ech` (`enabled` + `config` / `config_path` PEM `"ECH CONFIGS"`)
 //! is wired into rustls via `ClientConfig::builder_with_provider(...).with_ech(...)`.
+//! An RFC 9460 DNS `HTTPS` (Type 65) / `SVCB` (Type 64) `ech` SvcParam (key 5)
+//! wire parser is included for future DNS wiring, while dynamic DNS fetching
+//! remains unwired.
+//!
 //! Unimplemented upstream ECH features fail loudly:
 //! - DNS HTTPS-RR ECH config fetch (enabled without `config`/`config_path`, or `query_server_name`)
 //! - Server-side ECH decryption (`ech.enabled=true` and/or `key`/`key_path` on inbounds)
@@ -23,6 +29,8 @@ use anyhow::{anyhow, bail, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use chacha20poly1305::ChaCha20Poly1305;
 use hkdf::Hkdf;
+use p256::elliptic_curve::group::Group;
+use p256::elliptic_curve::sec1::ToSec1Point;
 use rand::rngs::OsRng;
 use rand::RngCore;
 use rustls::client::{EchConfig, EchMode};
@@ -40,10 +48,11 @@ use std::sync::atomic::{compiler_fence, Ordering};
 use std::sync::Arc;
 
 const X25519_LEN: usize = 32;
+const P256_SCALAR_LEN: usize = 32;
+const P256_UNCOMPRESSED_LEN: usize = 65;
 const HKDF_SHA256_LEN: usize = 32;
 const NONCE_LEN: usize = 12;
 const MAX_SEQ: u128 = (1u128 << (NONCE_LEN * 8)) - 1;
-const KEM_SUITE_ID: [u8; 5] = [b'K', b'E', b'M', 0x00, 0x20];
 
 #[derive(Debug)]
 struct HpkeError(String);
@@ -85,6 +94,33 @@ impl Drop for ZeroizingKey {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum KemAlg {
+    X25519,
+    P256,
+}
+
+impl KemAlg {
+    const fn id(self) -> HpkeKem {
+        match self {
+            Self::X25519 => HpkeKem::DHKEM_X25519_HKDF_SHA256,
+            Self::P256 => HpkeKem::DHKEM_P256_HKDF_SHA256,
+        }
+    }
+
+    const fn id_be(self) -> [u8; 2] {
+        match self {
+            Self::X25519 => [0x00, 0x20],
+            Self::P256 => [0x00, 0x10],
+        }
+    }
+
+    const fn kem_suite_id(self) -> [u8; 5] {
+        let [hi, lo] = self.id_be();
+        [b'K', b'E', b'M', hi, lo]
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum AeadAlg {
     Aes128Gcm,
     Aes256Gcm,
@@ -115,9 +151,10 @@ impl AeadAlg {
         }
     }
 
-    const fn hpke_suite_id(self) -> [u8; 10] {
+    const fn hpke_suite_id(self, kem: KemAlg) -> [u8; 10] {
+        let [kem_hi, kem_lo] = kem.id_be();
         let [hi, lo] = self.id_be();
-        [b'H', b'P', b'K', b'E', 0x00, 0x20, 0x00, 0x01, hi, lo]
+        [b'H', b'P', b'K', b'E', kem_hi, kem_lo, 0x00, 0x01, hi, lo]
     }
 
     fn seal(
@@ -193,15 +230,16 @@ impl AeadAlg {
     }
 }
 
-/// Pure-Rust RFC 9180 Base-Mode HPKE suite for `DHKEM(X25519, HKDF-SHA256)` + `HKDF-SHA256`.
-pub struct X25519Hpke {
+/// Pure-Rust RFC 9180 Base-Mode HPKE suite for `DHKEM(X25519 | P-256, HKDF-SHA256)` + `HKDF-SHA256`.
+pub struct PureRustHpke {
+    kem: KemAlg,
     aead: AeadAlg,
 }
 
-impl X25519Hpke {
+impl PureRustHpke {
     const fn hpke_suite(&self) -> HpkeSuite {
         HpkeSuite {
-            kem: HpkeKem::DHKEM_X25519_HKDF_SHA256,
+            kem: self.kem.id(),
             sym: HpkeSymmetricCipherSuite {
                 kdf_id: HpkeKdf::HKDF_SHA256,
                 aead_id: self.aead.id(),
@@ -214,7 +252,7 @@ impl X25519Hpke {
         shared_secret: &ZeroizingArray<HKDF_SHA256_LEN>,
         info: &[u8],
     ) -> Result<KeySchedule, RustlsError> {
-        let suite_id = self.aead.hpke_suite_id();
+        let suite_id = self.aead.hpke_suite_id(self.kem);
 
         // RFC 9180 §5.1 (Base mode: mode=0x00, psk="", psk_id="")
         let (psk_id_hash, _) = labeled_extract(&suite_id, None, b"psk_id_hash", &[]);
@@ -252,35 +290,53 @@ impl X25519Hpke {
         &self,
         info: &[u8],
         pub_key: &HpkePublicKey,
-        sk_e: &[u8; X25519_LEN],
+        sk_e: &[u8],
     ) -> Result<(EncapsulatedSecret, Box<dyn HpkeSealer + 'static>), RustlsError> {
-        let (shared_secret, enc) = dhkem_encap_with_sk(pub_key, sk_e)?;
+        let (shared_secret, enc) = dhkem_encap_with_sk(self.kem, pub_key, sk_e)?;
         let ks = self.key_schedule(&shared_secret, info)?;
-        Ok((enc, Box::new(X25519Sealer { ks })))
+        Ok((enc, Box::new(PureSealer { ks })))
     }
 }
 
-impl Debug for X25519Hpke {
+impl Debug for PureRustHpke {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         self.hpke_suite().fmt(f)
     }
 }
 
-pub static DHKEM_X25519_HKDF_SHA256_AES_128: &X25519Hpke = &X25519Hpke {
+pub static DHKEM_X25519_HKDF_SHA256_AES_128: &PureRustHpke = &PureRustHpke {
+    kem: KemAlg::X25519,
     aead: AeadAlg::Aes128Gcm,
 };
-pub static DHKEM_X25519_HKDF_SHA256_AES_256: &X25519Hpke = &X25519Hpke {
+pub static DHKEM_X25519_HKDF_SHA256_AES_256: &PureRustHpke = &PureRustHpke {
+    kem: KemAlg::X25519,
     aead: AeadAlg::Aes256Gcm,
 };
-pub static DHKEM_X25519_HKDF_SHA256_CHACHA20_POLY1305: &X25519Hpke = &X25519Hpke {
+pub static DHKEM_X25519_HKDF_SHA256_CHACHA20_POLY1305: &PureRustHpke = &PureRustHpke {
+    kem: KemAlg::X25519,
+    aead: AeadAlg::ChaCha20Poly1305,
+};
+pub static DHKEM_P256_HKDF_SHA256_AES_128: &PureRustHpke = &PureRustHpke {
+    kem: KemAlg::P256,
+    aead: AeadAlg::Aes128Gcm,
+};
+pub static DHKEM_P256_HKDF_SHA256_AES_256: &PureRustHpke = &PureRustHpke {
+    kem: KemAlg::P256,
+    aead: AeadAlg::Aes256Gcm,
+};
+pub static DHKEM_P256_HKDF_SHA256_CHACHA20_POLY1305: &PureRustHpke = &PureRustHpke {
+    kem: KemAlg::P256,
     aead: AeadAlg::ChaCha20Poly1305,
 };
 
-/// All pure-Rust HPKE suites supported for TLS ECH.
+/// All pure-Rust HPKE suites supported for TLS ECH (`X25519` + `P-256`, 3 AEADs each).
 pub static HPKE_SUITES: &[&'static dyn Hpke] = &[
     DHKEM_X25519_HKDF_SHA256_AES_128,
     DHKEM_X25519_HKDF_SHA256_AES_256,
     DHKEM_X25519_HKDF_SHA256_CHACHA20_POLY1305,
+    DHKEM_P256_HKDF_SHA256_AES_128,
+    DHKEM_P256_HKDF_SHA256_AES_256,
+    DHKEM_P256_HKDF_SHA256_CHACHA20_POLY1305,
 ];
 
 fn labeled_extract(
@@ -330,13 +386,15 @@ fn x25519_dh_checked(
 }
 
 fn dhkem_extract_and_expand(
-    dh: &ZeroizingArray<X25519_LEN>,
-    kem_context: &[u8; X25519_LEN * 2],
+    kem: KemAlg,
+    dh: &ZeroizingArray<HKDF_SHA256_LEN>,
+    kem_context: &[u8],
 ) -> Result<ZeroizingArray<HKDF_SHA256_LEN>, RustlsError> {
-    let (_, eae_prk) = labeled_extract(&KEM_SUITE_ID, None, b"eae_prk", &dh.0);
+    let kem_suite_id = kem.kem_suite_id();
+    let (_, eae_prk) = labeled_extract(&kem_suite_id, None, b"eae_prk", &dh.0);
     let mut shared_secret = [0u8; HKDF_SHA256_LEN];
     labeled_expand(
-        &KEM_SUITE_ID,
+        &kem_suite_id,
         &eae_prk,
         b"shared_secret",
         kem_context,
@@ -345,56 +403,146 @@ fn dhkem_extract_and_expand(
     Ok(ZeroizingArray(shared_secret))
 }
 
+fn generate_p256_secret() -> p256::SecretKey {
+    loop {
+        let mut raw = ZeroizingArray([0u8; P256_SCALAR_LEN]);
+        OsRng.fill_bytes(&mut raw.0);
+        if let Ok(sk) = p256::SecretKey::from_slice(&raw.0) {
+            return sk;
+        }
+    }
+}
+
+fn p256_dh_checked(
+    sk: &p256::SecretKey,
+    pk: &p256::PublicKey,
+) -> Result<ZeroizingArray<P256_SCALAR_LEN>, RustlsError> {
+    let dh_point = p256::ProjectivePoint::from(*pk.as_affine()) * *sk.to_nonzero_scalar();
+    if bool::from(dh_point.is_identity()) {
+        return Err(hpke_err("hpke p256: rejected identity shared point"));
+    }
+    let dh_affine = dh_point.to_affine();
+    let dh_sec1 = dh_affine.to_sec1_point(false);
+    let mut dh = [0u8; P256_SCALAR_LEN];
+    dh.copy_from_slice(&dh_sec1.as_bytes()[1..1 + P256_SCALAR_LEN]);
+    Ok(ZeroizingArray(dh))
+}
+
 fn dhkem_encap_with_sk(
+    kem: KemAlg,
     pub_key: &HpkePublicKey,
-    sk_e: &[u8; X25519_LEN],
+    sk_e: &[u8],
 ) -> Result<(ZeroizingArray<HKDF_SHA256_LEN>, EncapsulatedSecret), RustlsError> {
-    let pk_r: [u8; X25519_LEN] = pub_key
-        .0
-        .as_slice()
-        .try_into()
-        .map_err(|_| hpke_err("hpke x25519: recipient public key must be 32 bytes"))?;
-    let pk_e = x25519_dalek::x25519(*sk_e, x25519_dalek::X25519_BASEPOINT_BYTES);
-    let dh = x25519_dh_checked(sk_e, &pk_r)?;
+    match kem {
+        KemAlg::X25519 => {
+            let sk_arr: [u8; X25519_LEN] = sk_e
+                .try_into()
+                .map_err(|_| hpke_err("hpke x25519: ephemeral private key must be 32 bytes"))?;
+            let sk_arr = ZeroizingArray(sk_arr);
+            let pk_r: [u8; X25519_LEN] = pub_key
+                .0
+                .as_slice()
+                .try_into()
+                .map_err(|_| hpke_err("hpke x25519: recipient public key must be 32 bytes"))?;
+            let pk_e = x25519_dalek::x25519(sk_arr.0, x25519_dalek::X25519_BASEPOINT_BYTES);
+            let dh = x25519_dh_checked(&sk_arr.0, &pk_r)?;
 
-    let mut kem_context = [0u8; X25519_LEN * 2];
-    kem_context[..X25519_LEN].copy_from_slice(&pk_e);
-    kem_context[X25519_LEN..].copy_from_slice(&pk_r);
+            let mut kem_context = [0u8; X25519_LEN * 2];
+            kem_context[..X25519_LEN].copy_from_slice(&pk_e);
+            kem_context[X25519_LEN..].copy_from_slice(&pk_r);
 
-    let shared_secret = dhkem_extract_and_expand(&dh, &kem_context)?;
-    Ok((shared_secret, EncapsulatedSecret(pk_e.to_vec())))
+            let shared_secret = dhkem_extract_and_expand(kem, &dh, &kem_context)?;
+            Ok((shared_secret, EncapsulatedSecret(pk_e.to_vec())))
+        }
+        KemAlg::P256 => {
+            if pub_key.0.len() != P256_UNCOMPRESSED_LEN || pub_key.0[0] != 0x04 {
+                return Err(hpke_err(
+                    "hpke p256: recipient public key must be 65-byte uncompressed SEC1 point",
+                ));
+            }
+            let pk_r = p256::PublicKey::from_sec1_bytes(&pub_key.0)
+                .map_err(|_| hpke_err("hpke p256: invalid recipient public key point"))?;
+            let sk = p256::SecretKey::from_slice(sk_e)
+                .map_err(|_| hpke_err("hpke p256: invalid ephemeral private key scalar"))?;
+            let pk_e = sk.public_key().to_sec1_point(false);
+            let dh = p256_dh_checked(&sk, &pk_r)?;
+
+            let mut kem_context = Vec::with_capacity(P256_UNCOMPRESSED_LEN * 2);
+            kem_context.extend_from_slice(pk_e.as_bytes());
+            kem_context.extend_from_slice(&pub_key.0);
+
+            let shared_secret = dhkem_extract_and_expand(kem, &dh, &kem_context)?;
+            Ok((shared_secret, EncapsulatedSecret(pk_e.as_bytes().to_vec())))
+        }
+    }
 }
 
 fn dhkem_encap(
+    kem: KemAlg,
     pub_key: &HpkePublicKey,
 ) -> Result<(ZeroizingArray<HKDF_SHA256_LEN>, EncapsulatedSecret), RustlsError> {
-    let mut sk_e = ZeroizingArray([0u8; X25519_LEN]);
-    OsRng.fill_bytes(&mut sk_e.0);
-    dhkem_encap_with_sk(pub_key, &sk_e.0)
+    match kem {
+        KemAlg::X25519 => {
+            let mut sk_e = ZeroizingArray([0u8; X25519_LEN]);
+            OsRng.fill_bytes(&mut sk_e.0);
+            dhkem_encap_with_sk(kem, pub_key, &sk_e.0)
+        }
+        KemAlg::P256 => {
+            let sk = generate_p256_secret();
+            let mut sk_bytes = sk.to_bytes();
+            let res = dhkem_encap_with_sk(kem, pub_key, &sk_bytes);
+            zeroize_bytes(&mut sk_bytes);
+            res
+        }
+    }
 }
 
 fn dhkem_decap(
+    kem: KemAlg,
     enc: &EncapsulatedSecret,
     secret_key: &HpkePrivateKey,
 ) -> Result<ZeroizingArray<HKDF_SHA256_LEN>, RustlsError> {
-    let pk_e: [u8; X25519_LEN] = enc
-        .0
-        .as_slice()
-        .try_into()
-        .map_err(|_| hpke_err("hpke x25519: encapsulated secret must be 32 bytes"))?;
-    let sk_r_bytes: [u8; X25519_LEN] = secret_key
-        .secret_bytes()
-        .try_into()
-        .map_err(|_| hpke_err("hpke x25519: recipient private key must be 32 bytes"))?;
-    let sk_r = ZeroizingArray(sk_r_bytes);
-    let pk_rm = x25519_dalek::x25519(sk_r.0, x25519_dalek::X25519_BASEPOINT_BYTES);
-    let dh = x25519_dh_checked(&sk_r.0, &pk_e)?;
+    match kem {
+        KemAlg::X25519 => {
+            let pk_e: [u8; X25519_LEN] = enc
+                .0
+                .as_slice()
+                .try_into()
+                .map_err(|_| hpke_err("hpke x25519: encapsulated secret must be 32 bytes"))?;
+            let sk_r_bytes: [u8; X25519_LEN] = secret_key
+                .secret_bytes()
+                .try_into()
+                .map_err(|_| hpke_err("hpke x25519: recipient private key must be 32 bytes"))?;
+            let sk_r = ZeroizingArray(sk_r_bytes);
+            let pk_rm = x25519_dalek::x25519(sk_r.0, x25519_dalek::X25519_BASEPOINT_BYTES);
+            let dh = x25519_dh_checked(&sk_r.0, &pk_e)?;
 
-    let mut kem_context = [0u8; X25519_LEN * 2];
-    kem_context[..X25519_LEN].copy_from_slice(&pk_e);
-    kem_context[X25519_LEN..].copy_from_slice(&pk_rm);
+            let mut kem_context = [0u8; X25519_LEN * 2];
+            kem_context[..X25519_LEN].copy_from_slice(&pk_e);
+            kem_context[X25519_LEN..].copy_from_slice(&pk_rm);
 
-    dhkem_extract_and_expand(&dh, &kem_context)
+            dhkem_extract_and_expand(kem, &dh, &kem_context)
+        }
+        KemAlg::P256 => {
+            if enc.0.len() != P256_UNCOMPRESSED_LEN || enc.0[0] != 0x04 {
+                return Err(hpke_err(
+                    "hpke p256: encapsulated secret must be 65-byte uncompressed SEC1 point",
+                ));
+            }
+            let pk_e = p256::PublicKey::from_sec1_bytes(&enc.0)
+                .map_err(|_| hpke_err("hpke p256: invalid encapsulated public key point"))?;
+            let sk_r = p256::SecretKey::from_slice(secret_key.secret_bytes())
+                .map_err(|_| hpke_err("hpke p256: invalid recipient private key scalar"))?;
+            let pk_rm = sk_r.public_key().to_sec1_point(false);
+            let dh = p256_dh_checked(&sk_r, &pk_e)?;
+
+            let mut kem_context = Vec::with_capacity(P256_UNCOMPRESSED_LEN * 2);
+            kem_context.extend_from_slice(&enc.0);
+            kem_context.extend_from_slice(pk_rm.as_bytes());
+
+            dhkem_extract_and_expand(kem, &dh, &kem_context)
+        }
+    }
 }
 
 struct KeySchedule {
@@ -423,19 +571,19 @@ impl KeySchedule {
     }
 }
 
-struct X25519Sealer {
+struct PureSealer {
     ks: KeySchedule,
 }
 
-impl Debug for X25519Sealer {
+impl Debug for PureSealer {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        f.debug_struct("X25519Sealer")
+        f.debug_struct("PureSealer")
             .field("aead", &self.ks.aead)
             .finish()
     }
 }
 
-impl HpkeSealer for X25519Sealer {
+impl HpkeSealer for PureSealer {
     fn seal(&mut self, aad: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, RustlsError> {
         let nonce = self.ks.compute_nonce();
         self.ks.increment_seq()?;
@@ -443,19 +591,19 @@ impl HpkeSealer for X25519Sealer {
     }
 }
 
-struct X25519Opener {
+struct PureOpener {
     ks: KeySchedule,
 }
 
-impl Debug for X25519Opener {
+impl Debug for PureOpener {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        f.debug_struct("X25519Opener")
+        f.debug_struct("PureOpener")
             .field("aead", &self.ks.aead)
             .finish()
     }
 }
 
-impl HpkeOpener for X25519Opener {
+impl HpkeOpener for PureOpener {
     fn open(&mut self, aad: &[u8], ciphertext: &[u8]) -> Result<Vec<u8>, RustlsError> {
         let nonce = self.ks.compute_nonce();
         // RFC 9180 §5.2: do not increment seq if Open fails.
@@ -465,7 +613,7 @@ impl HpkeOpener for X25519Opener {
     }
 }
 
-impl Hpke for X25519Hpke {
+impl Hpke for PureRustHpke {
     fn seal(
         &self,
         info: &[u8],
@@ -482,9 +630,9 @@ impl Hpke for X25519Hpke {
         info: &[u8],
         pub_key: &HpkePublicKey,
     ) -> Result<(EncapsulatedSecret, Box<dyn HpkeSealer + 'static>), RustlsError> {
-        let (shared_secret, enc) = dhkem_encap(pub_key)?;
+        let (shared_secret, enc) = dhkem_encap(self.kem, pub_key)?;
         let ks = self.key_schedule(&shared_secret, info)?;
-        Ok((enc, Box::new(X25519Sealer { ks })))
+        Ok((enc, Box::new(PureSealer { ks })))
     }
 
     fn open(
@@ -505,19 +653,31 @@ impl Hpke for X25519Hpke {
         info: &[u8],
         secret_key: &HpkePrivateKey,
     ) -> Result<Box<dyn HpkeOpener + 'static>, RustlsError> {
-        let shared_secret = dhkem_decap(enc, secret_key)?;
+        let shared_secret = dhkem_decap(self.kem, enc, secret_key)?;
         let ks = self.key_schedule(&shared_secret, info)?;
-        Ok(Box::new(X25519Opener { ks }))
+        Ok(Box::new(PureOpener { ks }))
     }
 
     fn generate_key_pair(&self) -> Result<(HpkePublicKey, HpkePrivateKey), RustlsError> {
-        let mut sk = ZeroizingArray([0u8; X25519_LEN]);
-        OsRng.fill_bytes(&mut sk.0);
-        let pk = x25519_dalek::x25519(sk.0, x25519_dalek::X25519_BASEPOINT_BYTES);
-        Ok((
-            HpkePublicKey(pk.to_vec()),
-            HpkePrivateKey::from(sk.0.to_vec()),
-        ))
+        match self.kem {
+            KemAlg::X25519 => {
+                let mut sk = ZeroizingArray([0u8; X25519_LEN]);
+                OsRng.fill_bytes(&mut sk.0);
+                let pk = x25519_dalek::x25519(sk.0, x25519_dalek::X25519_BASEPOINT_BYTES);
+                Ok((
+                    HpkePublicKey(pk.to_vec()),
+                    HpkePrivateKey::from(sk.0.to_vec()),
+                ))
+            }
+            KemAlg::P256 => {
+                let sk = generate_p256_secret();
+                let pk = sk.public_key().to_sec1_point(false).as_bytes().to_vec();
+                let mut sk_bytes = sk.to_bytes();
+                let res = (HpkePublicKey(pk), HpkePrivateKey::from(sk_bytes.to_vec()));
+                zeroize_bytes(&mut sk_bytes);
+                Ok(res)
+            }
+        }
     }
 
     fn suite(&self) -> HpkeSuite {
@@ -690,12 +850,15 @@ pub(crate) fn validate_and_parse_ech(
     let has = |k: &str| eobj.get(k).is_some_and(is_non_default_val);
 
     if is_inbound {
+        if eobj.contains_key("config")
+            || eobj.contains_key("config_path")
+            || eobj.contains_key("query_server_name")
+        {
+            return Err(anyhow!(
+                "{ectx}: config/config_path/query_server_name are client-only and not supported on inbound/server TLS"
+            ));
+        }
         if enabled {
-            if has("config") || has("config_path") || has("query_server_name") {
-                return Err(anyhow!(
-                    "{ectx}: config/config_path/query_server_name are client-only and not supported on inbound/server TLS"
-                ));
-            }
             return Err(anyhow!(
                 "{ectx}: server-side ECH is not implemented (rustls server has no ECH decryption)"
             ));
@@ -708,17 +871,18 @@ pub(crate) fn validate_and_parse_ech(
         return Ok(None);
     }
 
-    // Client (outbound): when enabled is absent or false, upstream ignores other ech fields
-    // (unknown keys and wrong types were already rejected above).
-    if !enabled {
-        return Ok(None);
-    }
-
-    if has("key") || has("key_path") {
+    if eobj.contains_key("key") || eobj.contains_key("key_path") {
         return Err(anyhow!(
             "{ectx}: key/key_path are server-only and not supported on outbound/client TLS"
         ));
     }
+
+    // Client (outbound): when enabled is absent or false, upstream ignores other ech fields
+    // (unknown keys, wrong-side keys, and wrong types were already rejected above).
+    if !enabled {
+        return Ok(None);
+    }
+
     if eobj.get("pq_signature_schemes_enabled") == Some(&Value::Bool(true)) {
         return Err(anyhow!(
             "{ectx}.pq_signature_schemes_enabled is deprecated and not implemented"
@@ -781,7 +945,7 @@ pub(crate) fn validate_and_parse_ech(
     let der = parse_pem_ech_configs_strict(&pem).map_err(|e| anyhow!("{ectx}: {e}"))?;
     let ech_config = EchConfig::new(EchConfigListBytes::from(der), HPKE_SUITES).map_err(|e| {
         anyhow!(
-            "{ectx}: invalid or incompatible ECH config (supported HPKE: DHKEM(X25519, HKDF-SHA256) + HKDF-SHA256 + AES-128-GCM / AES-256-GCM / ChaCha20Poly1305): {e}"
+            "{ectx}: invalid or incompatible ECH config (supported HPKE: DHKEM(X25519 | P-256, HKDF-SHA256) + HKDF-SHA256 + AES-128-GCM / AES-256-GCM / ChaCha20Poly1305): {e}"
         )
     })?;
     Ok(Some(ech_config))
@@ -816,12 +980,12 @@ pub(crate) fn client_builder_with_ech_or_versions(
 // ============================================================================
 
 /// Build a `rustls::client::EchConfig` from raw RFC 9849 `ECHConfigList` bytes
-/// using this kernel's supported HPKE suites (X25519 + HKDF-SHA256 + AES-128-GCM
-/// / AES-256-GCM / ChaCha20Poly1305).
+/// using this kernel's supported HPKE suites (X25519 / P-256 + HKDF-SHA256 +
+/// AES-128-GCM / AES-256-GCM / ChaCha20Poly1305).
 pub fn parse_ech_config_list(der: &[u8]) -> Result<EchConfig> {
     EchConfig::new(EchConfigListBytes::from(der), HPKE_SUITES).map_err(|e| {
         anyhow!(
-            "invalid or incompatible ECHConfigList: {e} (supported KEM: X25519; KDF: HKDF-SHA256; AEAD: AES-128-GCM, AES-256-GCM, ChaCha20Poly1305)"
+            "invalid or incompatible ECHConfigList: {e} (supported KEMs: X25519, P-256; KDF: HKDF-SHA256; AEAD: AES-128-GCM, AES-256-GCM, ChaCha20Poly1305)"
         )
     })
 }
@@ -938,11 +1102,322 @@ pub fn unmarshal_ech_keys(raw: &[u8]) -> Result<Vec<EchServerKey>> {
     Ok(keys)
 }
 
+// ============================================================================
+// RFC 9460 DNS HTTPS (Type 65) / SVCB (Type 64) `ech` SvcParam (key 5) parser
+// (Unit-tested helper; dynamic outbound DNS ECH fetching is NOT yet wired.)
+// ============================================================================
+
+/// Parse a DNS wire-format response message and extract the first RFC 9460
+/// `HTTPS` (Type 65) or `SVCB` (Type 64) ServiceMode (`SvcPriority > 0`)
+/// record's `ech` SvcParam (key 5) along with its RR TTL.
+///
+/// Returns `Ok(None)` if the DNS response has `RCODE == 0` but contains no
+/// ServiceMode HTTPS/SVCB record carrying a non-empty `ech` SvcParam.
+///
+/// Note: dynamic DNS HTTPS-RR fetching is not yet wired into outbound TLS;
+/// `validate_and_parse_ech` continues to loud-fail on config-less ECH and
+/// `query_server_name`.
+pub fn parse_https_svcb_ech_config_list(dns_wire: &[u8]) -> Result<Option<(Vec<u8>, u32)>> {
+    const QTYPE_SVCB: u16 = 64;
+    const QTYPE_HTTPS: u16 = 65;
+    const SVCPARAM_ECH: u16 = 5;
+
+    if dns_wire.len() < 12 {
+        bail!("dns response too short for header");
+    }
+    let rcode = dns_wire[3] & 0x0f;
+    if rcode != 0 {
+        bail!("dns response returned rcode {rcode}");
+    }
+    let qdcount = u16::from_be_bytes([dns_wire[4], dns_wire[5]]) as usize;
+    let ancount = u16::from_be_bytes([dns_wire[6], dns_wire[7]]) as usize;
+
+    let mut pos = 12usize;
+    for _ in 0..qdcount {
+        pos = skip_dns_name(dns_wire, pos)?;
+        if pos + 4 > dns_wire.len() {
+            bail!("dns response truncated in question");
+        }
+        pos += 4; // QTYPE + QCLASS
+    }
+
+    for _ in 0..ancount {
+        pos = skip_dns_name(dns_wire, pos)?;
+        if pos + 10 > dns_wire.len() {
+            bail!("dns response truncated in answer header");
+        }
+        let rtype = u16::from_be_bytes([dns_wire[pos], dns_wire[pos + 1]]);
+        let ttl = u32::from_be_bytes([
+            dns_wire[pos + 4],
+            dns_wire[pos + 5],
+            dns_wire[pos + 6],
+            dns_wire[pos + 7],
+        ]);
+        let rdlen = u16::from_be_bytes([dns_wire[pos + 8], dns_wire[pos + 9]]) as usize;
+        pos += 10;
+        if pos + rdlen > dns_wire.len() {
+            bail!("dns response truncated in answer rdata");
+        }
+        let rdata = &dns_wire[pos..pos + rdlen];
+        pos += rdlen;
+
+        if rtype != QTYPE_HTTPS && rtype != QTYPE_SVCB {
+            continue;
+        }
+        if rdata.len() < 3 {
+            continue;
+        }
+        let svc_priority = u16::from_be_bytes([rdata[0], rdata[1]]);
+        // SvcPriority (2 bytes) + TargetName (uncompressed DNS name per RFC 9460 §2.2)
+        let mut rpos = skip_dns_name_uncompressed(rdata, 2)?;
+        // RFC 9460 §2.4.2: AliasMode (SvcPriority == 0) carries no ServiceMode SvcParams.
+        if svc_priority == 0 {
+            continue;
+        }
+        let mut last_key: Option<u16> = None;
+        let mut ech_val: Option<Vec<u8>> = None;
+        while rpos < rdata.len() {
+            if rpos + 4 > rdata.len() {
+                bail!("malformed HTTPS/SVCB SvcParam header");
+            }
+            let key = u16::from_be_bytes([rdata[rpos], rdata[rpos + 1]]);
+            let vlen = u16::from_be_bytes([rdata[rpos + 2], rdata[rpos + 3]]) as usize;
+            rpos += 4;
+            if rpos + vlen > rdata.len() {
+                bail!("malformed HTTPS/SVCB SvcParam value");
+            }
+            // RFC 9460 §2.2: SvcParams MUST be in strictly increasing key order.
+            if let Some(prev) = last_key {
+                if key <= prev {
+                    bail!("malformed HTTPS/SVCB SvcParams: keys not strictly increasing");
+                }
+            }
+            last_key = Some(key);
+            let val = &rdata[rpos..rpos + vlen];
+            rpos += vlen;
+            if key == SVCPARAM_ECH && !val.is_empty() {
+                ech_val = Some(val.to_vec());
+            }
+        }
+        if let Some(ech) = ech_val {
+            return Ok(Some((ech, ttl)));
+        }
+    }
+    Ok(None)
+}
+
+fn skip_dns_name(msg: &[u8], mut pos: usize) -> Result<usize> {
+    let mut jumped = false;
+    let mut end_pos = pos;
+    let mut hops = 0usize;
+    loop {
+        if pos >= msg.len() {
+            bail!("dns name out of bounds");
+        }
+        let len = msg[pos];
+        if len == 0 {
+            if !jumped {
+                end_pos = pos + 1;
+            }
+            return Ok(end_pos);
+        }
+        if len & 0xc0 == 0xc0 {
+            if pos + 1 >= msg.len() {
+                bail!("dns name truncated pointer");
+            }
+            if !jumped {
+                end_pos = pos + 2;
+                jumped = true;
+            }
+            let ptr = (((len & 0x3f) as usize) << 8) | (msg[pos + 1] as usize);
+            if ptr >= msg.len() {
+                bail!("dns name pointer out of bounds");
+            }
+            hops += 1;
+            if hops > 64 {
+                bail!("dns name pointer loop");
+            }
+            pos = ptr;
+        } else if len & 0xc0 == 0 {
+            pos += 1 + (len as usize);
+            if pos > msg.len() {
+                bail!("dns label out of bounds");
+            }
+        } else {
+            bail!("invalid dns label type");
+        }
+    }
+}
+
+fn skip_dns_name_uncompressed(buf: &[u8], mut pos: usize) -> Result<usize> {
+    loop {
+        if pos >= buf.len() {
+            bail!("uncompressed dns name out of bounds");
+        }
+        let len = buf[pos];
+        if len == 0 {
+            return Ok(pos + 1);
+        }
+        if len & 0xc0 != 0 {
+            bail!("compression pointer forbidden in HTTPS/SVCB TargetName");
+        }
+        pos += 1 + (len as usize);
+        if pos > buf.len() {
+            bail!("uncompressed dns label out of bounds");
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
     use tokio::io::AsyncReadExt;
+
+    #[test]
+    fn hpke_rfc9180_appendix_a_kat_vectors() {
+        // Official RFC 9180 Appendix A Base-mode (mode=0) test vectors for all 6
+        // supported suites (X25519 + P-256) x HKDF-SHA256 x {AES-128-GCM, AES-256-GCM, ChaCha20Poly1305},
+        // checking enc, seq=0, failed-open non-advancement, and seq=1.
+        struct Vector {
+            suite: &'static PureRustHpke,
+            info: &'static str,
+            pk_rm: &'static str,
+            sk_rm: &'static str,
+            sk_em: &'static str,
+            enc: &'static str,
+            aad0: &'static str,
+            pt0: &'static str,
+            ct0: &'static str,
+            aad1: &'static str,
+            pt1: &'static str,
+            ct1: &'static str,
+        }
+
+        let vectors = [
+            // A.1.1 DHKEM(X25519, HKDF-SHA256), HKDF-SHA256, AES-128-GCM
+            Vector {
+                suite: DHKEM_X25519_HKDF_SHA256_AES_128,
+                info: "4f6465206f6e2061204772656369616e2055726e",
+                pk_rm: "3948cfe0ad1ddb695d780e59077195da6c56506b027329794ab02bca80815c4d",
+                sk_rm: "4612c550263fc8ad58375df3f557aac531d26850903e55a9f23f21d8534e8ac8",
+                sk_em: "52c4a758a802cd8b936eceea314432798d5baf2d7e9235dc084ab1b9cfa2f736",
+                enc: "37fda3567bdbd628e88668c3c8d7e97d1d1253b6d4ea6d44c150f741f1bf4431",
+                aad0: "436f756e742d30",
+                pt0: "4265617574792069732074727574682c20747275746820626561757479",
+                ct0: "f938558b5d72f1a23810b4be2ab4f84331acc02fc97babc53a52ae8218a355a96d8770ac83d07bea87e13c512a",
+                aad1: "436f756e742d31",
+                pt1: "4265617574792069732074727574682c20747275746820626561757479",
+                ct1: "af2d7e9ac9ae7e270f46ba1f975be53c09f8d875bdc8535458c2494e8a6eab251c03d0c22a56b8ca42c2063b84",
+            },
+            // DHKEM(X25519, HKDF-SHA256), HKDF-SHA256, AES-256-GCM
+            Vector {
+                suite: DHKEM_X25519_HKDF_SHA256_AES_256,
+                info: "4f6465206f6e2061204772656369616e2055726e",
+                pk_rm: "430f4b9859665145a6b1ba274024487bd66f03a2dd577d7753c68d7d7d00c00c",
+                sk_rm: "497b4502664cfea5d5af0b39934dac72242a74f8480451e1aee7d6a53320333d",
+                sk_em: "179d4b53b6365c45b600c4163b61d95cbc2f4d9e36f1695558dce265ab8bab11",
+                enc: "6c93e09869df3402d7bf231bf540fadd35cd56be14f97178f0954db94b7fc256",
+                aad0: "436f756e742d30",
+                pt0: "4265617574792069732074727574682c20747275746820626561757479",
+                ct0: "e5d84cd531cfb583096e7cfa9641bd3079cf3a91cda813c52deb5f512be9931980a41de125a925cdad859d5b7a",
+                aad1: "436f756e742d31",
+                pt1: "4265617574792069732074727574682c20747275746820626561757479",
+                ct1: "2c43aff25343fdbff864506f0818b9d87df84ea01b1a2144d23b4d40c26bf655fdf197fe40297a8aebeed5cc2d",
+            },
+            // A.2.1 DHKEM(X25519, HKDF-SHA256), HKDF-SHA256, ChaCha20Poly1305
+            Vector {
+                suite: DHKEM_X25519_HKDF_SHA256_CHACHA20_POLY1305,
+                info: "4f6465206f6e2061204772656369616e2055726e",
+                pk_rm: "4310ee97d88cc1f088a5576c77ab0cf5c3ac797f3d95139c6c84b5429c59662a",
+                sk_rm: "8057991eef8f1f1af18f4a9491d16a1ce333f695d4db8e38da75975c4478e0fb",
+                sk_em: "f4ec9b33b792c372c1d2c2063507b684ef925b8c75a42dbcbf57d63ccd381600",
+                enc: "1afa08d3dec047a643885163f1180476fa7ddb54c6a8029ea33f95796bf2ac4a",
+                aad0: "436f756e742d30",
+                pt0: "4265617574792069732074727574682c20747275746820626561757479",
+                ct0: "1c5250d8034ec2b784ba2cfd69dbdb8af406cfe3ff938e131f0def8c8b60b4db21993c62ce81883d2dd1b51a28",
+                aad1: "436f756e742d31",
+                pt1: "4265617574792069732074727574682c20747275746820626561757479",
+                ct1: "6b53c051e4199c518de79594e1c4ab18b96f081549d45ce015be002090bb119e85285337cc95ba5f59992dc98c",
+            },
+            // A.3.1 DHKEM(P-256, HKDF-SHA256), HKDF-SHA256, AES-128-GCM
+            Vector {
+                suite: DHKEM_P256_HKDF_SHA256_AES_128,
+                info: "4f6465206f6e2061204772656369616e2055726e",
+                pk_rm: "04fe8c19ce0905191ebc298a9245792531f26f0cece2460639e8bc39cb7f706a826a779b4cf969b8a0e539c7f62fb3d30ad6aa8f80e30f1d128aafd68a2ce72ea0",
+                sk_rm: "f3ce7fdae57e1a310d87f1ebbde6f328be0a99cdbcadf4d6589cf29de4b8ffd2",
+                sk_em: "4995788ef4b9d6132b249ce59a77281493eb39af373d236a1fe415cb0c2d7beb",
+                enc: "04a92719c6195d5085104f469a8b9814d5838ff72b60501e2c4466e5e67b325ac98536d7b61a1af4b78e5b7f951c0900be863c403ce65c9bfcb9382657222d18c4",
+                aad0: "436f756e742d30",
+                pt0: "4265617574792069732074727574682c20747275746820626561757479",
+                ct0: "5ad590bb8baa577f8619db35a36311226a896e7342a6d836d8b7bcd2f20b6c7f9076ac232e3ab2523f39513434",
+                aad1: "436f756e742d31",
+                pt1: "4265617574792069732074727574682c20747275746820626561757479",
+                ct1: "fa6f037b47fc21826b610172ca9637e82d6e5801eb31cbd3748271affd4ecb06646e0329cbdf3c3cd655b28e82",
+            },
+            // DHKEM(P-256, HKDF-SHA256), HKDF-SHA256, AES-256-GCM
+            Vector {
+                suite: DHKEM_P256_HKDF_SHA256_AES_256,
+                info: "4f6465206f6e2061204772656369616e2055726e",
+                pk_rm: "04abc7e49a4c6b3566d77d0304addc6ed0e98512ffccf505e6a8e3eb25c685136f853148544876de76c0f2ef99cdc3a05ccf5ded7860c7c021238f9e2073d2356c",
+                sk_rm: "317f915db7bc629c48fe765587897e01e282d3e8445f79f27f65d031a88082b2",
+                sk_em: "90345e3a1d116c1dd39ae76d95ab858c142223a63e44f8f85318cfa91a84858e",
+                enc: "04c06b4f6bebc7bb495cb797ab753f911aff80aefb86fd8b6fcc35525f3ab5f03e0b21bd31a86c6048af3cb2d98e0d3bf01da5cc4c39ff5370d331a4f1f7d5a4e0",
+                aad0: "436f756e742d30",
+                pt0: "4265617574792069732074727574682c20747275746820626561757479",
+                ct0: "58c61a45059d0c5704560e9d88b564a8b63f1364b8d1fcb3c4c6ddc1d291742465e902cd216f8908da49f8f96f",
+                aad1: "436f756e742d31",
+                pt1: "4265617574792069732074727574682c20747275746820626561757479",
+                ct1: "b4e7c90d1dd62cb563694956eb517ab55d5e7d1f6366a0066c04ababaa444dbaf60a30d7bb7d3e91b969762dee",
+            },
+            // DHKEM(P-256, HKDF-SHA256), HKDF-SHA256, ChaCha20Poly1305
+            Vector {
+                suite: DHKEM_P256_HKDF_SHA256_CHACHA20_POLY1305,
+                info: "4f6465206f6e2061204772656369616e2055726e",
+                pk_rm: "04a697bffde9405c992883c5c439d6cc358170b51af72812333b015621dc0f40bad9bb726f68a5c013806a790ec716ab8669f84f6b694596c2987cf35baba2a006",
+                sk_rm: "a4d1c55836aa30f9b3fbb6ac98d338c877c2867dd3a77396d13f68d3ab150d3b",
+                sk_em: "7550253e1147aae48839c1f8af80d2770fb7a4c763afe7d0afa7e0f42a5b3689",
+                enc: "04c07836a0206e04e31d8ae99bfd549380b072a1b1b82e563c935c095827824fc1559eac6fb9e3c70cd3193968994e7fe9781aa103f5b50e934b5b2f387e381291",
+                aad0: "436f756e742d30",
+                pt0: "4265617574792069732074727574682c20747275746820626561757479",
+                ct0: "6469c41c5c81d3aa85432531ecf6460ec945bde1eb428cb2fedf7a29f5a685b4ccb0d057f03ea2952a27bb458b",
+                aad1: "436f756e742d31",
+                pt1: "4265617574792069732074727574682c20747275746820626561757479",
+                ct1: "f1564199f7e0e110ec9c1bcdde332177fc35c1adf6e57f8d1df24022227ffa8716862dbda2b1dc546c9d114374",
+            },
+        ];
+
+        for v in vectors {
+            let info = hex::decode(v.info).unwrap();
+            let pk_rm = HpkePublicKey(hex::decode(v.pk_rm).unwrap());
+            let sk_rm = HpkePrivateKey::from(hex::decode(v.sk_rm).unwrap());
+            let sk_em = hex::decode(v.sk_em).unwrap();
+            let expected_enc = hex::decode(v.enc).unwrap();
+
+            let (enc, mut sealer) = v
+                .suite
+                .setup_sealer_deterministic(&info, &pk_rm, &sk_em)
+                .unwrap();
+            assert_eq!(enc.0, expected_enc, "enc mismatch for {:?}", v.suite);
+
+            let mut opener = v.suite.setup_opener(&enc, &info, &sk_rm).unwrap();
+
+            let aad0 = hex::decode(v.aad0).unwrap();
+            let pt0 = hex::decode(v.pt0).unwrap();
+            let ct0_exp = hex::decode(v.ct0).unwrap();
+            let ct0 = sealer.seal(&aad0, &pt0).unwrap();
+            assert_eq!(ct0, ct0_exp, "ct0 mismatch for {:?}", v.suite);
+            assert!(opener.open(b"wrong-aad", &ct0).is_err());
+            assert_eq!(opener.open(&aad0, &ct0).unwrap(), pt0);
+
+            let aad1 = hex::decode(v.aad1).unwrap();
+            let pt1 = hex::decode(v.pt1).unwrap();
+            let ct1_exp = hex::decode(v.ct1).unwrap();
+            let ct1 = sealer.seal(&aad1, &pt1).unwrap();
+            assert_eq!(ct1, ct1_exp, "ct1 mismatch for {:?}", v.suite);
+            assert_eq!(opener.open(&aad1, &ct1).unwrap(), pt1);
+        }
+    }
 
     #[test]
     fn hpke_roundtrip_and_tamper_rejection_all_suites() {
@@ -952,15 +1427,24 @@ mod tests {
         let aad1 = b"Count-1";
         let pt1 = b"second message with incremented sequence";
 
+        assert_eq!(HPKE_SUITES.len(), 6);
         for suite in HPKE_SUITES {
             let _ = format!("{suite:?}");
+            let expected_pk_len = match suite.suite().kem {
+                HpkeKem::DHKEM_X25519_HKDF_SHA256 => 32,
+                HpkeKem::DHKEM_P256_HKDF_SHA256 => 65,
+                other => panic!("unexpected kem {other:?}"),
+            };
             let (pk, sk) = suite.generate_key_pair().expect("generate_key_pair");
-            assert_eq!(pk.0.len(), 32);
+            assert_eq!(pk.0.len(), expected_pk_len);
+            if expected_pk_len == 65 {
+                assert_eq!(pk.0[0], 0x04);
+            }
             assert_eq!(sk.secret_bytes().len(), 32);
 
             // Single-shot seal/open
             let (enc, ct) = suite.seal(info, aad0, pt0, &pk).expect("seal");
-            assert_eq!(enc.0.len(), 32);
+            assert_eq!(enc.0.len(), expected_pk_len);
             assert_eq!(ct.len(), pt0.len() + 16);
             let opened = suite.open(&enc, info, aad0, &ct, &sk).expect("open");
             assert_eq!(opened, pt0);
@@ -1046,7 +1530,7 @@ mod tests {
             );
         }
 
-        // Invalid lengths
+        // Invalid lengths (X25519)
         assert!(suite.setup_sealer(b"info", &HpkePublicKey(vec![])).is_err());
         assert!(suite
             .setup_sealer(b"info", &HpkePublicKey(vec![1u8; 31]))
@@ -1058,6 +1542,37 @@ mod tests {
         let (enc, _) = suite.setup_sealer(b"info", &pk).unwrap();
         assert!(suite
             .setup_opener(&enc, b"info", &HpkePrivateKey::from(vec![1u8; 16]))
+            .is_err());
+
+        // Invalid P-256 public keys, compressed points, off-curve points, zero private key
+        let p256_suite = DHKEM_P256_HKDF_SHA256_AES_128;
+        let (p256_pk, p256_sk) = p256_suite.generate_key_pair().unwrap();
+        assert!(p256_suite
+            .setup_sealer(b"info", &HpkePublicKey(vec![]))
+            .is_err());
+        // Wrong prefix / compressed point (33 bytes)
+        assert!(p256_suite
+            .setup_sealer(b"info", &HpkePublicKey(vec![0x02u8; 33]))
+            .is_err());
+        // 65 bytes but wrong prefix
+        let mut bad_prefix = p256_pk.0.clone();
+        bad_prefix[0] = 0x02;
+        assert!(p256_suite
+            .setup_sealer(b"info", &HpkePublicKey(bad_prefix))
+            .is_err());
+        // 65 bytes with 0x04 prefix but off-curve point
+        let mut off_curve = vec![0x04u8];
+        off_curve.extend_from_slice(&[0x11u8; 64]);
+        assert!(p256_suite
+            .setup_sealer(b"info", &HpkePublicKey(off_curve.clone()))
+            .is_err());
+        assert!(p256_suite
+            .setup_opener(&EncapsulatedSecret(off_curve), b"info", &p256_sk)
+            .is_err());
+        // All-zero private scalar must be rejected
+        let (p256_enc, _) = p256_suite.setup_sealer(b"info", &p256_pk).unwrap();
+        assert!(p256_suite
+            .setup_opener(&p256_enc, b"info", &HpkePrivateKey::from(vec![0u8; 32]))
             .is_err());
     }
 
@@ -1279,19 +1794,58 @@ mod tests {
         );
     }
 
-    /// Build a syntactically valid ECHConfigList using P-256 KEM (0x0010, unsupported by our suites).
-    fn p256_ech_config_pem() -> String {
+    /// Build a valid RFC 9849 `ECHConfigList` (DER + PEM) using a freshly generated
+    /// `DHKEM(P-256, HKDF-SHA256)` keypair, advertising all 3 supported AEADs.
+    fn generate_p256_ech_config(public_name: &str) -> (Vec<u8>, String, HpkePrivateKey) {
+        let (pk, sk) = DHKEM_P256_HKDF_SHA256_AES_128.generate_key_pair().unwrap();
+        assert_eq!(pk.0.len(), P256_UNCOMPRESSED_LEN);
+
+        let mut contents = Vec::new();
+        contents.push(7u8); // config_id
+        contents.extend_from_slice(&0x0010u16.to_be_bytes()); // DHKEM(P-256, HKDF-SHA256)
+        contents.extend_from_slice(&(pk.0.len() as u16).to_be_bytes());
+        contents.extend_from_slice(&pk.0);
+        contents.extend_from_slice(&12u16.to_be_bytes()); // 3 cipher suites
+        contents.extend_from_slice(&0x0001u16.to_be_bytes());
+        contents.extend_from_slice(&0x0001u16.to_be_bytes());
+        contents.extend_from_slice(&0x0001u16.to_be_bytes());
+        contents.extend_from_slice(&0x0002u16.to_be_bytes());
+        contents.extend_from_slice(&0x0001u16.to_be_bytes());
+        contents.extend_from_slice(&0x0003u16.to_be_bytes());
+        contents.push(0u8); // maximum_name_length
+        contents.push(public_name.len() as u8);
+        contents.extend_from_slice(public_name.as_bytes());
+        contents.extend_from_slice(&0u16.to_be_bytes()); // extensions
+
+        let mut ech_cfg = Vec::new();
+        ech_cfg.extend_from_slice(&0xfe0du16.to_be_bytes());
+        ech_cfg.extend_from_slice(&(contents.len() as u16).to_be_bytes());
+        ech_cfg.extend_from_slice(&contents);
+
+        let mut list = Vec::new();
+        list.extend_from_slice(&(ech_cfg.len() as u16).to_be_bytes());
+        list.extend_from_slice(&ech_cfg);
+
+        let pem = format!(
+            "-----BEGIN ECH CONFIGS-----\n{}\n-----END ECH CONFIGS-----\n",
+            STANDARD.encode(&list)
+        );
+        (list, pem, sk)
+    }
+
+    /// Build a syntactically valid ECHConfigList using P-384 KEM (`0x0011`, unsupported by our suites).
+    fn p384_ech_config_pem() -> String {
         let mut contents = Vec::new();
         contents.push(1u8); // config_id
-        contents.extend_from_slice(&0x0010u16.to_be_bytes()); // DHKEM(P-256, HKDF-SHA256)
-        contents.extend_from_slice(&65u16.to_be_bytes());
+        contents.extend_from_slice(&0x0011u16.to_be_bytes()); // DHKEM(P-384, HKDF-SHA384)
+        contents.extend_from_slice(&97u16.to_be_bytes());
         contents.push(0x04);
-        contents.extend_from_slice(&[0x11u8; 64]);
+        contents.extend_from_slice(&[0x11u8; 96]);
         contents.extend_from_slice(&4u16.to_be_bytes());
-        contents.extend_from_slice(&0x0001u16.to_be_bytes());
-        contents.extend_from_slice(&0x0001u16.to_be_bytes());
+        contents.extend_from_slice(&0x0002u16.to_be_bytes()); // HKDF-SHA384
+        contents.extend_from_slice(&0x0002u16.to_be_bytes()); // AES-256-GCM
         contents.push(0u8);
-        let name = b"p256.example.com";
+        let name = b"p384.example.com";
         contents.push(name.len() as u8);
         contents.extend_from_slice(name);
         contents.extend_from_slice(&0u16.to_be_bytes());
@@ -1312,17 +1866,195 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn wire_client_hello_p256_ech_hides_inner_sni() {
+        let public_name = "outer-p256.example.com";
+        let inner_name = "secret-p256-inner.example.org";
+        let (configs_der, configs_pem, priv_key) = generate_p256_ech_config(public_name);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let tls_cfg = json!({
+            "enabled": true,
+            "insecure": true,
+            "server_name": inner_name,
+            "ech": {
+                "enabled": true,
+                "config": configs_pem,
+            }
+        });
+
+        let client_task = tokio::spawn(async move {
+            let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let _ = crate::tls_util::tls_client(Box::pin(tcp), &tls_cfg, inner_name).await;
+        });
+
+        let (mut srv, _) = listener.accept().await.unwrap();
+        let mut hdr = [0u8; 5];
+        srv.read_exact(&mut hdr).await.unwrap();
+        assert_eq!(hdr[0], 0x16, "expected TLS Handshake record");
+        let rec_len = u16::from_be_bytes([hdr[3], hdr[4]]) as usize;
+        let mut rec_body = vec![0u8; rec_len];
+        srv.read_exact(&mut rec_body).await.unwrap();
+        drop(srv);
+        let _ = client_task.await;
+
+        assert_eq!(rec_body[0], 0x01, "expected ClientHello handshake type");
+        let ch_len =
+            ((rec_body[1] as usize) << 16) | ((rec_body[2] as usize) << 8) | (rec_body[3] as usize);
+        let ch_body = &rec_body[4..4 + ch_len];
+
+        assert!(
+            !rec_body
+                .windows(inner_name.len())
+                .any(|w| w == inner_name.as_bytes()),
+            "inner server_name leaked in plaintext ClientHello"
+        );
+
+        let (outer_sni, ech_opt) = parse_client_hello_extensions(ch_body);
+        assert_eq!(outer_sni.as_deref(), Some(public_name));
+        let (kdf_id, aead_id, config_id, enc, (p_start, p_end)) =
+            ech_opt.expect("encrypted_client_hello (0xfe0d) extension missing");
+        assert_eq!(kdf_id, 0x0001);
+        assert!(matches!(aead_id, 0x0001..=0x0003));
+        assert_eq!(config_id, 7u8);
+        assert_eq!(enc.len(), P256_UNCOMPRESSED_LEN);
+        assert_eq!(enc[0], 0x04);
+        assert!(p_end > p_start);
+
+        let mut aad = ch_body.to_vec();
+        aad[p_start..p_end].fill(0);
+        let mut info = b"tls ech\0".to_vec();
+        info.extend_from_slice(&configs_der[2..]);
+        let suite: &dyn Hpke = match aead_id {
+            0x0001 => DHKEM_P256_HKDF_SHA256_AES_128,
+            0x0002 => DHKEM_P256_HKDF_SHA256_AES_256,
+            0x0003 => DHKEM_P256_HKDF_SHA256_CHACHA20_POLY1305,
+            other => panic!("unexpected aead_id {other:#x}"),
+        };
+        let encoded_inner = suite
+            .open(
+                &EncapsulatedSecret(enc),
+                &info,
+                &aad,
+                &ch_body[p_start..p_end],
+                &priv_key,
+            )
+            .expect("decrypt captured P-256 ECH payload");
+        assert!(
+            encoded_inner
+                .windows(inner_name.len())
+                .any(|w| w == inner_name.as_bytes()),
+            "decrypted EncodedClientHelloInner must contain inner server_name"
+        );
+    }
+
+    #[test]
+    fn parse_https_svcb_dns_wire_ech_param() {
+        let kp = crate::generate::generate_ech_keypair("public.example").unwrap();
+        let ech_bytes = &kp.configs_der;
+
+        let build_msg = |rtype: u16, answers: &[(&[u8], u32)]| -> Vec<u8> {
+            let mut msg = Vec::new();
+            // Header: ID=0x1234, QR=1|RD=1|RA=1 (0x8180), QDCOUNT=1, ANCOUNT=answers.len()
+            msg.extend_from_slice(&[0x12, 0x34, 0x81, 0x80, 0x00, 0x01]);
+            msg.extend_from_slice(&(answers.len() as u16).to_be_bytes());
+            msg.extend_from_slice(&[0x00, 0x00, 0x00, 0x00]);
+            let qname_offset = msg.len();
+            msg.extend_from_slice(b"\x06secret\x07example\x00");
+            msg.extend_from_slice(&rtype.to_be_bytes());
+            msg.extend_from_slice(&1u16.to_be_bytes());
+
+            for (rdata, ttl) in answers {
+                msg.extend_from_slice(&(0xc000u16 | (qname_offset as u16)).to_be_bytes());
+                msg.extend_from_slice(&rtype.to_be_bytes());
+                msg.extend_from_slice(&1u16.to_be_bytes());
+                msg.extend_from_slice(&ttl.to_be_bytes());
+                msg.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+                msg.extend_from_slice(rdata);
+            }
+            msg
+        };
+
+        // 1. HTTPS (Type 65) ServiceMode with alpn(1) + ech(5)
+        let mut rdata = Vec::new();
+        rdata.extend_from_slice(&1u16.to_be_bytes()); // SvcPriority = 1
+        rdata.push(0x00); // TargetName = "."
+        rdata.extend_from_slice(&1u16.to_be_bytes()); // alpn
+        rdata.extend_from_slice(&3u16.to_be_bytes());
+        rdata.extend_from_slice(b"\x02h2");
+        rdata.extend_from_slice(&5u16.to_be_bytes()); // ech
+        rdata.extend_from_slice(&(ech_bytes.len() as u16).to_be_bytes());
+        rdata.extend_from_slice(ech_bytes);
+
+        let msg = build_msg(65, &[(&rdata, 300)]);
+        let (parsed_ech, ttl) = parse_https_svcb_ech_config_list(&msg)
+            .unwrap()
+            .expect("ech config present");
+        assert_eq!(ttl, 300);
+        assert_eq!(parsed_ech, *ech_bytes);
+        parse_ech_config_list(&parsed_ech).unwrap();
+
+        // 2. SVCB (Type 64) after an AliasMode (SvcPriority=0) record
+        let alias_rdata = vec![0x00, 0x00, 0x03, b'c', b'd', b'n', 0x00];
+        let svcb_msg = build_msg(64, &[(&alias_rdata, 60), (&rdata, 120)]);
+        let (parsed_svcb, ttl_svcb) = parse_https_svcb_ech_config_list(&svcb_msg)
+            .unwrap()
+            .expect("ech config present in SVCB");
+        assert_eq!(ttl_svcb, 120);
+        assert_eq!(parsed_svcb, *ech_bytes);
+
+        // 3. HTTPS RR without ech SvcParam -> Ok(None)
+        let mut no_ech_rdata = Vec::new();
+        no_ech_rdata.extend_from_slice(&1u16.to_be_bytes());
+        no_ech_rdata.push(0x00);
+        no_ech_rdata.extend_from_slice(&1u16.to_be_bytes());
+        no_ech_rdata.extend_from_slice(&3u16.to_be_bytes());
+        no_ech_rdata.extend_from_slice(b"\x02h2");
+        assert!(
+            parse_https_svcb_ech_config_list(&build_msg(65, &[(&no_ech_rdata, 60)]))
+                .unwrap()
+                .is_none()
+        );
+
+        // 4. Error cases: short header, non-zero RCODE, out-of-order SvcParams, compressed TargetName
+        assert!(parse_https_svcb_ech_config_list(&[0u8; 8]).is_err());
+
+        let mut nxdomain = msg.clone();
+        nxdomain[3] = (nxdomain[3] & 0xf0) | 3; // NXDOMAIN
+        assert!(parse_https_svcb_ech_config_list(&nxdomain).is_err());
+
+        let mut bad_order = Vec::new();
+        bad_order.extend_from_slice(&1u16.to_be_bytes());
+        bad_order.push(0x00);
+        bad_order.extend_from_slice(&5u16.to_be_bytes());
+        bad_order.extend_from_slice(&1u16.to_be_bytes());
+        bad_order.push(0xaa);
+        bad_order.extend_from_slice(&1u16.to_be_bytes()); // key 1 after key 5
+        bad_order.extend_from_slice(&1u16.to_be_bytes());
+        bad_order.push(0xbb);
+        assert!(parse_https_svcb_ech_config_list(&build_msg(65, &[(&bad_order, 60)])).is_err());
+
+        let compressed_target = vec![0x00, 0x01, 0xc0, 0x0c];
+        assert!(
+            parse_https_svcb_ech_config_list(&build_msg(65, &[(&compressed_target, 60)])).is_err()
+        );
+    }
+
+    #[tokio::test]
     async fn ech_validate_and_builder_matrix() {
         let kp = crate::generate::generate_ech_keypair("public.example.com").unwrap();
+        let (_p256_der, p256_pem, _p256_sk) = generate_p256_ech_config("p256.example.com");
         let pem_lines: Vec<Value> = kp
             .configs_pem
             .lines()
             .map(|l| Value::String(l.to_string()))
             .collect();
 
-        // 1. Valid client ECH: inline string and array of lines
+        // 1. Valid client ECH: inline string (X25519 + P-256) and array of lines
         for cfg in [
             json!({"enabled": true, "server_name": "inner.example", "ech": {"enabled": true, "config": kp.configs_pem}}),
+            json!({"enabled": true, "server_name": "inner.example", "ech": {"enabled": true, "config": p256_pem}}),
             json!({"enabled": true, "server_name": "inner.example", "ech": {"enabled": true, "config": pem_lines, "pq_signature_schemes_enabled": false, "dynamic_record_sizing_disabled": false}}),
         ] {
             crate::validate::validate_tls(&cfg, "tls", false).expect("client validate ok");
@@ -1383,7 +2115,7 @@ mod tests {
             assert!(err.to_string().contains("query_server_name"), "got: {err}");
         }
 
-        // 5. Server side (inbound): enabled=true AND/OR key/key_path -> error in validate_tls AND tls_acceptor/tls_accept
+        // 5. Server side (inbound): enabled=true AND/OR key/key_path OR client-only fields -> error in validate_tls AND tls_acceptor/tls_accept
         for srv_cfg in [
             json!({"enabled": true, "ech": {"enabled": true}}),
             json!({"enabled": true, "ech": {"enabled": true, "key": kp.keys_pem}}),
@@ -1391,6 +2123,7 @@ mod tests {
             json!({"enabled": true, "ech": {"key": kp.keys_pem}}),
             json!({"enabled": true, "ech": {"key_path": "/tmp/ech.key"}}),
             json!({"enabled": true, "ech": {"enabled": true, "config": kp.configs_pem}}),
+            json!({"enabled": true, "ech": {"enabled": false, "config": kp.configs_pem}}),
             json!({"enabled": true, "ech": {"enabled": true, "config_path": "/tmp/ech.pem"}}),
             json!({"enabled": true, "ech": {"enabled": true, "query_server_name": "q.example"}}),
         ] {
@@ -1411,10 +2144,12 @@ mod tests {
             );
         }
 
-        // 6. Wrong-side fields on client when enabled
+        // 6. Wrong-side fields on client (both when enabled and disabled)
         for wrong in [
             json!({"enabled": true, "ech": {"enabled": true, "config": kp.configs_pem, "key": kp.keys_pem}}),
             json!({"enabled": true, "ech": {"enabled": true, "config": kp.configs_pem, "key_path": "/tmp/k.pem"}}),
+            json!({"enabled": true, "ech": {"enabled": false, "key": kp.keys_pem}}),
+            json!({"enabled": true, "ech": {"enabled": false, "key_path": "/tmp/k.pem"}}),
         ] {
             let err = crate::validate::validate_tls(&wrong, "tls", false).unwrap_err();
             assert!(err.to_string().contains("server-only"), "got: {err}");
@@ -1488,7 +2223,7 @@ mod tests {
             "-----BEGIN ECH CONFIGS-----\nAAAA".to_string(), // unclosed
             "garbage\n-----BEGIN ECH CONFIGS-----\nAAAA\n-----END ECH CONFIGS-----".to_string(),
             "-----BEGIN ECH CONFIGS-----\nAAAA\n-----END ECH CONFIGS-----".to_string(), // invalid ECHConfigList
-            p256_ech_config_pem(), // unsupported KEM (P-256)
+            p384_ech_config_pem(), // unsupported KEM (P-384)
         ];
         for bad in bad_pems {
             let cfg = json!({"enabled": true, "ech": {"enabled": true, "config": bad}});
