@@ -59,14 +59,14 @@ pub const UNSUPPORTED: &[FieldSupport] = &[
         note: "Chrome QUIC parrot not implemented; plain Quinn QUIC only, never claimed as Chrome",
     },
     FieldSupport {
-        field: "experimental.cache_file.store_dns|store_rdrc",
+        field: "experimental.cache_file.store_rdrc",
         status: SupportStatus::UnsupportedFeature,
-        note: "no DNS response-cache layer to persist yet",
+        note: "RDRC (DNS response cache persistence for rule-set matching) not implemented",
     },
     FieldSupport {
-        field: "experimental.clash_api.external_ui_download_url",
+        field: "experimental.clash_api.external_ui_download_detour|external_ui_http_client",
         status: SupportStatus::UnsupportedFeature,
-        note: "UI auto-download not implemented; pre-populate external_ui directory",
+        note: "UI auto-download uses direct built-in HTTP/HTTPS only; custom detour/http_client not implemented",
     },
     FieldSupport {
         field: "experimental.v2ray_api",
@@ -88,12 +88,14 @@ pub struct CacheFileConfig {
     pub path: String,
     pub cache_id: String,
     pub store_fakeip: bool,
+    pub store_dns: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ClashApiConfig {
     pub external_controller: String,
     pub external_ui: String,
+    pub external_ui_download_url: String,
     pub secret: String,
     pub access_control_allow_origin: Vec<String>,
     pub access_control_allow_private_network: bool,
@@ -195,18 +197,18 @@ pub(crate) fn parse_experimental_section(exp: &Value) -> Result<Option<ClashApiC
     let mut sec_path: Option<String> = None;
     let mut sec_id: Option<String> = None;
     let mut sec_fakeip: Option<bool> = None;
+    let mut sec_dns: Option<bool> = None;
     if let Some(sec) = cache_sec {
         reject_unknown(sec, CACHE_FILE_FIELDS, "experimental.cache_file")?;
         out.cache.enabled = opt_bool(sec, "enabled", "experimental.cache_file")?.unwrap_or(false);
         sec_path = opt_string(sec, "path", "experimental.cache_file")?;
         sec_id = opt_string(sec, "cache_id", "experimental.cache_file")?;
         sec_fakeip = opt_bool(sec, "store_fakeip", "experimental.cache_file")?;
-        for k in ["store_rdrc", "store_dns"] {
-            if opt_bool(sec, k, "experimental.cache_file")? == Some(true) {
-                return Err(anyhow!(
-                    "experimental.cache_file.{k}: unsupported feature (no DNS response-cache layer to persist in this kernel)"
-                ));
-            }
+        sec_dns = opt_bool(sec, "store_dns", "experimental.cache_file")?;
+        if opt_bool(sec, "store_rdrc", "experimental.cache_file")? == Some(true) {
+            return Err(anyhow!(
+                "experimental.cache_file.store_rdrc: unsupported feature (RDRC persistence for rule-set matching is not implemented in this kernel)"
+            ));
         }
         if let Some(t) = opt_string(sec, "rdrc_timeout", "experimental.cache_file")? {
             if !t.is_empty() {
@@ -228,6 +230,7 @@ pub(crate) fn parse_experimental_section(exp: &Value) -> Result<Option<ClashApiC
         out.external_controller = parsed.external_controller.unwrap_or_default();
         out.external_ui =
             opt_string(c, "external_ui", "experimental.clash_api")?.unwrap_or_default();
+        out.external_ui_download_url = parsed.external_ui_download_url.unwrap_or_default();
         out.secret = parsed.secret.unwrap_or_default();
         out.default_mode = parsed.default_mode;
         out.access_control_allow_origin = parsed.allow_origin;
@@ -270,6 +273,7 @@ pub(crate) fn parse_experimental_section(exp: &Value) -> Result<Option<ClashApiC
         (_, Some(b)) => out.cache.store_fakeip = b,
         _ => {}
     }
+    out.cache.store_dns = sec_dns.unwrap_or(false);
     // Legacy clash_api.cache_file path (or store_*=true) implies enabled,
     // matching pre-1.8 behaviour where the path alone turned the cache on.
     if legacy_path
@@ -288,6 +292,7 @@ pub(crate) fn parse_experimental_section(exp: &Value) -> Result<Option<ClashApiC
         out.store_mode = false;
         out.store_selected = false;
         out.cache.store_fakeip = false;
+        out.cache.store_dns = false;
     }
     Ok(Some(out))
 }
@@ -419,11 +424,45 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("unknown field"));
-        let rdrc = json!({"experimental": {"cache_file": {"enabled": true, "store_dns": true}}});
+        let rdrc = json!({"experimental": {"cache_file": {"enabled": true, "store_rdrc": true}}});
         assert!(parse_experimental(&rdrc)
             .unwrap_err()
             .to_string()
             .contains("unsupported"));
+        let dns = json!({"experimental": {"cache_file": {"enabled": true, "store_dns": true}}});
+        assert!(parse_experimental(&dns).unwrap().unwrap().cache.store_dns);
+        let ui_dl = json!({"experimental": {"clash_api": {
+            "external_ui": "ui",
+            "external_ui_download_url": "https://example.com/ui.zip"
+        }}});
+        assert_eq!(
+            parse_experimental(&ui_dl)
+                .unwrap()
+                .unwrap()
+                .external_ui_download_url,
+            "https://example.com/ui.zip"
+        );
+        let bad_url = json!({"experimental": {"clash_api": {
+            "external_ui_download_url": "ftp://example.com/ui.zip"
+        }}});
+        assert!(parse_experimental(&bad_url)
+            .unwrap_err()
+            .to_string()
+            .contains("external_ui_download_url"));
+        let detour = json!({"experimental": {"clash_api": {
+            "external_ui_download_detour": "proxy"
+        }}});
+        assert!(parse_experimental(&detour)
+            .unwrap_err()
+            .to_string()
+            .contains("external_ui_download_detour"));
+        let http_client = json!({"experimental": {"clash_api": {
+            "external_ui_http_client": "custom"
+        }}});
+        assert!(parse_experimental(&http_client)
+            .unwrap_err()
+            .to_string()
+            .contains("external_ui_http_client"));
     }
 
     #[test]

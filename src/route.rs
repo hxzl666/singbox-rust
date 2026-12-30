@@ -2583,6 +2583,9 @@ pub(crate) fn validate_http_url(url: &str) -> Result<()> {
 }
 
 fn parse_http_url(url: &str) -> Result<ParsedUrl> {
+    if url.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return Err(anyhow!("invalid whitespace or control character in url"));
+    }
     let (scheme, default_port, rest) = if let Some(r) = url.strip_prefix("https://") {
         ("https", 443u16, r)
     } else if let Some(r) = url.strip_prefix("http://") {
@@ -2694,7 +2697,21 @@ fn read_all_bounded<R: Read>(reader: &mut R, limit: usize) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+/// Blocking HTTP/HTTPS GET with redirect, chunked, and gzip support,
+/// bounded to `max_body_bytes`. Used by `clash_api` external UI auto-download.
+pub(crate) fn fetch_http_url_blocking(url: &str, max_body_bytes: usize) -> Result<Vec<u8>> {
+    fetch_url_blocking_bounded(url, false, max_body_bytes)
+}
+
 fn fetch_url_blocking(url: &str, tls_insecure: bool) -> Result<Vec<u8>> {
+    fetch_url_blocking_bounded(url, tls_insecure, MAX_HTTP_BODY_BYTES)
+}
+
+fn fetch_url_blocking_bounded(
+    url: &str,
+    tls_insecure: bool,
+    max_body_bytes: usize,
+) -> Result<Vec<u8>> {
     let mut current = url.to_string();
     for redirect in 0..=MAX_HTTP_REDIRECTS {
         let parsed = parse_http_url(&current)?;
@@ -2737,11 +2754,11 @@ fn fetch_url_blocking(url: &str, tls_insecure: bool) -> Result<Vec<u8>> {
             let mut tls = rustls::StreamOwned::new(conn, tcp);
             tls.write_all(req.as_bytes())?;
             tls.flush()?;
-            read_all_bounded(&mut tls, MAX_HTTP_BODY_BYTES + 65536)?
+            read_all_bounded(&mut tls, max_body_bytes.saturating_add(65536))?
         } else {
             tcp.write_all(req.as_bytes())?;
             tcp.flush()?;
-            read_all_bounded(&mut tcp, MAX_HTTP_BODY_BYTES + 65536)?
+            read_all_bounded(&mut tcp, max_body_bytes.saturating_add(65536))?
         };
 
         let sep = raw
@@ -2792,8 +2809,13 @@ fn fetch_url_blocking(url: &str, tls_insecure: bool) -> Result<Vec<u8>> {
 
         let raw_body = &raw[sep + 4..];
         let body = if is_chunked {
-            decode_chunked(raw_body)?
+            decode_chunked_bounded(raw_body, max_body_bytes)?
         } else if let Some(cl) = content_length {
+            if cl > max_body_bytes {
+                return Err(anyhow!(
+                    "HTTP response Content-Length ({cl}) exceeds {max_body_bytes} bytes limit"
+                ));
+            }
             if raw_body.len() < cl {
                 return Err(anyhow!(
                     "HTTP response truncated (got {} of {cl} bytes)",
@@ -2802,15 +2824,21 @@ fn fetch_url_blocking(url: &str, tls_insecure: bool) -> Result<Vec<u8>> {
             }
             raw_body[..cl].to_vec()
         } else {
+            if raw_body.len() > max_body_bytes {
+                return Err(anyhow!(
+                    "HTTP response exceeds {max_body_bytes} bytes limit"
+                ));
+            }
             raw_body.to_vec()
         };
 
         if is_gzip {
-            let mut gz = GzDecoder::new(&body[..]).take((MAX_DECOMPRESSED_BYTES + 1) as u64);
+            let gzip_limit = MAX_DECOMPRESSED_BYTES.min(max_body_bytes);
+            let mut gz = GzDecoder::new(&body[..]).take((gzip_limit + 1) as u64);
             let mut out = Vec::new();
             gz.read_to_end(&mut out)
                 .map_err(|e| anyhow!("gzip decompression failed: {e}"))?;
-            if out.len() > MAX_DECOMPRESSED_BYTES {
+            if out.len() > gzip_limit {
                 return Err(anyhow!("gzip response exceeds limit"));
             }
             return Ok(out);
@@ -2820,7 +2848,7 @@ fn fetch_url_blocking(url: &str, tls_insecure: bool) -> Result<Vec<u8>> {
     Err(anyhow!("HTTP redirect limit exceeded"))
 }
 
-fn decode_chunked(mut data: &[u8]) -> Result<Vec<u8>> {
+fn decode_chunked_bounded(mut data: &[u8], max_body_bytes: usize) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     loop {
         let Some(pos) = data.windows(2).position(|w| w == b"\r\n") else {
@@ -2839,7 +2867,7 @@ fn decode_chunked(mut data: &[u8]) -> Result<Vec<u8>> {
         if data.len() < size + 2 {
             return Err(anyhow!("truncated chunk body"));
         }
-        if out.len() + size > MAX_HTTP_BODY_BYTES {
+        if out.len() + size > max_body_bytes {
             return Err(anyhow!("chunked body exceeds limit"));
         }
         out.extend_from_slice(&data[..size]);

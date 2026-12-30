@@ -343,11 +343,48 @@ async fn main() -> Result<()> {
                 println!("configuration OK");
                 Ok(())
             } else {
-                Engine::new(&cfg)?.run().await
+                let engine = Engine::new(&cfg)?;
+                let api = engine.clash_api();
+                let run = engine.run();
+                tokio::pin!(run);
+                let result = tokio::select! {
+                    result = &mut run => result,
+                    _ = shutdown_signal() => Ok(()),
+                };
+                if let Some(api) = api {
+                    api.flush_persisted_cache();
+                }
+                result
             }
         }
         other => Err(anyhow!(
             "unknown command: {other} (run|check|format|merge|version|generate)"
         )),
+    }
+}
+
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let (mut terminate, mut interrupt) = match (
+            signal(SignalKind::terminate()),
+            signal(SignalKind::interrupt()),
+        ) {
+            (Ok(t), Ok(i)) => (t, i),
+            _ => {
+                let _ = tokio::signal::ctrl_c().await;
+                return;
+            }
+        };
+        tokio::select! {
+            _ = terminate.recv() => {}
+            _ = interrupt.recv() => {}
+            _ = tokio::signal::ctrl_c() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
     }
 }

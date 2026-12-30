@@ -405,11 +405,15 @@ fn clash_api_rejects_unknown_and_unsupported_fields() {
         ("unknown_clash_opt", json!({ "unknown_clash_opt": true })),
         (
             "external_ui_download_url",
-            json!({ "external_ui_download_url": "https://example.com/ui.zip" }),
+            json!({ "external_ui_download_url": "ftp://example.com/ui.zip" }),
         ),
         (
             "external_ui_download_detour",
             json!({ "external_ui_download_detour": "direct" }),
+        ),
+        (
+            "external_ui_http_client",
+            json!({ "external_ui_http_client": "custom" }),
         ),
         ("default_mode", json!({ "default_mode": "turbo" })),
     ];
