@@ -75,5 +75,8 @@ argon2 = "0.6"
 flate2 = "1.1"
 regex = "1.13"
 
+[patch.crates-io]
+quinn-proto = { path = "crates/quinn-proto" }
+
 [profile.release]
 opt-level = 2
