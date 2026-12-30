@@ -796,11 +796,48 @@ struct DnsMatchContext<'a> {
     inbound: Option<&'a str>,
 }
 
+/// RFC 7686 §2: `.onion` (and bare `onion`) special-use domain names MUST NOT be
+/// forwarded to upstream/root DNS resolvers unless explicitly overridden by a
+/// domain-targeting `dns.rules[]` entry.
+fn is_rfc7686_onion(host: &str) -> bool {
+    let trimmed = host.trim().trim_end_matches('.');
+    trimmed.eq_ignore_ascii_case("onion") || crate::proto_tor::is_onion_host(trimmed)
+}
+
 impl DnsRuleMatcher {
     fn uses_query_type(&self) -> bool {
         match self {
             DnsRuleMatcher::Default(m) => !m.query_type.is_empty(),
             DnsRuleMatcher::Logical { rules, .. } => rules.iter().any(|r| r.uses_query_type()),
+        }
+    }
+
+    /// Returns true if this matcher explicitly filters by domain name (non-inverted),
+    /// distinguishing explicit `.onion` overrides from generic rules (e.g. `inbound`-only)
+    /// under the RFC 7686 `.onion` NXDOMAIN guard.
+    fn explicitly_targets_domain(&self) -> bool {
+        match self {
+            DnsRuleMatcher::Default(m) => {
+                !m.invert
+                    && (!m.domain.is_empty()
+                        || !m.domain_suffix.is_empty()
+                        || !m.domain_keyword.is_empty()
+                        || !m.domain_regex.is_empty())
+            }
+            DnsRuleMatcher::Logical {
+                mode: LogicalMode::And,
+                rules,
+                invert,
+            } => !*invert && rules.iter().any(|r| r.explicitly_targets_domain()),
+            DnsRuleMatcher::Logical {
+                mode: LogicalMode::Or,
+                rules,
+                invert,
+            } => {
+                !*invert
+                    && !rules.is_empty()
+                    && rules.iter().all(|r| r.explicitly_targets_domain())
+            }
         }
     }
 
@@ -1799,9 +1836,21 @@ impl DnsClient {
         }
 
         let norm_host = host.trim_end_matches('.').to_ascii_lowercase();
+        let is_onion = is_rfc7686_onion(&norm_host);
 
-        // Explicit server_tag bypasses `dns.rules[]`.
+        // Explicit server_tag bypasses `dns.rules[]`; enforce RFC 7686 `.onion` refusal
+        // so `.onion` queries can never leak to an upstream resolver.
         if let Some(tag) = server_tag.filter(|t| !t.is_empty()) {
+            if is_onion {
+                tracing::debug!(
+                    host = %host,
+                    server = %tag,
+                    "RFC 7686: refusing .onion DNS lookup"
+                );
+                return Err(anyhow!(
+                    "dns lookup refused for .onion domain '{host}' (RFC 7686 NXDOMAIN)"
+                ));
+            }
             let sv = self
                 .servers
                 .iter()
@@ -1890,7 +1939,24 @@ impl DnsClient {
             "ipv6_only" => Some(QTYPE_AAAA),
             _ => None,
         };
-        if let Some(action) = self.match_rule(&norm_host, qtype_hint, inbound) {
+        if let Some((action, explicit_domain)) =
+            self.match_rule_with_domain_flag(&norm_host, qtype_hint, inbound)
+        {
+            if is_onion
+                && !explicit_domain
+                && !matches!(
+                    action,
+                    DnsRuleAction::Reject { .. } | DnsRuleAction::Predefined(_)
+                )
+            {
+                tracing::debug!(
+                    host = %host,
+                    "RFC 7686: refusing .onion DNS lookup (no explicit domain rule override)"
+                );
+                return Err(anyhow!(
+                    "dns lookup refused for .onion domain '{host}' (RFC 7686 NXDOMAIN)"
+                ));
+            }
             return self
                 .exec_lookup_action(
                     action,
@@ -1902,6 +1968,12 @@ impl DnsClient {
                     forbid_local_fallback,
                 )
                 .await;
+        }
+        if is_onion {
+            tracing::debug!(host = %host, "RFC 7686: refusing .onion DNS lookup");
+            return Err(anyhow!(
+                "dns lookup refused for .onion domain '{host}' (RFC 7686 NXDOMAIN)"
+            ));
         }
 
         self.lookup_default_servers(
@@ -1927,7 +1999,26 @@ impl DnsClient {
         egress_scope: &str,
         forbid_local_fallback: bool,
     ) -> Result<Vec<IpAddr>> {
-        if let Some(action) = self.match_rule(norm_host, Some(qtype), inbound) {
+        let is_onion = is_rfc7686_onion(norm_host);
+        if let Some((action, explicit_domain)) =
+            self.match_rule_with_domain_flag(norm_host, Some(qtype), inbound)
+        {
+            if is_onion
+                && !explicit_domain
+                && !matches!(
+                    action,
+                    DnsRuleAction::Reject { .. } | DnsRuleAction::Predefined(_)
+                )
+            {
+                tracing::debug!(
+                    host = %host,
+                    qtype,
+                    "RFC 7686: refusing .onion DNS lookup (no explicit domain rule override)"
+                );
+                return Err(anyhow!(
+                    "dns lookup refused for .onion domain '{host}' (RFC 7686 NXDOMAIN)"
+                ));
+            }
             // If a matched route rule explicitly forces the opposite IP family, yield empty/error.
             if let DnsRuleAction::Route {
                 strategy: Some(ref rstrat),
@@ -1953,6 +2044,12 @@ impl DnsClient {
                     forbid_local_fallback,
                 )
                 .await;
+        }
+        if is_onion {
+            tracing::debug!(host = %host, qtype, "RFC 7686: refusing .onion DNS lookup");
+            return Err(anyhow!(
+                "dns lookup refused for .onion domain '{host}' (RFC 7686 NXDOMAIN)"
+            ));
         }
         self.lookup_default_servers(
             host,
@@ -2235,53 +2332,76 @@ impl DnsClient {
             ctx.constraint.cache_scope()
         };
 
-        let (sv, rule_disable_cache, rewrite_ttl, rule_ecs) =
-            match self.match_rule(&qname, Some(qtype), inbound) {
-                Some(DnsRuleAction::Reject {
+        let is_onion = is_rfc7686_onion(&qname);
+        let matched = self.match_rule_with_domain_flag(&qname, Some(qtype), inbound);
+        let (sv, rule_disable_cache, rewrite_ttl, rule_ecs) = match matched {
+            Some((
+                DnsRuleAction::Reject {
                     method,
                     no_drop,
                     throttle,
-                }) => {
-                    return match method {
-                        RejectMethod::Default => {
-                            let dropped = if *no_drop {
-                                false
-                            } else {
-                                throttle
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .record_and_should_drop()
-                            };
-                            if dropped {
-                                Err(anyhow!(
-                                    "dns exchange rejected (drop: throttled) for {qname}"
-                                ))
-                            } else {
-                                Ok(build_rcode_response(query, q_end, RCODE_REFUSED))
-                            }
+                },
+                _,
+            )) => {
+                return match method {
+                    RejectMethod::Default => {
+                        let dropped = if *no_drop {
+                            false
+                        } else {
+                            throttle
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .record_and_should_drop()
+                        };
+                        if dropped {
+                            Err(anyhow!(
+                                "dns exchange rejected (drop: throttled) for {qname}"
+                            ))
+                        } else {
+                            Ok(build_rcode_response(query, q_end, RCODE_REFUSED))
                         }
-                        RejectMethod::Drop => {
-                            Err(anyhow!("dns exchange rejected (drop) for {qname}"))
-                        }
-                    };
-                }
-                Some(DnsRuleAction::Predefined(pred)) => {
-                    return Ok(build_predefined_response(query, q_end, &qname, pred));
-                }
-                Some(DnsRuleAction::Route {
+                    }
+                    RejectMethod::Drop => Err(anyhow!("dns exchange rejected (drop) for {qname}")),
+                };
+            }
+            Some((DnsRuleAction::Predefined(pred), _)) => {
+                return Ok(build_predefined_response(query, q_end, &qname, pred));
+            }
+            Some((
+                DnsRuleAction::Route {
                     server_idx,
                     strategy: _,
                     disable_cache,
                     rewrite_ttl,
                     client_subnet,
-                }) => (
+                },
+                explicit_domain,
+            )) => {
+                if is_onion && !explicit_domain {
+                    tracing::debug!(
+                        qname = %qname,
+                        "RFC 7686: returning NXDOMAIN for .onion DNS exchange (no explicit domain rule override)"
+                    );
+                    return Ok(build_rcode_response(query, q_end, RCODE_NXDOMAIN));
+                }
+                (
                     &self.servers[*server_idx],
                     *disable_cache,
                     *rewrite_ttl,
                     client_subnet.as_ref(),
-                ),
-                None => (&self.servers[self.default_idx], false, None, None),
-            };
+                )
+            }
+            None => {
+                if is_onion {
+                    tracing::debug!(
+                        qname = %qname,
+                        "RFC 7686: returning NXDOMAIN for .onion DNS exchange"
+                    );
+                    return Ok(build_rcode_response(query, q_end, RCODE_NXDOMAIN));
+                }
+                (&self.servers[self.default_idx], false, None, None)
+            }
+        };
 
         self.check_tunnel_dns_server(sv, forbid_local_fallback)?;
 
@@ -2511,12 +2631,12 @@ impl DnsClient {
         Ok(resp)
     }
 
-    fn match_rule(
+    fn match_rule_with_domain_flag(
         &self,
         domain: &str,
         query_type: Option<u16>,
         inbound: Option<&str>,
-    ) -> Option<&DnsRuleAction> {
+    ) -> Option<(&DnsRuleAction, bool)> {
         let ctx = DnsMatchContext {
             domain,
             query_type,
@@ -2524,7 +2644,7 @@ impl DnsClient {
         };
         for rule in &self.rules {
             if rule.matcher.matches(&ctx) {
-                return Some(&rule.action);
+                return Some((&rule.action, rule.matcher.explicitly_targets_domain()));
             }
         }
         None

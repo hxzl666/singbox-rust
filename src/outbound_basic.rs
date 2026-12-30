@@ -525,6 +525,9 @@ impl Outbound for Selector {
     fn group_select(&self, tag: &str) -> Option<Result<()>> {
         Some(self.select(tag))
     }
+    fn dial_timeout(&self) -> Option<Duration> {
+        self.current().dial_timeout()
+    }
 }
 
 // Selector registry for Clash API / cache restore: Registry holds trait
@@ -706,6 +709,12 @@ impl Outbound for UrlTest {
     fn group_now(&self) -> Option<String> {
         let g = self.state.lock().unwrap();
         self.members.get(g.1).map(|(t, _)| t.clone())
+    }
+    fn dial_timeout(&self) -> Option<Duration> {
+        self.members
+            .iter()
+            .filter_map(|(_, ob)| ob.dial_timeout())
+            .max()
     }
 }
 
