@@ -759,6 +759,7 @@ pub(crate) async fn tun_packet_loop_opts(
                                 Ok(crate::route::RouteDecision::Outbound {
                                     outbound: ob,
                                     dest: final_dest,
+                                    dial_ctx,
                                 }) => {
                                     if ob.kind() == "dns" {
                                         let dns = router.dns_client();
@@ -775,7 +776,7 @@ pub(crate) async fn tun_packet_loop_opts(
                                         }
                                         None
                                     } else {
-                                        match ob.dial_udp(&final_dest).await {
+                                        match ob.dial_udp_ctx(&final_dest, &dial_ctx).await {
                                             Ok(sess) => {
                                                 Some(Arc::from(sess) as Arc<dyn UdpSession>)
                                             }
@@ -910,8 +911,9 @@ pub(crate) async fn tun_packet_loop_opts(
                                             Ok(crate::route::RouteDecision::Outbound {
                                                 outbound: ob,
                                                 dest: final_dest,
+                                                dial_ctx,
                                             }) => ob
-                                                .dial_tcp(&final_dest)
+                                                .dial_tcp_ctx(&final_dest, &dial_ctx)
                                                 .await
                                                 .map_err(|e| e.to_string()),
                                             Ok(crate::route::RouteDecision::HijackDns { dest }) => {
@@ -2121,7 +2123,8 @@ async fn handle_transparent_tcp(
         Ok(crate::route::RouteDecision::Outbound {
             outbound: ob,
             dest: final_dest,
-        }) => ob.dial_tcp(&final_dest).await,
+            dial_ctx,
+        }) => ob.dial_tcp_ctx(&final_dest, &dial_ctx).await,
         Ok(crate::route::RouteDecision::HijackDns { dest }) => Err(anyhow!(
             "route matched hijack-dns for {dest}; caller must use route_decision() and DNS hijack path"
         )),
@@ -2408,7 +2411,8 @@ async fn serve_tproxy_udp(listen: SocketAddr, router: Arc<crate::route::Router>,
                 Ok(crate::route::RouteDecision::Outbound {
                     outbound: ob,
                     dest: final_dest,
-                }) => ob.dial_udp(&final_dest).await.ok(),
+                    dial_ctx,
+                }) => ob.dial_udp_ctx(&final_dest, &dial_ctx).await.ok(),
                 _ => None,
             };
             let Some(sess) = sess else {

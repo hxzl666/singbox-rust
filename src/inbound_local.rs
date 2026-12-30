@@ -283,6 +283,7 @@ async fn handle_socks(mut stream: TcpStream, ctx: Arc<InboundCtx>) -> Result<()>
                     RouteDecision::Outbound {
                         outbound,
                         dest: final_dest,
+                        dial_ctx,
                     } => {
                         if outbound.kind() == "dns" {
                             return handle_tcp_dns_hijack(&mut stream, &[], &ctx.router, &ctx.tag)
@@ -290,7 +291,7 @@ async fn handle_socks(mut stream: TcpStream, ctx: Arc<InboundCtx>) -> Result<()>
                         }
                         let permit = crate::relay::try_acquire_established()
                             .ok_or_else(crate::relay::quota_error)?;
-                        let mut upstream = outbound.dial_tcp(&final_dest).await?;
+                        let mut upstream = outbound.dial_tcp_ctx(&final_dest, &dial_ctx).await?;
                         let _ = crate::relay::relay_bidirectional_with_permit(
                             &mut stream,
                             &mut upstream,
@@ -324,6 +325,7 @@ async fn handle_socks(mut stream: TcpStream, ctx: Arc<InboundCtx>) -> Result<()>
                     RouteDecision::Outbound {
                         outbound,
                         dest: final_dest,
+                        dial_ctx,
                     } => {
                         if outbound.kind() == "dns" {
                             send_socks_reply(&mut stream, 0x00, bnd.as_ref()).await?;
@@ -332,7 +334,7 @@ async fn handle_socks(mut stream: TcpStream, ctx: Arc<InboundCtx>) -> Result<()>
                         }
                         let permit = crate::relay::try_acquire_established()
                             .ok_or_else(crate::relay::quota_error)?;
-                        let mut upstream = match outbound.dial_tcp(&final_dest).await {
+                        let mut upstream = match outbound.dial_tcp_ctx(&final_dest, &dial_ctx).await {
                             Ok(s) => s,
                             Err(e) => {
                                 let _ = send_socks_reply(&mut stream, 0x01, None).await;
@@ -542,7 +544,7 @@ async fn handle_socks_udp(mut ctrl: TcpStream, ctx: Arc<InboundCtx>) -> Result<(
                             continue;
                         }
                     };
-                    let (ob, final_dest) = match decision {
+                    let (ob, final_dest, dial_ctx) = match decision {
                         RouteDecision::HijackDns { .. } => {
                             let dns = ctx.router.dns_client();
                             let query = payload.to_vec();
@@ -567,7 +569,11 @@ async fn handle_socks_udp(mut ctrl: TcpStream, ctx: Arc<InboundCtx>) -> Result<(
                             });
                             continue;
                         }
-                        RouteDecision::Outbound { outbound, dest: fd } => {
+                        RouteDecision::Outbound {
+                            outbound,
+                            dest: fd,
+                            dial_ctx,
+                        } => {
                             if outbound.kind() == "dns" {
                                 let dns = ctx.router.dns_client();
                                 let query = payload.to_vec();
@@ -592,11 +598,11 @@ async fn handle_socks_udp(mut ctrl: TcpStream, ctx: Arc<InboundCtx>) -> Result<(
                                 });
                                 continue;
                             }
-                            (outbound, fd)
+                            (outbound, fd, dial_ctx)
                         }
                     };
 
-                    let sess_box = match ob.dial_udp(&final_dest).await {
+                    let sess_box = match ob.dial_udp_ctx(&final_dest, &dial_ctx).await {
                         Ok(s) => s,
                         Err(e) => {
                             tracing::warn!(dest = %final_dest, error = %e, "socks5 udp dial_udp failed");
@@ -746,6 +752,7 @@ async fn handle_http(mut stream: TcpStream, ctx: Arc<InboundCtx>) -> Result<()> 
                 RouteDecision::Outbound {
                     outbound,
                     dest: final_dest,
+                    dial_ctx,
                 } => {
                     if outbound.kind() == "dns" {
                         return handle_tcp_dns_hijack(&mut stream, leftover, &ctx.router, &ctx.tag)
@@ -753,7 +760,7 @@ async fn handle_http(mut stream: TcpStream, ctx: Arc<InboundCtx>) -> Result<()> 
                     }
                     let permit = crate::relay::try_acquire_established()
                         .ok_or_else(crate::relay::quota_error)?;
-                    let mut upstream = outbound.dial_tcp(&final_dest).await?;
+                    let mut upstream = outbound.dial_tcp_ctx(&final_dest, &dial_ctx).await?;
                     if !leftover.is_empty() {
                         upstream.write_all(leftover).await?;
                     }
@@ -795,6 +802,7 @@ async fn handle_http(mut stream: TcpStream, ctx: Arc<InboundCtx>) -> Result<()> 
                 RouteDecision::Outbound {
                     outbound,
                     dest: final_dest,
+                    dial_ctx,
                 } => {
                     if outbound.kind() == "dns" {
                         stream
@@ -806,7 +814,7 @@ async fn handle_http(mut stream: TcpStream, ctx: Arc<InboundCtx>) -> Result<()> 
                     }
                     let permit = crate::relay::try_acquire_established()
                         .ok_or_else(crate::relay::quota_error)?;
-                    let mut upstream = match outbound.dial_tcp(&final_dest).await {
+                    let mut upstream = match outbound.dial_tcp_ctx(&final_dest, &dial_ctx).await {
                         Ok(s) => s,
                         Err(e) => {
                             let _ = stream
@@ -890,35 +898,40 @@ async fn handle_http(mut stream: TcpStream, ctx: Arc<InboundCtx>) -> Result<()> 
             process_name: None,
             process_path: None,
         };
-        let (ob, final_dest) = match ctx.router.route_decision(&ctx.tag, &dest, &rctx).await {
-            Ok(RouteDecision::Outbound { outbound, dest: fd }) => {
-                if outbound.kind() == "dns" {
+        let (ob, final_dest, dial_ctx) =
+            match ctx.router.route_decision(&ctx.tag, &dest, &rctx).await {
+                Ok(RouteDecision::Outbound {
+                    outbound,
+                    dest: fd,
+                    dial_ctx,
+                }) => {
+                    if outbound.kind() == "dns" {
+                        let _ = stream
+                            .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+                            .await;
+                        return Err(anyhow!(
+                            "http plain proxy cannot forward to dns outbound '{}'",
+                            outbound.tag()
+                        ));
+                    }
+                    (outbound, fd, dial_ctx)
+                }
+                Ok(RouteDecision::HijackDns { dest: fd }) => {
                     let _ = stream
                         .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
                         .await;
-                    return Err(anyhow!(
-                        "http plain proxy cannot forward to dns outbound '{}'",
-                        outbound.tag()
-                    ));
+                    return Err(anyhow!("http plain proxy cannot hijack-dns for {fd}"));
                 }
-                (outbound, fd)
-            }
-            Ok(RouteDecision::HijackDns { dest: fd }) => {
-                let _ = stream
-                    .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
-                    .await;
-                return Err(anyhow!("http plain proxy cannot hijack-dns for {fd}"));
-            }
-            Err(e) => {
-                let _ = stream
-                    .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
-                    .await;
-                return Err(e);
-            }
-        };
+                Err(e) => {
+                    let _ = stream
+                        .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+                        .await;
+                    return Err(e);
+                }
+            };
         let permit =
             crate::relay::try_acquire_established().ok_or_else(crate::relay::quota_error)?;
-        let mut upstream = match ob.dial_tcp(&final_dest).await {
+        let mut upstream = match ob.dial_tcp_ctx(&final_dest, &dial_ctx).await {
             Ok(s) => s,
             Err(e) => {
                 let _ = stream

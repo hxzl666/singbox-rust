@@ -94,7 +94,10 @@ pub fn build(v: &Value, reg: &Registry) -> Result<Option<OutboundRef>> {
     };
     crate::validate::validate_outbound_item_fields(v, kind, &ctx)?;
     match kind {
-        "direct" => Ok(Some(Arc::new(Direct { tag }))),
+        "direct" => Ok(Some(Arc::new(Direct {
+            tag,
+            dns: Mutex::new(None),
+        }))),
         "block" => Ok(Some(Arc::new(Block { tag }))),
         "dns" => Ok(Some(Arc::new(DnsOutbound { tag }))),
         "selector" => {
@@ -115,16 +118,75 @@ pub fn build(v: &Value, reg: &Registry) -> Result<Option<OutboundRef>> {
 
 struct Direct {
     tag: String,
+    dns: Mutex<Option<Arc<crate::dns::DnsClient>>>,
+}
+
+fn family_strategy(fam: Option<IpFamily>) -> &'static str {
+    match fam {
+        Some(IpFamily::V4) => "ipv4_only",
+        Some(IpFamily::V6) => "ipv6_only",
+        None => "",
+    }
+}
+
+async fn resolve_direct_targets(
+    dns: Option<Arc<crate::dns::DnsClient>>,
+    dest: &Addr,
+    ctx: &DialContext,
+) -> Result<Vec<SocketAddr>> {
+    match dest {
+        Addr::Socket(sa) => {
+            ctx.constraint.check_ip(sa.ip())?;
+            Ok(vec![*sa])
+        }
+        Addr::Domain(host, port) => {
+            let ips: Vec<IpAddr> = if let Some(dns_client) = dns {
+                let strat = family_strategy(ctx.constraint.required_family());
+                dns_client
+                    .lookup_with_constraint(host, None, strat, ctx)
+                    .await?
+            } else {
+                tokio::time::timeout(
+                    Duration::from_secs(10),
+                    tokio::net::lookup_host((host.as_str(), *port)),
+                )
+                .await
+                .map_err(|_| anyhow!("dns resolve timeout: {host}"))??
+                .map(|sa| sa.ip())
+                .collect()
+            };
+            let mut filtered = Vec::new();
+            for ip in ips {
+                if ctx.constraint.check_ip(ip).is_ok() {
+                    let sa = SocketAddr::new(ip, *port);
+                    if !filtered.contains(&sa) {
+                        filtered.push(sa);
+                    }
+                }
+            }
+            if filtered.is_empty() {
+                return Err(anyhow!(
+                    "direct resolve returned no addresses matching egress constraint for {host}"
+                ));
+            }
+            Ok(filtered)
+        }
+    }
 }
 
 struct DirectUdpSession {
+    tag: String,
     sock: UdpSocket,
+    dns: Option<Arc<crate::dns::DnsClient>>,
+    ctx: DialContext,
 }
 
 #[async_trait]
 impl UdpSession for DirectUdpSession {
     async fn send(&self, dest: &Addr, data: &[u8]) -> Result<()> {
-        let target = dest.resolve().await?;
+        self.ctx.constraint.check_direct(&self.tag)?;
+        let targets = resolve_direct_targets(self.dns.clone(), dest, &self.ctx).await?;
+        let target = targets[0];
         self.sock.send_to(data, target).await?;
         Ok(())
     }
@@ -145,19 +207,44 @@ impl Outbound for Direct {
     fn kind(&self) -> &str {
         "direct"
     }
+    fn attach_dns(&self, dns: Arc<crate::dns::DnsClient>) {
+        *self.dns.lock().unwrap() = Some(dns);
+    }
     async fn dial_tcp(&self, dest: &Addr) -> Result<BoxStream> {
-        let addr = dest.resolve().await?;
-        let stream = connect_tcp(addr).await?;
-        Ok(Box::pin(stream))
+        self.dial_tcp_ctx(dest, &DialContext::default()).await
+    }
+    async fn dial_tcp_ctx(&self, dest: &Addr, ctx: &DialContext) -> Result<BoxStream> {
+        ctx.constraint.check_direct(&self.tag)?;
+        let dns = self.dns.lock().unwrap().clone();
+        let targets = resolve_direct_targets(dns, dest, ctx).await?;
+        let mut last_err = None;
+        for addr in targets {
+            match connect_tcp(addr).await {
+                Ok(stream) => return Ok(Box::pin(stream)),
+                Err(e) => last_err = Some(e),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| anyhow!("direct dial_tcp failed for {dest}")))
     }
     async fn dial_udp(&self, dest: &Addr) -> Result<Box<dyn UdpSession>> {
-        let target = dest.resolve().await?;
+        self.dial_udp_ctx(dest, &DialContext::default()).await
+    }
+    async fn dial_udp_ctx(&self, dest: &Addr, ctx: &DialContext) -> Result<Box<dyn UdpSession>> {
+        ctx.constraint.check_direct(&self.tag)?;
+        let dns = self.dns.lock().unwrap().clone();
+        let targets = resolve_direct_targets(dns.clone(), dest, ctx).await?;
+        let target = targets[0];
         let bind_addr = match target {
             SocketAddr::V4(_) => "0.0.0.0:0",
             SocketAddr::V6(_) => "[::]:0",
         };
         let sock = UdpSocket::bind(bind_addr).await?;
-        Ok(Box::new(DirectUdpSession { sock }))
+        Ok(Box::new(DirectUdpSession {
+            tag: self.tag.clone(),
+            sock,
+            dns,
+            ctx: ctx.clone(),
+        }))
     }
 }
 
@@ -295,9 +382,17 @@ impl Outbound for Selector {
         let ob = self.current();
         ob.dial_tcp(dest).await
     }
+    async fn dial_tcp_ctx(&self, dest: &Addr, ctx: &DialContext) -> Result<BoxStream> {
+        let ob = self.current();
+        ob.dial_tcp_ctx(dest, ctx).await
+    }
     async fn dial_udp(&self, dest: &Addr) -> Result<Box<dyn UdpSession>> {
         let ob = self.current();
         ob.dial_udp(dest).await
+    }
+    async fn dial_udp_ctx(&self, dest: &Addr, ctx: &DialContext) -> Result<Box<dyn UdpSession>> {
+        let ob = self.current();
+        ob.dial_udp_ctx(dest, ctx).await
     }
     fn group_all(&self) -> Option<Vec<String>> {
         Some(self.members.iter().map(|(t, _)| t.clone()).collect())
@@ -469,9 +564,17 @@ impl Outbound for UrlTest {
         let ob = self.pick().await;
         ob.dial_tcp(dest).await
     }
+    async fn dial_tcp_ctx(&self, dest: &Addr, ctx: &DialContext) -> Result<BoxStream> {
+        let ob = self.pick().await;
+        ob.dial_tcp_ctx(dest, ctx).await
+    }
     async fn dial_udp(&self, dest: &Addr) -> Result<Box<dyn UdpSession>> {
         let ob = self.pick().await;
         ob.dial_udp(dest).await
+    }
+    async fn dial_udp_ctx(&self, dest: &Addr, ctx: &DialContext) -> Result<Box<dyn UdpSession>> {
+        let ob = self.pick().await;
+        ob.dial_udp_ctx(dest, ctx).await
     }
     fn group_all(&self) -> Option<Vec<String>> {
         Some(self.members.iter().map(|(t, _)| t.clone()).collect())

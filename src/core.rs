@@ -3,7 +3,7 @@ use async_trait::async_trait;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::fmt;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -105,16 +105,174 @@ pub async fn read_socks_addr<R: AsyncRead + Unpin>(r: &mut R) -> Result<Addr> {
     }
 }
 
+/// IP address family for dual-stack / split-stack routing and `EgressConstraint`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum IpFamily {
+    V4,
+    V6,
+}
+
+impl IpFamily {
+    pub fn of(ip: IpAddr) -> Self {
+        match ip {
+            IpAddr::V4(_) => IpFamily::V4,
+            IpAddr::V6(_) => IpFamily::V6,
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            IpFamily::V4 => "v4",
+            IpFamily::V6 => "v6",
+        }
+    }
+}
+
+/// Non-droppable egress security boundary carried inside [`DialContext`].
+/// Any mismatch in family or egress type fails closed (never falls back to direct/default).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum EgressConstraint {
+    #[default]
+    Unconstrained,
+    DirectOnly {
+        tag: String,
+    },
+    TunnelOnly {
+        tag: String,
+    },
+    FamilyBound {
+        family: IpFamily,
+        target: Box<EgressConstraint>,
+    },
+}
+
+impl EgressConstraint {
+    /// Canonical scope string used to isolate DNS caches across egress boundaries.
+    pub fn cache_scope(&self) -> String {
+        match self {
+            Self::Unconstrained => String::new(),
+            Self::DirectOnly { tag } => format!("direct:{tag}"),
+            Self::TunnelOnly { tag } => format!("tunnel:{tag}"),
+            Self::FamilyBound { family, target } => {
+                format!("fam:{}:{}", family.as_str(), target.cache_scope())
+            }
+        }
+    }
+
+    /// Required IP family if this constraint is family-bound.
+    pub fn required_family(&self) -> Option<IpFamily> {
+        match self {
+            Self::FamilyBound { family, .. } => Some(*family),
+            _ => None,
+        }
+    }
+
+    /// Returns true if the target constraint requires a tunnel (forbids direct).
+    pub fn is_tunnel_only(&self) -> bool {
+        match self {
+            Self::TunnelOnly { .. } => true,
+            Self::FamilyBound { target, .. } => target.is_tunnel_only(),
+            _ => false,
+        }
+    }
+
+    /// Verify that `ip` satisfies any `FamilyBound` constraint.
+    pub fn check_ip(&self, ip: IpAddr) -> Result<()> {
+        match self {
+            Self::FamilyBound { family, target } => {
+                let got = IpFamily::of(ip);
+                if got != *family {
+                    return Err(anyhow!(
+                        "egress constraint violation: expected IP{}, got IP{} ({ip})",
+                        match family {
+                            IpFamily::V4 => "v4",
+                            IpFamily::V6 => "v6",
+                        },
+                        match got {
+                            IpFamily::V4 => "v4",
+                            IpFamily::V6 => "v6",
+                        }
+                    ));
+                }
+                target.check_ip(ip)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Verify that dialing via `direct` outbound `tag` is permitted.
+    pub fn check_direct(&self, tag: &str) -> Result<()> {
+        match self {
+            Self::Unconstrained => Ok(()),
+            Self::DirectOnly { tag: expected } => {
+                if !expected.is_empty() && expected != tag {
+                    return Err(anyhow!(
+                        "egress constraint violation: DirectOnly('{expected}') forbids direct outbound '{tag}'"
+                    ));
+                }
+                Ok(())
+            }
+            Self::TunnelOnly { tag: t } => Err(anyhow!(
+                "egress constraint violation: TunnelOnly('{t}') forbids direct outbound '{tag}'"
+            )),
+            Self::FamilyBound { target, .. } => target.check_direct(tag),
+        }
+    }
+
+    /// Verify that dialing via tunnel outbound `tag` is permitted.
+    pub fn check_tunnel(&self, tag: &str) -> Result<()> {
+        match self {
+            Self::Unconstrained => Ok(()),
+            Self::DirectOnly { tag: d } => Err(anyhow!(
+                "egress constraint violation: DirectOnly('{d}') forbids tunnel outbound '{tag}'"
+            )),
+            Self::TunnelOnly { tag: expected } => {
+                if !expected.is_empty()
+                    && expected != tag
+                    && !tag.starts_with(&format!("{expected}#"))
+                {
+                    return Err(anyhow!(
+                        "egress constraint violation: TunnelOnly('{expected}') forbids tunnel outbound '{tag}'"
+                    ));
+                }
+                Ok(())
+            }
+            Self::FamilyBound { target, .. } => target.check_tunnel(tag),
+        }
+    }
+}
+
+/// Context propagated across route decisions, DNS lookups, Happy Eyeballs races,
+/// and TCP/UDP dials so [`EgressConstraint`] is never lost.
+#[derive(Clone, Debug, Default)]
+pub struct DialContext {
+    pub constraint: EgressConstraint,
+    pub inbound_tag: Option<String>,
+    pub original_domain: Option<String>,
+    pub is_bootstrap: bool,
+}
+
 #[async_trait]
 pub trait Outbound: Send + Sync {
     fn tag(&self) -> &str;
     fn kind(&self) -> &str;
     async fn dial_tcp(&self, dest: &Addr) -> Result<BoxStream>;
+    /// Dial TCP carrying an explicit [`DialContext`] (default delegates to `dial_tcp`).
+    async fn dial_tcp_ctx(&self, dest: &Addr, _ctx: &DialContext) -> Result<BoxStream> {
+        self.dial_tcp(dest).await
+    }
     /// UDP: send one datagram, receive replies via callback channel semantics:
     /// default unsupported.
     async fn dial_udp(&self, _dest: &Addr) -> Result<Box<dyn UdpSession>> {
         Err(anyhow!("udp not supported by outbound {}", self.tag()))
     }
+    /// Dial UDP carrying an explicit [`DialContext`] (default delegates to `dial_udp`).
+    async fn dial_udp_ctx(&self, dest: &Addr, _ctx: &DialContext) -> Result<Box<dyn UdpSession>> {
+        self.dial_udp(dest).await
+    }
+    /// Attach engine DNS client so outbounds like `Direct` and `WarpOutbound`
+    /// resolve domains through controlled DNS rather than bypassing to system lookup.
+    fn attach_dns(&self, _dns: Arc<crate::dns::DnsClient>) {}
     /// Endpoint-style outbounds (WireGuard) that also accept inbound
     /// traffic get the router attached after engine construction so
     /// peer-initiated packets can be routed like an inbound.
@@ -507,10 +665,36 @@ pub async fn dial_tcp_timed(ob: &OutboundRef, dest: &Addr) -> Result<BoxStream> 
         .map_err(|_| anyhow!("dial_tcp timeout via {} to {dest}", ob.tag()))?
 }
 
+pub async fn dial_tcp_ctx_timed(
+    ob: &OutboundRef,
+    dest: &Addr,
+    ctx: &DialContext,
+) -> Result<BoxStream> {
+    tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        ob.dial_tcp_ctx(dest, ctx),
+    )
+    .await
+    .map_err(|_| anyhow!("dial_tcp timeout via {} to {dest}", ob.tag()))?
+}
+
 pub async fn dial_udp_timed(ob: &OutboundRef, dest: &Addr) -> Result<Box<dyn UdpSession>> {
     tokio::time::timeout(std::time::Duration::from_secs(30), ob.dial_udp(dest))
         .await
         .map_err(|_| anyhow!("dial_udp timeout via {} to {dest}", ob.tag()))?
+}
+
+pub async fn dial_udp_ctx_timed(
+    ob: &OutboundRef,
+    dest: &Addr,
+    ctx: &DialContext,
+) -> Result<Box<dyn UdpSession>> {
+    tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        ob.dial_udp_ctx(dest, ctx),
+    )
+    .await
+    .map_err(|_| anyhow!("dial_udp timeout via {} to {dest}", ob.tag()))?
 }
 
 struct TimedOutbound(OutboundRef);
@@ -526,8 +710,17 @@ impl Outbound for TimedOutbound {
     async fn dial_tcp(&self, dest: &Addr) -> Result<BoxStream> {
         dial_tcp_timed(&self.0, dest).await
     }
+    async fn dial_tcp_ctx(&self, dest: &Addr, ctx: &DialContext) -> Result<BoxStream> {
+        dial_tcp_ctx_timed(&self.0, dest, ctx).await
+    }
     async fn dial_udp(&self, dest: &Addr) -> Result<Box<dyn UdpSession>> {
         dial_udp_timed(&self.0, dest).await
+    }
+    async fn dial_udp_ctx(&self, dest: &Addr, ctx: &DialContext) -> Result<Box<dyn UdpSession>> {
+        dial_udp_ctx_timed(&self.0, dest, ctx).await
+    }
+    fn attach_dns(&self, dns: Arc<crate::dns::DnsClient>) {
+        self.0.attach_dns(dns)
     }
     fn attach_router(&self, router: std::sync::Arc<crate::route::Router>) {
         self.0.attach_router(router)

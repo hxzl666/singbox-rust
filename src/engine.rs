@@ -224,9 +224,12 @@ impl Engine {
             }
         }
         let router = Arc::new(Router::new(cfg, reg.clone())?);
+        let dns_client = router.dns_client();
+        dns_client.attach_registry(reg.clone());
         for tag in &reg.order {
             if let Some(ob) = reg.outbounds.get(tag) {
                 ob.attach_router(router.clone());
+                ob.attach_dns(dns_client.clone());
             }
         }
         let inbounds = inbounds_arr.into_iter().cloned().collect();

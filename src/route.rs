@@ -260,23 +260,56 @@ impl Default for RouteContext {
 
 #[derive(Clone)]
 pub enum RouteDecision {
-    Outbound { outbound: OutboundRef, dest: Addr },
-    HijackDns { dest: Addr },
+    Outbound {
+        outbound: OutboundRef,
+        dest: Addr,
+        dial_ctx: DialContext,
+    },
+    HijackDns {
+        dest: Addr,
+    },
 }
 
 impl fmt::Debug for RouteDecision {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            RouteDecision::Outbound { outbound, dest } => f
+            RouteDecision::Outbound {
+                outbound,
+                dest,
+                dial_ctx,
+            } => f
                 .debug_struct("Outbound")
                 .field("tag", &outbound.tag())
                 .field("kind", &outbound.kind())
                 .field("dest", dest)
+                .field("constraint", &dial_ctx.constraint)
                 .finish(),
             RouteDecision::HijackDns { dest } => {
                 f.debug_struct("HijackDns").field("dest", dest).finish()
             }
         }
+    }
+}
+
+fn build_dial_context(
+    outbound: &OutboundRef,
+    inbound: &str,
+    domain_hint: Option<String>,
+) -> DialContext {
+    let constraint = match outbound.kind() {
+        "direct" => EgressConstraint::DirectOnly {
+            tag: outbound.tag().to_string(),
+        },
+        "warp" | "wireguard" | "openvpn" | "psiphon" => EgressConstraint::TunnelOnly {
+            tag: outbound.tag().to_string(),
+        },
+        _ => EgressConstraint::Unconstrained,
+    };
+    DialContext {
+        constraint,
+        inbound_tag: Some(inbound.to_string()),
+        original_domain: domain_hint,
+        is_bootstrap: false,
     }
 }
 
@@ -1245,9 +1278,12 @@ impl Router {
             match &rule.action {
                 RuleAction::Route(ob_tag) => {
                     let outbound = self.reg.get(ob_tag)?;
+                    let dial_ctx =
+                        build_dial_context(&outbound, eval.inbound, eval.domain_hint.clone());
                     return Ok(RouteDecision::Outbound {
                         outbound,
                         dest: eval.dest,
+                        dial_ctx,
                     });
                 }
                 RuleAction::Reject => {
@@ -1341,9 +1377,11 @@ impl Router {
                 }
             }
         };
+        let dial_ctx = build_dial_context(&outbound, eval.inbound, eval.domain_hint.clone());
         Ok(RouteDecision::Outbound {
             outbound,
             dest: eval.dest,
+            dial_ctx,
         })
     }
 
@@ -3572,7 +3610,7 @@ mod tests {
             .await
             .unwrap();
         match dec {
-            RouteDecision::Outbound { outbound, dest } => {
+            RouteDecision::Outbound { outbound, dest, .. } => {
                 assert_eq!(outbound.tag(), "block");
                 assert_eq!(dest, Addr::Domain("sub.blocked.example".into(), 443));
             }
@@ -3603,7 +3641,7 @@ mod tests {
             .await
             .unwrap();
         match dec {
-            RouteDecision::Outbound { outbound, dest } => {
+            RouteDecision::Outbound { outbound, dest, .. } => {
                 assert_eq!(outbound.tag(), "block");
                 assert_eq!(dest, Addr::Domain("api.http.test".into(), 80));
             }
@@ -3666,7 +3704,7 @@ mod tests {
             .await
             .unwrap();
         match dec {
-            RouteDecision::Outbound { outbound, dest } => {
+            RouteDecision::Outbound { outbound, dest, .. } => {
                 assert_eq!(outbound.tag(), "block");
                 assert_eq!(dest, Addr::Socket("1.1.1.1:443".parse().unwrap()));
             }
@@ -3803,7 +3841,7 @@ mod tests {
             .await
             .unwrap();
         match dec {
-            RouteDecision::Outbound { outbound, dest } => {
+            RouteDecision::Outbound { outbound, dest, .. } => {
                 assert_eq!(outbound.tag(), "block");
                 assert_eq!(dest, Addr::Socket("127.0.0.1:443".parse().unwrap()));
             }

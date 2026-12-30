@@ -123,6 +123,9 @@ pub struct DnsClient {
     /// resolve far more than `DNS_MAX_CONCURRENT` hosts at once);
     /// excess beyond it fails fast instead of queueing.
     waiters: Arc<tokio::sync::Semaphore>,
+    /// Attached outbound registry used by `DnsServer.detour` to route DNS transport
+    /// through constrained outbounds (Step 2/3).
+    registry: std::sync::RwLock<Option<crate::core::Registry>>,
 }
 
 struct DnsServer {
@@ -1423,6 +1426,7 @@ impl DnsClient {
             ),
             sem: Arc::new(tokio::sync::Semaphore::new(DNS_MAX_CONCURRENT)),
             waiters: Arc::new(tokio::sync::Semaphore::new(DNS_MAX_WAITERS)),
+            registry: std::sync::RwLock::new(None),
         })
     }
 
@@ -1443,7 +1447,14 @@ impl DnsClient {
             cache: DnsCache::new(false, false, false, DEFAULT_CACHE_CAPACITY),
             sem: Arc::new(tokio::sync::Semaphore::new(DNS_MAX_CONCURRENT)),
             waiters: Arc::new(tokio::sync::Semaphore::new(DNS_MAX_WAITERS)),
+            registry: std::sync::RwLock::new(None),
         }
+    }
+
+    /// Attach the engine outbound registry so DNS servers configured with `detour`
+    /// can dial their upstream transport through the specified outbound.
+    pub fn attach_registry(&self, reg: crate::core::Registry) {
+        *self.registry.write().unwrap() = Some(reg);
     }
 
     async fn acquire_permit(&self, what: &str) -> Result<tokio::sync::OwnedSemaphorePermit> {
@@ -1576,6 +1587,19 @@ impl DnsClient {
         inbound: Option<&str>,
     ) -> Result<Vec<IpAddr>> {
         self.lookup_ctx_opts(host, server_tag, strategy, inbound, false)
+            .await
+    }
+
+    /// Resolve `host` carrying a [`crate::core::DialContext`] so egress scope and
+    /// inbound context are propagated (full cache isolation + detour transport in Step 3).
+    pub async fn lookup_with_constraint(
+        &self,
+        host: &str,
+        server_tag: Option<&str>,
+        strategy: &str,
+        ctx: &crate::core::DialContext,
+    ) -> Result<Vec<IpAddr>> {
+        self.lookup_ctx_opts(host, server_tag, strategy, ctx.inbound_tag.as_deref(), false)
             .await
     }
 

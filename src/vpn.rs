@@ -1278,7 +1278,21 @@ impl Outbound for WgOutbound {
         Ok(())
     }
     async fn dial_tcp(&self, dest: &Addr) -> Result<BoxStream> {
-        let sa = dest.resolve().await?;
+        self.dial_tcp_ctx(dest, &core::DialContext::default()).await
+    }
+    async fn dial_tcp_ctx(&self, dest: &Addr, ctx: &core::DialContext) -> Result<BoxStream> {
+        ctx.constraint.check_tunnel(&self.tag)?;
+        let sa = match dest {
+            Addr::Socket(s) => {
+                ctx.constraint.check_ip(s.ip())?;
+                *s
+            }
+            Addr::Domain(_, _) => {
+                let s = dest.resolve().await?;
+                ctx.constraint.check_ip(s.ip())?;
+                s
+            }
+        };
         if wg_peer_index_for(&self.peers, sa.ip(), !self.endpoint_form).is_none() {
             bail!("wireguard: dest {dest} not in any peer allowed_ips");
         }
@@ -1286,12 +1300,62 @@ impl Outbound for WgOutbound {
         stack.dial_tcp(sa).await
     }
     async fn dial_udp(&self, dest: &Addr) -> Result<Box<dyn UdpSession>> {
-        let sa = dest.resolve().await?;
+        self.dial_udp_ctx(dest, &core::DialContext::default()).await
+    }
+    async fn dial_udp_ctx(
+        &self,
+        dest: &Addr,
+        ctx: &core::DialContext,
+    ) -> Result<Box<dyn UdpSession>> {
+        ctx.constraint.check_tunnel(&self.tag)?;
+        let sa = match dest {
+            Addr::Socket(s) => {
+                ctx.constraint.check_ip(s.ip())?;
+                *s
+            }
+            Addr::Domain(_, _) => {
+                let s = dest.resolve().await?;
+                ctx.constraint.check_ip(s.ip())?;
+                s
+            }
+        };
         if wg_peer_index_for(&self.peers, sa.ip(), !self.endpoint_form).is_none() {
             bail!("wireguard: dest {dest} not in any peer allowed_ips");
         }
         let stack = self.ensure_stack().await?;
-        Ok(Box::new(stack.dial_udp().await?))
+        let inner = stack.dial_udp().await?;
+        Ok(Box::new(WgConstrainedUdpSession {
+            inner,
+            peers: self.peers.clone(),
+            endpoint_form: self.endpoint_form,
+            tag: self.tag.clone(),
+            constraint: ctx.constraint.clone(),
+        }))
+    }
+}
+
+struct WgConstrainedUdpSession {
+    inner: StackUdpSession,
+    peers: Vec<WgPeer>,
+    endpoint_form: bool,
+    tag: String,
+    constraint: core::EgressConstraint,
+}
+
+#[async_trait]
+impl UdpSession for WgConstrainedUdpSession {
+    async fn send(&self, dest: &Addr, data: &[u8]) -> Result<()> {
+        self.constraint.check_tunnel(&self.tag)?;
+        if let Addr::Socket(sa) = dest {
+            self.constraint.check_ip(sa.ip())?;
+            if wg_peer_index_for(&self.peers, sa.ip(), !self.endpoint_form).is_none() {
+                bail!("wireguard: dest {dest} not in any peer allowed_ips");
+            }
+        }
+        self.inner.send(dest, data).await
+    }
+    async fn recv(&self) -> Result<(Addr, Vec<u8>)> {
+        self.inner.recv().await
     }
 }
 
