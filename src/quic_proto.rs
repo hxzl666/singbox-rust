@@ -4,7 +4,7 @@
 //! 完成度说明：
 //! - Hysteria2：HTTP/3 auth（QPACK 含 Huffman/静态表）、TCP stream、UDP datagram、
 //!   salamander obfs（自定义 UDP socket 包装）。salamander 细节（salt8 + BLAKE2b-256(password||salt)
-//!   循环 XOR）未经与上游 hysteria 互通验证。窗口默认 1/2.5MiB（env 可调至官方 8/20MiB）；
+//!   循环 XOR）未经与上游 hysteria 互通验证。窗口默认 4/10MiB（env 可调至官方 8/20MiB）；
 //!   带宽字段接自研 Brutal-like 固定速率 CC（非官方 Brutal 等价，推导/边界见
 //!   docs/hysteria2-brutal.md），无带宽/协商为 auto 时回退 quinn BBR（experimental）。
 //! - TUIC v5：auth/Connect/Packet/Dissociate/Heartbeat。token 派生为
@@ -64,6 +64,20 @@ const QUIC_OPEN_STREAM_TIMEOUT: Duration = Duration::from_secs(10);
 /// by the relay idle/half-close clocks instead.
 const QUIC_CONN_IDLE: Duration = Duration::from_secs(900);
 const QUIC_WATCHDOG_TICK: Duration = Duration::from_secs(30);
+/// QUIC transport keep-alive interval shared by all QUIC kinds using
+/// `transport_config_for` (hysteria2, hysteria, tuic, masque).
+/// RFC 9000 negotiates effective idle timeout as `min(local, peer)`:
+/// official Hysteria2 / Concord peers advertise ~30s, so effective
+/// idle can be 30s even though our local idle is 60s. 10s sends 3
+/// PINGs per 30s (`<= peer_idle / 3`) instead of 15s (`idle / 2`,
+/// where a single lost/delayed PING raced idle expiry) and gives 3
+/// chances to keep short carrier/campus NAT UDP mappings (~30s) live.
+const QUIC_KEEP_ALIVE: Duration = Duration::from_secs(10);
+/// Local QUIC transport `max_idle_timeout`. Kept at 60s (more
+/// tolerant than Concord's 30s for slower-pinging peers); effective
+/// idle is `min(local, peer)` anyway, and `QUIC_KEEP_ALIVE` (10s)
+/// still satisfies `<= 30s / 3` against a 30s peer.
+const QUIC_MAX_IDLE: Duration = Duration::from_secs(60);
 
 pub(crate) enum OpenStreamFail {
     /// Connection is truly dead: close it and evict from cache.
@@ -517,11 +531,16 @@ impl ConnActivity {
             });
         self.touch();
     }
+    pub(crate) fn active_streams(&self) -> usize {
+        self.active_streams.load(Ordering::Relaxed)
+    }
+    pub(crate) fn idle_for(&self) -> Duration {
+        Duration::from_millis(
+            crate::relay::monotonic_ms().saturating_sub(self.last_ms.load(Ordering::Relaxed)),
+        )
+    }
     fn should_reap(&self, authed: bool, idle_limit: Duration) -> bool {
-        authed
-            && self.active_streams.load(Ordering::Relaxed) == 0
-            && crate::relay::monotonic_ms().saturating_sub(self.last_ms.load(Ordering::Relaxed))
-                >= idle_limit.as_millis() as u64
+        authed && self.active_streams() == 0 && self.idle_for() >= idle_limit
     }
 }
 
@@ -567,6 +586,11 @@ pub(crate) fn spawn_conn_watchdog(
                     .as_ref()
                     .is_some_and(|m| m.load(Ordering::Relaxed));
             if activity.should_reap(established, QUIC_CONN_IDLE) {
+                tracing::warn!(
+                    "quic server conn watchdog reaping idle conn: idle_secs={} active_streams={}",
+                    activity.idle_for().as_secs(),
+                    activity.active_streams()
+                );
                 conn.close(0u32.into(), b"idle timeout");
                 // Connection buffers die with the serve tasks;
                 // give the allocator a chance to return the pages.
@@ -906,13 +930,15 @@ pub(crate) fn client_config(
 
 // ---------- Hysteria2 窗口 / 拥塞控制 ----------
 //
-// 窗口：默认 stream 1MiB / conn 2.5MiB（2:5，512MB 设备低内存档），
+// 窗口：默认 stream 4MiB / conn 10MiB（保持 2:5 比例），
 // env SINGBOX_HY2_STREAM_WINDOW / SINGBOX_HY2_CONN_WINDOW（字节）可调，
 // 上限对齐官方 8/20MiB。sing-box hy2 配置本身无窗口字段，故不发明
 // 配置字段、只走 env 内部调优。窗口是流控上限不是预分配：quinn
-// buffer 按数据到达才物化。
-const HY2_STREAM_WINDOW_DEFAULT: u64 = 1 << 20;
-const HY2_CONN_WINDOW_DEFAULT: u64 = 5 << 19; // 2.5MiB
+// 仅按在途/慢读积压字节物化缓冲区；单连接最坏物化占用受 conn
+// 窗口 10MiB 封顶（相对 Concord/官方 20MiB 的折中，兼顾 512MB
+// RSS 设备），4MiB stream 窗口可覆盖 350Mbps@~95ms BDP。
+const HY2_STREAM_WINDOW_DEFAULT: u64 = 4 << 20; // 4MiB
+const HY2_CONN_WINDOW_DEFAULT: u64 = 10 << 20; // 10MiB
 const HY2_STREAM_WINDOW_MAX: u64 = 8 << 20;
 const HY2_CONN_WINDOW_MAX: u64 = 20 << 20;
 
@@ -1513,9 +1539,10 @@ pub(crate) fn transport_config_for(
     t.max_concurrent_bidi_streams(512u32.into());
     t.max_concurrent_uni_streams(256u32.into());
     // Aggregate bound: datagram 128KiB/conn. hy2 窗口默认
-    // 1/2.5MiB（可调至官方 8/20MiB）是流控上限非预分配，quinn
-    // buffer 按数据到达物化；洪泛对端能逼出的最坏占用 = 连接数 x
-    // conn 窗口，靠入站连接配额 + RSS 压测封顶，不靠压小窗口。
+    // 4/10MiB（env 可调至官方 8/20MiB）是流控上限非预分配，quinn
+    // 仅物化在途/慢读字节；单连接最坏物化占用 = conn 窗口 10MiB
+    // （相对 Concord/官方 20MiB 的折中，兼顾 512MB RSS 设备），
+    // 4MiB stream 窗口覆盖 350Mbps@~95ms BDP，入站配额 + RSS 压测封顶。
     t.datagram_receive_buffer_size(Some(QUIC_DATAGRAM_RECV_BUFFER));
     let mut brutal_rate = None;
     let kind = core::s_strict(v, "type", "quic")?.unwrap_or("");
@@ -1552,18 +1579,25 @@ pub(crate) fn transport_config_for(
         t.receive_window((1u32 << 20).into());
         t.stream_receive_window((128u32 << 10).into());
     }
-    // Keep-alive on both sides for compatibility: official hy2/tuic
-    // peers expect periodic PINGs (NAT mapping, idle detection), and
-    // disabling it server-side dropped authenticated idle connections
-    // whose clients do not ping. Lifetime is bounded at the
-    // application layer instead: unauthenticated connections die at
-    // the 10s auth deadline, authenticated connections with no
+    // Keep-alive on both sides for all QUIC kinds sharing
+    // transport_config_for (hysteria2, hysteria, tuic, masque):
+    // RFC 9000 negotiates effective idle timeout as min(local, peer).
+    // Official hy2/Concord peers advertise ~30s, so effective idle can
+    // be 30s even though local QUIC_MAX_IDLE is kept at 60s (more
+    // tolerant for slower-pinging peers). QUIC_KEEP_ALIVE=10s
+    // (<= peer_30s/3) gives 3 PINGs per 30s window instead of 15s
+    // (idle/2, where one lost/delayed PING raced idle expiry) and 3
+    // chances to refresh short carrier/campus NAT UDP mappings (~30s).
+    // Disabling keep-alive server-side also dropped authenticated idle
+    // connections whose clients do not ping. Lifetime is bounded at
+    // the application layer instead: unauthenticated connections die
+    // at the 10s auth deadline, authenticated connections with no
     // active stream/datagram activity die at the 900s watchdog, and
-    // active streams are bounded by the relay clocks. A silently
-    // dead peer still hits the 60s QUIC idle timeout because its
-    // PINGs go unanswered.
-    t.keep_alive_interval(Some(Duration::from_secs(15)));
-    if let Ok(idle) = quinn::IdleTimeout::try_from(Duration::from_secs(60)) {
+    // active streams are bounded by the relay clocks. A silently dead
+    // peer still hits effective QUIC idle timeout when PINGs go
+    // unanswered.
+    t.keep_alive_interval(Some(QUIC_KEEP_ALIVE));
+    if let Ok(idle) = quinn::IdleTimeout::try_from(QUIC_MAX_IDLE) {
         t.max_idle_timeout(Some(idle));
     }
     Ok((t, brutal_rate))
@@ -3184,6 +3218,10 @@ fn spawn_hy2_idle_reaper(
             // point observes `closing` and redials fresh instead of
             // being closed under (HY2-02).
             if state.should_idle_close(idle_limit) && state.gate.try_begin_close() {
+                tracing::debug!(
+                    "hy2 client idle reaper closing cached conn: idle_secs={}",
+                    state.idle_for().as_secs()
+                );
                 state.conn.close(0u32.into(), b"idle timeout");
                 evict_cached_conn(&cache, &state.conn).await;
                 drop(state);
@@ -5535,7 +5573,22 @@ async fn hy2_serve_conn(
         });
     }
     // Connection closed (peer close, idle watchdog, auth deadline):
-    // stream/datagram tasks drain on their own; return freed pages.
+    // log once per connection with close reason + activity state so
+    // production disconnects can be attributed without per-packet logs.
+    let is_authed = authed.load(Ordering::Relaxed);
+    let close_reason = conn.close_reason();
+    let active_streams = activity.active_streams();
+    let idle_secs = activity.idle_for().as_secs();
+    if is_authed {
+        tracing::info!(
+            "hy2 server conn closed: reason={close_reason:?} authed={is_authed} active_streams={active_streams} idle_secs={idle_secs}"
+        );
+    } else {
+        tracing::debug!(
+            "hy2 server conn closed: reason={close_reason:?} authed={is_authed} active_streams={active_streams} idle_secs={idle_secs}"
+        );
+    }
+    // Stream/datagram tasks drain on their own; return freed pages.
     tokio::spawn(async {
         tokio::time::sleep(Duration::from_secs(1)).await;
         trim_allocator();
@@ -7690,15 +7743,59 @@ mod tests {
         }
     }
 
+    static HY2_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    struct EnvVarGuard(&'static str);
+    impl EnvVarGuard {
+        fn set(key: &'static str, val: &str) -> Self {
+            std::env::set_var(key, val);
+            Self(key)
+        }
+        fn unset(key: &'static str) -> Self {
+            std::env::remove_var(key);
+            Self(key)
+        }
+    }
+    impl Drop for EnvVarGuard {
+        fn drop(&mut self) {
+            std::env::remove_var(self.0);
+        }
+    }
+
     #[test]
     fn hy2_window_defaults_and_clamp() {
-        assert_eq!(HY2_STREAM_WINDOW_DEFAULT, 1 << 20);
-        assert_eq!(HY2_CONN_WINDOW_DEFAULT, 5 << 19);
+        let _lock = HY2_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _sw_guard = EnvVarGuard::unset("SINGBOX_HY2_STREAM_WINDOW");
+        let _cw_guard = EnvVarGuard::unset("SINGBOX_HY2_CONN_WINDOW");
+
+        assert_eq!(HY2_STREAM_WINDOW_DEFAULT, 4 << 20);
+        assert_eq!(HY2_CONN_WINDOW_DEFAULT, 10 << 20);
         assert_eq!(HY2_STREAM_WINDOW_MAX, 8 << 20);
         assert_eq!(HY2_CONN_WINDOW_MAX, 20 << 20);
         // 2:5 比例
         assert_eq!(HY2_CONN_WINDOW_DEFAULT * 2, HY2_STREAM_WINDOW_DEFAULT * 5);
+
+        // Unset -> defaults
+        assert_eq!(
+            hy2_window(
+                "SINGBOX_HY2_STREAM_WINDOW",
+                HY2_STREAM_WINDOW_DEFAULT,
+                HY2_STREAM_WINDOW_MAX
+            ),
+            HY2_STREAM_WINDOW_DEFAULT
+        );
+        assert_eq!(
+            hy2_window(
+                "SINGBOX_HY2_CONN_WINDOW",
+                HY2_CONN_WINDOW_DEFAULT,
+                HY2_CONN_WINDOW_MAX
+            ),
+            HY2_CONN_WINDOW_DEFAULT
+        );
+
+        // Upper clamp (8MiB / 20MiB)
         std::env::set_var("SINGBOX_HY2_STREAM_WINDOW", "999999999");
+        std::env::set_var("SINGBOX_HY2_CONN_WINDOW", "999999999");
         assert_eq!(
             hy2_window(
                 "SINGBOX_HY2_STREAM_WINDOW",
@@ -7707,7 +7804,29 @@ mod tests {
             ),
             HY2_STREAM_WINDOW_MAX
         );
+        assert_eq!(
+            hy2_window(
+                "SINGBOX_HY2_CONN_WINDOW",
+                HY2_CONN_WINDOW_DEFAULT,
+                HY2_CONN_WINDOW_MAX
+            ),
+            HY2_CONN_WINDOW_MAX
+        );
+        let cfg = serde_json::json!({"type": "hysteria2"});
+        let (t_max, _) = transport_config_for(&cfg, false, None).unwrap();
+        let dbg_max = format!("{t_max:?}");
+        assert!(
+            dbg_max.contains(&format!("stream_receive_window: {}", HY2_STREAM_WINDOW_MAX)),
+            "expected max stream window in TransportConfig: {dbg_max}"
+        );
+        assert!(
+            dbg_max.contains(&format!("receive_window: {}", HY2_CONN_WINDOW_MAX)),
+            "expected max conn window in TransportConfig: {dbg_max}"
+        );
+
+        // Lower clamp (64KiB) and cw.max(sw) invariant in transport_config_for
         std::env::set_var("SINGBOX_HY2_STREAM_WINDOW", "1");
+        std::env::set_var("SINGBOX_HY2_CONN_WINDOW", "1");
         assert_eq!(
             hy2_window(
                 "SINGBOX_HY2_STREAM_WINDOW",
@@ -7716,7 +7835,114 @@ mod tests {
             ),
             64 << 10
         );
-        std::env::remove_var("SINGBOX_HY2_STREAM_WINDOW");
+        assert_eq!(
+            hy2_window(
+                "SINGBOX_HY2_CONN_WINDOW",
+                HY2_CONN_WINDOW_DEFAULT,
+                HY2_CONN_WINDOW_MAX
+            ),
+            64 << 10
+        );
+        std::env::set_var(
+            "SINGBOX_HY2_STREAM_WINDOW",
+            HY2_STREAM_WINDOW_MAX.to_string(),
+        );
+        std::env::set_var("SINGBOX_HY2_CONN_WINDOW", (1u64 << 20).to_string());
+        let (t_floor, _) = transport_config_for(&cfg, true, None).unwrap();
+        let dbg_floor = format!("{t_floor:?}");
+        assert!(
+            dbg_floor.contains(&format!("stream_receive_window: {}", HY2_STREAM_WINDOW_MAX)),
+            "expected 8MiB stream window: {dbg_floor}"
+        );
+        assert!(
+            dbg_floor.contains(&format!("receive_window: {}", HY2_STREAM_WINDOW_MAX)),
+            "conn window must not be smaller than stream window: {dbg_floor}"
+        );
+
+        // Invalid env value falls back to default
+        std::env::set_var("SINGBOX_HY2_STREAM_WINDOW", "not-a-number");
+        assert_eq!(
+            hy2_window(
+                "SINGBOX_HY2_STREAM_WINDOW",
+                HY2_STREAM_WINDOW_DEFAULT,
+                HY2_STREAM_WINDOW_MAX
+            ),
+            HY2_STREAM_WINDOW_DEFAULT
+        );
+    }
+
+    #[test]
+    fn quic_keep_alive_and_window_invariants() {
+        let _lock = HY2_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _sw_guard = EnvVarGuard::unset("SINGBOX_HY2_STREAM_WINDOW");
+        let _cw_guard = EnvVarGuard::unset("SINGBOX_HY2_CONN_WINDOW");
+
+        assert_eq!(QUIC_KEEP_ALIVE, Duration::from_secs(10));
+        assert_eq!(QUIC_MAX_IDLE, Duration::from_secs(60));
+        // Official hy2/Concord peers advertise ~30s idle timeout, and
+        // QUIC negotiates min(local, peer): keep-alive must allow at
+        // least 3 PINGs per 30s peer idle window and local max idle.
+        assert!(QUIC_KEEP_ALIVE * 3 <= Duration::from_secs(30));
+        assert!(QUIC_KEEP_ALIVE * 3 <= QUIC_MAX_IDLE);
+        assert_eq!(HY2_STREAM_WINDOW_DEFAULT, 4 << 20);
+        assert_eq!(HY2_CONN_WINDOW_DEFAULT, 10 << 20);
+        assert_eq!(HY2_CONN_WINDOW_DEFAULT * 2, HY2_STREAM_WINDOW_DEFAULT * 5);
+        const {
+            assert!(HY2_STREAM_WINDOW_DEFAULT <= HY2_STREAM_WINDOW_MAX);
+            assert!(HY2_CONN_WINDOW_DEFAULT <= HY2_CONN_WINDOW_MAX);
+        }
+
+        // Verify transport_config_for actually wires default windows,
+        // keep-alive (10s), and max_idle_timeout (60s) on both client
+        // and server sides for hysteria2.
+        let hy2_cfg = serde_json::json!({"type": "hysteria2"});
+        for server in [false, true] {
+            let (t, _) = transport_config_for(&hy2_cfg, server, None).unwrap();
+            let dbg = format!("{t:?}");
+            assert!(
+                dbg.contains(&format!(
+                    "stream_receive_window: {}",
+                    HY2_STREAM_WINDOW_DEFAULT
+                )),
+                "hy2(server={server}) missing 4MiB stream window: {dbg}"
+            );
+            assert!(
+                dbg.contains(&format!("receive_window: {}", HY2_CONN_WINDOW_DEFAULT)),
+                "hy2(server={server}) missing 10MiB conn window: {dbg}"
+            );
+            assert!(
+                dbg.contains("keep_alive_interval: Some(10s)"),
+                "hy2(server={server}) missing 10s keep_alive_interval: {dbg}"
+            );
+            assert!(
+                dbg.contains("max_idle_timeout: Some(60000)"),
+                "hy2(server={server}) missing 60s max_idle_timeout: {dbg}"
+            );
+        }
+
+        // Shared QUIC kinds (tuic, masque) also receive 10s keep-alive
+        // and 60s max_idle_timeout while keeping their 128KiB/1MiB windows.
+        for kind in ["tuic", "masque"] {
+            let cfg = serde_json::json!({"type": kind});
+            let (t, _) = transport_config_for(&cfg, false, None).unwrap();
+            let dbg = format!("{t:?}");
+            assert!(
+                dbg.contains("keep_alive_interval: Some(10s)"),
+                "{kind} missing 10s keep_alive_interval: {dbg}"
+            );
+            assert!(
+                dbg.contains("max_idle_timeout: Some(60000)"),
+                "{kind} missing 60s max_idle_timeout: {dbg}"
+            );
+            assert!(
+                dbg.contains(&format!("stream_receive_window: {}", 128u32 << 10)),
+                "{kind} unexpected stream window: {dbg}"
+            );
+            assert!(
+                dbg.contains(&format!("receive_window: {}", 1u32 << 20)),
+                "{kind} unexpected conn window: {dbg}"
+            );
+        }
     }
 
     #[test]
@@ -8939,15 +9165,114 @@ mod tests {
             "authed, no streams, idle past limit must reap"
         );
         activity.stream_started();
+        assert_eq!(activity.active_streams(), 1);
         assert!(
             !activity.should_reap(true, Duration::ZERO),
             "active stream must never be watchdog-reaped"
         );
         activity.stream_ended();
+        assert_eq!(activity.active_streams(), 0);
+        assert!(activity.idle_for() < Duration::from_secs(5));
         assert!(
             !activity.should_reap(true, Duration::from_secs(900)),
             "stream end refreshes activity"
         );
+    }
+
+    #[tokio::test]
+    async fn hy2_long_idle_stream_survives_and_transfers() {
+        let (tcp_echo, _udp_echo) = echo_servers().await;
+        let port = free_udp_port();
+        tokio::spawn(serve_inbound(
+            serde_json::json!({"type":"hysteria2","tag":"hy2-long-in","listen":"127.0.0.1",
+                "listen_port":port,"password":"secret",
+                "obfs":{"type":"salamander","password":"obfs-pw"}}),
+            test_router(),
+        ));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        // Accelerate client idle-close to 1s (tick 250ms) across client
+        // creation + initial connection establishment, then clean up
+        // immediately so parallel tests are unaffected.
+        let (client, mut s1) = {
+            let _env_guard = EnvVarGuard::set("SINGBOX_HY2_CLIENT_IDLE_SECS", "1");
+            let client =
+                build_outbound(&serde_json::json!({"type":"hysteria2","tag":"hy2-long-out",
+                "server":"127.0.0.1","server_port":port,"password":"secret",
+                "tls":{"insecure":true,"server_name":"localhost"},
+                "obfs":{"type":"salamander","password":"obfs-pw"}}))
+                .unwrap()
+                .unwrap();
+            let s1 = tokio::time::timeout(
+                Duration::from_secs(10),
+                client.dial_tcp(&Addr::Socket(tcp_echo)),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            (client, s1)
+        };
+
+        s1.write_all(b"before-idle").await.unwrap();
+        let mut probe = [0u8; 11];
+        tokio::time::timeout(Duration::from_secs(5), s1.read_exact(&mut probe))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&probe, b"before-idle");
+
+        // Hold open stream completely silent for 3.5s (>> 1s client
+        // idle-close limit and ~14 reaper ticks); the activity guard
+        // must keep the shared connection and stream alive.
+        tokio::time::sleep(Duration::from_millis(3500)).await;
+
+        s1.write_all(b"after-idle!").await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), s1.read_exact(&mut probe))
+            .await
+            .expect("open stream died during silent idle")
+            .unwrap();
+        assert_eq!(&probe, b"after-idle!");
+
+        // Transfer 4MiB over the same stream after idle to exercise
+        // the enlarged 4MiB stream / 10MiB conn flow-control windows.
+        // Split read/write concurrently so echo backpressure cannot stall.
+        const TRANSFER_BYTES: usize = 4 * 1024 * 1024;
+        let payload: Vec<u8> = (0..TRANSFER_BYTES)
+            .map(|i| ((i.wrapping_mul(31) ^ (i >> 8)) & 0xff) as u8)
+            .collect();
+        let (mut r1, mut w1) = tokio::io::split(s1);
+        let write_fut = async {
+            w1.write_all(&payload).await?;
+            w1.flush().await
+        };
+        let read_fut = async {
+            let mut got = vec![0u8; TRANSFER_BYTES];
+            r1.read_exact(&mut got).await?;
+            Ok::<Vec<u8>, io::Error>(got)
+        };
+        let ((), echoed) = tokio::time::timeout(Duration::from_secs(60), async {
+            tokio::try_join!(write_fut, read_fut)
+        })
+        .await
+        .expect("4MiB post-idle transfer timed out")
+        .expect("4MiB post-idle transfer failed");
+        assert_eq!(echoed, payload);
+
+        // Open a second stream on the surviving shared connection.
+        let mut s2 = tokio::time::timeout(
+            Duration::from_secs(10),
+            client.dial_tcp(&Addr::Socket(tcp_echo)),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        s2.write_all(b"second-stream").await.unwrap();
+        let mut buf2 = [0u8; 13];
+        tokio::time::timeout(Duration::from_secs(5), s2.read_exact(&mut buf2))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf2, b"second-stream");
     }
 
     #[tokio::test]
