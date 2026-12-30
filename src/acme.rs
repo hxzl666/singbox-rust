@@ -1768,42 +1768,69 @@ async fn start_http01_listener_with_limiter(
     Ok((local_addr, handle))
 }
 
+const HTTP01_READ_TIMEOUT: Duration = Duration::from_secs(10);
+const HTTP01_MAX_REQUEST_BYTES: usize = 8192;
+
 async fn handle_http01_conn(
     mut stream: TcpStream,
     tokens: Arc<RwLock<HashMap<String, String>>>,
 ) -> Result<()> {
-    let mut buf = vec![0u8; 8192];
-    let n = tokio::time::timeout(Duration::from_secs(10), stream.read(&mut buf))
-        .await
-        .map_err(|_| anyhow!("http-01 read timeout"))??;
+    let mut buf = vec![0u8; HTTP01_MAX_REQUEST_BYTES];
+    let mut n = 0usize;
+    let mut has_newline = false;
+    tokio::time::timeout(HTTP01_READ_TIMEOUT, async {
+        while n < buf.len() {
+            let read_n = stream.read(&mut buf[n..]).await?;
+            if read_n == 0 {
+                break;
+            }
+            let prev = n;
+            n += read_n;
+            if buf[prev..n].contains(&b'\n') {
+                has_newline = true;
+                break;
+            }
+        }
+        Ok::<(), std::io::Error>(())
+    })
+    .await
+    .map_err(|_| anyhow!("http-01 read timeout"))??;
     if n == 0 {
         return Ok(());
     }
-    let req = std::str::from_utf8(&buf[..n]).unwrap_or("");
-    let first_line = req.lines().next().unwrap_or("");
-    let mut parts = first_line.split_whitespace();
-    let method = parts.next().unwrap_or("");
-    let target = parts.next().unwrap_or("");
-    let path = target.split('?').next().unwrap_or(target);
 
-    let challenge_token = path.strip_prefix("/.well-known/acme-challenge/");
-    if (method == "GET" || method == "HEAD")
-        && challenge_token.is_some_and(|t| !t.is_empty() && !t.contains('/') && !t.contains(".."))
-    {
-        let Some(token) = challenge_token else {
-            unreachable!()
+    if has_newline || n < buf.len() {
+        let raw_line = match buf[..n].iter().position(|&b| b == b'\n') {
+            Some(pos) => &buf[..pos],
+            None => &buf[..n],
         };
-        let key_auth = tokens.read().ok().and_then(|map| map.get(token).cloned());
-        if let Some(ka) = key_auth {
-            let body = if method == "HEAD" { "" } else { ka.as_str() };
-            let resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                ka.len(),
-                body
-            );
-            stream.write_all(resp.as_bytes()).await?;
-            let _ = stream.shutdown().await;
-            return Ok(());
+        let raw_line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        let first_line = std::str::from_utf8(raw_line).unwrap_or("");
+        let mut parts = first_line.split_whitespace();
+        let method = parts.next().unwrap_or("");
+        let target = parts.next().unwrap_or("");
+        let path = target.split('?').next().unwrap_or(target);
+
+        let challenge_token = path.strip_prefix("/.well-known/acme-challenge/");
+        if (method == "GET" || method == "HEAD")
+            && challenge_token
+                .is_some_and(|t| !t.is_empty() && !t.contains('/') && !t.contains(".."))
+        {
+            let Some(token) = challenge_token else {
+                unreachable!()
+            };
+            let key_auth = tokens.read().ok().and_then(|map| map.get(token).cloned());
+            if let Some(ka) = key_auth {
+                let body = if method == "HEAD" { "" } else { ka.as_str() };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    ka.len(),
+                    body
+                );
+                stream.write_all(resp.as_bytes()).await?;
+                let _ = stream.shutdown().await;
+                return Ok(());
+            }
         }
     }
 
@@ -3892,5 +3919,69 @@ mod tests {
         assert_eq!(tls_limiter.inflight(), 0);
         tls_handle.abort();
         assert_eq!(tls_limiter.inflight(), 0);
+    }
+
+    #[tokio::test]
+    async fn http01_accumulates_fragmented_request_line_and_rejects_oversized() {
+        let tokens = Arc::new(RwLock::new(HashMap::new()));
+        tokens
+            .write()
+            .unwrap()
+            .insert("tok_split".to_string(), "tok_split.thumb_999".to_string());
+        let (addr, handle) =
+            start_http01_listener_on(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0), tokens)
+                .await
+                .unwrap();
+
+        // 1. Send request line in two delayed segments; server must accumulate until \r\n
+        //    and respond 200 OK with the key authorization.
+        {
+            let mut stream = TcpStream::connect(addr).await.unwrap();
+            stream.write_all(b"GET /.well-known/acme-").await.unwrap();
+            stream.flush().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            stream
+                .write_all(b"challenge/tok_split HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+                .await
+                .unwrap();
+            stream.flush().await.unwrap();
+
+            let mut resp = Vec::new();
+            tokio::time::timeout(Duration::from_secs(3), stream.read_to_end(&mut resp))
+                .await
+                .expect("http-01 fragmented request response timed out")
+                .unwrap();
+            let resp_str = String::from_utf8(resp).unwrap();
+            assert!(
+                resp_str.starts_with("HTTP/1.1 200 OK\r\n"),
+                "expected 200 OK, got: {resp_str}"
+            );
+            assert!(
+                resp_str.ends_with("\r\n\r\ntok_split.thumb_999"),
+                "expected key authorization body, got: {resp_str}"
+            );
+        }
+
+        // 2. Request line exceeding 8192 bytes without a newline must return 404.
+        {
+            let mut stream = TcpStream::connect(addr).await.unwrap();
+            let mut oversized = b"GET /.well-known/acme-challenge/tok_split ".to_vec();
+            oversized.resize(HTTP01_MAX_REQUEST_BYTES + 64, b'A');
+            stream.write_all(&oversized).await.unwrap();
+            stream.flush().await.unwrap();
+
+            let mut resp = Vec::new();
+            tokio::time::timeout(Duration::from_secs(3), stream.read_to_end(&mut resp))
+                .await
+                .expect("http-01 oversized request response timed out")
+                .unwrap();
+            let resp_str = String::from_utf8(resp).unwrap();
+            assert!(
+                resp_str.starts_with("HTTP/1.1 404 Not Found\r\n"),
+                "expected 404 Not Found for oversized line, got: {resp_str}"
+            );
+        }
+
+        handle.abort();
     }
 }

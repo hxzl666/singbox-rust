@@ -261,6 +261,75 @@ impl Drop for TempDirGuard {
     }
 }
 
+const UI_TMP_DIR_MAX_ATTEMPTS: usize = 32;
+
+fn create_private_ui_tmp_dir(parent: &Path, base_name: &str) -> Result<TempDirGuard> {
+    create_private_ui_tmp_dir_with_namer(parent, UI_TMP_DIR_MAX_ATTEMPTS, |_| {
+        let mut rand_bytes = [0u8; 16];
+        rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut rand_bytes);
+        format!(".{base_name}.tmp-{}", hex::encode(rand_bytes))
+    })
+}
+
+fn create_private_ui_tmp_dir_with_namer<F>(
+    parent: &Path,
+    max_attempts: usize,
+    mut next_name: F,
+) -> Result<TempDirGuard>
+where
+    F: FnMut(usize) -> String,
+{
+    let attempts = max_attempts.max(1);
+    for attempt in 0..attempts {
+        let name = next_name(attempt);
+        if name.is_empty()
+            || name == "."
+            || name == ".."
+            || name.contains('/')
+            || name.contains('\\')
+            || name.contains('\0')
+        {
+            return Err(anyhow!("invalid external_ui temp dir name '{name}'"));
+        }
+        let candidate = parent.join(&name);
+        // Non-recursive DirBuilder issues an atomic mkdir (same as create_dir,
+        // never follows pre-existing symlinks) with private 0700 mode on Unix.
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt as _;
+            builder.mode(0o700);
+        }
+        match builder.create(&candidate) {
+            Ok(()) => {
+                let meta = std::fs::symlink_metadata(&candidate)?;
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(anyhow!(
+                        "external_ui temp dir '{}' is not a real directory",
+                        candidate.display()
+                    ));
+                }
+                let guard = TempDirGuard(candidate);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    if (meta.permissions().mode() & 0o777) != 0o700 {
+                        std::fs::set_permissions(&guard.0, std::fs::Permissions::from_mode(0o700))?;
+                    }
+                }
+                return Ok(guard);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Err(anyhow!(
+        "failed to create unique external_ui temp dir in '{}' after {attempts} attempts",
+        parent.display()
+    ))
+}
+
+#[cfg(test)]
 static UI_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn extract_zip_to_dir(data: &[u8], target_dir: &Path) -> Result<usize> {
@@ -325,10 +394,8 @@ fn extract_zip_to_dir_with_limits(
         .and_then(|n| n.to_str())
         .filter(|n| !n.is_empty())
         .unwrap_or("external_ui");
-    let seq = UI_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp_dir = parent.join(format!(".{base_name}.tmp-{}-{seq}", std::process::id()));
-    std::fs::create_dir_all(&tmp_dir)?;
-    let _cleanup = TempDirGuard(tmp_dir.clone());
+    let _cleanup = create_private_ui_tmp_dir(&parent, base_name)?;
+    let tmp_dir = _cleanup.0.clone();
 
     let mut pos = cd_offset;
     let mut total_uncompressed: usize = 0;
@@ -4434,6 +4501,120 @@ mod tests {
                 .load(std::sync::atomic::Ordering::Acquire),
             0
         );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn private_ui_tmp_dir_uses_random_name_0700_and_never_follows_preexisting_paths() {
+        let base = std::env::temp_dir().join(format!(
+            "sb-ui-tmp-sec-{}-{}",
+            std::process::id(),
+            UI_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+
+        // 1. Default helper creates distinct random 0700 non-symlink dirs and cleans up on drop.
+        let g1 = create_private_ui_tmp_dir(&base, "ui").unwrap();
+        let g2 = create_private_ui_tmp_dir(&base, "ui").unwrap();
+        assert_ne!(g1.0, g2.0);
+        let name1 = g1.0.file_name().unwrap().to_str().unwrap();
+        assert!(name1.starts_with(".ui.tmp-"));
+        assert_eq!(name1.len(), ".ui.tmp-".len() + 32);
+        let meta1 = std::fs::symlink_metadata(&g1.0).unwrap();
+        assert!(meta1.is_dir() && !meta1.file_type().is_symlink());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(meta1.permissions().mode() & 0o777, 0o700);
+        }
+        let p1 = g1.0.clone();
+        let p2 = g2.0.clone();
+        drop(g1);
+        drop(g2);
+        assert!(!p1.exists());
+        assert!(!p2.exists());
+
+        // 2. Pre-existing directory and pre-existing symlinks (live & dangling) are never
+        //    followed: creation retries on AlreadyExists and fails when all attempts collide.
+        let existing_dir = base.join(".ui.tmp-existing-dir");
+        std::fs::create_dir(&existing_dir).unwrap();
+        let sentinel = existing_dir.join("keep.txt");
+        std::fs::write(&sentinel, b"untouched").unwrap();
+
+        let err =
+            create_private_ui_tmp_dir_with_namer(&base, 2, |_| ".ui.tmp-existing-dir".to_string())
+                .err()
+                .expect("must reject pre-existing directory")
+                .to_string();
+        assert!(
+            err.contains("failed to create unique external_ui temp dir"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(std::fs::read(&sentinel).unwrap(), b"untouched");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{symlink, PermissionsExt as _};
+
+            let decoy_target = base.join("decoy-target");
+            std::fs::create_dir(&decoy_target).unwrap();
+            std::fs::set_permissions(&decoy_target, std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+            let live_link = base.join(".ui.tmp-live-symlink");
+            symlink(&decoy_target, &live_link).unwrap();
+
+            let dangling_target = base.join("dangling-target");
+            let dangling_link = base.join(".ui.tmp-dangling-symlink");
+            symlink(&dangling_target, &dangling_link).unwrap();
+
+            // Colliding solely with live symlink must fail and leave decoy target untouched.
+            assert!(create_private_ui_tmp_dir_with_namer(&base, 2, |_| {
+                ".ui.tmp-live-symlink".to_string()
+            })
+            .is_err());
+            assert_eq!(
+                std::fs::metadata(&decoy_target)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o755
+            );
+            assert!(std::fs::symlink_metadata(&live_link)
+                .unwrap()
+                .file_type()
+                .is_symlink());
+
+            // Colliding solely with dangling symlink must fail and NOT create its target.
+            assert!(create_private_ui_tmp_dir_with_namer(&base, 2, |_| {
+                ".ui.tmp-dangling-symlink".to_string()
+            })
+            .is_err());
+            assert!(!dangling_target.exists());
+
+            // Retries past pre-existing symlink + dir and succeeds on fresh candidate.
+            let candidates = [
+                ".ui.tmp-live-symlink",
+                ".ui.tmp-dangling-symlink",
+                ".ui.tmp-existing-dir",
+                ".ui.tmp-fresh-ok",
+            ];
+            let guard = create_private_ui_tmp_dir_with_namer(&base, candidates.len(), |i| {
+                candidates[i].to_string()
+            })
+            .unwrap();
+            let fresh_path = guard.0.clone();
+            assert_eq!(fresh_path, base.join(".ui.tmp-fresh-ok"));
+            let fresh_meta = std::fs::symlink_metadata(&fresh_path).unwrap();
+            assert!(fresh_meta.is_dir() && !fresh_meta.file_type().is_symlink());
+            assert_eq!(fresh_meta.permissions().mode() & 0o777, 0o700);
+            drop(guard);
+            assert!(!fresh_path.exists());
+            // Pre-existing entries remain intact.
+            assert!(live_link.symlink_metadata().is_ok());
+            assert_eq!(std::fs::read(&sentinel).unwrap(), b"untouched");
+        }
 
         let _ = std::fs::remove_dir_all(&base);
     }
