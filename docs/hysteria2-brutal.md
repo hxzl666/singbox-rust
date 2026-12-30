@@ -206,3 +206,41 @@ Interop vs official sing-box 1.14.11 (same harness):
   peak RSS 33/34MB (server/client) vs 41/44MB before, falling to
   29/32MB after idle close vs a 24/23MB baseline — partial, not
   full, return; remaining retention is allocator fragmentation.
+
+## Long-connection timeout
+
+### Timescale audit
+
+| Layer / clock | Value | Trigger & scope |
+|---|---|---|
+| Server conn idle watchdog (`QUIC_CONN_IDLE`) | 900s (tick 30s) | Reaps only authenticated / masquerade connections with `active_streams == 0` and no datagram/stream-start activity for 900s. Cannot kill a connection holding an open stream. |
+| Relay bidirectional idle (`RelayLimits::idle`) | 900s | Closes a relayed stream only after 900s of total silence in both directions. |
+| Relay half-close no-progress (`half_close_no_progress`) | 120s | Closes a half-closed stream only after FIN + 120s with zero forward progress. |
+| Client cached-conn idle close (`HY2_CLIENT_IDLE_CLOSE`) | 60s (env `SINGBOX_HY2_CLIENT_IDLE_SECS`) | Closes & evicts a cached hy2 client connection only when `Hy2IdleGate::active() == 0`; any open TCP stream or UDP session holds `Hy2ActivityGuard` and prevents reaping. |
+| QUIC `max_idle_timeout` (`QUIC_MAX_IDLE`) | 60s local / `min(local, peer)` effective | RFC 9000 negotiates the minimum of both peers. Official Hysteria2 / Concord peers advertise ~30s, so effective QUIC idle can be 30s even though local stays 60s (more tolerant for slower-pinging peers). |
+| QUIC `keep_alive_interval` (`QUIC_KEEP_ALIVE`) | **10s** (was 15s) | Shared across all QUIC kinds using `transport_config_for` (hysteria2, hysteria, tuic, masque). At 15s (`30s / 2`), a single lost or delayed PING raced a 30s negotiated idle expiry; 10s (`<= 30s / 3`) gives 3 PINGs per 30s window. |
+| Carrier / campus NAT UDP mapping | ~30s (typical short NAT) | At 15s keep-alive, one lost PING can let a ~30s UDP mapping expire; 10s gives 3 chances to keep the NAT binding live. |
+
+### Concord / upstream comparison
+
+| Parameter | Concord / official Hysteria2 | This kernel | Notes / rationale |
+|---|---|---|---|
+| Stream / conn flow-control window | 8 MiB / 20 MiB | **4 MiB / 10 MiB** default (env `SINGBOX_HY2_STREAM_WINDOW` / `SINGBOX_HY2_CONN_WINDOW` up to 8 / 20 MiB) | Keeps 2:5 ratio. Raised from 1 / 2.5 MiB: at 350 Mbps × 50–100 ms RTT, BDP is 2.2–4.4 MB, which stalled a single stream on the old 1 MiB window (stall → silence → peer/relay timeouts). 4 MiB covers 350 Mbps @ ~95 ms BDP. |
+| QUIC `max_idle_timeout` | 30s | **60s** local (`min(local, peer)` effective) | More tolerant for peers pinging slower; against a 30s peer effective idle is 30s anyway while 10s keep-alive still satisfies `<= peer_idle / 3`. |
+| QUIC `keep_alive_interval` | 10s | **10s** (was 15s) | Matches Concord's 1/3 ratio against 30s peer idle and refreshes ~30s NAT mappings; applies to all QUIC kinds sharing `transport_config_for` (hy2/hysteria/tuic/masque). |
+| Brutal `ack_rate` floor / min sample | 0.8 / 50 packets | **0.8 / 50 approx packets** | Same thresholds (`comp <= 1.25`). |
+| Brutal `cwnd` coefficient | `2.0 * BDP * comp` | **`0.8 * BDP * comp`** (kept intentionally) | quinn's pacer refills at `1.25 * cwnd / RTT`; adopting `2.0` would pace at `2.5x` the target rate (burst/queueing risk even though the app limiter caps sustained writes). |
+| Outbound port hopping | Supported | **Wired** (`HopSocket`, 5s floor) | Already present in baseline; unchanged. |
+
+### RSS assessment
+
+QUIC receive windows are flow-control caps, **not** preallocated buffers: quinn materializes bytes only for in-flight, out-of-order, or slow-reader data. Worst-case materialized receive memory per connection is bounded by the connection window: **10 MiB** (half of Concord's 20 MiB), chosen as a compromise for 512 MB RSS hosts while giving a single stream 4 MiB BDP headroom (~350 Mbps @ 95 ms). Existing inbound connection quotas, client 60s idle-close (when `active == 0`), and post-close `malloc_trim` remain unchanged.
+
+### What is NOT proven yet
+
+No production capture of the disconnect timestamp, QUIC `close_reason`, or traffic state (idle vs active high-BDP stream) has been collected yet. Consequently, while both mechanisms above — (1) 15s keep-alive racing a 30s peer-negotiated QUIC idle timeout / ~30s NAT UDP mapping and (2) 1 MiB stream window stalling high-BDP flows into silence — explain why timeouts persisted with longer intervals after the prior 128 KiB → 1 MiB window increase, the exact production trigger is **not yet proven**.
+
+Minimal per-connection disconnect diagnostics are now logged (one line per connection, no per-packet logging) so the next field occurrence can attribute the exact cause:
+- `hy2_serve_conn` (accept-loop exit): logs `close_reason`, `authed`, `active_streams`, and `idle_secs` (`info` for authenticated connections, `debug` for unauthenticated).
+- `spawn_conn_watchdog`: logs `warn` on idle reap with `idle_secs` and `active_streams`.
+- `spawn_hy2_idle_reaper`: logs `debug` on client idle close with `idle_secs`.
