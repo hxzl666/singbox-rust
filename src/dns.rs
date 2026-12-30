@@ -2201,6 +2201,23 @@ impl DnsClient {
 
     /// Raw DNS wire exchange with optional inbound tag context for `dns.rules[].inbound`.
     pub async fn exchange_ctx(&self, query: &[u8], inbound: Option<&str>) -> Result<Vec<u8>> {
+        let ctx = crate::core::DialContext {
+            inbound_tag: inbound.map(str::to_string),
+            ..Default::default()
+        };
+        self.exchange_with_constraint(query, &ctx).await
+    }
+
+    /// Raw DNS wire exchange carrying an explicit [`crate::core::DialContext`] (A-P2-3):
+    /// - Enforces `check_tunnel_dns_server` under `TunnelOnly` (forbids `local` / undetoured / direct-detoured).
+    /// - Includes both `sv.detour` and `ctx.constraint.cache_scope()` in `WireCacheKey` to prevent
+    ///   cross-egress wire-cache contamination.
+    /// - Bypasses `DnsClient.cache` when `ctx.is_bootstrap` is true.
+    pub async fn exchange_with_constraint(
+        &self,
+        query: &[u8],
+        ctx: &crate::core::DialContext,
+    ) -> Result<Vec<u8>> {
         let _permit = self.acquire_permit("exchange").await?;
         if query.len() < 12 {
             return Err(anyhow!(
@@ -2210,6 +2227,13 @@ impl DnsClient {
         }
 
         let (qname, qtype, qclass, q_end) = parse_dns_query_details(query)?;
+        let inbound = ctx.inbound_tag.as_deref();
+        let forbid_local_fallback = ctx.constraint.is_tunnel_only();
+        let egress_scope = if ctx.is_bootstrap {
+            format!("bootstrap|{}", ctx.constraint.cache_scope())
+        } else {
+            ctx.constraint.cache_scope()
+        };
 
         let (sv, rule_disable_cache, rewrite_ttl, rule_ecs) =
             match self.match_rule(&qname, Some(qtype), inbound) {
@@ -2259,6 +2283,8 @@ impl DnsClient {
                 None => (&self.servers[self.default_idx], false, None, None),
             };
 
+        self.check_tunnel_dns_server(sv, forbid_local_fallback)?;
+
         let eff_ecs = rule_ecs
             .or(sv.client_subnet.as_ref())
             .or(self.client_subnet.as_ref());
@@ -2267,12 +2293,15 @@ impl DnsClient {
         // client EDNS options (ECS/cookie/NSID/...), multiple questions, or
         // transfer/ANY qtypes bypass the cache in both directions.
         let edns = query_wire_cacheable(query, qtype);
-        let use_cache =
-            !rule_disable_cache && edns.is_some() && !matches!(sv.kind, ServerKind::FakeIp { .. });
+        let use_cache = !rule_disable_cache
+            && !ctx.is_bootstrap
+            && edns.is_some()
+            && !matches!(sv.kind, ServerKind::FakeIp { .. });
         let flags = u16::from_be_bytes([query[2], query[3]]);
         let wire_scope = match &sv.detour {
+            Some(det) if !egress_scope.is_empty() => format!("detour:{det}|{egress_scope}"),
             Some(det) => format!("detour:{det}"),
-            None => String::new(),
+            None => egress_scope,
         };
         let wire_key = (
             self.cache.server_key(&sv.tag),
@@ -2323,7 +2352,9 @@ impl DnsClient {
         };
 
         let detour = self.resolve_detour(sv)?;
-        let detour_ref = detour.as_ref().map(|(t, ob)| (t.as_str(), ob, false));
+        let detour_ref = detour
+            .as_ref()
+            .map(|(t, ob)| (t.as_str(), ob, forbid_local_fallback));
         let synth_ttl = rewrite_ttl.unwrap_or(DEFAULT_CACHE_TTL_SECS);
         let mut resp = match &sv.kind {
             ServerKind::Udp { host, port } => {

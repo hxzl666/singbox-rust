@@ -145,6 +145,13 @@ async fn resolve_direct_targets(
                 dns_client
                     .lookup_with_constraint(host, None, strat, ctx)
                     .await?
+            } else if ctx.constraint != EgressConstraint::Unconstrained {
+                // Fail-closed (C6): never fall back to OS `lookup_host` when an egress
+                // constraint is active and no controlled DnsClient is attached.
+                return Err(anyhow!(
+                    "direct outbound: cannot fall back to system DNS for '{host}' under constrained DialContext ({:?}) without attached DnsClient (fail-closed)",
+                    ctx.constraint
+                ));
             } else {
                 tokio::time::timeout(
                     Duration::from_secs(10),

@@ -446,6 +446,10 @@ pub(crate) fn spawn_stack_udp_timeout(
             while let Ok(cmd) = cmd_rx.try_recv() {
                 match cmd {
                     StackCmd::Tcp { dest, mut state } => {
+                        if state.ready_tx.as_ref().is_some_and(|tx| tx.is_closed()) {
+                            // Caller already cancelled/dropped dial future before socket creation (C10).
+                            continue;
+                        }
                         if tcp_conns.len() >= 512 {
                             if let Some(tx) = state.ready_tx.take() {
                                 let _ = tx.send(Err(anyhow!("ip stack tcp connection limit reached")));

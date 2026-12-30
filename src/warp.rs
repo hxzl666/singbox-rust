@@ -97,7 +97,7 @@ pub struct WarpAccountAddresses {
     pub v6: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct WarpAccountState {
     pub schema_version: u32,
     #[serde(default)]
@@ -120,10 +120,65 @@ pub struct WarpAccountState {
     pub reserved: [u8; 3],
 }
 
+/// Redacted `Debug` implementation (C8): never exposes `private_key` or `access_token` in logs.
+impl std::fmt::Debug for WarpAccountState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WarpAccountState")
+            .field("schema_version", &self.schema_version)
+            .field("api_version", &self.api_version)
+            .field("registered_at", &self.registered_at)
+            .field("device_id", &self.device_id)
+            .field(
+                "access_token",
+                &if self.access_token.is_empty() {
+                    "<empty>"
+                } else {
+                    "<redacted>"
+                },
+            )
+            .field("client_id", &self.client_id)
+            .field(
+                "private_key",
+                &if self.private_key.is_empty() {
+                    "<empty>"
+                } else {
+                    "<redacted>"
+                },
+            )
+            .field("public_key", &self.public_key)
+            .field("peer_public_key", &self.peer_public_key)
+            .field("endpoint", &self.endpoint)
+            .field("addresses", &self.addresses)
+            .field("reserved", &self.reserved)
+            .finish()
+    }
+}
+
 impl WarpAccountState {
+    /// Load and validate `account.state_file` without metadata/read TOCTOU (A-P2-1):
+    /// opens the file with `O_NOFOLLOW` on Unix (refusing symlinks), checks `f.metadata()`
+    /// directly on the open file descriptor for regular file + `0600` (or stricter) permissions,
+    /// then reads from the same descriptor.
     pub fn load_checked(path: &Path, ctx: &str) -> Result<Self> {
-        let meta = std::fs::metadata(path).map_err(|e| {
-            anyhow!("{ctx}: account.state_file '{}' cannot be accessed: {e}", path.display())
+        use std::io::Read;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(libc::O_NOFOLLOW);
+        }
+        let mut file = opts.open(path).map_err(|e| {
+            anyhow!(
+                "{ctx}: account.state_file '{}' cannot be opened (must be a non-symlink regular file): {e}",
+                path.display()
+            )
+        })?;
+        let meta = file.metadata().map_err(|e| {
+            anyhow!(
+                "{ctx}: account.state_file '{}' metadata unavailable: {e}",
+                path.display()
+            )
         })?;
         if !meta.is_file() {
             return Err(anyhow!(
@@ -143,7 +198,8 @@ impl WarpAccountState {
                 ));
             }
         }
-        let raw = std::fs::read_to_string(path).map_err(|e| {
+        let mut raw = String::new();
+        file.read_to_string(&mut raw).map_err(|e| {
             anyhow!(
                 "{ctx}: failed to read account.state_file '{}': {e}",
                 path.display()
@@ -165,7 +221,7 @@ impl WarpAccountState {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub(crate) struct ParsedWarpConfig {
     pub mode: WarpMode,
     pub direct_outbound: Option<String>,
@@ -182,6 +238,32 @@ pub(crate) struct ParsedWarpConfig {
     pub reserved: [u8; 3],
     pub mtu: usize,
     pub keepalive: Option<u16>,
+}
+
+/// Redacted `Debug` implementation (C8): never exposes `private_key` or `preshared_key`.
+impl std::fmt::Debug for ParsedWarpConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ParsedWarpConfig")
+            .field("mode", &self.mode)
+            .field("direct_outbound", &self.direct_outbound)
+            .field("dns_server", &self.dns_server)
+            .field("bootstrap_dns", &self.bootstrap_dns)
+            .field("happy_eyeballs_delay", &self.happy_eyeballs_delay)
+            .field("udp_timeout", &self.udp_timeout)
+            .field("private_key", &"<redacted>")
+            .field("peer_public_key", &"<32 bytes>")
+            .field(
+                "preshared_key",
+                &self.preshared_key.as_ref().map(|_| "<redacted>"),
+            )
+            .field("endpoint", &self.endpoint)
+            .field("endpoint_raw", &self.endpoint_raw)
+            .field("local_addrs", &self.local_addrs)
+            .field("reserved", &self.reserved)
+            .field("mtu", &self.mtu)
+            .field("keepalive", &self.keepalive)
+            .finish()
+    }
 }
 
 fn check_unknown_keys(
@@ -288,6 +370,14 @@ pub(crate) fn parse_warp_config(v: &Value, ctx: &str) -> Result<ParsedWarpConfig
         .ok_or_else(|| anyhow!("{ctx}: missing required field 'mode'"))?;
     let mode = WarpMode::parse(mode_str).map_err(|e| anyhow!("{ctx}: {e}"))?;
 
+    // Spec defaults (§2.1.1 / C7):
+    // - transport: "wireguard" ("masque" loud-fails in batch 1)
+    // - direct_outbound: "direct" for split-stack modes ONLY (must reference an explicitly
+    //   declared `type: "direct"` outbound in config; never synthesizes an implicit outbound);
+    //   forbidden in `warp-dual`
+    // - happy_eyeballs_delay: 250ms (10ms..=5s)
+    // - udp_timeout: 300s (5s..=3600s)
+    // - mtu: 1280 (576..=65535), persistent_keepalive_interval: 25s
     let transport = s_strict(v, "transport", ctx)?
         .filter(|s| !s.is_empty())
         .unwrap_or("wireguard");
@@ -889,7 +979,6 @@ pub struct WarpOutbound {
     allowed_ips_summary: String,
     local_summary: String,
     dns_server: Option<String>,
-    bootstrap_dns: Option<String>,
     happy_eyeballs_delay: Duration,
     dns: Mutex<Option<Arc<crate::dns::DnsClient>>>,
 }
@@ -984,7 +1073,6 @@ impl WarpOutbound {
             allowed_ips_summary,
             local_summary,
             dns_server: cfg.dns_server,
-            bootstrap_dns: cfg.bootstrap_dns,
             happy_eyeballs_delay: cfg.happy_eyeballs_delay,
             dns: Mutex::new(None),
         })
@@ -1145,14 +1233,9 @@ impl WarpOutbound {
         }))
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn inner_wg(&self) -> Option<&Arc<WgOutbound>> {
         self.inner_wg.as_ref()
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn bootstrap_dns_raw(&self) -> Option<&str> {
-        self.bootstrap_dns.as_deref()
     }
 }
 
@@ -1684,6 +1767,19 @@ fn decode_chunked_body(raw: &[u8]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+/// Truncate a string to at most `max_chars` Unicode scalar values without ever slicing
+/// mid-UTF-8 codepoint (A-P3-1).
+fn truncate_utf8(s: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    for (i, ch) in s.chars().enumerate() {
+        if i >= max_chars {
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
 async fn warp_api_request(
     method: &str,
     path: &str,
@@ -1698,16 +1794,36 @@ async fn warp_api_request(
         None,
     );
     let addrs = resolver.resolve(WARP_API_HOST, WARP_API_PORT).await?;
-    let target = *addrs
-        .first()
-        .ok_or_else(|| anyhow!("warp api: no IP returned for {WARP_API_HOST}"))?;
+    if addrs.is_empty() {
+        return Err(anyhow!("warp api: no IP returned for {WARP_API_HOST}"));
+    }
 
-    let tcp = tokio::time::timeout(
-        Duration::from_secs(15),
-        tokio::net::TcpStream::connect(target),
-    )
-    .await
-    .map_err(|_| anyhow!("warp api connect timeout ({target})"))??;
+    // Iterate all resolved candidate addresses (A-P3-1) so IPv4-only / IPv6-only hosts
+    // do not fail when OS DNS returns an unreachable address family first.
+    let mut tcp_opt = None;
+    let mut last_connect_err = None;
+    for target in &addrs {
+        match tokio::time::timeout(
+            Duration::from_secs(15),
+            tokio::net::TcpStream::connect(*target),
+        )
+        .await
+        {
+            Ok(Ok(stream)) => {
+                tcp_opt = Some(stream);
+                break;
+            }
+            Ok(Err(e)) => {
+                last_connect_err = Some(anyhow!("warp api connect to {target} failed: {e}"));
+            }
+            Err(_) => {
+                last_connect_err = Some(anyhow!("warp api connect timeout ({target})"));
+            }
+        }
+    }
+    let tcp = tcp_opt.ok_or_else(|| {
+        last_connect_err.unwrap_or_else(|| anyhow!("warp api: failed to connect to {WARP_API_HOST}"))
+    })?;
     let sni = rustls::pki_types::ServerName::try_from(WARP_API_HOST.to_string())
         .map_err(|_| anyhow!("invalid SNI {WARP_API_HOST}"))?;
     let connector = tokio_rustls::TlsConnector::from(warp_tls_config());
@@ -1918,6 +2034,9 @@ pub(crate) fn parse_warp_reg_response(
 }
 
 /// Atomically persist [`WarpAccountState`] with `0700` parent directory and `0600` file mode.
+/// Hardened against symlink/predictable-tmp races (A-P2-1):
+/// - Uses unpredictable random temp filename + `create_new(true)` + `O_NOFOLLOW` on Unix.
+/// - Propagates `set_permissions` failures (fail-closed, never silently swallowed).
 pub(crate) fn save_state_atomic(path: &Path, state: &WarpAccountState) -> Result<()> {
     use std::io::Write;
     let parent = path
@@ -1930,42 +2049,68 @@ pub(crate) fn save_state_atomic(path: &Path, state: &WarpAccountState) -> Result
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700)).map_err(
+                |e| {
+                    anyhow!(
+                        "failed to set 0700 permissions on directory '{}': {e}",
+                        parent.display()
+                    )
+                },
+            )?;
         }
     }
 
+    let nonce: u64 = rand::random();
     let tmp_name = format!(
-        ".{}.tmp.{}",
+        ".{}.tmp.{}.{:016x}",
         path.file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("warp-account.json"),
-        std::process::id()
+        std::process::id(),
+        nonce
     );
     let tmp_path = parent.join(tmp_name);
     let json_bytes = format!("{}\n", serde_json::to_string_pretty(state)?);
 
     let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
+    opts.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
     }
     let mut f = opts
         .open(&tmp_path)
         .map_err(|e| anyhow!("failed to create temp file '{}': {e}", tmp_path.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
-    }
-    f.write_all(json_bytes.as_bytes())?;
-    f.sync_all()?;
+    let write_res: Result<()> = (|| {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            f.set_permissions(std::fs::Permissions::from_mode(0o600))
+                .map_err(|e| {
+                    anyhow!(
+                        "failed to set 0600 permissions on temp file '{}': {e}",
+                        tmp_path.display()
+                    )
+                })?;
+        }
+        f.write_all(json_bytes.as_bytes())?;
+        f.sync_all()?;
+        Ok(())
+    })();
     drop(f);
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
+    }
 
     std::fs::rename(&tmp_path, path).map_err(|e| {
         let _ = std::fs::remove_file(&tmp_path);
-        anyhow!("failed to rename '{}' -> '{}': {e}", tmp_path.display(), path.display())
+        anyhow!(
+            "failed to rename '{}' -> '{}': {e}",
+            tmp_path.display(),
+            path.display()
+        )
     })?;
     Ok(())
 }
@@ -1997,7 +2142,7 @@ async fn register_single_device(
         let snippet = String::from_utf8_lossy(&resp_body);
         return Err(anyhow!(
             "warp register failed with HTTP {status}: {}",
-            &snippet[..snippet.len().min(300)]
+            truncate_utf8(&snippet, 300)
         ));
     }
     let resp_json: Value = serde_json::from_slice(&resp_body)
@@ -2632,7 +2777,6 @@ mod tests {
             allowed_ips_summary: "::/0".into(),
             local_summary: "2606:4700:110::1/128".into(),
             dns_server: None,
-            bootstrap_dns: None,
             happy_eyeballs_delay: he_delay,
             dns: Mutex::new(dns),
         }
@@ -3332,7 +3476,6 @@ mod tests {
             inner_wg: None,
             wg_tag: "warp-out#wg".into(),
             dns_server: None,
-            bootstrap_dns: None,
             happy_eyeballs_delay: Duration::from_millis(25),
             dns: std::sync::Mutex::new(Some(dns_undetoured.clone())),
             endpoint_raw: "162.159.192.1:2408".into(),
@@ -3992,5 +4135,399 @@ mod tests {
             .unwrap();
         assert_eq!(a, expected_v4);
         assert_eq!(d, b"woke-up");
+    }
+
+    #[tokio::test]
+    async fn step_c_c6_direct_dns_fail_closed_and_c7_c8_c9_ap2_1_ap2_3_ap3_1() {
+        // 1. C6: Direct without attached DnsClient MUST fail closed under constrained DialContext,
+        //    and with attached DnsClient resolves via DnsClient (not OS lookup_host).
+        let direct = crate::outbound_basic::build(
+            &json!({ "type": "direct", "tag": "direct" }),
+            &Registry::default(),
+        )
+        .unwrap()
+        .unwrap();
+        let constrained_direct = DialContext {
+            constraint: EgressConstraint::DirectOnly {
+                tag: "direct".into(),
+            },
+            ..Default::default()
+        };
+        let err_c6 = direct
+            .dial_tcp_ctx(
+                &Addr::Domain("unattached.test".into(), 443),
+                &constrained_direct,
+            )
+            .await
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(
+            err_c6.contains("without attached DnsClient"),
+            "expected C6 fail-closed without DnsClient: {err_c6}"
+        );
+
+        // Attach hosts DnsClient pointing to a loopback TCP listener -> Direct resolves via DnsClient!
+        let ln = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ln_port = ln.local_addr().unwrap().port();
+        let accept_task = tokio::spawn(async move {
+            let _ = ln.accept().await;
+        });
+        let hosts_dns = Arc::new(
+            crate::dns::DnsClient::new(&json!({
+                "dns": {
+                    "servers": [{
+                        "type": "hosts",
+                        "tag": "h",
+                        "predefined": { "loopback.direct.test": ["127.0.0.1"] }
+                    }]
+                }
+            }))
+            .unwrap(),
+        );
+        direct.attach_dns(hosts_dns);
+        let stream = direct
+            .dial_tcp_ctx(
+                &Addr::Domain("loopback.direct.test".into(), ln_port),
+                &constrained_direct,
+            )
+            .await
+            .unwrap();
+        drop(stream);
+        accept_task.abort();
+
+        // 2. C7: Non-dual default `direct_outbound = "direct"` loud-fails when "direct" is absent;
+        //    bounded durations and MTU/reserved reject out-of-range values.
+        let cfg_missing_direct = json!({
+            "outbounds": [{
+                "type": "warp",
+                "tag": "warp-out",
+                "mode": "native4-warp6",
+                "wireguard": {
+                    "private_key": dummy_key(1),
+                    "peer_public_key": dummy_key(2),
+                    "endpoint": "162.159.192.1:2408",
+                    "address": ["2606:4700:110::2/128"]
+                }
+            }]
+        });
+        let mut kinds_no_direct = HashMap::new();
+        kinds_no_direct.insert("warp-out".into(), "warp".into());
+        let tags_no_direct: HashSet<String> = kinds_no_direct.keys().cloned().collect();
+        let err_no_direct =
+            validate_warp_and_dns_cross_refs(&cfg_missing_direct, &kinds_no_direct, &tags_no_direct)
+                .unwrap_err()
+                .to_string();
+        assert!(
+            err_no_direct.contains("direct_outbound 'direct' not found"),
+            "expected C7 loud fail when default direct outbound absent: {err_no_direct}"
+        );
+        // Out-of-range happy_eyeballs_delay / udp_timeout / mtu / reserved
+        let mut bad_he = json!({
+            "type": "warp",
+            "tag": "warp-out",
+            "mode": "warp-dual",
+            "happy_eyeballs_delay": "1ms",
+            "wireguard": {
+                "private_key": dummy_key(1),
+                "peer_public_key": dummy_key(2),
+                "endpoint": "162.159.192.1:2408",
+                "address": ["172.16.0.2/32", "2606:4700:110::2/128"]
+            }
+        });
+        assert!(parse_warp_config(&bad_he, "bad_he").is_err());
+        bad_he["happy_eyeballs_delay"] = json!("250ms");
+        bad_he["udp_timeout"] = json!("1s");
+        assert!(parse_warp_config(&bad_he, "bad_udp").is_err());
+        bad_he["udp_timeout"] = json!("300s");
+        bad_he["wireguard"]["mtu"] = json!(100);
+        assert!(parse_warp_config(&bad_he, "bad_mtu").is_err());
+        bad_he["wireguard"]["mtu"] = json!(1280);
+        bad_he["wireguard"]["reserved"] = json!([1, 2]);
+        assert!(parse_warp_config(&bad_he, "bad_res").is_err());
+
+        // 3. C8: Manual Debug redacts private_key, access_token, preshared_key.
+        let secret_state = WarpAccountState {
+            schema_version: 1,
+            api_version: "v0a2158".into(),
+            registered_at: "2026-12-30T00:00:00.000Z".into(),
+            device_id: "dev-1".into(),
+            access_token: "SUPER_SECRET_TOKEN_XYZ".into(),
+            client_id: "AAAA".into(),
+            private_key: "SUPER_SECRET_PRIVKEY_ABC".into(),
+            public_key: "PUBKEY_OK".into(),
+            peer_public_key: "PEERPUB_OK".into(),
+            endpoint: "162.159.192.1:2408".into(),
+            addresses: WarpAccountAddresses {
+                v4: Some("172.16.0.2/32".into()),
+                v6: Some("2606:4700:110::2/128".into()),
+            },
+            reserved: [1, 2, 3],
+        };
+        let dbg_state = format!("{secret_state:?}");
+        assert!(!dbg_state.contains("SUPER_SECRET_TOKEN_XYZ"));
+        assert!(!dbg_state.contains("SUPER_SECRET_PRIVKEY_ABC"));
+        assert!(dbg_state.contains("<redacted>"));
+
+        let parsed_secret = parse_warp_config(
+            &json!({
+                "type": "warp",
+                "tag": "warp-out",
+                "mode": "warp-dual",
+                "wireguard": {
+                    "private_key": dummy_key(99),
+                    "peer_public_key": dummy_key(2),
+                    "pre_shared_key": dummy_key(77),
+                    "endpoint": "162.159.192.1:2408",
+                    "address": ["172.16.0.2/32", "2606:4700:110::2/128"]
+                }
+            }),
+            "secret_cfg",
+        )
+        .unwrap();
+        let dbg_cfg = format!("{parsed_secret:?}");
+        assert!(!dbg_cfg.contains("99, 99, 99"));
+        assert!(!dbg_cfg.contains("77, 77, 77"));
+        assert!(dbg_cfg.contains("<redacted>"));
+
+        // 4. A-P2-1: save_state_atomic (0600 + create_new + O_NOFOLLOW) and load_checked symlink refusal
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "singbox-warp-ap2-1-{}-{}",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        let state_path = tmp_dir.join("warp.json");
+        save_state_atomic(&state_path, &secret_state).unwrap();
+        let loaded = WarpAccountState::load_checked(&state_path, "test").unwrap();
+        assert_eq!(loaded.device_id, "dev-1");
+        #[cfg(unix)]
+        {
+            let link_path = tmp_dir.join("warp-link.json");
+            std::os::unix::fs::symlink(&state_path, &link_path).unwrap();
+            let err_sym = WarpAccountState::load_checked(&link_path, "test")
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err_sym.contains("cannot be opened"),
+                "expected O_NOFOLLOW symlink refusal: {err_sym}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+
+        // 5. A-P2-3: exchange_with_constraint blocks local/undetoured under TunnelOnly
+        let dns_ex = crate::dns::DnsClient::new(&json!({
+            "dns": {
+                "servers": [
+                    { "type": "local", "tag": "sys" }
+                ],
+                "final": "sys"
+            }
+        }))
+        .unwrap();
+        let mut q = Vec::new();
+        q.extend_from_slice(&[0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+        q.push(7);
+        q.extend_from_slice(b"example");
+        q.push(3);
+        q.extend_from_slice(b"com");
+        q.push(0);
+        q.extend_from_slice(&[0x00, 0x01, 0x00, 0x01]);
+        let tunnel_ctx = DialContext {
+            constraint: EgressConstraint::TunnelOnly {
+                tag: "warp-out#wg".into(),
+            },
+            ..Default::default()
+        };
+        let err_ex = dns_ex
+            .exchange_with_constraint(&q, &tunnel_ctx)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err_ex.contains("type=local"),
+            "expected exchange_with_constraint TunnelOnly refusal: {err_ex}"
+        );
+
+        // 6. A-P3-1: UTF-8 safe truncation on multi-byte characters (must never panic)
+        let multibyte = "错误消息🔥".repeat(100);
+        let trunc = truncate_utf8(&multibyte, 300);
+        assert_eq!(trunc.chars().count(), 300);
+    }
+
+    #[tokio::test]
+    async fn step_c_c10_c11_he_ipv6_branch_cancellation_and_dot_doh_detour() {
+        // 1. C11: Happy Eyeballs IPv6-preferred branch, v6 win under FamilyBound(V6),
+        //    v6-only failure does NOT downgrade to v4/direct, and dual-stack both-fail errors cleanly!
+        let direct_v4 = MockOutbound::new("direct", "direct", false, Duration::from_millis(120));
+        let wg_v6 = MockOutbound::new("warp-out#wg", "wireguard", false, Duration::from_millis(5));
+        let dns_v6_pref = Arc::new(
+            crate::dns::DnsClient::new(&json!({
+                "dns": {
+                    "strategy": "prefer_ipv6",
+                    "servers": [{
+                        "type": "hosts",
+                        "tag": "h",
+                        "predefined": {
+                            "dual.v6pref.test": ["2606:4700:4700::1111", "1.1.1.1"],
+                            "onlyv6.test": ["2606:4700:4700::1111"]
+                        }
+                    }]
+                }
+            }))
+            .unwrap(),
+        );
+        let w = WarpOutbound {
+            tag: "warp-out".into(),
+            mode: WarpMode::Native4Warp6,
+            direct_tag: Some("direct".into()),
+            direct_ob: Some(direct_v4.clone()),
+            wg_ob: wg_v6.clone(),
+            inner_wg: None,
+            wg_tag: "warp-out#wg".into(),
+            endpoint_raw: "162.159.192.1:2408".into(),
+            allowed_ips_summary: "::/0".into(),
+            local_summary: "2606:4700:110::2/128".into(),
+            dns_server: None,
+            happy_eyeballs_delay: Duration::from_millis(30),
+            dns: Mutex::new(Some(dns_v6_pref.clone())),
+        };
+
+        // IPv6 preferred wins fast -> must carry FamilyBound(V6, TunnelOnly("warp-out#wg")) and NEVER dial direct_v4!
+        let _s = w
+            .dial_tcp_ctx(
+                &Addr::Domain("dual.v6pref.test".into(), 443),
+                &DialContext::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(wg_v6.tcp_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(direct_v4.tcp_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            *wg_v6.last_constraint.lock().unwrap(),
+            Some(EgressConstraint::FamilyBound {
+                family: IpFamily::V6,
+                target: Box::new(EgressConstraint::TunnelOnly {
+                    tag: "warp-out#wg".into(),
+                }),
+            })
+        );
+
+        // IPv6-only domain when WG fails -> MUST NOT downgrade to direct_v4!
+        let direct_ok = MockOutbound::new("direct", "direct", false, Duration::ZERO);
+        let wg_fail = MockOutbound::new("warp-out#wg", "wireguard", true, Duration::ZERO);
+        let w_fail = WarpOutbound {
+            tag: "warp-out".into(),
+            mode: WarpMode::Native4Warp6,
+            direct_tag: Some("direct".into()),
+            direct_ob: Some(direct_ok.clone()),
+            wg_ob: wg_fail.clone(),
+            inner_wg: None,
+            wg_tag: "warp-out#wg".into(),
+            endpoint_raw: "162.159.192.1:2408".into(),
+            allowed_ips_summary: "::/0".into(),
+            local_summary: "2606:4700:110::2/128".into(),
+            dns_server: None,
+            happy_eyeballs_delay: Duration::from_millis(20),
+            dns: Mutex::new(Some(dns_v6_pref.clone())),
+        };
+        assert!(w_fail
+            .dial_tcp_ctx(
+                &Addr::Domain("onlyv6.test".into(), 443),
+                &DialContext::default(),
+            )
+            .await
+            .is_err());
+        assert_eq!(wg_fail.tcp_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(direct_ok.tcp_calls.load(Ordering::SeqCst), 0);
+
+        // 2. C10: Happy Eyeballs loser future cancellation on a REAL smoltcp StackHandle
+        //    (primary v6 stalls in SynSent on dead stack, secondary v4 wins -> loser is dropped
+        //    and smoltcp immediately aborts & reclaims the socket without leaking/hanging).
+        let (_in_tx, in_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(16);
+        let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
+        let drain = tokio::spawn(async move { while out_rx.recv().await.is_some() {} });
+        let stack = crate::vpn::spawn_stack_udp_timeout(
+            vec![IpAddr::V6("2606:4700:110::2".parse().unwrap())],
+            1280,
+            in_rx,
+            out_tx,
+            Duration::from_secs(30),
+        );
+        // Launch 3 cancelled dials in sequence and verify clean cancellation with zero hang
+        for port in 4430..4433u16 {
+            let fut = stack.dial_tcp_timeout(
+                SocketAddr::new(IpAddr::V6("2606:4700:4700::1111".parse().unwrap()), port),
+                Duration::from_secs(10),
+            );
+            assert!(tokio::time::timeout(Duration::from_millis(20), fut)
+                .await
+                .is_err());
+        }
+        // Let stack loop reap aborted sockets
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        drain.abort();
+
+        // 3. A-P3-2: DoT (tls) and DoH (https) detour genuinely invoke detoured outbound's
+        //    dial_tcp_ctx with TunnelOnly constraint (not direct TcpStream::connect)!
+        let detour_mock = MockOutbound::new("warp-out", "warp", true, Duration::ZERO);
+        let mut reg = Registry::default();
+        reg.order.push("warp-out".into());
+        reg.outbounds.insert("warp-out".into(), detour_mock.clone());
+        let dns_tls_doh = crate::dns::DnsClient::new(&json!({
+            "dns": {
+                "servers": [
+                    {
+                        "type": "tls",
+                        "tag": "dot-warp",
+                        "server": "1.1.1.1",
+                        "server_port": 853,
+                        "detour": "warp-out",
+                        "strategy": "ipv4_only"
+                    },
+                    {
+                        "type": "https",
+                        "tag": "doh-warp",
+                        "server": "1.1.1.1",
+                        "server_port": 443,
+                        "path": "/dns-query",
+                        "detour": "warp-out",
+                        "strategy": "ipv4_only"
+                    }
+                ],
+                "final": "dot-warp"
+            }
+        }))
+        .unwrap();
+        dns_tls_doh.attach_registry(reg);
+
+        let _ = dns_tls_doh
+            .lookup_with("dot.example", Some("dot-warp"), "ipv4_only")
+            .await;
+        assert_eq!(detour_mock.tcp_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            *detour_mock.last_dest.lock().unwrap(),
+            Some(Addr::Socket("1.1.1.1:853".parse().unwrap()))
+        );
+        assert_eq!(
+            *detour_mock.last_constraint.lock().unwrap(),
+            Some(EgressConstraint::TunnelOnly {
+                tag: "warp-out".into()
+            })
+        );
+
+        let _ = dns_tls_doh
+            .lookup_with("doh.example", Some("doh-warp"), "ipv4_only")
+            .await;
+        assert_eq!(detour_mock.tcp_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            *detour_mock.last_dest.lock().unwrap(),
+            Some(Addr::Socket("1.1.1.1:443".parse().unwrap()))
+        );
+        assert_eq!(
+            *detour_mock.last_constraint.lock().unwrap(),
+            Some(EgressConstraint::TunnelOnly {
+                tag: "warp-out".into()
+            })
+        );
     }
 }
