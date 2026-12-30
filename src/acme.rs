@@ -3172,6 +3172,15 @@ fn build_new_order_payload(domains: &[String], profile: Option<&str>) -> Value {
 
 static ACME_REGISTRY: OnceLock<Mutex<HashMap<String, Arc<AcmeManager>>>> = OnceLock::new();
 
+#[cfg(test)]
+pub(crate) fn has_registered_manager_for_domain(domain: &str) -> bool {
+    let Some(reg) = ACME_REGISTRY.get() else {
+        return false;
+    };
+    let map = reg.lock().unwrap_or_else(|e| e.into_inner());
+    map.keys().any(|k| k.contains(domain))
+}
+
 /// Look up or create the process-wide `AcmeManager` for `cfg`, starting its
 /// background obtain/renewal loop when called inside a Tokio runtime.
 pub fn manager_for(cfg: AcmeConfig) -> Result<Arc<AcmeManager>> {

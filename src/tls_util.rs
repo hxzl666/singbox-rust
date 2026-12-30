@@ -1924,10 +1924,7 @@ pub enum SstpTlsServer {
     },
 }
 
-/// Strictly validate an MS-SSTP inbound `tls` object without falling back to
-/// ephemeral self-signed certs: requires `enabled != false`, forbids REALITY and
-/// uTLS, and requires either ACME or a valid static certificate + private key pair.
-pub fn build_sstp_tls_server(cfg: &Value, ctx: &str) -> Result<SstpTlsServer> {
+fn validate_sstp_tls_common(cfg: &Value, ctx: &str) -> Result<()> {
     if !cfg.is_object() {
         return Err(anyhow!("{ctx}: tls must be a JSON object"));
     }
@@ -1939,11 +1936,10 @@ pub fn build_sstp_tls_server(cfg: &Value, ctx: &str) -> Result<SstpTlsServer> {
     if cfg.get("enabled") == Some(&Value::Bool(false)) || !tls_enabled_strict(cfg)? {
         return Err(anyhow!("{ctx}: tls must be enabled (enabled != false)"));
     }
-    if let Some(acme_cfg) = crate::acme::AcmeConfig::parse(cfg)? {
-        let mgr = crate::acme::manager_for(acme_cfg)?;
-        let alpn = alpn_list_strict(cfg)?;
-        return Ok(SstpTlsServer::Acme { mgr, alpn });
-    }
+    Ok(())
+}
+
+fn build_sstp_static_tls_server(cfg: &Value, ctx: &str) -> Result<SstpTlsServer> {
     let cert_pem = pem_from_cfg(cfg, "certificate", "certificate_path")?
         .ok_or_else(|| anyhow!("{ctx}: tls requires certificate/certificate_path (or acme)"))?;
     let key_pem = pem_from_cfg(cfg, "key", "key_path")?
@@ -1983,9 +1979,28 @@ pub fn build_sstp_tls_server(cfg: &Value, ctx: &str) -> Result<SstpTlsServer> {
     })
 }
 
-/// Validate an MS-SSTP inbound `tls` object eagerly during `check`.
+/// Strictly build an MS-SSTP inbound `tls` server without falling back to
+/// ephemeral self-signed certs: requires `enabled != false`, forbids REALITY and
+/// uTLS, and requires either ACME or a valid static certificate + private key pair.
+pub fn build_sstp_tls_server(cfg: &Value, ctx: &str) -> Result<SstpTlsServer> {
+    validate_sstp_tls_common(cfg, ctx)?;
+    if let Some(acme_cfg) = crate::acme::AcmeConfig::parse(cfg)? {
+        let alpn = alpn_list_strict(cfg)?;
+        let mgr = crate::acme::manager_for(acme_cfg)?;
+        return Ok(SstpTlsServer::Acme { mgr, alpn });
+    }
+    build_sstp_static_tls_server(cfg, ctx)
+}
+
+/// Validate an MS-SSTP inbound `tls` object eagerly during `check` WITHOUT
+/// triggering side effects such as spawning an ACME background manager.
 pub fn validate_sstp_server_tls(cfg: &Value, ctx: &str) -> Result<()> {
-    build_sstp_tls_server(cfg, ctx).map(|_| ())
+    validate_sstp_tls_common(cfg, ctx)?;
+    if crate::acme::AcmeConfig::parse(cfg)?.is_some() {
+        let _ = alpn_list_strict(cfg)?;
+        return Ok(());
+    }
+    build_sstp_static_tls_server(cfg, ctx).map(|_| ())
 }
 
 /// Accept one TLS connection on an [`SstpTlsServer`] and return `(tls_stream, leaf_cert_der)`.

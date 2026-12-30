@@ -798,16 +798,12 @@ fn parse_ipv4_pool_cidr(raw: &str, ctx: &str) -> Result<Ipv4PoolCidr> {
     let prefix: u8 = pfx_str
         .parse()
         .map_err(|_| anyhow!("{ctx}: invalid IPv4 prefix in address_pool '{raw}'"))?;
-    if prefix > 30 {
+    if !(8..=30).contains(&prefix) {
         return Err(anyhow!(
-            "{ctx}: IPv4 address_pool '{raw}' prefix /{prefix} has no allocatable client host addresses (must be <= /30)"
+            "{ctx}: IPv4 address_pool '{raw}' prefix /{prefix} is out of allowed range /8..=/30"
         ));
     }
-    let mask: u32 = if prefix == 0 {
-        0
-    } else {
-        u32::MAX << (32 - prefix)
-    };
+    let mask: u32 = u32::MAX << (32 - prefix);
     let ip_u32 = u32::from(ip);
     let network = ip_u32 & mask;
     let broadcast = network | !mask;
@@ -855,16 +851,12 @@ fn parse_ipv6_pool_cidr(raw: &str, ctx: &str) -> Result<Ipv6PoolCidr> {
     let prefix: u8 = pfx_str
         .parse()
         .map_err(|_| anyhow!("{ctx}: invalid IPv6 prefix in address_pool '{raw}'"))?;
-    if prefix > 120 {
+    if !(8..=120).contains(&prefix) {
         return Err(anyhow!(
-            "{ctx}: IPv6 address_pool '{raw}' prefix /{prefix} too small (must be <= /120)"
+            "{ctx}: IPv6 address_pool '{raw}' prefix /{prefix} is out of allowed range /8..=/120"
         ));
     }
-    let mask: u128 = if prefix == 0 {
-        0
-    } else {
-        u128::MAX << (128 - prefix)
-    };
+    let mask: u128 = u128::MAX << (128 - prefix);
     let ip_u128 = u128::from(ip);
     let network = ip_u128 & mask;
     let host_max = network | !mask;
@@ -1383,13 +1375,28 @@ pub(crate) async fn run_client_handshake(
     let mut call_connected_sent = false;
     let mut local_v4: Option<Ipv4Addr> = None;
     let mut local_v6: Option<Ipv6Addr> = None;
+    let mut ipv6_wait_deadline: Option<tokio::time::Instant> = None;
     let mut buffered_ip_packets: Vec<Vec<u8>> = Vec::new();
     let mut retransmit_tick = tokio::time::interval(Duration::from_secs(1));
     retransmit_tick.tick().await;
 
     let handshake_res: Result<()> = tokio::time::timeout(Duration::from_secs(25), async {
         loop {
+            let v6_grace_sleep = async {
+                if let Some(dl) = ipv6_wait_deadline {
+                    tokio::time::sleep_until(dl).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            };
             tokio::select! {
+                _ = v6_grace_sleep => {
+                    tracing::warn!(
+                        "sstp outbound '{}': IPv6CP did not complete within 3s after IPCP; continuing with IPv4 only",
+                        cfg.tag
+                    );
+                    return Ok(());
+                }
                 _ = retransmit_tick.tick() => {
                     for ev in ppp.poll_timeout(std::time::Instant::now()) {
                         match ev {
@@ -1401,6 +1408,10 @@ pub(crate) async fn run_client_handshake(
                             }
                             _ => {}
                         }
+                    }
+                    let ipv6_settled = !cfg.ipv6 || local_v6.is_some() || ppp.ipv6_rejected();
+                    if call_connected_sent && local_v4.is_some() && ipv6_settled {
+                        return Ok(());
                     }
                 }
                 frame_res = reader.read_frame() => {
@@ -1442,7 +1453,12 @@ pub(crate) async fn run_client_handshake(
                                         );
                                     }
                                     PppEvent::Ipv6cpUp(v6) => {
-                                        local_v6 = Some(crate::ppp::iid_to_link_local(v6.local_iid));
+                                        let ll = crate::ppp::iid_to_link_local(v6.local_iid);
+                                        local_v6 = Some(ll);
+                                        tracing::info!(
+                                            "sstp outbound '{}': IPv6CP up local={ll}",
+                                            cfg.tag
+                                        );
                                     }
                                     PppEvent::IpPacket { payload, .. } => {
                                         buffered_ip_packets.push(payload);
@@ -1452,8 +1468,16 @@ pub(crate) async fn run_client_handshake(
                                     }
                                 }
                             }
+                            let ipv6_settled =
+                                !cfg.ipv6 || local_v6.is_some() || ppp.ipv6_rejected();
                             if call_connected_sent && local_v4.is_some() {
-                                return Ok(());
+                                if ipv6_settled {
+                                    return Ok(());
+                                }
+                                if ipv6_wait_deadline.is_none() {
+                                    ipv6_wait_deadline =
+                                        Some(tokio::time::Instant::now() + Duration::from_secs(3));
+                                }
                             }
                         }
                         SstpFrame::Control { msg_type: SSTP_MSG_ECHO_REQUEST, .. } => {
@@ -1628,30 +1652,46 @@ impl SstpOutbound {
         if let Some(detour) = &self.detour {
             return detour.dial_tcp(&self.cfg.server).await;
         }
-        let server_sa = match &self.cfg.server {
-            Addr::Socket(sa) => *sa,
-            Addr::Domain(host, port) => self
-                .bootstrap_resolver
-                .resolve(host, *port)
-                .await?
-                .into_iter()
-                .next()
-                .ok_or_else(|| {
-                    anyhow!(
+        let addrs: Vec<SocketAddr> = match &self.cfg.server {
+            Addr::Socket(sa) => vec![*sa],
+            Addr::Domain(host, port) => {
+                let list = self.bootstrap_resolver.resolve(host, *port).await?;
+                if list.is_empty() {
+                    return Err(anyhow!(
                         "sstp outbound '{}': bootstrap dns returned no addresses for '{host}'",
                         self.cfg.tag
-                    )
-                })?,
+                    ));
+                }
+                list
+            }
         };
-        let tcp = crate::core::connect_tcp(server_sa).await?;
-        Ok(Box::pin(tcp))
+        let mut last_err: Option<anyhow::Error> = None;
+        for server_sa in addrs {
+            match crate::core::connect_tcp(server_sa).await {
+                Ok(tcp) => return Ok(Box::pin(tcp)),
+                Err(e) => {
+                    tracing::debug!(
+                        "sstp outbound '{}': tcp connect to {server_sa} failed: {e}",
+                        self.cfg.tag
+                    );
+                    last_err = Some(e);
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| {
+            anyhow!(
+                "sstp outbound '{}': failed to connect to server",
+                self.cfg.tag
+            )
+        }))
     }
 
-    async fn ensure_stack(&self) -> Result<StackHandle> {
+    async fn ensure_stack_with_ipv6(&self) -> Result<(StackHandle, bool)> {
         let mut guard = self.session.lock().await;
         if let Some(active) = guard.as_ref() {
             if !active.dead.load(Ordering::Acquire) {
-                return Ok(active.stack.clone());
+                let ipv6_active = self.cfg.ipv6 && active.local_ips.iter().any(|ip| ip.is_ipv6());
+                return Ok((active.stack.clone(), ipv6_active));
             }
             tracing::info!(
                 "sstp outbound '{}': previous session dead; reconnecting",
@@ -1669,13 +1709,14 @@ impl SstpOutbound {
         .await?;
         let (stack, dead, local_ips, shutdown_tx) =
             run_client_handshake(tls, &leaf_cert_der, &self.cfg).await?;
+        let ipv6_active = self.cfg.ipv6 && local_ips.iter().any(|ip| ip.is_ipv6());
         *guard = Some(ActiveSstpSession {
             stack: stack.clone(),
             dead,
             local_ips,
             shutdown_tx: Some(shutdown_tx),
         });
-        Ok(stack)
+        Ok((stack, ipv6_active))
     }
 
     /// Return the negotiated tunnel IP addresses for the active session, if any.
@@ -1693,10 +1734,15 @@ impl SstpOutbound {
         *guard = None;
     }
 
-    async fn resolve_dest(&self, dest: &Addr, ctx: &DialContext) -> Result<SocketAddr> {
+    async fn resolve_dest(
+        &self,
+        dest: &Addr,
+        ctx: &DialContext,
+        ipv6_active: bool,
+    ) -> Result<SocketAddr> {
         resolve_sstp_target(
             &self.cfg.tag,
-            self.cfg.ipv6,
+            ipv6_active,
             self.dns.lock().ok().and_then(|g| g.clone()).as_ref(),
             dest,
             ctx,
@@ -1805,8 +1851,8 @@ impl Outbound for SstpOutbound {
 
     async fn dial_tcp_ctx(&self, dest: &Addr, ctx: &DialContext) -> Result<BoxStream> {
         ctx.constraint.check_tunnel(&self.cfg.tag)?;
-        let stack = self.ensure_stack().await?;
-        let target = self.resolve_dest(dest, ctx).await?;
+        let (stack, ipv6_active) = self.ensure_stack_with_ipv6().await?;
+        let target = self.resolve_dest(dest, ctx, ipv6_active).await?;
         match stack.dial_tcp(target).await {
             Ok(s) => Ok(s),
             Err(e) => {
@@ -1829,14 +1875,14 @@ impl Outbound for SstpOutbound {
 
     async fn dial_udp_ctx(&self, dest: &Addr, ctx: &DialContext) -> Result<Box<dyn UdpSession>> {
         ctx.constraint.check_tunnel(&self.cfg.tag)?;
-        let stack = self.ensure_stack().await?;
-        let _ = self.resolve_dest(dest, ctx).await?;
+        let (stack, ipv6_active) = self.ensure_stack_with_ipv6().await?;
+        let _ = self.resolve_dest(dest, ctx, ipv6_active).await?;
         let udp = stack.dial_udp().await?;
         let dns = self.dns.lock().ok().and_then(|g| g.clone());
         Ok(Box::new(SstpConstrainedUdpSession {
             inner: udp,
             tag: self.cfg.tag.clone(),
-            ipv6: self.cfg.ipv6,
+            ipv6: ipv6_active,
             dns,
             ctx: ctx.clone(),
         }))
@@ -1857,10 +1903,30 @@ struct PoolInner {
     active_sessions: usize,
 }
 
-/// Atomic per-inbound client address lease pool with hard session cap.
+/// Atomic per-inbound client address lease pool with hard session cap
+/// and separate pre-authentication concurrency protection.
 pub struct SessionAddressPool {
     inner: std::sync::Mutex<PoolInner>,
+    pre_auth_sem: Arc<tokio::sync::Semaphore>,
     spoof_drops: AtomicU64,
+}
+
+fn count_pool_hosts_u32(first: u32, last: u32, gw: u32) -> usize {
+    if last < first {
+        return 0;
+    }
+    let total = (last as u64) - (first as u64) + 1;
+    let gw_inside = u64::from(gw >= first && gw <= last);
+    usize::try_from(total - gw_inside).unwrap_or(usize::MAX)
+}
+
+fn count_pool_hosts_u128(first: u128, last: u128, gw: u128) -> usize {
+    if last < first {
+        return 0;
+    }
+    let total = last - first + 1;
+    let gw_inside = u128::from(gw >= first && gw <= last);
+    usize::try_from(total - gw_inside).unwrap_or(usize::MAX)
 }
 
 /// RAII lease guard returned by [`SessionAddressPool::allocate`].
@@ -1892,11 +1958,16 @@ impl SessionAddressPool {
         v6_pool: Option<Ipv6PoolCidr>,
         max_sessions: usize,
     ) -> Arc<Self> {
-        let gw4 = u32::from(v4_pool.gateway);
-        let total_v4_hosts = (v4_pool.first_client..=v4_pool.last_client)
-            .filter(|ip| *ip != gw4)
-            .count();
-        let effective_max = max_sessions.min(total_v4_hosts);
+        let total_v4_hosts = count_pool_hosts_u32(
+            v4_pool.first_client,
+            v4_pool.last_client,
+            u32::from(v4_pool.gateway),
+        );
+        let total_v6_hosts = v6_pool.map_or(usize::MAX, |v6p| {
+            count_pool_hosts_u128(v6p.first_client, v6p.last_client, u128::from(v6p.gateway))
+        });
+        let effective_max = max_sessions.min(total_v4_hosts).min(total_v6_hosts);
+        let pre_auth_limit = effective_max.saturating_mul(4).clamp(64, 4096);
         Arc::new(Self {
             inner: std::sync::Mutex::new(PoolInner {
                 v4_pool,
@@ -1906,8 +1977,22 @@ impl SessionAddressPool {
                 max_sessions: effective_max,
                 active_sessions: 0,
             }),
+            pre_auth_sem: Arc::new(tokio::sync::Semaphore::new(pre_auth_limit)),
             spoof_drops: AtomicU64::new(0),
         })
+    }
+
+    /// Acquire a lightweight pre-authentication connection slot so unauthenticated
+    /// connections cannot exhaust the IP address pool before PPP Auth succeeds.
+    pub fn try_acquire_pre_auth(&self) -> Result<tokio::sync::OwnedSemaphorePermit> {
+        self.pre_auth_sem
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| anyhow!("sstp pre-auth concurrency limit reached"))
+    }
+
+    pub fn max_sessions(&self) -> usize {
+        self.inner.lock().map(|g| g.max_sessions).unwrap_or(0)
     }
 
     pub fn allocate(self: &Arc<Self>) -> Result<IpLeaseGuard> {
@@ -2031,6 +2116,7 @@ pub(crate) async fn handle_sstp_server_session(
     router: Arc<Router>,
     peer_addr: SocketAddr,
 ) -> Result<()> {
+    let mut pre_auth_permit = Some(pool.try_acquire_pre_auth()?);
     let cert_hashes = CertHashes::from_leaf_der(&leaf_cert_der)?;
     let (rd, mut wr) = tokio::io::split(tls);
     let mut reader = SstpStreamReader::new(rd);
@@ -2080,15 +2166,6 @@ pub(crate) async fn handle_sstp_server_session(
     .await
     .map_err(|_| anyhow!("sstp inbound '{}': CALL_CONNECT_REQUEST timeout", cfg.tag))??;
 
-    // Allocate atomic per-session IP lease (RAII guard releases on any exit path).
-    let lease = match pool.allocate() {
-        Ok(l) => l,
-        Err(e) => {
-            let _ = write_all_flushed(&mut wr, &build_call_abort()).await;
-            return Err(e);
-        }
-    };
-
     let server_nonce: [u8; 32] = rand::random();
     write_all_flushed(
         &mut wr,
@@ -2096,17 +2173,9 @@ pub(crate) async fn handle_sstp_server_session(
     )
     .await?;
 
-    // 3. Drive server-side PPP (LCP -> Auth -> IPCP/IPv6CP) + mandatory Crypto Binding gate
-    let ipcp_server = IpcpServerConfig {
-        server_ip: lease.server_v4,
-        client_ip: lease.client_v4,
-        primary_dns: cfg.dns.first().copied(),
-        secondary_dns: cfg.dns.get(1).copied(),
-    };
-    let ipv6cp_server = match (lease.server_v6, lease.client_v6) {
-        (Some(s6), Some(c6)) => Some((ipv6_to_iid(s6), ipv6_to_iid(c6))),
-        _ => None,
-    };
+    // 3. Drive server-side PPP (LCP -> Auth -> [deferred IP lease] -> IPCP/IPv6CP)
+    //    + mandatory Crypto Binding gate. Address pool allocation is strictly deferred
+    //    until PPP authentication succeeds so unauthenticated peers cannot exhaust small pools.
     let mut ppp = PppEngine::new(PppConfig {
         role: PppRole::Server,
         mru: cfg.mtu,
@@ -2115,9 +2184,9 @@ pub(crate) async fn handle_sstp_server_session(
             users: cfg.users.clone(),
             server_name: cfg.tag.clone(),
         },
-        enable_ipv6: ipv6cp_server.is_some(),
-        ipcp_server: Some(ipcp_server),
-        ipv6cp_server,
+        enable_ipv6: false,
+        ipcp_server: None,
+        ipv6cp_server: None,
         ccp_policy: CcpPolicy::ProtocolReject,
     });
 
@@ -2127,6 +2196,7 @@ pub(crate) async fn handle_sstp_server_session(
         }
     }
 
+    let mut lease: Option<IpLeaseGuard> = None;
     let mut auth_result: Option<PppAuthResult> = None;
     let mut crypto_binding_verified = false;
     let mut ipcp_up = false;
@@ -2173,9 +2243,9 @@ pub(crate) async fn handle_sstp_server_session(
                 _ = ka_tick.tick(), if !need_handshake => {
                     if missed_echoes >= 3 {
                         tracing::warn!(
-                            "sstp inbound '{}': keepalive timeout for {} ({peer_addr})",
+                            "sstp inbound '{}': keepalive timeout for {:?} ({peer_addr})",
                             cfg.tag,
-                            lease.client_v4
+                            lease.as_ref().map(|l| l.client_v4)
                         );
                         let _ = write_all_flushed(&mut wr, &build_call_disconnect()).await;
                         break;
@@ -2217,14 +2287,39 @@ pub(crate) async fn handle_sstp_server_session(
                                         write_all_flushed(&mut wr, &encode_sstp_data(&f)?).await?;
                                     }
                                     PppEvent::Authenticated(res) => {
+                                        // Allocate atomic per-session IP lease ONLY after PPP authentication succeeds.
+                                        let allocated = match pool.allocate() {
+                                            Ok(l) => l,
+                                            Err(e) => {
+                                                let _ = write_all_flushed(&mut wr, &build_call_abort()).await;
+                                                return Err(e);
+                                            }
+                                        };
+                                        pre_auth_permit = None;
+                                        let ipcp_server = IpcpServerConfig {
+                                            server_ip: allocated.server_v4,
+                                            client_ip: allocated.client_v4,
+                                            primary_dns: cfg.dns.first().copied(),
+                                            secondary_dns: cfg.dns.get(1).copied(),
+                                        };
+                                        let ipv6cp_server = match (allocated.server_v6, allocated.client_v6) {
+                                            (Some(s6), Some(c6)) => Some((ipv6_to_iid(s6), ipv6_to_iid(c6))),
+                                            _ => None,
+                                        };
                                         tracing::info!(
                                             "sstp inbound '{}': user '{}' authenticated via {:?} (lease {})",
                                             cfg.tag,
                                             res.username,
                                             res.method,
-                                            lease.client_v4
+                                            allocated.client_v4
                                         );
+                                        lease = Some(allocated);
                                         auth_result = Some(res);
+                                        for net_ev in ppp.configure_server_network(ipcp_server, ipv6cp_server) {
+                                            if let PppEvent::SendFrame(f) = net_ev {
+                                                write_all_flushed(&mut wr, &encode_sstp_data(&f)?).await?;
+                                            }
+                                        }
                                     }
                                     PppEvent::IpcpUp(_) => {
                                         ipcp_up = true;
@@ -2241,13 +2336,17 @@ pub(crate) async fn handle_sstp_server_session(
                                             let _ = write_all_flushed(&mut wr, &build_call_abort()).await;
                                             bail!("sstp inbound: IP data before crypto binding verification");
                                         }
+                                        let Some(lease_ref) = lease.as_ref() else {
+                                            let _ = write_all_flushed(&mut wr, &build_call_abort()).await;
+                                            bail!("sstp inbound: IP data without active address lease");
+                                        };
                                         // Source-IP anti-spoofing ACL
-                                        if !validate_client_source_ip(&lease, is_ipv6, &payload) {
+                                        if !validate_client_source_ip(lease_ref, is_ipv6, &payload) {
                                             let drops = pool.record_spoof_drop();
                                             tracing::warn!(
                                                 "sstp inbound '{}': dropped spoofed IP packet from lease {} (total drops={drops})",
                                                 cfg.tag,
-                                                lease.client_v4
+                                                lease_ref.client_v4
                                             );
                                             continue;
                                         }
@@ -2257,9 +2356,9 @@ pub(crate) async fn handle_sstp_server_session(
                                     }
                                     PppEvent::Terminated(reason) => {
                                         tracing::info!(
-                                            "sstp inbound '{}': session {} PPP terminated ({reason})",
+                                            "sstp inbound '{}': session {:?} PPP terminated ({reason})",
                                             cfg.tag,
-                                            lease.client_v4
+                                            lease.as_ref().map(|l| l.client_v4)
                                         );
                                         let _ = write_all_flushed(&mut wr, &build_call_disconnect()).await;
                                         return Ok(());
@@ -2291,11 +2390,11 @@ pub(crate) async fn handle_sstp_server_session(
                                 Ok(proto) => {
                                     crypto_binding_verified = true;
                                     tracing::info!(
-                                        "sstp inbound '{}': Crypto Binding verified ({:?}) for user '{}' ({})",
+                                        "sstp inbound '{}': Crypto Binding verified ({:?}) for user '{}' ({:?})",
                                         cfg.tag,
                                         proto,
                                         auth.username,
-                                        lease.client_v4
+                                        lease.as_ref().map(|l| l.client_v4)
                                     );
                                 }
                                 Err(e) => {
@@ -2381,6 +2480,7 @@ pub(crate) async fn handle_sstp_server_session(
         let _ = h.await;
     }
     drop(lease);
+    drop(pre_auth_permit);
     result
 }
 
@@ -2451,7 +2551,7 @@ pub async fn serve_inbound(v: Value, router: Arc<Router>) -> Result<()> {
         bind_addr,
         cfg.auth_policy,
         cfg.ipv4_pool.gateway,
-        cfg.max_sessions
+        pool.max_sessions()
     );
     serve_inbound_listener(listener, cfg, tls_server, pool, router).await
 }
