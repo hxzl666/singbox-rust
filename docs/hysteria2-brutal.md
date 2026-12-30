@@ -46,7 +46,8 @@ Negotiated rate = target goodput (`bps = rate_bps / 8` bytes/s). Loss
 compensation is `comp = 1 / ack_rate`, with `ack_rate` floored at `0.8`,
 so `comp <= 1.25`.
 
-The vendored `crates/quinn-proto` (`0.11.19`, patched with ~50 lines,
+The vendored `crates/quinn-proto` (`0.11.19`, patched with `+175/-19`
+lines across 5 files — `+118/-7` non-test and `+57/-12` `#[cfg(test)]`,
 100% compatible with stock `quinn 0.11.12`) decouples transport pacing
 from `window()`:
 
@@ -73,10 +74,13 @@ from `window()`:
 - **RTT**: uses quinn's smoothed RTT (`rtt.get()`) directly per ACK with
   no artificial `1ms` lower clamp (pre-sample fallback `100ms`, upper
   safety cap `10s`).
-- **Hot-path locking**: `Hy2CcState` holds only atomic `rate_bps` and
-  `generation`; `Brutal` owns `AckRateEstimator` and cached `ack_rate`
-  locally, so `window()`, `pacing_rate()`, and `metrics()` perform zero
-  mutex acquisitions and zero clock syscalls.
+- **Hot-path locking**: `Hy2CcState` uses a lock-free seqlock (`seq` +
+  `rate_bps`) so `Brutal` reads `(rate_bps, generation)` as an atomic
+  snapshot on `window()`, `pacing_rate()`, `metrics()`, and
+  `initial_window()` (preventing concurrent `set()` from ever pairing a
+  new rate with a stale `ack_rate`); `Brutal` owns `AckRateEstimator`
+  and cached `ack_rate` locally, performing zero mutex acquisitions and
+  zero clock syscalls on hot-path queries.
 
 ## ACK-rate estimator
 
@@ -84,11 +88,16 @@ from `window()`:
 packet counting**:
 
 - `on_ack` increments `acked` by `1` per acknowledged ack-eliciting
-  packet (matching `quinn-proto`'s per-packet `on_packet_acked` callback).
+  packet on the current validated path (`info.ack_eliciting &&
+  self.path.challenge.is_none() && info.path_generation ==
+  self.path.generation()`, matching `quinn-proto`'s `on_packet_acked`).
 - `on_lost_packets` (added in vendored `quinn-proto`) increments `lost`
-  by the exact count of lost ack-eliciting packets in the batch,
-  excluding ACK-only packets so ACK and LOSS denominators are strictly
-  symmetric and small packets are never undercounted.
+  by the exact count of lost ack-eliciting packets in the batch under
+  the identical guard (`info.ack_eliciting &&
+  self.path.challenge.is_none() && info.path_generation ==
+  current_path_gen`), excluding ACK-only packets and
+  validating/previous-path packets so ACK and LOSS denominators are
+  strictly symmetric and small packets are never undercounted.
 - Samples older than 5s expire naturally; below **50 packets**
   (`ACK_RATE_MIN_SAMPLE_PACKETS`) compensation stays `1.0`.
 - `ack_rate` is floored at `0.8` (`comp <= 1.25`).
@@ -106,7 +115,7 @@ packet counting**:
 | 参数 | 上游 Brutal（`apernet/hysteria` / `sing-quic`） | 本实现（`src/quic_proto.rs` + `crates/quinn-proto`） | 状态 |
 |---|---|---|---|
 | 滑动窗结构 | 5 槽 × 1s 环形时间窗（`sec % 5`） | 5 槽 × 1s 环形时间窗（`BRUTAL_PKT_INFO_SLOT_COUNT = 5`） | 对齐 |
-| 包计数精度 | ACK/LOSS 均精确 +1/包 | `on_ack` 逐 ack-eliciting 包 +1，`on_lost_packets` 精确统计 ack-eliciting 丢包数（排除 ACK-only） | 对齐 |
+| 包计数精度 | ACK/LOSS 均精确 +1/包 | `on_ack` 与 `on_lost_packets` 共用严格对称守卫（`info.ack_eliciting && path.challenge.is_none() && info.path_generation == path.generation()`），逐包精确计数（排除 ACK-only 与迁移/旧路径包） | 对齐 |
 | 最小样本 | 50 精确包（不足时 `ackRate = 1.0`） | `ACK_RATE_MIN_SAMPLE_PACKETS = 50` 精确包 | 对齐 |
 | `ackRate` 下限 / `comp` | `0.8`（最大补偿 `1.25x`） | `ACK_RATE_FLOOR = 0.8`（最大补偿 `1.25x`） | 对齐 |
 | `cwnd` 公式 | `bps * smoothed_rtt * 2 / ackRate`（`2 * BDP * comp`，底线防零 RTT 饿死） | `max(4 * mtu, 2 * bps * smoothed_rtt / ack_rate)`（无 1ms 下限钳制；首采样前 100ms 兜底） | 对齐 |

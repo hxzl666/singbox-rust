@@ -52,6 +52,7 @@ pub use datagrams::{Datagrams, SendDatagramError};
 
 mod mtud;
 mod pacing;
+pub use pacing::Pacer;
 
 mod packet_builder;
 use packet_builder::PacketBuilder;
@@ -1613,9 +1614,13 @@ impl Connection {
     // high-latency handshakes
     fn on_packet_acked(&mut self, now: Instant, info: SentPacket) {
         self.remove_in_flight(&info);
-        if info.ack_eliciting && self.path.challenge.is_none() {
+        if info.ack_eliciting
+            && self.path.challenge.is_none()
+            && info.path_generation == self.path.generation()
+        {
             // Only pass ACKs to the congestion controller if we are not validating the current
-            // path, so as to ignore any ACKs from older paths still coming in.
+            // path and the packet belongs to the current path, so as to ignore any ACKs from older
+            // paths still coming in.
             self.path.congestion.on_ack(
                 now,
                 info.time_sent,
@@ -1774,11 +1779,13 @@ impl Connection {
                 lost_packets, size_of_lost_packets
             );
 
+            let current_path_gen = self.path.generation();
+            let track_loss = self.path.challenge.is_none();
             let mut lost_ack_eliciting_packets: u64 = 0;
             let mut lost_ack_eliciting_bytes: u64 = 0;
             for &packet in &lost_packets {
                 let info = self.spaces[pn_space].take(packet).unwrap(); // safe: lost_packets is populated just above
-                if info.ack_eliciting {
+                if info.ack_eliciting && track_loss && info.path_generation == current_path_gen {
                     lost_ack_eliciting_packets += 1;
                     lost_ack_eliciting_bytes += u64::from(info.size);
                 }

@@ -76,9 +76,11 @@ pub trait Controller: Send + Sync {
 
     /// Exact count of newly lost ack-eliciting packets detected in a loss batch.
     ///
-    /// Mirrors `on_ack` (which only fires for `ack_eliciting` packets) so
-    /// packet-based controllers do not need to estimate packet counts from
-    /// aggregated `lost_bytes`.
+    /// Strictly symmetric with `on_ack`: only counts newly lost packets with
+    /// `info.ack_eliciting`, matching the current path generation
+    /// (`info.path_generation == self.path.generation()`), while not validating
+    /// the path (`self.path.challenge.is_none()`), so packet-based controllers
+    /// do not need to estimate packet counts from aggregated `lost_bytes`.
     #[allow(unused_variables)]
     fn on_lost_packets(
         &mut self,

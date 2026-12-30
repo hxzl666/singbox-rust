@@ -49,6 +49,8 @@ pub use crate::connection::{
     SendDatagramError, SendStream, ShouldTransmit, StreamEvent, Streams, UdpStats, WriteError,
     Written,
 };
+#[doc(hidden)]
+pub use crate::connection::Pacer;
 #[cfg(feature = "qlog")]
 pub use connection::qlog::QlogStream;
 
