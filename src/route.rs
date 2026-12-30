@@ -38,8 +38,10 @@
 //!   on-disk cache file is not implemented.
 //! - Process rules require Linux procfs access to the source socket and process
 //!   (`/proc/net/*` + `/proc/<pid>/fd` + `/proc/<pid>/exe`, offloaded via
-//!   `spawn_blocking` with a bounded short-TTL inode cache); lookup failures simply do not
-//!   match. On non-Linux platforms the lookup warns once and returns `None`. Process
+//!   `spawn_blocking` with a bounded short-TTL inode cache and a global concurrency cap
+//!   of 4 in-flight scans); lookup failures or over-cap saturation fast-degrade to
+//!   unmatched without blocking connections. On non-Linux platforms the lookup warns once
+//!   and returns `None`. Process
 //!   lookup runs automatically when any route rule or rule_set references a process field,
 //!   or unconditionally when `route.find_process: true` (matching upstream sing-box).
 //!   Approximation: uses procfs scan rather than netlink `SOCK_DIAG`.
@@ -63,13 +65,168 @@ use std::collections::HashMap;
 use std::fmt;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream as StdTcpStream, ToSocketAddrs};
-use std::sync::{Arc, Condvar, Mutex, RwLock, Weak};
-use std::time::Duration;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock, Weak};
+use std::time::{Duration, Instant};
 
 const MAX_DECOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
 const MAX_SRS_COUNT: usize = 4_000_000;
 const MAX_HTTP_BODY_BYTES: usize = 64 * 1024 * 1024;
 const MAX_HTTP_REDIRECTS: usize = 5;
+
+/// Global cap on concurrent blocking procfs process lookups across all routers.
+/// Cache misses may scan `/proc/<pid>/fd`, so bounding in-flight `spawn_blocking`
+/// scans prevents blocking-pool saturation during connection bursts. When all
+/// permits are busy, additional connections fast-degrade to unmatched (`None`)
+/// without stalling.
+const MAX_CONCURRENT_PROCESS_LOOKUPS: usize = 4;
+/// Minimum interval between repeated saturation warnings so burst traffic does
+/// not flood logs.
+const PROCESS_LOOKUP_WARN_INTERVAL: Duration = Duration::from_secs(30);
+
+#[derive(Clone, Debug)]
+struct ProcessLookupLimiter {
+    inflight: Arc<AtomicUsize>,
+    limit: usize,
+}
+
+struct ProcessLookupPermit {
+    inflight: Arc<AtomicUsize>,
+}
+
+impl ProcessLookupLimiter {
+    #[cfg(test)]
+    fn new(limit: usize) -> Self {
+        Self {
+            inflight: Arc::new(AtomicUsize::new(0)),
+            limit,
+        }
+    }
+
+    fn global() -> Self {
+        static GLOBAL_INFLIGHT: OnceLock<Arc<AtomicUsize>> = OnceLock::new();
+        Self {
+            inflight: Arc::clone(GLOBAL_INFLIGHT.get_or_init(|| Arc::new(AtomicUsize::new(0)))),
+            limit: MAX_CONCURRENT_PROCESS_LOOKUPS,
+        }
+    }
+
+    #[cfg(test)]
+    fn inflight(&self) -> usize {
+        self.inflight.load(Ordering::Acquire)
+    }
+
+    fn try_acquire(&self) -> Option<ProcessLookupPermit> {
+        let mut cur = self.inflight.load(Ordering::Acquire);
+        loop {
+            if cur >= self.limit {
+                return None;
+            }
+            match self.inflight.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    return Some(ProcessLookupPermit {
+                        inflight: Arc::clone(&self.inflight),
+                    });
+                }
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+}
+
+impl Drop for ProcessLookupPermit {
+    fn drop(&mut self) {
+        self.inflight.fetch_sub(1, Ordering::Release);
+    }
+}
+
+struct WarnRateState {
+    last_warn: Option<Instant>,
+    suppressed: u64,
+}
+
+struct WarnRateLimiter {
+    state: Mutex<WarnRateState>,
+    interval: Duration,
+}
+
+impl WarnRateLimiter {
+    fn new(interval: Duration) -> Self {
+        Self {
+            state: Mutex::new(WarnRateState {
+                last_warn: None,
+                suppressed: 0,
+            }),
+            interval,
+        }
+    }
+
+    /// Returns `Some(suppressed_since_last)` when a warning should be emitted,
+    /// or `None` when suppressed inside `interval`.
+    fn check(&self, now: Instant) -> Option<u64> {
+        let mut guard = match self.state.lock() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        };
+        let allow = match guard.last_warn {
+            None => true,
+            Some(prev) => now.saturating_duration_since(prev) >= self.interval,
+        };
+        if allow {
+            let suppressed = guard.suppressed;
+            guard.suppressed = 0;
+            guard.last_warn = Some(now);
+            Some(suppressed)
+        } else {
+            guard.suppressed = guard.suppressed.saturating_add(1);
+            None
+        }
+    }
+}
+
+fn warn_process_lookup_saturated(limit: usize) {
+    static WARN_LIMITER: OnceLock<WarnRateLimiter> = OnceLock::new();
+    let limiter = WARN_LIMITER.get_or_init(|| WarnRateLimiter::new(PROCESS_LOOKUP_WARN_INTERVAL));
+    if let Some(suppressed) = limiter.check(Instant::now()) {
+        tracing::warn!(
+            limit,
+            suppressed,
+            "process lookup concurrency cap reached; skipping procfs scan so connection degrades to unmatched without blocking"
+        );
+    }
+}
+
+/// Run a blocking process lookup under `limiter`.
+///
+/// Acquires a permit *before* spawning onto Tokio's blocking pool and moves the
+/// RAII permit into the `spawn_blocking` closure so the permit covers the entire
+/// procfs scan (and stays held until the blocking scan returns even if the
+/// awaiting future is cancelled). When permits are exhausted, fast-degrades to
+/// `None` without blocking the connection.
+async fn run_bounded_process_lookup<F>(
+    limiter: &ProcessLookupLimiter,
+    lookup: F,
+) -> Option<crate::process::ProcessInfo>
+where
+    F: FnOnce() -> Option<crate::process::ProcessInfo> + Send + 'static,
+{
+    let Some(permit) = limiter.try_acquire() else {
+        warn_process_lookup_saturated(limiter.limit);
+        return None;
+    };
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        lookup()
+    })
+    .await
+    .ok()
+    .flatten()
+}
 
 // ============================================================================
 // Public Routing Types
@@ -134,6 +291,7 @@ pub struct Router {
     /// process rule exists (used there for logging). Process rules enable the
     /// lookup automatically.
     find_process: bool,
+    process_lookup_limiter: ProcessLookupLimiter,
     bg_stop: Arc<(Mutex<bool>, Condvar)>,
 }
 
@@ -830,6 +988,7 @@ impl Router {
                 rule_sets: Arc::new(RwLock::new(HashMap::new())),
                 clash_mode,
                 find_process: false,
+                process_lookup_limiter: ProcessLookupLimiter::global(),
                 bg_stop,
             });
         };
@@ -906,8 +1065,15 @@ impl Router {
             rule_sets,
             clash_mode,
             find_process,
+            process_lookup_limiter: ProcessLookupLimiter::global(),
             bg_stop,
         })
+    }
+
+    #[cfg(test)]
+    fn with_process_lookup_limiter(mut self, limiter: ProcessLookupLimiter) -> Self {
+        self.process_lookup_limiter = limiter;
+        self
     }
 
     /// Process lookup runs automatically when any route/rule_set matcher
@@ -985,12 +1151,11 @@ impl Router {
                 if !source.ip().is_unspecified() && source.port() != 0 {
                     let net_owned = network.clone();
                     let dest_owned = dest.clone();
-                    let found = tokio::task::spawn_blocking(move || {
-                        crate::process::find_process_info(&net_owned, source, Some(&dest_owned))
-                    })
-                    .await
-                    .ok()
-                    .flatten();
+                    let found =
+                        run_bounded_process_lookup(&self.process_lookup_limiter, move || {
+                            crate::process::find_process_info(&net_owned, source, Some(&dest_owned))
+                        })
+                        .await;
                     if let Some(info) = found {
                         if self.find_process {
                             tracing::debug!(
@@ -4495,5 +4660,191 @@ mod tests {
             RouteDecision::Outbound { outbound, .. } => assert_eq!(outbound.tag(), "proxy"),
             _ => panic!("expected proxy via live procfs process lookup"),
         }
+    }
+
+    #[test]
+    fn process_lookup_limiter_caps_concurrency_and_recovers_on_drop() {
+        let zero = ProcessLookupLimiter::new(0);
+        assert!(zero.try_acquire().is_none());
+        assert_eq!(zero.inflight(), 0);
+
+        let limiter = ProcessLookupLimiter::new(MAX_CONCURRENT_PROCESS_LOOKUPS);
+        let mut permits = Vec::with_capacity(MAX_CONCURRENT_PROCESS_LOOKUPS);
+        for expected in 1..=MAX_CONCURRENT_PROCESS_LOOKUPS {
+            permits.push(limiter.try_acquire().expect("permit within cap"));
+            assert_eq!(limiter.inflight(), expected);
+        }
+        assert!(limiter.try_acquire().is_none());
+        assert_eq!(limiter.inflight(), MAX_CONCURRENT_PROCESS_LOOKUPS);
+
+        // Dropping one permit frees exactly one slot.
+        permits.pop();
+        assert_eq!(limiter.inflight(), MAX_CONCURRENT_PROCESS_LOOKUPS - 1);
+        let recovered = limiter.try_acquire().expect("permit after release");
+        assert_eq!(limiter.inflight(), MAX_CONCURRENT_PROCESS_LOOKUPS);
+        assert!(limiter.try_acquire().is_none());
+
+        drop(recovered);
+        drop(permits);
+        assert_eq!(limiter.inflight(), 0);
+
+        // Verify saturation warning rate limiter suppresses bursts and reports count.
+        let warn_rl = WarnRateLimiter::new(Duration::from_secs(30));
+        let t0 = Instant::now();
+        assert_eq!(warn_rl.check(t0), Some(0));
+        assert_eq!(warn_rl.check(t0 + Duration::from_secs(1)), None);
+        assert_eq!(warn_rl.check(t0 + Duration::from_secs(10)), None);
+        assert_eq!(warn_rl.check(t0 + Duration::from_secs(30)), Some(2));
+        assert_eq!(warn_rl.check(t0 + Duration::from_secs(31)), None);
+    }
+
+    #[tokio::test]
+    async fn bounded_process_lookup_degrades_when_saturated_and_recovers_after_scan() {
+        use std::sync::mpsc;
+
+        let limiter = ProcessLookupLimiter::new(1);
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+
+        // Start a blocking lookup holding the single permit across spawn_blocking.
+        let lim1 = limiter.clone();
+        let scan_task = tokio::spawn(async move {
+            run_bounded_process_lookup(&lim1, move || {
+                entered_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                Some(crate::process::ProcessInfo {
+                    name: "scanner".into(),
+                    path: "/usr/bin/scanner".into(),
+                })
+            })
+            .await
+        });
+
+        // Wait until the blocking thread is actively inside the scan closure.
+        tokio::task::spawn_blocking(move || entered_rx.recv_timeout(Duration::from_secs(2)))
+            .await
+            .unwrap()
+            .expect("first scan should enter blocking closure");
+        assert_eq!(limiter.inflight(), 1);
+
+        // While the scan is in flight, a second lookup must fast-degrade to None
+        // without running its closure or blocking.
+        let ran = Arc::new(AtomicUsize::new(0));
+        let ran_clone = Arc::clone(&ran);
+        let degraded = tokio::time::timeout(
+            Duration::from_millis(200),
+            run_bounded_process_lookup(&limiter, move || {
+                ran_clone.fetch_add(1, Ordering::SeqCst);
+                Some(crate::process::ProcessInfo {
+                    name: "blocked".into(),
+                    path: "/usr/bin/blocked".into(),
+                })
+            }),
+        )
+        .await
+        .expect("saturated lookup must not block");
+        assert!(degraded.is_none());
+        assert_eq!(ran.load(Ordering::SeqCst), 0);
+        assert_eq!(limiter.inflight(), 1);
+
+        // Cancelling the awaiting task does NOT release the permit early while the
+        // blocking scan is still running.
+        scan_task.abort();
+        let _ = scan_task.await;
+        assert_eq!(limiter.inflight(), 1);
+
+        // Once the blocking scan finishes, the permit drops and new lookups succeed.
+        release_tx.send(()).unwrap();
+        for _ in 0..100 {
+            if limiter.inflight() == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(limiter.inflight(), 0);
+
+        let recovered = run_bounded_process_lookup(&limiter, || {
+            Some(crate::process::ProcessInfo {
+                name: "recovered".into(),
+                path: "/usr/bin/recovered".into(),
+            })
+        })
+        .await;
+        assert_eq!(
+            recovered,
+            Some(crate::process::ProcessInfo {
+                name: "recovered".into(),
+                path: "/usr/bin/recovered".into(),
+            })
+        );
+        assert_eq!(limiter.inflight(), 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn process_route_decision_degrades_when_lookup_cap_exhausted_and_recovers() {
+        use std::net::{TcpListener, TcpStream};
+
+        let exe_path = std::env::current_exe()
+            .expect("current_exe")
+            .to_string_lossy()
+            .into_owned();
+        let exe_name = std::path::Path::new(&exe_path)
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let server_addr = listener.local_addr().unwrap();
+        let _client = TcpStream::connect(server_addr).expect("connect loopback");
+        let (_accepted, client_src) = listener.accept().expect("accept loopback");
+
+        let limiter = ProcessLookupLimiter::new(1);
+        let router = Router::new(
+            &json!({
+                "route": {
+                    "final": "direct",
+                    "rules": [
+                        { "process_name": [&exe_name], "outbound": "proxy" }
+                    ]
+                }
+            }),
+            make_reg_with_proxy(),
+        )
+        .unwrap()
+        .with_process_lookup_limiter(limiter.clone());
+
+        let ctx = RouteContext {
+            network: "tcp".into(),
+            source: Some(client_src),
+            ..Default::default()
+        };
+
+        // 1. Exhaust the cap -> route_decision degrades immediately to unmatched ("direct").
+        let held = limiter.try_acquire().expect("saturate process lookup cap");
+        assert_eq!(limiter.inflight(), 1);
+        match router
+            .route_decision("socks-in", &Addr::Socket(server_addr), &ctx)
+            .await
+            .unwrap()
+        {
+            RouteDecision::Outbound { outbound, .. } => assert_eq!(outbound.tag(), "direct"),
+            _ => panic!("expected direct fallback when process lookup cap is exhausted"),
+        }
+        assert_eq!(limiter.inflight(), 1);
+
+        // 2. Release the permit -> route_decision recovers and matches process_name ("proxy").
+        drop(held);
+        assert_eq!(limiter.inflight(), 0);
+        match router
+            .route_decision("socks-in", &Addr::Socket(server_addr), &ctx)
+            .await
+            .unwrap()
+        {
+            RouteDecision::Outbound { outbound, .. } => assert_eq!(outbound.tag(), "proxy"),
+            _ => panic!("expected proxy after process lookup permit release"),
+        }
+        assert_eq!(limiter.inflight(), 0);
     }
 }

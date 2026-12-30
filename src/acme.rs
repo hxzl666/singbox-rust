@@ -1395,53 +1395,186 @@ struct StoredCertMeta {
     not_after: i64,
 }
 
+const ACME_TMP_FILE_MAX_ATTEMPTS: usize = 32;
+
+struct AcmeTempFileGuard(Option<PathBuf>);
+
+impl AcmeTempFileGuard {
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for AcmeTempFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 fn ensure_dir_0700(path: &Path) -> Result<()> {
-    std::fs::create_dir_all(path)
-        .map_err(|e| anyhow!("create ACME directory {}: {e}", path.display()))?;
+    // Normalize trailing slashes / `.` so `symlink_metadata` inspects `path`
+    // itself rather than following a symlink leaf via POSIX trailing-slash rules.
+    let normalized: PathBuf = path.components().collect();
+    let check_path = if normalized.as_os_str().is_empty() {
+        path
+    } else {
+        normalized.as_path()
+    };
+
+    match std::fs::symlink_metadata(check_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                bail!(
+                    "refusing to use symlink as ACME directory: {}",
+                    check_path.display()
+                );
+            }
+            if !meta.is_dir() {
+                bail!(
+                    "ACME directory path exists and is not a directory: {}",
+                    check_path.display()
+                );
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::create_dir_all(check_path)
+                .map_err(|e| anyhow!("create ACME directory {}: {e}", check_path.display()))?;
+            let meta = std::fs::symlink_metadata(check_path)
+                .map_err(|e| anyhow!("inspect ACME directory {}: {e}", check_path.display()))?;
+            if meta.file_type().is_symlink() {
+                bail!(
+                    "refusing to use symlink as ACME directory: {}",
+                    check_path.display()
+                );
+            }
+            if !meta.is_dir() {
+                bail!(
+                    "ACME directory path exists and is not a directory: {}",
+                    check_path.display()
+                );
+            }
+        }
+        Err(e) => {
+            return Err(anyhow!(
+                "inspect ACME directory {}: {e}",
+                check_path.display()
+            ));
+        }
+    }
+
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).map_err(|e| {
-            anyhow!(
-                "set ACME directory permissions 0700 on {}: {e}",
-                path.display()
-            )
-        })?;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        // Open the directory fd with O_DIRECTORY | O_NOFOLLOW and apply fchmod
+        // on the fd so a symlink swap cannot redirect chmod to another target.
+        let dir = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(check_path)
+            .map_err(|e| anyhow!("open ACME directory {}: {e}", check_path.display()))?;
+        dir.set_permissions(std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| {
+                anyhow!(
+                    "set ACME directory permissions 0700 on {}: {e}",
+                    check_path.display()
+                )
+            })?;
     }
     Ok(())
 }
 
-static TMP_FILE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-fn write_file_atomic(path: &Path, content: &[u8], secret: bool) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        ensure_dir_0700(parent)?;
-    }
-    let seq = TMP_FILE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp = path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
+fn open_acme_tmp_file(candidate: &Path, secret: bool) -> std::io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::io::Write;
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        use std::os::unix::fs::OpenOptionsExt;
         let mode = if secret { 0o600 } else { 0o644 };
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(mode)
-            .open(&tmp)
-            .map_err(|e| anyhow!("open {}: {e}", tmp.display()))?;
-        f.write_all(content)?;
-        f.sync_all()?;
-        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode));
+        opts.mode(mode).custom_flags(libc::O_NOFOLLOW);
     }
     #[cfg(not(unix))]
     {
         let _ = secret;
-        std::fs::write(&tmp, content)?;
     }
+    opts.open(candidate)
+}
+
+fn is_tmp_collision_err(e: &std::io::Error) -> bool {
+    if e.kind() == std::io::ErrorKind::AlreadyExists {
+        return true;
+    }
+    #[cfg(unix)]
+    if e.raw_os_error() == Some(libc::ELOOP) {
+        return true;
+    }
+    false
+}
+
+fn create_unique_acme_tmp_file_with<F>(
+    path: &Path,
+    secret: bool,
+    mut next_suffix: F,
+) -> Result<(PathBuf, std::fs::File)>
+where
+    F: FnMut() -> String,
+{
+    for _ in 0..ACME_TMP_FILE_MAX_ATTEMPTS {
+        let mut candidate_os = path.as_os_str().to_os_string();
+        candidate_os.push(".tmp-");
+        candidate_os.push(next_suffix());
+        let candidate = PathBuf::from(candidate_os);
+
+        match open_acme_tmp_file(&candidate, secret) {
+            Ok(file) => return Ok((candidate, file)),
+            Err(e) if is_tmp_collision_err(&e) => continue,
+            Err(e) => return Err(anyhow!("open {}: {e}", candidate.display())),
+        }
+    }
+    bail!(
+        "failed to create unique ACME temp file for {} after {} attempts",
+        path.display(),
+        ACME_TMP_FILE_MAX_ATTEMPTS
+    )
+}
+
+fn create_unique_acme_tmp_file(path: &Path, secret: bool) -> Result<(PathBuf, std::fs::File)> {
+    create_unique_acme_tmp_file_with(path, secret, || {
+        let mut rand_bytes = [0u8; 16];
+        rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut rand_bytes);
+        hex::encode(rand_bytes)
+    })
+}
+
+fn write_file_atomic(path: &Path, content: &[u8], secret: bool) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            ensure_dir_0700(parent)?;
+        }
+    }
+    let (tmp, mut f) = create_unique_acme_tmp_file(path, secret)?;
+    let mut tmp_guard = AcmeTempFileGuard(Some(tmp.clone()));
+    {
+        use std::io::Write;
+        f.write_all(content)
+            .map_err(|e| anyhow!("write {}: {e}", tmp.display()))?;
+        f.sync_all()
+            .map_err(|e| anyhow!("sync {}: {e}", tmp.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = if secret { 0o600 } else { 0o644 };
+            // Enforce exact mode on the open fd (fchmod) so umask cannot widen
+            // permissions and a path swap cannot redirect chmod.
+            f.set_permissions(std::fs::Permissions::from_mode(mode))
+                .map_err(|e| anyhow!("set permissions on {}: {e}", tmp.display()))?;
+        }
+    }
+    drop(f);
     std::fs::rename(&tmp, path)
         .map_err(|e| anyhow!("rename {} -> {}: {e}", tmp.display(), path.display()))?;
+    tmp_guard.disarm();
     Ok(())
 }
 
@@ -3521,9 +3654,11 @@ mod tests {
         assert!(!dbg.contains(&B64_URL.encode(b"top-secret-mac-value")));
     }
 
+    static TEST_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
     #[test]
     fn ensure_dir_0700_enforces_mode_on_new_and_existing_dirs() {
-        let seq = TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let seq = TEST_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let base = std::env::temp_dir().join(format!(
             "singbox-acme-dir-perms-{}-{seq}",
             std::process::id()
@@ -4001,5 +4136,165 @@ mod tests {
         }
 
         handle.abort();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_file_atomic_refuses_symlinks_retries_collisions_and_cleans_up_on_error() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let seq = TEST_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let base = std::env::temp_dir().join(format!(
+            "singbox-acme-atomic-symlink-{}-{seq}",
+            std::process::id()
+        ));
+        let dir = base.join("acme");
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let victim = base.join("victim.txt");
+        let victim_bytes = b"ORIGINAL_VICTIM_CONTENT_MUST_NOT_CHANGE";
+        std::fs::write(&victim, victim_bytes).unwrap();
+        std::fs::set_permissions(&victim, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let key_path = dir.join("key.pem");
+        let cert_path = dir.join("cert.pem");
+
+        // 1. Pre-planted predictable tmp symlinks must never be followed or modified.
+        let legacy_link = key_path.with_extension(format!("tmp.{}.0", std::process::id()));
+        let fixed_link = dir.join("key.pem.tmp");
+        symlink(&victim, &legacy_link).unwrap();
+        symlink(&victim, &fixed_link).unwrap();
+
+        let secret_key = b"-----BEGIN PRIVATE KEY-----\nSECRET\n-----END PRIVATE KEY-----\n";
+        write_file_atomic(&key_path, secret_key, true).unwrap();
+        assert_eq!(std::fs::read(&key_path).unwrap(), secret_key);
+        assert_eq!(
+            std::fs::symlink_metadata(&key_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        assert_eq!(std::fs::read(&victim).unwrap(), victim_bytes);
+        assert!(std::fs::symlink_metadata(&legacy_link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert!(std::fs::symlink_metadata(&fixed_link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+
+        // Non-secret file keeps 0644 mode.
+        let cert_bytes = b"-----BEGIN CERTIFICATE-----\nCERT\n-----END CERTIFICATE-----\n";
+        write_file_atomic(&cert_path, cert_bytes, false).unwrap();
+        assert_eq!(std::fs::read(&cert_path).unwrap(), cert_bytes);
+        assert_eq!(
+            std::fs::symlink_metadata(&cert_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o644
+        );
+
+        // 2. Direct candidate collision with both a live symlink and a dangling
+        //    symlink: O_EXCL + O_NOFOLLOW must refuse both and retry to a fresh name.
+        let colliding_live = dir.join("key.pem.tmp-collide-live");
+        let colliding_dangling = dir.join("key.pem.tmp-collide-dangling");
+        let dangling_target = base.join("never-created.txt");
+        symlink(&victim, &colliding_live).unwrap();
+        symlink(&dangling_target, &colliding_dangling).unwrap();
+
+        assert!(open_acme_tmp_file(&colliding_live, true).is_err());
+        assert!(open_acme_tmp_file(&colliding_dangling, true).is_err());
+        assert_eq!(std::fs::read(&victim).unwrap(), victim_bytes);
+        assert!(!dangling_target.exists());
+
+        let mut suffixes = ["collide-live", "collide-dangling", "fresh-winner"].into_iter();
+        let (created_path, created_file) =
+            create_unique_acme_tmp_file_with(&key_path, true, || {
+                suffixes.next().unwrap().to_string()
+            })
+            .unwrap();
+        drop(created_file);
+        assert_eq!(created_path, dir.join("key.pem.tmp-fresh-winner"));
+        assert_eq!(std::fs::read(&victim).unwrap(), victim_bytes);
+        assert!(!dangling_target.exists());
+        std::fs::remove_file(&created_path).unwrap();
+
+        // Exhausting all retry attempts on repeated collisions returns an error.
+        let err = create_unique_acme_tmp_file_with(&key_path, true, || "collide-live".to_string())
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("after 32 attempts"),
+            "unexpected error: {err}"
+        );
+
+        // 3. Failure cleanup: when rename fails (target is an existing directory),
+        //    the temp file must be removed automatically.
+        let dir_target = dir.join("is-a-directory");
+        std::fs::create_dir(&dir_target).unwrap();
+        assert!(write_file_atomic(&dir_target, b"should-fail", true).is_err());
+        let leftover = std::fs::read_dir(&dir).unwrap().any(|entry| {
+            entry
+                .ok()
+                .and_then(|e| e.file_name().into_string().ok())
+                .is_some_and(|n| n.starts_with("is-a-directory.tmp-"))
+        });
+        assert!(!leftover, "failed write_file_atomic must clean up tmp file");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_dir_0700_rejects_symlink_directories() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let seq = TEST_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let base = std::env::temp_dir().join(format!(
+            "singbox-acme-dir-symlink-{}-{seq}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+
+        // 1. Symlink pointing to an existing directory (mode 0755) must be rejected
+        //    without altering the target directory's permissions.
+        let target_dir = base.join("real-target");
+        std::fs::create_dir(&target_dir).unwrap();
+        std::fs::set_permissions(&target_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let dir_symlink = base.join("dir-link");
+        symlink(&target_dir, &dir_symlink).unwrap();
+
+        let err = ensure_dir_0700(&dir_symlink).unwrap_err();
+        assert!(
+            err.to_string().contains("symlink"),
+            "expected symlink rejection, got: {err}"
+        );
+        // Trailing-slash form must also be rejected instead of resolving the symlink.
+        let with_slash = PathBuf::from(format!("{}/", dir_symlink.display()));
+        assert!(ensure_dir_0700(&with_slash).is_err());
+        // Target directory mode must remain untouched (still 0755).
+        assert_eq!(
+            std::fs::metadata(&target_dir).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+
+        // 2. Dangling symlink must be rejected without creating its target.
+        let dangling_target = base.join("dangling-target");
+        let dangling_link = base.join("dangling-link");
+        symlink(&dangling_target, &dangling_link).unwrap();
+        assert!(ensure_dir_0700(&dangling_link).is_err());
+        assert!(!dangling_target.exists());
+
+        // 3. write_file_atomic targeting a file under a symlink parent directory
+        //    must fail cleanly without creating files inside the target directory.
+        assert!(write_file_atomic(&dir_symlink.join("key.pem"), b"secret", true).is_err());
+        assert!(!target_dir.join("key.pem").exists());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
