@@ -1397,14 +1397,17 @@ struct StoredCertMeta {
 
 const ACME_TMP_FILE_MAX_ATTEMPTS: usize = 32;
 
+#[cfg(not(unix))]
 struct AcmeTempFileGuard(Option<PathBuf>);
 
+#[cfg(not(unix))]
 impl AcmeTempFileGuard {
     fn disarm(&mut self) {
         self.0 = None;
     }
 }
 
+#[cfg(not(unix))]
 impl Drop for AcmeTempFileGuard {
     fn drop(&mut self) {
         if let Some(path) = self.0.take() {
@@ -1413,6 +1416,280 @@ impl Drop for AcmeTempFileGuard {
     }
 }
 
+#[cfg(unix)]
+struct AcmeTempFileGuardAt<'a> {
+    dir_fd: &'a std::os::fd::OwnedFd,
+    name: Option<std::ffi::CString>,
+}
+
+#[cfg(unix)]
+impl<'a> AcmeTempFileGuardAt<'a> {
+    fn new(dir_fd: &'a std::os::fd::OwnedFd, name: std::ffi::CString) -> Self {
+        Self {
+            dir_fd,
+            name: Some(name),
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.name = None;
+    }
+}
+
+#[cfg(unix)]
+impl Drop for AcmeTempFileGuardAt<'_> {
+    fn drop(&mut self) {
+        if let Some(name) = self.name.take() {
+            use std::os::fd::AsRawFd;
+            unsafe {
+                libc::unlinkat(self.dir_fd.as_raw_fd(), name.as_ptr(), 0);
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn c_string_from_os(s: &std::ffi::OsStr, display_path: &Path) -> Result<std::ffi::CString> {
+    use std::os::unix::ffi::OsStrExt;
+    std::ffi::CString::new(s.as_bytes()).map_err(|_| {
+        anyhow!(
+            "ACME path component contains interior NUL byte: {}",
+            display_path.display()
+        )
+    })
+}
+
+#[cfg(unix)]
+fn open_cwd_dir_fd_unix() -> Result<std::os::fd::OwnedFd> {
+    use std::os::fd::{FromRawFd, OwnedFd};
+    let raw = unsafe {
+        libc::openat(
+            libc::AT_FDCWD,
+            c".".as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if raw < 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(anyhow!("open current working directory: {err}"));
+    }
+    Ok(unsafe { OwnedFd::from_raw_fd(raw) })
+}
+
+#[cfg(unix)]
+fn is_filesystem_root_fd_unix(fd: std::os::fd::RawFd) -> bool {
+    let mut fd_st: libc::stat = unsafe { std::mem::zeroed() };
+    let mut root_st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(fd, &mut fd_st) } != 0 {
+        return false;
+    }
+    if unsafe { libc::stat(c"/".as_ptr(), &mut root_st) } != 0 {
+        return false;
+    }
+    fd_st.st_dev == root_st.st_dev && fd_st.st_ino == root_st.st_ino
+}
+
+#[cfg(unix)]
+fn classify_dir_open_error_unix(
+    parent_fd: std::os::fd::RawFd,
+    c_name: &std::ffi::CStr,
+    err: std::io::Error,
+    display_path: &Path,
+) -> anyhow::Error {
+    let errno = err.raw_os_error();
+    if errno == Some(libc::ELOOP) {
+        return anyhow!(
+            "refusing to use symlink as ACME directory: {}",
+            display_path.display()
+        );
+    }
+    // On Linux, openat(O_DIRECTORY | O_NOFOLLOW) on a symlink may return ENOTDIR
+    // instead of ELOOP (and BSDs may return EMLINK/EFTYPE). Inspect the entry
+    // relative to the pinned parent dirfd without following symlinks.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe {
+        libc::fstatat(
+            parent_fd,
+            c_name.as_ptr(),
+            &mut st,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    } == 0
+    {
+        if (st.st_mode & libc::S_IFMT) == libc::S_IFLNK {
+            return anyhow!(
+                "refusing to use symlink as ACME directory: {}",
+                display_path.display()
+            );
+        }
+        if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+            return anyhow!(
+                "ACME directory path exists and is not a directory: {}",
+                display_path.display()
+            );
+        }
+    }
+    if errno == Some(libc::ENOTDIR) {
+        return anyhow!(
+            "ACME directory path exists and is not a directory: {}",
+            display_path.display()
+        );
+    }
+    anyhow!("open ACME directory {}: {err}", display_path.display())
+}
+
+#[cfg(unix)]
+fn open_or_create_dir_component_unix(
+    parent_fd: std::os::fd::RawFd,
+    comp: &std::ffi::OsStr,
+    display_path: &Path,
+) -> Result<std::os::fd::OwnedFd> {
+    use std::os::fd::{FromRawFd, OwnedFd};
+    let c_name = c_string_from_os(comp, display_path)?;
+    let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+
+    let raw = unsafe { libc::openat(parent_fd, c_name.as_ptr(), flags) };
+    if raw >= 0 {
+        return Ok(unsafe { OwnedFd::from_raw_fd(raw) });
+    }
+    let err = std::io::Error::last_os_error();
+    if err.raw_os_error() != Some(libc::ENOENT) {
+        return Err(classify_dir_open_error_unix(
+            parent_fd,
+            &c_name,
+            err,
+            display_path,
+        ));
+    }
+
+    // Component missing: create via mkdirat(0700) then re-open with O_DIRECTORY |
+    // O_NOFOLLOW so any concurrent symlink/non-directory swap is rejected.
+    if unsafe { libc::mkdirat(parent_fd, c_name.as_ptr(), 0o700) } != 0 {
+        let mk_err = std::io::Error::last_os_error();
+        if mk_err.raw_os_error() != Some(libc::EEXIST) {
+            return Err(anyhow!(
+                "create ACME directory {}: {mk_err}",
+                display_path.display()
+            ));
+        }
+        // EEXIST race: fall through to openat(O_DIRECTORY | O_NOFOLLOW) to verify
+        // the existing entry is a real directory and not a symlink.
+    }
+
+    let raw = unsafe { libc::openat(parent_fd, c_name.as_ptr(), flags) };
+    if raw >= 0 {
+        return Ok(unsafe { OwnedFd::from_raw_fd(raw) });
+    }
+    let reopen_err = std::io::Error::last_os_error();
+    Err(classify_dir_open_error_unix(
+        parent_fd,
+        &c_name,
+        reopen_err,
+        display_path,
+    ))
+}
+
+#[cfg(unix)]
+fn open_or_create_dir_0700_unix(path: &Path) -> Result<std::os::fd::OwnedFd> {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::path::Component;
+
+    if path.as_os_str().is_empty() {
+        bail!("ACME directory path must not be empty");
+    }
+
+    // Walk every component from `/` (absolute) or AT_FDCWD (relative) using
+    // openat(O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC) so no ancestor or leaf can be
+    // redirected via symlinks between check and use.
+    let mut cur_fd: Option<OwnedFd> = None;
+    let mut traversed = PathBuf::new();
+
+    for comp in path.components() {
+        match comp {
+            Component::RootDir => {
+                let raw = unsafe {
+                    libc::openat(
+                        libc::AT_FDCWD,
+                        c"/".as_ptr(),
+                        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+                    )
+                };
+                if raw < 0 {
+                    let err = std::io::Error::last_os_error();
+                    return Err(anyhow!("open root directory /: {err}"));
+                }
+                cur_fd = Some(unsafe { OwnedFd::from_raw_fd(raw) });
+                traversed.push(Component::RootDir);
+            }
+            Component::CurDir => {
+                if traversed.as_os_str().is_empty() {
+                    traversed.push(Component::CurDir);
+                }
+            }
+            Component::ParentDir => {
+                let base_fd = cur_fd.as_ref().map_or(libc::AT_FDCWD, |f| f.as_raw_fd());
+                traversed.push(Component::ParentDir);
+                let raw = unsafe {
+                    libc::openat(
+                        base_fd,
+                        c"..".as_ptr(),
+                        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                    )
+                };
+                if raw < 0 {
+                    let err = std::io::Error::last_os_error();
+                    return Err(anyhow!(
+                        "open ACME directory {}: {err}",
+                        traversed.display()
+                    ));
+                }
+                cur_fd = Some(unsafe { OwnedFd::from_raw_fd(raw) });
+            }
+            Component::Normal(name) => {
+                let base_fd = cur_fd.as_ref().map_or(libc::AT_FDCWD, |f| f.as_raw_fd());
+                traversed.push(name);
+                let next_fd = open_or_create_dir_component_unix(base_fd, name, &traversed)?;
+                cur_fd = Some(next_fd);
+            }
+            Component::Prefix(_) => {
+                bail!(
+                    "unsupported path prefix in ACME directory: {}",
+                    path.display()
+                );
+            }
+        }
+    }
+
+    let dir_fd = match cur_fd {
+        Some(fd) => fd,
+        None => open_cwd_dir_fd_unix()?,
+    };
+
+    if is_filesystem_root_fd_unix(dir_fd.as_raw_fd()) {
+        bail!(
+            "refusing to use filesystem root as ACME directory: {}",
+            path.display()
+        );
+    }
+
+    if unsafe { libc::fchmod(dir_fd.as_raw_fd(), 0o700) } != 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(anyhow!(
+            "set ACME directory permissions 0700 on {}: {err}",
+            path.display()
+        ));
+    }
+
+    Ok(dir_fd)
+}
+
+#[cfg(unix)]
+fn ensure_dir_0700(path: &Path) -> Result<()> {
+    let _dir_fd = open_or_create_dir_0700_unix(path)?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
 fn ensure_dir_0700(path: &Path) -> Result<()> {
     // Normalize trailing slashes / `.` so `symlink_metadata` inspects `path`
     // itself rather than following a symlink leaf via POSIX trailing-slash rules.
@@ -1463,42 +1740,31 @@ fn ensure_dir_0700(path: &Path) -> Result<()> {
             ));
         }
     }
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        // Open the directory fd with O_DIRECTORY | O_NOFOLLOW and apply fchmod
-        // on the fd so a symlink swap cannot redirect chmod to another target.
-        let dir = std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-            .open(check_path)
-            .map_err(|e| anyhow!("open ACME directory {}: {e}", check_path.display()))?;
-        dir.set_permissions(std::fs::Permissions::from_mode(0o700))
-            .map_err(|e| {
-                anyhow!(
-                    "set ACME directory permissions 0700 on {}: {e}",
-                    check_path.display()
-                )
-            })?;
-    }
     Ok(())
 }
 
+#[cfg(not(unix))]
 fn open_acme_tmp_file(candidate: &Path, secret: bool) -> std::io::Result<std::fs::File> {
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        let mode = if secret { 0o600 } else { 0o644 };
-        opts.mode(mode).custom_flags(libc::O_NOFOLLOW);
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = secret;
-    }
+    let _ = secret;
     opts.open(candidate)
+}
+
+#[cfg(unix)]
+fn open_acme_tmp_file_at(
+    dir_fd: std::os::fd::RawFd,
+    name: &std::ffi::CStr,
+    secret: bool,
+) -> std::io::Result<std::fs::File> {
+    use std::os::fd::FromRawFd;
+    let mode: libc::mode_t = if secret { 0o600 } else { 0o644 };
+    let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    let raw = unsafe { libc::openat(dir_fd, name.as_ptr(), flags, mode as libc::c_uint) };
+    if raw < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(unsafe { std::fs::File::from_raw_fd(raw) })
 }
 
 fn is_tmp_collision_err(e: &std::io::Error) -> bool {
@@ -1512,6 +1778,7 @@ fn is_tmp_collision_err(e: &std::io::Error) -> bool {
     false
 }
 
+#[cfg(not(unix))]
 fn create_unique_acme_tmp_file_with<F>(
     path: &Path,
     secret: bool,
@@ -1539,6 +1806,7 @@ where
     )
 }
 
+#[cfg(not(unix))]
 fn create_unique_acme_tmp_file(path: &Path, secret: bool) -> Result<(PathBuf, std::fs::File)> {
     create_unique_acme_tmp_file_with(path, secret, || {
         let mut rand_bytes = [0u8; 16];
@@ -1547,6 +1815,140 @@ fn create_unique_acme_tmp_file(path: &Path, secret: bool) -> Result<(PathBuf, st
     })
 }
 
+#[cfg(unix)]
+fn create_unique_acme_tmp_file_at_with<F>(
+    dir_fd: std::os::fd::RawFd,
+    target_name: &std::ffi::OsStr,
+    display_path: &Path,
+    secret: bool,
+    mut next_suffix: F,
+) -> Result<(std::ffi::CString, std::fs::File)>
+where
+    F: FnMut() -> String,
+{
+    for _ in 0..ACME_TMP_FILE_MAX_ATTEMPTS {
+        let mut candidate_os = target_name.to_os_string();
+        candidate_os.push(".tmp-");
+        candidate_os.push(next_suffix());
+        let c_name = c_string_from_os(&candidate_os, display_path)?;
+
+        match open_acme_tmp_file_at(dir_fd, &c_name, secret) {
+            Ok(file) => return Ok((c_name, file)),
+            Err(e) if is_tmp_collision_err(&e) => continue,
+            Err(e) => {
+                return Err(anyhow!(
+                    "open tmp {} for {}: {e}",
+                    Path::new(&candidate_os).display(),
+                    display_path.display()
+                ));
+            }
+        }
+    }
+    bail!(
+        "failed to create unique ACME temp file for {} after {} attempts",
+        display_path.display(),
+        ACME_TMP_FILE_MAX_ATTEMPTS
+    )
+}
+
+#[cfg(unix)]
+fn create_unique_acme_tmp_file_at(
+    dir_fd: std::os::fd::RawFd,
+    target_name: &std::ffi::OsStr,
+    display_path: &Path,
+    secret: bool,
+) -> Result<(std::ffi::CString, std::fs::File)> {
+    create_unique_acme_tmp_file_at_with(dir_fd, target_name, display_path, secret, || {
+        let mut rand_bytes = [0u8; 16];
+        rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut rand_bytes);
+        hex::encode(rand_bytes)
+    })
+}
+
+#[cfg(unix)]
+fn open_parent_dir_for_atomic_write_unix(path: &Path) -> Result<std::os::fd::OwnedFd> {
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => open_or_create_dir_0700_unix(parent),
+        _ => open_cwd_dir_fd_unix(),
+    }
+}
+
+#[cfg(unix)]
+fn write_file_atomic_in_dir_fd_unix(
+    dir_fd: &std::os::fd::OwnedFd,
+    file_name: &std::ffi::OsStr,
+    display_path: &Path,
+    content: &[u8],
+    secret: bool,
+) -> Result<()> {
+    use std::io::Write;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::PermissionsExt;
+
+    let target_c = c_string_from_os(file_name, display_path)?;
+    let (tmp_name, mut f) =
+        create_unique_acme_tmp_file_at(dir_fd.as_raw_fd(), file_name, display_path, secret)?;
+    let mut tmp_guard = AcmeTempFileGuardAt::new(dir_fd, tmp_name.clone());
+    {
+        f.write_all(content)
+            .map_err(|e| anyhow!("write temp file for {}: {e}", display_path.display()))?;
+        f.sync_all()
+            .map_err(|e| anyhow!("sync temp file for {}: {e}", display_path.display()))?;
+        let mode = if secret { 0o600 } else { 0o644 };
+        // Enforce exact mode on the open fd (fchmod) so umask cannot widen
+        // permissions and a path swap cannot redirect chmod.
+        f.set_permissions(std::fs::Permissions::from_mode(mode))
+            .map_err(|e| {
+                anyhow!(
+                    "set permissions on temp file for {}: {e}",
+                    display_path.display()
+                )
+            })?;
+    }
+    drop(f);
+    let rc = unsafe {
+        libc::renameat(
+            dir_fd.as_raw_fd(),
+            tmp_name.as_ptr(),
+            dir_fd.as_raw_fd(),
+            target_c.as_ptr(),
+        )
+    };
+    if rc != 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(anyhow!(
+            "rename temp file -> {}: {err}",
+            display_path.display()
+        ));
+    }
+    tmp_guard.disarm();
+    Ok(())
+}
+
+#[cfg(unix)]
+fn write_file_atomic(path: &Path, content: &[u8], secret: bool) -> Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+
+    let raw_bytes = path.as_os_str().as_bytes();
+    if raw_bytes.is_empty()
+        || raw_bytes.ends_with(b"/")
+        || raw_bytes == b"."
+        || raw_bytes.ends_with(b"/.")
+    {
+        bail!(
+            "ACME target path must name a file, not a directory: {}",
+            path.display()
+        );
+    }
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| anyhow!("ACME target path has no file name: {}", path.display()))?;
+
+    let dir_fd = open_parent_dir_for_atomic_write_unix(path)?;
+    write_file_atomic_in_dir_fd_unix(&dir_fd, file_name, path, content, secret)
+}
+
+#[cfg(not(unix))]
 fn write_file_atomic(path: &Path, content: &[u8], secret: bool) -> Result<()> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -1561,15 +1963,6 @@ fn write_file_atomic(path: &Path, content: &[u8], secret: bool) -> Result<()> {
             .map_err(|e| anyhow!("write {}: {e}", tmp.display()))?;
         f.sync_all()
             .map_err(|e| anyhow!("sync {}: {e}", tmp.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = if secret { 0o600 } else { 0o644 };
-            // Enforce exact mode on the open fd (fchmod) so umask cannot widen
-            // permissions and a path swap cannot redirect chmod.
-            f.set_permissions(std::fs::Permissions::from_mode(mode))
-                .map_err(|e| anyhow!("set permissions on {}: {e}", tmp.display()))?;
-        }
     }
     drop(f);
     std::fs::rename(&tmp, path)
@@ -4200,40 +4593,59 @@ mod tests {
         );
 
         // 2. Direct candidate collision with both a live symlink and a dangling
-        //    symlink: O_EXCL + O_NOFOLLOW must refuse both and retry to a fresh name.
+        //    symlink: openat(O_CREAT | O_EXCL | O_NOFOLLOW) must refuse both and
+        //    retry to a fresh name.
+        use std::os::fd::AsRawFd;
         let colliding_live = dir.join("key.pem.tmp-collide-live");
         let colliding_dangling = dir.join("key.pem.tmp-collide-dangling");
         let dangling_target = base.join("never-created.txt");
         symlink(&victim, &colliding_live).unwrap();
         symlink(&dangling_target, &colliding_dangling).unwrap();
 
-        assert!(open_acme_tmp_file(&colliding_live, true).is_err());
-        assert!(open_acme_tmp_file(&colliding_dangling, true).is_err());
+        let dir_fd = open_or_create_dir_0700_unix(&dir).unwrap();
+        assert!(
+            open_acme_tmp_file_at(dir_fd.as_raw_fd(), c"key.pem.tmp-collide-live", true).is_err()
+        );
+        assert!(
+            open_acme_tmp_file_at(dir_fd.as_raw_fd(), c"key.pem.tmp-collide-dangling", true)
+                .is_err()
+        );
         assert_eq!(std::fs::read(&victim).unwrap(), victim_bytes);
         assert!(!dangling_target.exists());
 
         let mut suffixes = ["collide-live", "collide-dangling", "fresh-winner"].into_iter();
-        let (created_path, created_file) =
-            create_unique_acme_tmp_file_with(&key_path, true, || {
-                suffixes.next().unwrap().to_string()
-            })
-            .unwrap();
+        let (created_name, created_file) = create_unique_acme_tmp_file_at_with(
+            dir_fd.as_raw_fd(),
+            std::ffi::OsStr::new("key.pem"),
+            &key_path,
+            true,
+            || suffixes.next().unwrap().to_string(),
+        )
+        .unwrap();
         drop(created_file);
-        assert_eq!(created_path, dir.join("key.pem.tmp-fresh-winner"));
+        assert_eq!(created_name.to_str().unwrap(), "key.pem.tmp-fresh-winner");
+        let created_path = dir.join(created_name.to_str().unwrap());
+        assert!(created_path.exists());
         assert_eq!(std::fs::read(&victim).unwrap(), victim_bytes);
         assert!(!dangling_target.exists());
         std::fs::remove_file(&created_path).unwrap();
 
         // Exhausting all retry attempts on repeated collisions returns an error.
-        let err = create_unique_acme_tmp_file_with(&key_path, true, || "collide-live".to_string())
-            .unwrap_err();
+        let err = create_unique_acme_tmp_file_at_with(
+            dir_fd.as_raw_fd(),
+            std::ffi::OsStr::new("key.pem"),
+            &key_path,
+            true,
+            || "collide-live".to_string(),
+        )
+        .unwrap_err();
         assert!(
             err.to_string().contains("after 32 attempts"),
             "unexpected error: {err}"
         );
 
-        // 3. Failure cleanup: when rename fails (target is an existing directory),
-        //    the temp file must be removed automatically.
+        // 3. Failure cleanup: when renameat fails (target is an existing directory),
+        //    the temp file must be removed automatically via unlinkat.
         let dir_target = dir.join("is-a-directory");
         std::fs::create_dir(&dir_target).unwrap();
         assert!(write_file_atomic(&dir_target, b"should-fail", true).is_err());
@@ -4294,6 +4706,219 @@ mod tests {
         //    must fail cleanly without creating files inside the target directory.
         assert!(write_file_atomic(&dir_symlink.join("key.pem"), b"secret", true).is_err());
         assert!(!target_dir.join("key.pem").exists());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_and_write_reject_symlink_ancestors_and_preserve_targets() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let seq = TEST_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let base = std::env::temp_dir().join(format!(
+            "singbox-acme-ancestor-symlink-{}-{seq}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+
+        // 1. Live directory symlink as an ancestor (both non-existent and pre-existing
+        //    descendants beneath the target): ensure_dir_0700 and write_file_atomic
+        //    must fail without creating subdirs, writing files, or altering modes.
+        let real_target = base.join("real-target");
+        let existing_sub = real_target.join("existing-sub");
+        std::fs::create_dir_all(&existing_sub).unwrap();
+        std::fs::set_permissions(&real_target, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&existing_sub, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let ancestor_link = base.join("ancestor-link");
+        symlink(&real_target, &ancestor_link).unwrap();
+
+        let nested_new = ancestor_link.join("nested").join("leaf");
+        let err = ensure_dir_0700(&nested_new).unwrap_err();
+        assert!(
+            err.to_string().contains("symlink"),
+            "expected symlink ancestor rejection, got: {err}"
+        );
+        assert!(!real_target.join("nested").exists());
+
+        let err = write_file_atomic(&nested_new.join("key.pem"), b"secret", true).unwrap_err();
+        assert!(
+            err.to_string().contains("symlink"),
+            "expected symlink ancestor rejection on write, got: {err}"
+        );
+        assert!(!real_target.join("nested").exists());
+
+        let via_existing_sub = ancestor_link.join("existing-sub");
+        let err = ensure_dir_0700(&via_existing_sub).unwrap_err();
+        assert!(
+            err.to_string().contains("symlink"),
+            "expected symlink ancestor rejection on existing sub, got: {err}"
+        );
+        assert_eq!(
+            std::fs::metadata(&existing_sub)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o755
+        );
+
+        let err =
+            write_file_atomic(&via_existing_sub.join("key.pem"), b"secret", true).unwrap_err();
+        assert!(
+            err.to_string().contains("symlink"),
+            "expected symlink ancestor rejection on write into existing sub, got: {err}"
+        );
+        assert!(!existing_sub.join("key.pem").exists());
+        assert_eq!(
+            std::fs::metadata(&real_target)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o755
+        );
+
+        // 2. Dangling symlink as an ancestor must be rejected without creating its target.
+        let dangling_target = base.join("dangling-ancestor-target");
+        let dangling_ancestor = base.join("dangling-ancestor");
+        symlink(&dangling_target, &dangling_ancestor).unwrap();
+        assert!(ensure_dir_0700(&dangling_ancestor.join("a").join("b")).is_err());
+        assert!(write_file_atomic(
+            &dangling_ancestor.join("a").join("b").join("cert.pem"),
+            b"c",
+            false
+        )
+        .is_err());
+        assert!(!dangling_target.exists());
+
+        // 3. Regular file as an ancestor must be rejected without modifying the file.
+        let file_ancestor = base.join("file-ancestor");
+        std::fs::write(&file_ancestor, b"untouched").unwrap();
+        assert!(ensure_dir_0700(&file_ancestor.join("sub")).is_err());
+        assert!(write_file_atomic(&file_ancestor.join("sub").join("key.pem"), b"x", true).is_err());
+        assert_eq!(std::fs::read(&file_ancestor).unwrap(), b"untouched");
+
+        // 4. `..` traversal through a symlink ancestor must still be rejected.
+        let through_dotdot = ancestor_link.join("..").join("escaped-dir");
+        assert!(ensure_dir_0700(&through_dotdot).is_err());
+        assert!(write_file_atomic(&through_dotdot.join("key.pem"), b"x", true).is_err());
+        assert!(!base.join("escaped-dir").exists());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_file_atomic_nested_creation_and_boundary_paths() {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let seq = TEST_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let base = std::env::temp_dir().join(format!(
+            "singbox-acme-nested-create-{}-{seq}",
+            std::process::id()
+        ));
+
+        // 1. Nested newly-created directories + atomic writes (secret 0600, cert 0644).
+        let leaf_dir = base
+            .join("singbox-acme")
+            .join("letsencrypt")
+            .join("certs")
+            .join("d1");
+        let key_path = leaf_dir.join("key.pem");
+        let cert_path = leaf_dir.join("cert.pem");
+
+        write_file_atomic(&key_path, b"KEY-V1", true).unwrap();
+        write_file_atomic(&cert_path, b"CERT-V1", false).unwrap();
+
+        assert_eq!(
+            std::fs::metadata(&leaf_dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(std::fs::read(&key_path).unwrap(), b"KEY-V1");
+        assert_eq!(
+            std::fs::symlink_metadata(&key_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        assert_eq!(std::fs::read(&cert_path).unwrap(), b"CERT-V1");
+        assert_eq!(
+            std::fs::symlink_metadata(&cert_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o644
+        );
+
+        // Overwrite existing file atomically.
+        write_file_atomic(&key_path, b"KEY-V2", true).unwrap();
+        assert_eq!(std::fs::read(&key_path).unwrap(), b"KEY-V2");
+
+        // 2. Boundary paths: empty, root, `.`, `..`, trailing slash.
+        assert!(ensure_dir_0700(Path::new("")).is_err());
+        assert!(ensure_dir_0700(Path::new("/")).is_err());
+        assert!(write_file_atomic(Path::new(""), b"x", true).is_err());
+        assert!(write_file_atomic(Path::new("/"), b"x", true).is_err());
+        assert!(write_file_atomic(Path::new("."), b"x", true).is_err());
+        assert!(write_file_atomic(Path::new(".."), b"x", true).is_err());
+        assert!(write_file_atomic(
+            &PathBuf::from(format!("{}/", leaf_dir.display())),
+            b"x",
+            true
+        )
+        .is_err());
+        assert!(write_file_atomic(&leaf_dir.join("."), b"x", true).is_err());
+        assert!(write_file_atomic(&leaf_dir.join(".."), b"x", true).is_err());
+
+        // 3. Relative single filename: parent is empty -> resolves to cwd fd without
+        //    altering cwd permissions, and dirfd-relative write succeeds.
+        let cwd_before_mode = std::fs::metadata(".").unwrap().permissions().mode() & 0o777;
+        let cwd_fd = open_parent_dir_for_atomic_write_unix(Path::new("single.pem")).unwrap();
+        let mut st_fd: libc::stat = unsafe { std::mem::zeroed() };
+        assert_eq!(unsafe { libc::fstat(cwd_fd.as_raw_fd(), &mut st_fd) }, 0);
+        let cwd_meta = std::fs::metadata(".").unwrap();
+        assert_eq!(st_fd.st_dev, cwd_meta.dev());
+        assert_eq!(st_fd.st_ino, cwd_meta.ino());
+        assert_eq!(cwd_meta.permissions().mode() & 0o777, cwd_before_mode);
+
+        let isolated_dir = base.join("isolated-single");
+        let isolated_fd = open_or_create_dir_0700_unix(&isolated_dir).unwrap();
+        write_file_atomic_in_dir_fd_unix(
+            &isolated_fd,
+            std::ffi::OsStr::new("single.pem"),
+            Path::new("single.pem"),
+            b"SINGLE-REL",
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read(isolated_dir.join("single.pem")).unwrap(),
+            b"SINGLE-REL"
+        );
+
+        // 4. Relative nested path (starts from AT_FDCWD) inside gitignored `target/`.
+        if Path::new("target").is_dir() {
+            let rel_root = PathBuf::from(format!(
+                "target/singbox-acme-rel-{}-{seq}",
+                std::process::id()
+            ));
+            let rel_file = rel_root.join("nested").join("account.json");
+            let res = write_file_atomic(&rel_file, b"{}", true);
+            let read_back = std::fs::read(&rel_file).ok();
+            let dir_mode = std::fs::metadata(rel_root.join("nested"))
+                .ok()
+                .map(|m| m.permissions().mode() & 0o777);
+            let _ = std::fs::remove_dir_all(&rel_root);
+            res.unwrap();
+            assert_eq!(read_back.as_deref(), Some(b"{}".as_slice()));
+            assert_eq!(dir_mode, Some(0o700));
+        }
 
         let _ = std::fs::remove_dir_all(&base);
     }
