@@ -74,6 +74,21 @@ simoom-qpack = "0.2"
 argon2 = "0.6"
 flate2 = "1.1"
 regex = "1.13"
+# Tor outbound (`type: "tor"`): embedded arti-client pinned to exact 0.49.0 (MSRV 1.92).
+# Pure-Rust feature pruning: disables default `native-tls` (no OpenSSL/native-tls/aws-lc-sys)
+# and omits `compression` (which would pull C `zstd-sys`/`liblzma-sys`; tor-dirclient still
+# retains pure-Rust `zlib` via flate2/miniz_oxide). Explicitly omits `onion-service-service`,
+# `relay`, `rpc`, `experimental-api`, and `bridge-client`.
+# SQLite note: tor-dirmgr 0.49.0 unconditionally requires `rusqlite` (no non-SQLite backend
+# exists in tor-dirmgr/src/storage/); `static-sqlite` (`rusqlite/bundled`) is enabled so Linux
+# builds link without system `libsqlite3-dev` and produce a self-contained binary (reported in
+# batch1/build-acct2.md per spec §3.1.3).
+arti-client = { version = "=0.49.0", default-features = false, features = [
+    "tokio",
+    "rustls",
+    "onion-service-client",
+    "static-sqlite",
+] }
 
 [profile.release]
 opt-level = 2
