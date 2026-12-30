@@ -354,6 +354,8 @@ const TLS_ACME_KEYS: &[&str] = &[
     "alternative_tls_port",
     "external_account",
     "dns01_challenge",
+    "account_key",
+    "profile",
 ];
 
 pub(crate) const TLS_ECH_KEYS: &[&str] = &[
@@ -679,7 +681,12 @@ fn acme_field_type(k: &str) -> Option<FieldType> {
     Some(match k {
         "enabled" | "disable_http_challenge" | "disable_tls_alpn_challenge" => Bool,
         "domain" => StrOrList,
-        "data_directory" | "default_server_name" | "email" | "provider" => Str,
+        "data_directory"
+        | "default_server_name"
+        | "email"
+        | "provider"
+        | "account_key"
+        | "profile" => Str,
         "alternative_http_port" | "alternative_tls_port" => Uint,
         "external_account" | "dns01_challenge" => Object,
         _ => return None,
@@ -1140,8 +1147,8 @@ pub fn validate_config(cfg: &Value) -> Result<()> {
     Ok(())
 }
 
-/// Recursively scan the entire config for `tls.acme` (enabled != false) and
-/// `tls.certificate_provider` so they are rejected anywhere they appear.
+/// Recursively scan the entire config for `tls.acme` (schema/semantics) and
+/// `tls.certificate_provider` (unimplemented loud-fail) anywhere they appear.
 fn scan_tls_forbidden_anywhere(v: &Value, path: &str) -> Result<()> {
     match v {
         Value::Object(map) => {
@@ -1168,9 +1175,7 @@ fn scan_tls_forbidden_anywhere(v: &Value, path: &str) -> Result<()> {
 fn check_tls_acme_and_provider(tls: &Value, ctx: &str) -> Result<()> {
     if let Some(acme) = tls.get("acme").filter(|a| !a.is_null()) {
         let Some(acme_obj) = acme.as_object() else {
-            return Err(anyhow!(
-                "{ctx}: tls.acme not implemented (use certificate_path/key_path)"
-            ));
+            return Err(anyhow!("{ctx}.acme must be a JSON object"));
         };
         for (k, val) in acme_obj {
             if !TLS_ACME_KEYS.contains(&k.as_str()) {
@@ -1182,11 +1187,9 @@ fn check_tls_acme_and_provider(tls: &Value, ctx: &str) -> Result<()> {
         }
         crate::core::u16_strict(acme, "alternative_http_port", &format!("{ctx}.acme"))?;
         crate::core::u16_strict(acme, "alternative_tls_port", &format!("{ctx}.acme"))?;
-        if acme_obj.get("enabled") != Some(&Value::Bool(false)) {
-            return Err(anyhow!(
-                "{ctx}: tls.acme not implemented (use certificate_path/key_path)"
-            ));
-        }
+        // Full semantic validation (provider, ports, challenge flags, external_account,
+        // dns01_challenge loud-fail, account_key PEM check, static cert conflict).
+        let _ = crate::acme::AcmeConfig::parse_with_ctx(tls, ctx)?;
     }
     if let Some(cp) = tls.get("certificate_provider").filter(|x| !x.is_null()) {
         check_field_type(ctx, "certificate_provider", cp, FieldType::Str)?;
@@ -2037,6 +2040,11 @@ pub(crate) fn validate_tls_with_side(v: &Value, ctx: &str, is_inbound: Option<bo
         .as_object()
         .ok_or_else(|| anyhow!("{ctx} must be a JSON object"))?;
     check_tls_acme_and_provider(v, ctx)?;
+    if !is_inbound && crate::acme::acme_requested_or_active(v, ctx)? {
+        return Err(anyhow!(
+            "{ctx}: tls.acme is inbound-only and not supported on outbounds"
+        ));
+    }
     for (k, val) in obj {
         let ks = k.as_str();
         if matches!(ks, "acme" | "certificate_provider") {

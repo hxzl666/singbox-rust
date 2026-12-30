@@ -2891,6 +2891,7 @@ fn parse_inbound_config(v: &Value) -> Result<NaiveInboundConfig> {
             }
         }
         let _ = tls_alpn_strings(&tls_raw)?;
+        let _ = crate::acme::AcmeConfig::parse_with_ctx(&tls_raw, "naive inbound tls")?;
     }
     if is_tls_enabled {
         // Validate inline/path PEM readability eagerly when supplied.
@@ -2977,19 +2978,32 @@ fn build_tcp_tls_cfg(tls_raw: &Value, cert_pem: &str, key_pem: &str) -> Result<V
     Ok(cfg)
 }
 
-fn build_h3_server_config(
+fn build_tcp_tls_cfg_acme(tls_raw: &Value) -> Result<Value> {
+    let mut cfg = if tls_raw.is_object() {
+        tls_raw.clone()
+    } else {
+        bail!("naive inbound tls must be an object, got {tls_raw}");
+    };
+    let mut alpn = tls_alpn_strings(tls_raw)?;
+    if alpn.is_empty() {
+        alpn = vec!["h2".to_string(), "http/1.1".to_string()];
+    } else if !alpn.iter().any(|x| x == "h2") {
+        alpn.insert(0, "h2".to_string());
+    }
+    if let Some(obj) = cfg.as_object_mut() {
+        obj.insert("enabled".into(), Value::Bool(true));
+        obj.insert(
+            "alpn".into(),
+            Value::Array(alpn.into_iter().map(Value::String).collect()),
+        );
+    }
+    Ok(cfg)
+}
+
+fn finish_h3_server_config(
     cfg: &NaiveInboundConfig,
-    cert_pem: &str,
-    key_pem: &str,
+    mut tls: rustls::ServerConfig,
 ) -> Result<quinn::ServerConfig> {
-    let certs = decode_pem_certs(cert_pem)?;
-    let key = decode_pem_key(key_pem)?;
-    let provider = quic_crypto_provider();
-    let mut tls = rustls::ServerConfig::builder_with_provider(provider)
-        .with_protocol_versions(&[&rustls::version::TLS13])?
-        .with_no_client_auth()
-        .with_single_cert(certs, key)
-        .map_err(|e| anyhow!("naive h3 server cert: {e}"))?;
     let mut alpn: Vec<Vec<u8>> = tls_alpn_strings(&cfg.tls_raw)?
         .into_iter()
         .map(|x| x.into_bytes())
@@ -3018,18 +3032,62 @@ fn build_h3_server_config(
     Ok(sc)
 }
 
+fn build_h3_server_config(
+    cfg: &NaiveInboundConfig,
+    cert_pem: &str,
+    key_pem: &str,
+) -> Result<quinn::ServerConfig> {
+    let certs = decode_pem_certs(cert_pem)?;
+    let key = decode_pem_key(key_pem)?;
+    let provider = quic_crypto_provider();
+    let tls = rustls::ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])?
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .map_err(|e| anyhow!("naive h3 server cert: {e}"))?;
+    finish_h3_server_config(cfg, tls)
+}
+
+fn build_h3_server_config_acme(
+    cfg: &NaiveInboundConfig,
+    acme_cfg: crate::acme::AcmeConfig,
+) -> Result<quinn::ServerConfig> {
+    if !cfg.enable_tcp && acme_cfg.disable_http_challenge && acme_cfg.alternative_tls_port == 0 {
+        tracing::warn!(
+            "naive h3 inbound: tls.acme has HTTP-01 disabled and no alternative_tls_port; TLS-ALPN-01 cannot run over UDP QUIC"
+        );
+    }
+    let mgr = crate::acme::manager_for(acme_cfg)?;
+    let provider = quic_crypto_provider();
+    let tls = rustls::ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])?
+        .with_no_client_auth()
+        .with_cert_resolver(mgr.resolver());
+    finish_h3_server_config(cfg, tls)
+}
+
 pub async fn serve_inbound(v: Value, router: Arc<Router>) -> Result<()> {
     let cfg = Arc::new(parse_inbound_config(&v)?);
     crate::validate::validate_inbound_schema_for_kind("naive", &v, "naive inbound")?;
     let (tcp_tls_cfg, h3_server_cfg) = if cfg.tls_enabled {
-        let (cert_pem, key_pem) = resolve_inbound_tls_pems(&cfg.tls_raw)?;
-        let tcp_tls = Arc::new(build_tcp_tls_cfg(&cfg.tls_raw, &cert_pem, &key_pem)?);
-        let h3_cfg = if cfg.enable_udp {
-            Some(build_h3_server_config(&cfg, &cert_pem, &key_pem)?)
+        if let Some(acme_cfg) = crate::acme::AcmeConfig::parse(&cfg.tls_raw)? {
+            let tcp_tls = Arc::new(build_tcp_tls_cfg_acme(&cfg.tls_raw)?);
+            let h3_cfg = if cfg.enable_udp {
+                Some(build_h3_server_config_acme(&cfg, acme_cfg)?)
+            } else {
+                None
+            };
+            (Some(tcp_tls), h3_cfg)
         } else {
-            None
-        };
-        (Some(tcp_tls), h3_cfg)
+            let (cert_pem, key_pem) = resolve_inbound_tls_pems(&cfg.tls_raw)?;
+            let tcp_tls = Arc::new(build_tcp_tls_cfg(&cfg.tls_raw, &cert_pem, &key_pem)?);
+            let h3_cfg = if cfg.enable_udp {
+                Some(build_h3_server_config(&cfg, &cert_pem, &key_pem)?)
+            } else {
+                None
+            };
+            (Some(tcp_tls), h3_cfg)
+        }
     } else {
         (None, None)
     };

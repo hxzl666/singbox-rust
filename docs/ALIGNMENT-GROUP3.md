@@ -21,7 +21,7 @@ reason; TODO = not yet.
 | A4 | `experimental.debug` | silently ignored | ERR per subfield |
 | E1 | `endpoints[]` type validation | merged into outbounds; unknown type ERRs as outbound; `tailscale` unknown | wireguard endpoint validated; tailscale ERR explicit; unknown ERR |
 | E2 | endpoint fields (`system`,`name`,`mtu`,`address`,`peers[].allowed_ips`...) | partially read by vpn.rs | unknown/unsupported fields ERR |
-| C1 | `tls.acme` (inbound) | only rejected with reality | ERR explicit (ACME client not implemented) unless implemented |
+| C1 | `tls.acme` (inbound) | only rejected with reality | WIRED (mock-CA tested, real-CA interop pending) in `src/acme.rs` (incl. 1.14 `profile` in `newOrder`; IP-domain `shortlived` auto-selection unreachable because IP identifiers loud-fail); `dns01_challenge`/wildcard/IP-id/outbound/static-cert-conflict/reality-combo/non-P256 `account_key` ERR loudly (`key_type` is `certificate_providers`-only in 1.14.11, unknown on inline `tls.acme`) |
 | C2 | `tls.certificate_provider` | ignored | ERR |
 | S1 | unknown top-level keys | ignored | ERR (upstream strict) |
 | S2 | unknown fields in inbounds/outbounds/dns/route/log/ntp/certificate | ignored | ERR via allowlists per type (swallow-params class) |

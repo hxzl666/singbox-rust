@@ -1668,33 +1668,56 @@ pub(crate) fn server_config(
     ctx: &str,
 ) -> Result<quinn::ServerConfig> {
     validate_server_tls_fields(v, default_alpn, ctx)?;
-    let (cert_pem, key_pem) = if let Some(t) = tls_obj(v, ctx)? {
-        (
-            crate::tls_util::pem_from_cfg(t, "certificate", "certificate_path")?,
-            crate::tls_util::pem_from_cfg(t, "key", "key_path")?,
-        )
+    let acme_cfg = if let Some(t) = tls_obj(v, ctx)? {
+        crate::acme::AcmeConfig::parse(t)?
     } else {
-        (None, None)
-    };
-    let sni_opt = tls_str(v, "server_name", ctx)?.filter(|s| !s.is_empty());
-    let (certs, key) = match (cert_pem, key_pem) {
-        (Some(c), Some(k)) => (parse_pem_certs(&c)?, parse_pem_key(&k)?),
-        _ => {
-            // 无证书时自签（sing-box 需显式证书；此处为可用性兜底，客户端需 insecure）
-            let sni = sni_opt.unwrap_or("localhost").to_string();
-            let certified =
-                rcgen::generate_simple_self_signed(vec![sni]).map_err(|e| anyhow!("rcgen: {e}"))?;
-            let cert = rustls::pki_types::CertificateDer::from(certified.cert.der().to_vec());
-            let key =
-                rustls::pki_types::PrivateKeyDer::Pkcs8(certified.key_pair.serialize_der().into());
-            (vec![cert], key)
-        }
+        None
     };
     let provider = quic_provider();
-    let mut cfg = rustls::ServerConfig::builder_with_provider(provider)
-        .with_protocol_versions(&[&rustls::version::TLS13])?
-        .with_no_client_auth()
-        .with_single_cert(certs, key)?;
+    let mut cfg = if let Some(acme_cfg) = acme_cfg {
+        // QUIC runs over UDP so inbound TLS-ALPN-01 cannot run on the QUIC socket itself;
+        // HTTP-01 and dedicated TCP `alternative_tls_port` still work via AcmeManager.
+        // Note: `server_config` is sync; `manager_for` spawns the background obtain task
+        // when called inside a Tokio runtime, and QUIC handshakes fail until the cert is ready.
+        if acme_cfg.disable_http_challenge && acme_cfg.alternative_tls_port == 0 {
+            tracing::warn!(
+                "{ctx}: QUIC inbound has tls.acme with HTTP-01 disabled and no alternative_tls_port; TLS-ALPN-01 cannot run over UDP QUIC"
+            );
+        }
+        let mgr = crate::acme::manager_for(acme_cfg)?;
+        rustls::ServerConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])?
+            .with_no_client_auth()
+            .with_cert_resolver(mgr.resolver())
+    } else {
+        let (cert_pem, key_pem) = if let Some(t) = tls_obj(v, ctx)? {
+            (
+                crate::tls_util::pem_from_cfg(t, "certificate", "certificate_path")?,
+                crate::tls_util::pem_from_cfg(t, "key", "key_path")?,
+            )
+        } else {
+            (None, None)
+        };
+        let sni_opt = tls_str(v, "server_name", ctx)?.filter(|s| !s.is_empty());
+        let (certs, key) = match (cert_pem, key_pem) {
+            (Some(c), Some(k)) => (parse_pem_certs(&c)?, parse_pem_key(&k)?),
+            _ => {
+                // 无证书时自签（sing-box 需显式证书；此处为可用性兜底，客户端需 insecure）
+                let sni = sni_opt.unwrap_or("localhost").to_string();
+                let certified = rcgen::generate_simple_self_signed(vec![sni])
+                    .map_err(|e| anyhow!("rcgen: {e}"))?;
+                let cert = rustls::pki_types::CertificateDer::from(certified.cert.der().to_vec());
+                let key = rustls::pki_types::PrivateKeyDer::Pkcs8(
+                    certified.key_pair.serialize_der().into(),
+                );
+                (vec![cert], key)
+            }
+        };
+        rustls::ServerConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])?
+            .with_no_client_auth()
+            .with_single_cert(certs, key)?
+    };
     cfg.alpn_protocols = alpn_list(v, default_alpn, ctx)?;
     cfg.max_early_data_size = u32::MAX;
     let quic_cfg = quinn::crypto::rustls::QuicServerConfig::try_from(cfg)
