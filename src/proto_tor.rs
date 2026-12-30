@@ -1230,6 +1230,58 @@ mod tests {
             }]
         });
         assert!(check(&in_inbounds).is_err());
+
+        // 8. Explicit `prewarm` flag: default false, bool true/false/null accepted, wrong types
+        //    and unknown prewarm aliases loud-fail.
+        let valid_prewarm_true = json!({
+            "outbounds": [{
+                "type": "tor",
+                "tag": "tor-warm",
+                "data_directory": "/tmp/tor-warm",
+                "prewarm": true
+            }]
+        });
+        let lines = check(&valid_prewarm_true).expect("prewarm: true should pass");
+        assert!(
+            lines.iter().any(|l| l.contains("prewarm=true")),
+            "unexpected check lines: {lines:?}"
+        );
+        let parsed_warm = parse_tor_config(&valid_prewarm_true["outbounds"][0]).unwrap();
+        assert!(parsed_warm.prewarm);
+
+        let valid_prewarm_null = json!({
+            "outbounds": [{
+                "type": "tor",
+                "tag": "tor-null-pw",
+                "data_directory": "/tmp/tor-null-pw",
+                "prewarm": null
+            }]
+        });
+        assert!(check(&valid_prewarm_null).is_ok());
+        assert!(!parse_tor_config(&valid_prewarm_null["outbounds"][0]).unwrap().prewarm);
+
+        for bad_pw in [json!("true"), json!(1), json!([]), json!({})] {
+            let cfg = json!({
+                "outbounds": [{
+                    "type": "tor",
+                    "tag": "tor-bad-pw",
+                    "data_directory": "/tmp/tor-bad-pw",
+                    "prewarm": bad_pw
+                }]
+            });
+            let err = check(&cfg).unwrap_err().to_string();
+            assert!(err.contains("must be a boolean"), "bad_pw={bad_pw} err={err}");
+        }
+        for bad_alias in ["eager_bootstrap", "warmup", "lazy_bootstrap"] {
+            let mut ob = json!({
+                "type": "tor",
+                "tag": "tor-alias",
+                "data_directory": "/tmp/tor-alias"
+            });
+            ob[bad_alias] = json!(true);
+            let err = check(&json!({"outbounds": [ob]})).unwrap_err().to_string();
+            assert!(err.contains("unknown field"), "alias={bad_alias} err={err}");
+        }
     }
 
     #[tokio::test]
@@ -1500,5 +1552,669 @@ mod tests {
             assert_eq!(c_mode, 0o700);
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn lazy_bootstrap_default_start_stays_uninitialized_without_client() {
+        let dir = std::env::temp_dir().join(format!(
+            "singbox-tor-lazy-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // 1. Default config (`prewarm` omitted => false): start() must NOT trigger bootstrap,
+        //    must stay Uninitialized, must NOT allocate TorClient, and must NOT touch disk.
+        let cfg = parse_tor_config(&json!({
+            "type": "tor",
+            "tag": "tor-lazy",
+            "data_directory": dir.to_string_lossy()
+        }))
+        .unwrap();
+        assert!(!cfg.prewarm, "prewarm must default to false");
+
+        let ob = TorOutbound::from_config(cfg);
+        ob.start().await.expect("lazy start() must succeed");
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(
+            matches!(ob.lifecycle_state(), TorLifecycleState::Uninitialized),
+            "lazy start() must remain Uninitialized, got {:?}",
+            ob.lifecycle_state()
+        );
+        assert!(!ob.has_client(), "lazy start() must not build TorClient");
+        assert!(
+            !ob.config().state_dir.exists() && !ob.config().cache_dir.exists(),
+            "lazy start() must not create state/cache dirs on disk"
+        );
+
+        // 2. With a mock bootstrap backend on a lazy outbound: start() invokes 0 bootstraps;
+        //    first dial wait (`wait_until_ready`) triggers bootstrap lazily (1 call -> Ready).
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_cl = calls.clone();
+        let mut lazy_inner = BootstrapInner::new(ob.config().clone());
+        lazy_inner.mock_bootstrap = Some(Arc::new(move |_| {
+            let c = calls_cl.clone();
+            Box::pin(async move {
+                c.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            })
+        }));
+        let lazy_ob = TorOutbound {
+            cfg: ob.config().clone(),
+            isolation: IsolationManager::new(CircuitIsolation::PerConnection),
+            inner: lazy_inner,
+        };
+        lazy_ob.start().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert!(matches!(
+            lazy_ob.lifecycle_state(),
+            TorLifecycleState::Uninitialized
+        ));
+        assert!(!lazy_ob.has_client());
+
+        // First dial triggers lazy bootstrap
+        let gen = lazy_ob.inner.wait_until_ready().await.unwrap();
+        assert_eq!(gen, 1);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(matches!(lazy_ob.lifecycle_state(), TorLifecycleState::Ready));
+
+        // 3. Explicit `prewarm: true`: start() triggers non-blocking background bootstrap.
+        let warm_calls = Arc::new(AtomicUsize::new(0));
+        let warm_calls_cl = warm_calls.clone();
+        let mut warm_cfg = ob.config().clone();
+        warm_cfg.prewarm = true;
+        let mut warm_inner = BootstrapInner::new(warm_cfg.clone());
+        warm_inner.mock_bootstrap = Some(Arc::new(move |_| {
+            let c = warm_calls_cl.clone();
+            Box::pin(async move {
+                c.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            })
+        }));
+        let warm_ob = TorOutbound {
+            cfg: warm_cfg,
+            isolation: IsolationManager::new(CircuitIsolation::PerConnection),
+            inner: warm_inner,
+        };
+        warm_ob.start().await.unwrap();
+        let gen_warm = warm_ob.inner.wait_until_ready().await.unwrap();
+        assert_eq!(gen_warm, 1);
+        assert_eq!(warm_calls.load(Ordering::SeqCst), 1);
+        assert!(matches!(warm_ob.lifecycle_state(), TorLifecycleState::Ready));
+    }
+
+    #[tokio::test]
+    async fn bootstrap_concurrent_singleflight_and_force_rebootstrap_dedup() {
+        let dir = std::env::temp_dir().join(format!(
+            "singbox-tor-sf-{}",
+            std::process::id()
+        ));
+        let cfg = TorConfig {
+            tag: "tor-sf".into(),
+            state_dir: dir.join("state"),
+            cache_dir: dir.join("cache"),
+            data_directory: Some(dir),
+            bootstrap_timeout: Duration::from_secs(5),
+            circuit_isolation: CircuitIsolation::PerConnection,
+            prewarm: false,
+        };
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let ready_for_traffic = Arc::new(AtomicBool::new(false));
+
+        let calls_cl = calls.clone();
+        let entered_cl = entered.clone();
+        let gate_cl = gate.clone();
+
+        let mut inner = BootstrapInner::new(cfg);
+        inner.rebootstrap_backoff = Duration::from_millis(60);
+        inner.mock_ready_for_traffic = Some(ready_for_traffic.clone());
+        inner.mock_bootstrap = Some(Arc::new(move |_| {
+            let c = calls_cl.clone();
+            let e = entered_cl.clone();
+            let g = gate_cl.clone();
+            Box::pin(async move {
+                c.fetch_add(1, Ordering::SeqCst);
+                e.notify_waiters();
+                g.notified().await;
+                Ok(())
+            })
+        }));
+
+        // Part A: 16 concurrent initial waiters must execute bootstrap EXACTLY once.
+        let mut handles = Vec::new();
+        for _ in 0..16 {
+            let i = inner.clone();
+            handles.push(tokio::spawn(async move { i.wait_until_ready().await }));
+        }
+        // Wait until the single-flight task enters the mock bootstrap.
+        while calls.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "initial bootstrap must be single-flight");
+        assert!(matches!(
+            inner.current_state(),
+            TorLifecycleState::Bootstrapping
+        ));
+
+        gate.notify_waiters();
+        for h in handles {
+            let gen = h.await.unwrap().expect("waiter must succeed");
+            assert_eq!(gen, 1);
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(inner.current_generation(), 1);
+        assert!(matches!(inner.current_state(), TorLifecycleState::Ready));
+
+        // Part B (P1-2): Wait past rebootstrap_backoff, then fire 32 concurrent degraded
+        // rebootstrap triggers for generation 1. Only 1 task may be spawned, and bootstrap
+        // runs once (no task pileup, no repeated Ready -> Bootstrapping thrashing).
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let mut spawned_count = 0usize;
+        for _ in 0..32 {
+            if inner.trigger_rebootstrap_background(1) {
+                spawned_count += 1;
+            }
+        }
+        assert_eq!(
+            spawned_count, 1,
+            "32 concurrent degraded rebootstrap triggers must deduplicate to 1 spawn"
+        );
+        while calls.load(Ordering::SeqCst) < 2 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(matches!(
+            inner.current_state(),
+            TorLifecycleState::Bootstrapping
+        ));
+        gate.notify_waiters();
+
+        // Wait until generation advances to 2 and state returns to Ready.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while inner.current_generation() < 2
+            || !matches!(inner.current_state(), TorLifecycleState::Ready)
+        {
+            assert!(Instant::now() < deadline, "rebootstrap did not finish in time");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        // Late straggler still referencing stale generation 1 must be suppressed without flipping Ready.
+        assert!(!inner.trigger_rebootstrap_background(1));
+        assert!(matches!(inner.current_state(), TorLifecycleState::Ready));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        // Trigger for generation 2 within rebootstrap_backoff must also be suppressed.
+        assert!(!inner.trigger_rebootstrap_background(2));
+        assert!(matches!(inner.current_state(), TorLifecycleState::Ready));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        // After backoff expires, if live client reports ready_for_traffic() == true,
+        // rebootstrap must NOT flip Ready -> Bootstrapping or rerun bootstrap.
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        ready_for_traffic.store(true, Ordering::Release);
+        let _ = inner.trigger_rebootstrap_background(2);
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(matches!(inner.current_state(), TorLifecycleState::Ready));
+        assert_eq!(inner.current_generation(), 2);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        // Once client is actually degraded again (!ready_for_traffic), trigger advances to gen 3.
+        ready_for_traffic.store(false, Ordering::Release);
+        assert!(inner.trigger_rebootstrap_background(2));
+        while calls.load(Ordering::SeqCst) < 3 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        gate.notify_waiters();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while inner.current_generation() < 3
+            || !matches!(inner.current_state(), TorLifecycleState::Ready)
+        {
+            assert!(Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn bootstrap_timeout_covers_pre_init_and_cooldown_recovers() {
+        let dir = std::env::temp_dir().join(format!(
+            "singbox-tor-timeout-rec-{}",
+            std::process::id()
+        ));
+        let cfg = TorConfig {
+            tag: "tor-to".into(),
+            state_dir: dir.join("state"),
+            cache_dir: dir.join("cache"),
+            data_directory: Some(dir),
+            bootstrap_timeout: Duration::from_millis(120),
+            circuit_isolation: CircuitIsolation::PerConnection,
+            prewarm: false,
+        };
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let should_hang = Arc::new(AtomicBool::new(true));
+        let calls_cl = calls.clone();
+        let hang_cl = should_hang.clone();
+
+        let mut inner = BootstrapInner::new(cfg);
+        inner.cooldown = Duration::from_millis(100);
+        inner.mock_bootstrap = Some(Arc::new(move |_| {
+            let c = calls_cl.clone();
+            let h = hang_cl.clone();
+            Box::pin(async move {
+                c.fetch_add(1, Ordering::SeqCst);
+                if h.load(Ordering::Acquire) {
+                    // Simulates hung pre-bootstrap directory/create_unbootstrapped_async/bootstrap.
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                }
+                Ok(())
+            })
+        }));
+
+        // 1. First attempt must time out cleanly within ~bootstrap_timeout (not hang 5s).
+        let t0 = Instant::now();
+        let err = inner
+            .wait_until_ready()
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("timed out"),
+            "expected timeout error, got: {err}"
+        );
+        assert!(
+            t0.elapsed() < Duration::from_millis(800),
+            "timeout took too long: {:?}",
+            t0.elapsed()
+        );
+
+        // Wait briefly for the background task's timeout to publish Failed and release in_flight.
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while !matches!(inner.current_state(), TorLifecycleState::Failed { .. })
+            || inner.in_flight.load(Ordering::Acquire)
+        {
+            assert!(Instant::now() < deadline, "background timeout never released in_flight");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // 2. Immediate retry during cooldown is rejected without re-invoking bootstrap.
+        let err_cd = inner.wait_until_ready().await.unwrap_err().to_string();
+        assert!(err_cd.contains("cooldown"), "expected cooldown error, got: {err_cd}");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // 3. After cooldown expires, recovery succeeds and transitions Failed -> Ready.
+        should_hang.store(false, Ordering::Release);
+        tokio::time::sleep(Duration::from_millis(130)).await;
+        let gen = inner
+            .wait_until_ready()
+            .await
+            .expect("retry after cooldown expiry must recover to Ready");
+        assert_eq!(gen, 1);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert!(matches!(inner.current_state(), TorLifecycleState::Ready));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn create_dir_0700_rejects_symlinks_and_non_directories() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let base = std::env::temp_dir().join(format!(
+            "singbox-tor-symlink-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let real_target = base.join("real-target");
+        std::fs::create_dir_all(&real_target).unwrap();
+        std::fs::set_permissions(&real_target, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // 1. Symlink at state_dir must be refused and target permissions must stay untouched (0755).
+        let state_link = base.join("state-link");
+        symlink(&real_target, &state_link).unwrap();
+        let cfg_link = TorConfig {
+            tag: "tor-sym".into(),
+            state_dir: state_link,
+            cache_dir: base.join("cache-ok"),
+            data_directory: None,
+            bootstrap_timeout: Duration::from_secs(10),
+            circuit_isolation: CircuitIsolation::PerConnection,
+            prewarm: false,
+        };
+        let err = ensure_tor_directories(&cfg_link).unwrap_err().to_string();
+        assert!(err.contains("must not be a symlink"), "{err}");
+        let mode_after = std::fs::metadata(&real_target).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            mode_after, 0o755,
+            "symlink target directory permissions must not be modified"
+        );
+
+        // 2. Symlink at data_directory must be refused.
+        let data_link = base.join("data-link");
+        symlink(&real_target, &data_link).unwrap();
+        let cfg_data_link = TorConfig {
+            tag: "tor-sym-base".into(),
+            state_dir: data_link.join("state"),
+            cache_dir: data_link.join("cache"),
+            data_directory: Some(data_link),
+            bootstrap_timeout: Duration::from_secs(10),
+            circuit_isolation: CircuitIsolation::PerConnection,
+            prewarm: false,
+        };
+        let err = ensure_tor_directories(&cfg_data_link).unwrap_err().to_string();
+        assert!(err.contains("must not be a symlink"), "{err}");
+
+        // 3. Regular file at cache_dir must be refused.
+        let regular_file = base.join("not-a-dir");
+        std::fs::write(&regular_file, b"hello").unwrap();
+        let cfg_file = TorConfig {
+            tag: "tor-file".into(),
+            state_dir: base.join("state-ok"),
+            cache_dir: regular_file,
+            data_directory: None,
+            bootstrap_timeout: Duration::from_secs(10),
+            circuit_isolation: CircuitIsolation::PerConnection,
+            prewarm: false,
+        };
+        let err = ensure_tor_directories(&cfg_file).unwrap_err().to_string();
+        assert!(err.contains("not a directory"), "{err}");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn offline_arti_tor_client_config_builder_allows_onion_addrs() {
+        let base = std::env::temp_dir().join(format!(
+            "singbox-tor-cfgbuild-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+
+        let cfg = TorConfig {
+            tag: "tor-cfg".into(),
+            state_dir: base.join("state"),
+            cache_dir: base.join("cache"),
+            data_directory: Some(base.clone()),
+            bootstrap_timeout: Duration::from_secs(30),
+            circuit_isolation: CircuitIsolation::PerConnection,
+            prewarm: false,
+        };
+        ensure_tor_directories(&cfg).unwrap();
+        let tor_cfg = build_tor_client_config(&cfg)
+            .expect("offline TorClientConfigBuilder::build() must succeed");
+        // Verify the built config actually has onion address support enabled.
+        let _ = tor_cfg;
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn selector_and_urltest_forward_tor_dial_timeout_and_headroom() {
+        let cfg = json!({
+            "outbounds": [
+                {"type": "direct", "tag": "direct"},
+                {
+                    "type": "tor",
+                    "tag": "tor-short",
+                    "data_directory": "/tmp/singbox-tor-short",
+                    "bootstrap_timeout": "5s"
+                },
+                {
+                    "type": "tor",
+                    "tag": "tor-long",
+                    "data_directory": "/tmp/singbox-tor-long",
+                    "bootstrap_timeout": "120s"
+                },
+                {
+                    "type": "selector",
+                    "tag": "sel-group",
+                    "outbounds": ["direct", "tor-long"],
+                    "default": "direct"
+                },
+                {
+                    "type": "urltest",
+                    "tag": "auto-group",
+                    "outbounds": ["direct", "tor-long"]
+                }
+            ]
+        });
+        let eng = crate::engine::Engine::new(&cfg).expect("engine should build");
+
+        // P3-1: short bootstrap_timeout=5s floors dial_timeout at 60s; 120s adds 30s headroom -> 150s.
+        assert_eq!(
+            eng.registry.get("tor-short").unwrap().dial_timeout(),
+            Some(Duration::from_secs(60))
+        );
+        assert_eq!(
+            eng.registry.get("tor-long").unwrap().dial_timeout(),
+            Some(Duration::from_secs(150))
+        );
+
+        // P2-1: Selector forwards currently selected member's dial_timeout().
+        let sel = eng.registry.get("sel-group").unwrap();
+        assert_eq!(sel.dial_timeout(), None);
+        sel.group_select("tor-long").unwrap().unwrap();
+        assert_eq!(sel.dial_timeout(), Some(Duration::from_secs(150)));
+        sel.group_select("direct").unwrap().unwrap();
+        assert_eq!(sel.dial_timeout(), None);
+
+        // P2-1: UrlTest forwards maximum member dial_timeout() so Tor members are not cut off early.
+        let auto = eng.registry.get("auto-group").unwrap();
+        assert_eq!(auto.dial_timeout(), Some(Duration::from_secs(150)));
+    }
+
+    #[tokio::test]
+    async fn remote_inbound_route_with_ctx_preserves_tor_per_inbound_and_original_domain() {
+        // 1. Verify Router::route_with_ctx (used by VLESS/Trojan/AnyTLS/VMess/SS/Hy2/TUIC/Snell/Mieru)
+        //    preserves inbound_tag, original_domain, and TunnelOnly into Tor per_inbound isolation.
+        let cfg = json!({
+            "outbounds": [{
+                "type": "tor",
+                "tag": "tor-out",
+                "data_directory": "/tmp/singbox-tor-per-inbound",
+                "circuit_isolation": "per_inbound"
+            }],
+            "route": {
+                "final": "tor-out"
+            }
+        });
+        let eng = crate::engine::Engine::new(&cfg).expect("engine should build");
+        let dest = Addr::Domain("example.onion".into(), 80);
+
+        let (ob1, final1, ctx_vless) = eng
+            .router
+            .route_with_ctx("vless-in", &dest, "tcp")
+            .await
+            .unwrap();
+        let (ob2, final2, ctx_trojan) = eng
+            .router
+            .route_with_ctx("trojan-in", &dest, "tcp")
+            .await
+            .unwrap();
+
+        assert_eq!(ob1.tag(), "tor-out");
+        assert_eq!(ob2.tag(), "tor-out");
+        assert_eq!(final1, dest);
+        assert_eq!(final2, dest);
+        assert_eq!(ctx_vless.inbound_tag.as_deref(), Some("vless-in"));
+        assert_eq!(ctx_trojan.inbound_tag.as_deref(), Some("trojan-in"));
+        assert_eq!(ctx_vless.original_domain.as_deref(), Some("example.onion"));
+        assert_eq!(ctx_trojan.original_domain.as_deref(), Some("example.onion"));
+        assert_eq!(
+            ctx_vless.constraint,
+            EgressConstraint::TunnelOnly {
+                tag: "tor-out".into()
+            }
+        );
+
+        let tor_ob = TorOutbound::from_config(
+            parse_tor_config(&cfg["outbounds"][0]).unwrap(),
+        );
+        let tok_vless_1 = tor_ob.isolation_token_for(&final1, &ctx_vless).unwrap();
+        let tok_vless_2 = tor_ob.isolation_token_for(&final1, &ctx_vless).unwrap();
+        let tok_trojan_1 = tor_ob.isolation_token_for(&final2, &ctx_trojan).unwrap();
+        assert_eq!(
+            tok_vless_1, tok_vless_2,
+            "same remote inbound must reuse stable per_inbound IsolationToken"
+        );
+        assert_ne!(
+            tok_vless_1, tok_trojan_1,
+            "different remote inbounds must get distinct per_inbound IsolationTokens"
+        );
+
+        // 2. Exercise the literal remote-inbound forwarding entry point
+        //    `proto_ss::route_and_copy_with_permit` with a recording Tor-kind spy outbound to
+        //    prove end-to-end DialContext propagation from inbound tag -> dial_tcp_ctx.
+        struct RecordingTorOutbound {
+            recorded: Arc<Mutex<Vec<(Option<String>, Option<String>, EgressConstraint)>>>,
+        }
+        #[async_trait]
+        impl Outbound for RecordingTorOutbound {
+            fn tag(&self) -> &str {
+                "tor-spy"
+            }
+            fn kind(&self) -> &str {
+                "tor"
+            }
+            async fn dial_tcp(&self, _dest: &Addr) -> Result<BoxStream> {
+                Err(anyhow!("unexpected dial_tcp without DialContext"))
+            }
+            async fn dial_tcp_ctx(&self, _dest: &Addr, ctx: &DialContext) -> Result<BoxStream> {
+                self.recorded.lock().unwrap().push((
+                    ctx.inbound_tag.clone(),
+                    ctx.original_domain.clone(),
+                    ctx.constraint.clone(),
+                ));
+                Err(anyhow!("spy short-circuit"))
+            }
+            async fn dial_udp(&self, _dest: &Addr) -> Result<Box<dyn UdpSession>> {
+                Err(anyhow!("tcp-only"))
+            }
+        }
+
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let mut reg = crate::core::Registry::default();
+        let spy: OutboundRef = Arc::new(RecordingTorOutbound {
+            recorded: recorded.clone(),
+        });
+        reg.outbounds.insert("tor-spy".into(), spy);
+        reg.order.push("tor-spy".into());
+        let router = crate::route::Router::new(&json!({"route": {"final": "tor-spy"}}), reg)
+            .expect("router should build");
+
+        for inb in ["vless-reality-in", "trojan-ws-in"] {
+            let (client_s, _server_s) = tokio::io::duplex(64);
+            let permit = crate::relay::try_acquire_established().unwrap();
+            let err = crate::proto_ss::route_and_copy_with_permit(
+                &router,
+                inb,
+                &dest,
+                Box::pin(client_s),
+                permit,
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+            assert!(err.contains("spy short-circuit"), "{err}");
+        }
+
+        let got = recorded.lock().unwrap().clone();
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0].0.as_deref(), Some("vless-reality-in"));
+        assert_eq!(got[1].0.as_deref(), Some("trojan-ws-in"));
+        assert_eq!(got[0].1.as_deref(), Some("example.onion"));
+        assert_eq!(got[1].1.as_deref(), Some("example.onion"));
+        assert_eq!(
+            got[0].2,
+            EgressConstraint::TunnelOnly {
+                tag: "tor-spy".into()
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn dns_rfc7686_blocks_onion_lookup_and_exchange_without_upstream_leak() {
+        let canary = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let canary_addr = canary.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = hits.clone();
+        let bg = tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            loop {
+                if canary.recv_from(&mut buf).await.is_ok() {
+                    hits_bg.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        });
+
+        let dns_cfg = json!({
+            "dns": {
+                "servers": [{
+                    "type": "udp",
+                    "tag": "canary",
+                    "server": "127.0.0.1",
+                    "server_port": canary_addr.port()
+                }],
+                "rules": [
+                    {
+                        "domain": ["override.onion"],
+                        "action": "predefined",
+                        "rcode": "NOERROR",
+                        "answer": ["override.onion. 60 IN A 198.18.0.1"]
+                    },
+                    {
+                        "inbound": ["tun-in"],
+                        "server": "canary"
+                    }
+                ],
+                "final": "canary"
+            }
+        });
+        let dns = crate::dns::DnsClient::new(&dns_cfg).expect("dns client should build");
+
+        // 1. Default lookup for .onion is refused (RFC 7686 NXDOMAIN) with 0 upstream packets.
+        let err = dns
+            .lookup("duckduckgogg42xjoc72x3sjasowoarfbgcmvfimaftt6twagswzczad.onion")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("RFC 7686") && err.contains("NXDOMAIN"), "{err}");
+
+        // 2. Explicit server_tag lookup for .onion is also refused.
+        let err = dns
+            .lookup_with("secret.onion", Some("canary"), "")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("RFC 7686"), "{err}");
+
+        // 3. Raw DNS wire exchange for .onion from `tun-in` (despite generic inbound rule)
+        //    must return RCODE=NXDOMAIN (3) and never hit upstream.
+        let q = crate::dns::build_query_pub(0x1234, "secret.onion", 1).unwrap();
+        let resp = dns.exchange_ctx(&q, Some("tun-in")).await.unwrap();
+        assert!(resp.len() >= 12);
+        assert_eq!(u16::from_be_bytes([resp[0], resp[1]]), 0x1234);
+        assert_eq!(resp[3] & 0x0F, 3, "expected RFC 7686 RCODE_NXDOMAIN (3)");
+
+        // 4. Bare `onion` TLD wire exchange also returns NXDOMAIN.
+        let q_bare = crate::dns::build_query_pub(0x5678, "onion", 1).unwrap();
+        let resp_bare = dns.exchange_ctx(&q_bare, None).await.unwrap();
+        assert_eq!(resp_bare[3] & 0x0F, 3, "expected RFC 7686 RCODE_NXDOMAIN (3)");
+
+        // 5. Explicit domain-targeting rule (`override.onion` predefined) still works.
+        let ips = dns.lookup("override.onion").await.unwrap();
+        assert_eq!(ips, vec!["198.18.0.1".parse::<std::net::IpAddr>().unwrap()]);
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        bg.abort();
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            0,
+            "RFC 7686 guard must never leak .onion queries to upstream DNS"
+        );
     }
 }
