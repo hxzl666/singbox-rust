@@ -8,7 +8,7 @@ Peer matrix (self-to-self never counts):
   M4: sing-box 1.14.11 client      -> Rust (singbox-native)  (Plain TLS 1.3 + REALITY, T1-T9)
 
 Cases:
-  T1: Vision 0x02 with payload (small <900B + >8192B cross-fragment 16384B, >=4 MiB SHA-256)
+  T1: Vision 0x02 with payload (small <900B + deterministic s2c >8192B 0x00+0x02 frag + c2s empty/Finished 0x02 direct splice w/ 16384B raw appdata, >=4 MiB SHA-256)
   T2: Empty 0x02 (server-first appdata) + half-close (SHUT_WR / TCP FIN, no close_notify leak)
   T3: Non-TLS 1.3 downgrade 0x01 negative control (plaintext 10+ pkts & inner TLS 1.2)
   T4: Outer/inner record split (1B/3B/7B) & 0x02+raw-inner coalescing fuzzing
@@ -727,7 +727,6 @@ class TcpWireTap:
         coalesce_after_appdata: bool = False,
         initial_c2s_delay_sec: float = 0.0,
         split_s2c_before_first_appdata: bool = False,
-        coalesce_s2c_handshake: bool = False,
     ) -> None:
         self.target_port = target_port
         self.split_pattern = split_pattern
@@ -735,7 +734,6 @@ class TcpWireTap:
         self.coalesce_after_appdata = coalesce_after_appdata
         self.initial_c2s_delay_sec = initial_c2s_delay_sec
         self.split_s2c_before_first_appdata = split_s2c_before_first_appdata
-        self.coalesce_s2c_handshake = coalesce_s2c_handshake
         self.lock = threading.Lock()
         self.conns: list[TapConnRecord] = []
         self._stop = threading.Event()
@@ -817,7 +815,7 @@ class TcpWireTap:
             s2c_flight_mode = (
                 "split_before_appdata"
                 if (not is_c2s and self.split_s2c_before_first_appdata)
-                else ("coalesce_hs" if (not is_c2s and self.coalesce_s2c_handshake) else None)
+                else None
             )
             flight_buf = bytearray()
             try:
@@ -1756,23 +1754,37 @@ class HarnessRunner:
     # --- Case implementations ---
 
     def run_t1(self, group: str, transport: str, dest_port: int, priv: str, pub: str) -> None:
-        """T1: Vision 0x02 with payload (<900B + true pre-splice >8192B 0x00+0x02 frag), >=4 MiB SHA-256 + Direct Splice Oracle."""
+        """T1: Vision 0x02 with payload (<900B + deterministic s2c >8192B 0x00+0x02 frag), >=4 MiB SHA-256 + Direct Splice Oracle.
+
+        Spec §2.2 T1 / §2.3 correspondence & protocol rationale (no racy assertions):
+        - `small_64B`: standard <900B first inner appdata (64B) + >=4 MiB SHA-256, verifying
+          bidirectional direct splice with at least one side emitting payload-bearing 0x02.
+        - `frag_s2c_gt8192B`: deterministically exercises >8192B `0x00+0x02` fragmentation on `s2c`
+          via a ~11.7 KiB server certificate TLS 1.3 handshake flight (`split_s2c_before_first_appdata=True`
+          separates ServerHello+CCS from the single >8192B `17 03 03` encrypted handshake flight so
+          `VisionPadder::pad` splits it into `0x00` + `0x02`; strictly asserted with
+          `s2c_allow_empty=False, s2c_min_pre=8193`), paired with a 16384B client first appdata write.
+        - Why there is NO `frag_c2s_gt8192B` subcase: in standard TLS 1.3 (RFC 8446, no mTLS client
+          certificate), the client's first `17 03 03` record is the ~50-69B Client Finished. Once
+          `EnableXtls` is set by ServerHello, Vision switches `c2s` to direct immediately upon either
+          peer's `0x02` (empty `0x02`, `first_direct_idx==0`) or that ~50B Client Finished (payload
+          `0x02`, `first_direct_idx==1`), so subsequent 12288B/16384B appdata writes go raw direct.
+          Requiring `c2s` >8192B pre-splice fragmentation is protocol-unreachable without mTLS and
+          would only pass by OS `poll_read` coalescing race; therefore `c2s` is asserted deterministically
+          with `allow_empty_direct=True, min_pre_splice_appdata_bytes=0`.
+        """
         inner_srv = InnerEchoServer("tls13", self.certs["cert"], self.certs["key"], num_tickets=0)
         large_cert_srv = InnerEchoServer("tls13", self.certs["large_cert"], self.certs["large_key"], num_tickets=0)
         inner_tap = TcpWireTap(inner_srv.port)
         # Forces s2c ServerHello+CCS first, then [EE + ~11.3KiB Cert + CV + Fin] (>8192B, <16384B)
         # as the very first 17 03 03 chunk BEFORE direct splice -> deterministically exercises 0x00+0x02 frag.
         frag_s2c_tap = TcpWireTap(large_cert_srv.port, split_s2c_before_first_appdata=True)
-        # Coalesces small s2c handshake (0x16-headed) so s2c stays in 0x00 during handshake, ensuring
-        # client's first 12288B write (12310B 17 03 03 record, >8192B & <16384B) triggers c2s 0x00+0x02 frag.
-        frag_c2s_tap = TcpWireTap(inner_srv.port, coalesce_s2c_handshake=True)
         srv_p, cli_p, outer_tap, socks = self._start_pair(group, "T1", transport, dest_port, priv, pub)
         try:
             evidence: dict[str, Any] = {}
             subcases = [
                 ("small_64B", inner_tap, 64, True, True, 0, 0),
                 ("frag_s2c_gt8192B", frag_s2c_tap, 16384, True, False, 0, 8193),
-                ("frag_c2s_gt8192B", frag_c2s_tap, 12288, False, True, 8193, 0),
             ]
             for label, tap_obj, first_sz, c2s_allow_empty, s2c_allow_empty, c2s_min_pre, s2c_min_pre in subcases:
                 tap_obj.reset_captures()
@@ -1824,7 +1836,6 @@ class HarnessRunner:
             cli_p.stop()
             srv_p.stop()
             outer_tap.close()
-            frag_c2s_tap.close()
             frag_s2c_tap.close()
             inner_tap.close()
             large_cert_srv.close()
@@ -2796,6 +2807,7 @@ def run_selftest() -> int:
     checks.append("t4_record_boundary_coalescer: PASS (0x17 in CH ignored; split appdata coalesced cleanly)")
 
     # 5) Padded ClientHello builder + REALITY handshake parser + live loopback large-cert TLS 1.3 flight check
+    #    + deterministic T1 c2s Client Finished (~50B) -> empty-0x02 / payload-0x02 path verification (P2-1).
     padded_ch = build_padded_client_hello(target_record_len=16200, sni="localhost")
     assert len(padded_ch) == 16200, f"expected 16200B padded CH, got {len(padded_ch)}"
     ch_parsed = parse_client_hello(padded_ch)
@@ -2807,18 +2819,85 @@ def run_selftest() -> int:
         try:
             ctx = make_inner_client_ctx(certs["ca"], "tls13")
             s = ctx.wrap_socket(socket.create_connection(("127.0.0.1", split_tap.port), timeout=5.0), server_hostname="localhost")
-            s.sendall(b"ping-large-cert")
-            assert _recv_exact(s, 15) == b"ping-large-cert"
-            s.close()
+            time.sleep(0.05)
+            hs_s2c_len = len(split_tap.latest_capture().s2c)
+            # Send 16384B first chunk + 4x 4096B chunks (matching T1 frag_s2c_gt8192B c2s traffic)
+            first_chunk = deterministic_bytes(16384, seed=501)
+            extra_chunks = [deterministic_bytes(4096, seed=502 + i) for i in range(4)]
+            s.sendall(first_chunk)
+            assert _recv_exact(s, len(first_chunk)) == first_chunk
+            for ch_buf in extra_chunks:
+                s.sendall(ch_buf)
+                assert _recv_exact(s, len(ch_buf)) == ch_buf
             time.sleep(0.05)
             cap = split_tap.latest_capture()
-            recs, _ = parse_tls_records(bytes(cap.s2c))
-            hs_app_bytes = sum(len(raw_r) for ct, ver, raw_r, _, _ in recs[:-1] if ct == 23 and ver == 0x0303)
-            assert 8192 < hs_app_bytes < 16384, f"expected large-cert TLS 1.3 handshake appdata in (8192,16384), got {hs_app_bytes}"
+            c2s_wire = bytes(cap.c2s)
+            s2c_wire = bytes(cap.s2c)
+            s.close()
+
+            s2c_hs_parsed, _ = parse_tls_records(s2c_wire[:hs_s2c_len])
+            s2c_hs_recs = [raw_r for ct, ver, raw_r, _, _ in s2c_hs_parsed if ct == 23 and ver == 0x0303]
+            s2c_echo_parsed, _ = parse_tls_records(s2c_wire[hs_s2c_len:])
+            s2c_echo_recs = [raw_r for ct, ver, raw_r, _, _ in s2c_echo_parsed if ct == 23 and ver == 0x0303]
+            s2c_hs_app_bytes = sum(len(r) for r in s2c_hs_recs)
+            assert len(s2c_hs_recs) >= 1 and 8192 < s2c_hs_app_bytes < 16384, (
+                f"expected large-cert TLS 1.3 s2c handshake flight in (8192,16384), got {s2c_hs_app_bytes} ({len(s2c_hs_recs)} recs)"
+            )
+            # Client's first 17 03 03 record is the small Client Finished (~50-80B), NEVER >8192B.
+            c2s_recs, _ = parse_tls_records(c2s_wire)
+            c2s_appdata = [raw_r for ct, ver, raw_r, _, _ in c2s_recs if ct == 23 and ver == 0x0303]
+            assert len(c2s_appdata) >= 6, f"expected >=6 c2s 17 03 03 records, got {len(c2s_appdata)}"
+            c2s_finished_len = len(c2s_appdata[0])
+            assert 32 <= c2s_finished_len < 256, (
+                f"expected real TLS 1.3 c2s Client Finished 17 03 03 in [32,256), got {c2s_finished_len}"
+            )
+            assert len(c2s_appdata[1]) > 16384, f"expected second c2s 17 03 03 to carry 16384B appdata, got {len(c2s_appdata[1])}"
+
+            # Model both deterministic Vision c2s splice outcomes on this real TLS 1.3 capture:
+            # (a) Empty 0x02 direct splice (s2c emitted 0x02 first -> client emits empty 0x02 -> Finished + 16384B go raw)
+            outer_c2s_empty02 = outer_hs + outer_v02 + b"".join(c2s_appdata)
+            res_c2s_empty = assert_vision_direct_splice(
+                c2s_wire, outer_c2s_empty02, "selftest-real-c2s-empty02",
+                allow_empty_direct=True, min_pre_splice_appdata_bytes=0,
+            )
+            assert res_c2s_empty["first_direct_idx"] == 0 and res_c2s_empty["switched_via_empty_0x02"]
+
+            # (b) Payload 0x02 carrying ~50B Client Finished -> subsequent 16384B appdata goes raw
+            outer_c2s_fin02 = outer_hs + _mk_tls_rec(23, 0x0303, deterministic_bytes(c2s_finished_len + 96, seed=91)) + b"".join(c2s_appdata[1:])
+            res_c2s_fin = assert_vision_direct_splice(
+                c2s_wire, outer_c2s_fin02, "selftest-real-c2s-fin02",
+                allow_empty_direct=True, min_pre_splice_appdata_bytes=0,
+            )
+            assert res_c2s_fin["first_direct_idx"] == 1 and res_c2s_fin["pre_splice_appdata_bytes"] == c2s_finished_len
+            # Confirm the old racy min_pre_splice_appdata_bytes=8193 fails on the real Client Finished path:
+            try:
+                assert_vision_direct_splice(
+                    c2s_wire, outer_c2s_fin02, "selftest-real-c2s-racy-gt8192",
+                    allow_empty_direct=False, min_pre_splice_appdata_bytes=8193,
+                )
+                raise AssertionError("racy c2s >8192B assertion unexpectedly passed on real TLS 1.3 Client Finished")
+            except AssertionError as e:
+                assert "need >= 8193B" in str(e)
+
+            # (c) s2c large-cert handshake flight (>8192B) wrapped in 0x00+0x02 passes strict min_pre_splice_appdata_bytes=8193:
+            outer_s2c_frag = (
+                outer_hs
+                + _mk_tls_rec(23, 0x0303, deterministic_bytes(8300, seed=92))
+                + _mk_tls_rec(23, 0x0303, deterministic_bytes(s2c_hs_app_bytes - 8192 + 128, seed=93))
+                + b"".join(s2c_echo_recs)
+            )
+            res_s2c_frag = assert_vision_direct_splice(
+                s2c_wire, outer_s2c_frag, "selftest-real-s2c-frag",
+                allow_empty_direct=False, min_pre_splice_appdata_bytes=8193,
+            )
+            assert res_s2c_frag["first_direct_idx"] == len(s2c_hs_recs) and res_s2c_frag["pre_splice_appdata_bytes"] == s2c_hs_app_bytes
         finally:
             split_tap.close()
             large_srv.close()
-    checks.append(f"padded_ch_and_large_cert_tls13: PASS (ch=16200B, s2c_hs_appdata={hs_app_bytes}B > 8192B)")
+    checks.append(
+        f"padded_ch_and_real_tls13_t1_paths: PASS (ch=16200B, s2c_hs_frag={s2c_hs_app_bytes}B > 8192B, "
+        f"c2s_finished={c2s_finished_len}B -> empty-0x02/fin-0x02 deterministic)"
+    )
 
     for line in checks:
         print(f"SELFTEST {line}", flush=True)

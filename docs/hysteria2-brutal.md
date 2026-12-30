@@ -132,6 +132,11 @@ packet counting**:
   - Transport pacer burst window is `clamp(rate * 2ms, 2 * mtu, 256 * mtu)`
     (vs upstream `max(10 * mtu, rate * 1ms)`).
   - `brutal_debug` is unsupported and fails loudly if configured.
+    For read-only controller telemetry without altering production configs,
+    setting `SINGBOX_HY2_CC_STATS_PATH` appends 100ms JSONL snapshots of
+    live `quinn::Connection::stats()` (`path.cwnd` = real `Brutal::window()`,
+    `path.rtt`, `path.current_mtu`, packet/loss counters) and negotiated
+    `rate_bps` (zero overhead when unset).
   - BBR fallback (`rate == 0` / `"auto"`) delegates to quinn's
     experimental BBR rather than `quic-go` BBR.
   - Real `tc netem` WAN/loss benchmark against official sing-box is

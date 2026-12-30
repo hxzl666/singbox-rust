@@ -98,7 +98,40 @@ In CI (`.github/workflows/interop.yml`, job `openvpn-interop`), `ubuntu-latest` 
 - Local runs without `openvpn` installed cannot execute live server combos (`OV1`-`OV4`);
   they are marked `SKIP` locally and exercised in CI.
 
-## 3. Existing Harnesses
+## 3. Vision 0x02 + REALITY Interop (`vision_reality_interop.py`)
+
+Verifies VLESS Vision (`0x02` direct splice + `0x01` downgrade) and REALITY across 4 real-peer
+groups (`M1`/`M2` vs pinned `Xray-core v26.12.22`, `M3`/`M4` vs pinned `sing-box v1.14.11`),
+covering cases `T1`–`T9` with byte-level wire-tap oracles (`--selftest` runs offline).
+
+- **T1 >8192B `0x00+0x02` fragmentation scope (spec §2.2 T1 / §2.3)**:
+  - `frag_s2c_gt8192B` deterministically triggers >8192B `0x00+0x02` fragmentation on `s2c` via a
+    ~11.7 KiB server certificate TLS 1.3 encrypted handshake flight (`s2c` asserted with
+    `allow_empty_direct=False, min_pre_splice_appdata_bytes=8193`), paired with a 16384B client
+    first appdata write (`>=4 MiB` SHA-256).
+  - On `c2s`, standard TLS 1.3 (RFC 8446, no mTLS client certificate) sends the small ~50–69B
+    Client Finished as its first `17 03 03` record; once `EnableXtls` is active, Vision switches
+    `c2s` to direct immediately via empty `0x02` (if `s2c` switched first) or payload `0x02`
+    carrying Client Finished, so subsequent 12288B/16384B writes go raw direct. Because `c2s`
+    >8192B pre-splice fragmentation is protocol-unreachable without mTLS (passing only by OS
+    `poll_read` coalescing race), `c2s` is verified deterministically via empty/Finished `0x02`
+    direct splice (`allow_empty_direct=True, min_pre_splice_appdata_bytes=0`).
+
+## 4. Hysteria2 Brutal `tc netem` Benchmark & Interop (`hy2_brutal_netem.py`)
+
+Runs inside Linux `ip netns` + symmetric `tc qdisc netem` (`0/1/3/5%` loss × `20/50/100/200ms`
+RTT × `20/50 Mbps`, plus `0ms/0%` `1/5/10 Mbps` control grid and bidirectional real-UDP hy2
+interop) comparing Rust `--release` vs upstream `sing-box 1.14.11`.
+
+- **Real controller `cwnd` alignment (spec §3.2)**: enables read-only `SINGBOX_HY2_CC_STATS_PATH`
+  JSONL export (`quinn::Connection::stats().path.cwnd` = live `Brutal::window()`) on both Rust
+  server (download) and client (upload) without changing any JSON config field, and enforces
+  `±15%` alignment against `max(4*mtu, 2*(rate/8)*rtt/ack_rate)` with no silent fallback to
+  pcap flight proxies.
+- **Upstream baseline integrity**: validates `dl_sha_ok`/`ul_sha_ok` and non-zero payload on
+  every upstream baseline row; missing, 0-byte, or SHA-failed upstream rows always fail gates.
+
+## 5. Existing Harnesses
 
 - `harness.py`: Naive HTTP/2, HTTP/3, UoT v1/v2 interop vs upstream `sing-box 1.14.11`.
 - `check_matrix.py`: `sing-box check` exit-code parity matrix vs upstream `sing-box 1.14.11`.

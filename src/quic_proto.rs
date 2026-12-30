@@ -1462,6 +1462,112 @@ impl quinn::congestion::ControllerFactory for BrutalConfig {
     }
 }
 
+/// Optional read-only Hysteria2 congestion-controller stats export path.
+/// When `SINGBOX_HY2_CC_STATS_PATH` is set to a non-empty file path, each
+/// live hy2 QUIC connection appends one JSONL sample every 100ms directly
+/// from `quinn::Connection::stats()` (`path.cwnd` = real `Brutal::window()`,
+/// `path.rtt` = smoothed RTT, `path.current_mtu`, packet/loss counters) and
+/// `Hy2CcState::rate()`. When unset (production default), this is a zero-cost
+/// no-op with no spawned task and no config-schema change (`brutal_debug` in
+/// JSON configs remains loud-fail).
+const HY2_CC_STATS_ENV: &str = "SINGBOX_HY2_CC_STATS_PATH";
+const HY2_CC_STATS_INTERVAL: Duration = Duration::from_millis(100);
+
+fn hy2_cc_stats_path_from_env() -> Option<std::path::PathBuf> {
+    std::env::var(HY2_CC_STATS_ENV)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(std::path::PathBuf::from)
+}
+
+fn format_hy2_cc_stats_line(
+    ts_secs: f64,
+    role: &str,
+    tag: &str,
+    rate_bps: u64,
+    stats: &quinn::ConnectionStats,
+) -> Vec<u8> {
+    let mut line = serde_json::to_vec(&serde_json::json!({
+        "ts": ts_secs,
+        "role": role,
+        "tag": tag,
+        "rate_bps": rate_bps,
+        "cwnd_bytes": stats.path.cwnd,
+        "rtt_ms": stats.path.rtt.as_secs_f64() * 1000.0,
+        "min_rtt_ms": stats.path.min_rtt.as_secs_f64() * 1000.0,
+        "mtu": stats.path.current_mtu,
+        "sent_packets": stats.path.sent_packets,
+        "lost_packets": stats.path.lost_packets,
+        "lost_bytes": stats.path.lost_bytes,
+        "congestion_events": stats.path.congestion_events,
+    }))
+    .unwrap_or_default();
+    line.push(b'\n');
+    line
+}
+
+fn spawn_hy2_cc_stats_sampler_to_path(
+    path: std::path::PathBuf,
+    role: &'static str,
+    tag: Arc<str>,
+    conn: &quinn::Connection,
+    cc: Option<Arc<Hy2CcState>>,
+) -> tokio::task::JoinHandle<()> {
+    let conn = conn.clone();
+    tokio::spawn(async move {
+        use std::io::Write;
+        let mut file = match std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+        {
+            Ok(f) => f,
+            Err(e) => {
+                tracing::warn!(
+                    "hy2 cc stats export open {} failed: {e}",
+                    path.display()
+                );
+                return;
+            }
+        };
+        let mut ticker = tokio::time::interval(HY2_CC_STATS_INTERVAL);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                biased;
+                _ = conn.closed() => break,
+                _ = ticker.tick() => {}
+            }
+            let ts_secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs_f64();
+            let stats = conn.stats();
+            let rate_bps = cc.as_ref().map(|c| c.rate()).unwrap_or(0);
+            let line = format_hy2_cc_stats_line(ts_secs, role, &tag, rate_bps, &stats);
+            if let Err(e) = file.write_all(&line) {
+                tracing::warn!(
+                    "hy2 cc stats export write {} failed: {e}",
+                    path.display()
+                );
+                break;
+            }
+        }
+    })
+}
+
+fn spawn_hy2_cc_stats_sampler(
+    role: &'static str,
+    tag: Arc<str>,
+    conn: &quinn::Connection,
+    cc: Option<Arc<Hy2CcState>>,
+) {
+    if let Some(path) = hy2_cc_stats_path_from_env() {
+        let _ = spawn_hy2_cc_stats_sampler_to_path(path, role, tag, conn, cc);
+    }
+}
+
 /// Return freed heap pages to the OS after a QUIC connection (and
 /// its buffers) is dropped. glibc arenas otherwise keep the peak
 /// RSS resident indefinitely on a long-lived process. No-op where
@@ -3563,6 +3669,12 @@ impl Hy2Outbound {
                 header_get(&resp, "hysteria-cc-rx"),
             ));
         }
+        spawn_hy2_cc_stats_sampler(
+            "client",
+            Arc::from(self.tag.as_str()),
+            &conn,
+            self.cc.clone(),
+        );
         // Keep the auth stream halves alive with the H3 streams,
         // inside this connection's own state.
         h3_streams.push(send);
@@ -5481,6 +5593,7 @@ async fn hy2_serve_conn(
         Some(&masquerade_active),
         &activity,
     );
+    spawn_hy2_cc_stats_sampler("server", tag.clone(), &conn, Some(nego.cc.clone()));
     // datagram 转发: capped + idle-reaped session table, each
     // session with its own reply pump (datagram loop never blocks
     // 5s waiting for one session's reply). Pacing is handled in
@@ -9650,6 +9763,125 @@ mod tests {
             mbps >= target_mbps * 0.80,
             "256KiB at cfg 2Mbps took {elapsed:?} ({mbps:.2}Mbps < 1.60Mbps): pacing under-run (<0.80x target)"
         );
+    }
+
+    static HY2_CC_STATS_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    #[tokio::test]
+    async fn brutal_cc_stats_env_var_parsing() {
+        let _lock = HY2_CC_STATS_ENV_LOCK.lock().await;
+        let _unset = EnvVarGuard::unset(HY2_CC_STATS_ENV);
+        assert!(hy2_cc_stats_path_from_env().is_none());
+
+        let _empty = EnvVarGuard::set(HY2_CC_STATS_ENV, "   ");
+        assert!(hy2_cc_stats_path_from_env().is_none());
+
+        let _set = EnvVarGuard::set(HY2_CC_STATS_ENV, " /tmp/hy2-cc-stats.jsonl ");
+        assert_eq!(
+            hy2_cc_stats_path_from_env().as_deref(),
+            Some(std::path::Path::new("/tmp/hy2-cc-stats.jsonl"))
+        );
+    }
+
+    #[tokio::test]
+    async fn brutal_cc_stats_exports_real_controller_cwnd() {
+        let _lock = HY2_CC_STATS_ENV_LOCK.lock().await;
+        let stats_path = std::env::temp_dir().join(format!(
+            "singbox-hy2-cc-stats-test-{}.jsonl",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&stats_path);
+        let _env_guard = EnvVarGuard::set(HY2_CC_STATS_ENV, stats_path.to_str().unwrap());
+
+        let (tcp_echo, _udp_echo) = echo_servers().await;
+        let port = free_udp_port();
+        tokio::spawn(serve_inbound(
+            serde_json::json!({
+                "type": "hysteria2",
+                "tag": "hy2-stats-in",
+                "listen": "127.0.0.1",
+                "listen_port": port,
+                "password": "secret",
+                "up_mbps": 200,
+                "down_mbps": 50,
+                "obfs": {"type": "salamander", "password": "stats-obfs-pw"}
+            }),
+            test_router(),
+        ));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        let client = build_outbound(&serde_json::json!({
+            "type": "hysteria2",
+            "tag": "hy2-stats-out",
+            "server": "127.0.0.1",
+            "server_port": port,
+            "password": "secret",
+            "up_mbps": 50,
+            "down_mbps": 200,
+            "tls": {"insecure": true, "server_name": "localhost"},
+            "obfs": {"type": "salamander", "password": "stats-obfs-pw"}
+        }))
+        .unwrap()
+        .unwrap();
+
+        let mut stream = tokio::time::timeout(
+            Duration::from_secs(10),
+            client.dial_tcp(&Addr::Socket(tcp_echo)),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        // Transfer data across >= 350ms so both server and client 100ms samplers emit multiple post-auth ticks.
+        let payload = vec![0x3cu8; 64 * 1024];
+        for _ in 0..4 {
+            stream.write_all(&payload).await.unwrap();
+            let mut buf = vec![0u8; payload.len()];
+            stream.read_exact(&mut buf).await.unwrap();
+            assert_eq!(buf, payload);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        drop(stream);
+        tokio::time::sleep(Duration::from_millis(150)).await;
+
+        let raw = std::fs::read_to_string(&stats_path).expect("cc stats jsonl written");
+        let _ = std::fs::remove_file(&stats_path);
+        let rows: Vec<serde_json::Value> = raw
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str(l).expect("valid jsonl row"))
+            .collect();
+
+        let srv_rows: Vec<&serde_json::Value> = rows
+            .iter()
+            .filter(|r| r["role"] == "server" && r["tag"] == "hy2-stats-in" && r["rate_bps"] == 200_000_000)
+            .collect();
+        let cli_rows: Vec<&serde_json::Value> = rows
+            .iter()
+            .filter(|r| r["role"] == "client" && r["tag"] == "hy2-stats-out" && r["rate_bps"] == 50_000_000)
+            .collect();
+
+        assert!(
+            srv_rows.len() >= 2,
+            "expected >=2 server controller stats samples, got {} (all rows={})",
+            srv_rows.len(),
+            rows.len()
+        );
+        assert!(
+            cli_rows.len() >= 2,
+            "expected >=2 client controller stats samples, got {} (all rows={})",
+            cli_rows.len(),
+            rows.len()
+        );
+        for row in srv_rows.iter().chain(cli_rows.iter()) {
+            let mtu = row["mtu"].as_u64().unwrap();
+            let cwnd = row["cwnd_bytes"].as_u64().unwrap();
+            let rtt_ms = row["rtt_ms"].as_f64().unwrap();
+            assert!(mtu >= 1200, "unexpected mtu: {mtu}");
+            assert!(cwnd >= 4 * mtu, "cwnd {cwnd} below 4*mtu floor ({})", 4 * mtu);
+            assert!(rtt_ms >= 0.0 && rtt_ms.is_finite(), "invalid rtt_ms: {rtt_ms}");
+            assert!(row["ts"].as_f64().unwrap() > 1_700_000_000.0);
+        }
     }
 
     #[tokio::test]

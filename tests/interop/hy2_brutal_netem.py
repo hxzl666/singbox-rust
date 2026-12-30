@@ -17,7 +17,8 @@ Metrics collected per cell (apples-to-apples Rust vs upstream sing-box 1.14.11):
   - download & upload goodput (Mbps), goodput / target ratio
   - wire overhead ratio (captured UDP wire bytes / application payload bytes)
   - steady-state 100ms-window wire pacing rate (mean, p95, max vs rate * comp) & 10ms max burst
-  - steady-state effective in-flight bytes / theoretical cwnd = max(4*mtu, 2*(rate/8)*rtt/ack_rate)
+  - real controller `cwnd` (`quinn::Connection::stats().path.cwnd` via `SINGBOX_HY2_CC_STATS_PATH`)
+    vs theoretical `cwnd = max(4*mtu, 2*(rate/8)*rtt/ack_rate)`, plus pcap RTT flight telemetry
   - idle RTT vs loaded RTT (ms)
 
 Sandbox / non-root note (spec §2.5):
@@ -118,7 +119,7 @@ def check_environment(rust_bin: str, upstream_bin: str) -> dict[str, Any]:
     if not tc_bin:
         reasons.append("missing `tc` (iproute2)")
     if not tcpdump_bin:
-        reasons.append("missing `tcpdump` (required for pcap pacing/burst/cwnd verification)")
+        reasons.append("missing `tcpdump` (required for pcap pacing/burst verification)")
     if not udp_ok:
         reasons.append(f"unconnected UDP sendto blocked ({udp_msg})")
     if not os.path.isfile(rust_bin):
@@ -311,6 +312,75 @@ def parse_pcap_udp_stats(
         "max_100ms_wire_mbps": round(max_100ms, 3),
         "max_10ms_burst_bytes": max_10ms_burst_bytes,
         "median_rtt_flight_bytes": median_rtt_flight,
+    }
+
+
+def parse_cc_stats_jsonl(
+    stats_path: str,
+    role: str,
+    phase_start: Optional[float] = None,
+    phase_end: Optional[float] = None,
+) -> dict[str, Any]:
+    """Parse real Brutal controller JSONL telemetry exported via `SINGBOX_HY2_CC_STATS_PATH`.
+
+    Each line comes directly from `quinn::Connection::stats()` (`path.cwnd` = live
+    `Brutal::window()`, `path.rtt` = smoothed RTT) + `Hy2CcState::rate()`.
+    Filters to active Brutal mode (`rate_bps > 0`), matching `role` (`server` for download,
+    `client` for upload), and `[phase_start, phase_end]`, then trims ramp-up/drain tails
+    (first 20% / last 10% when >=5 samples) to extract steady-state median controller `cwnd`.
+    """
+    if not stats_path or not os.path.isfile(stats_path):
+        return {"samples": 0}
+    filtered: list[dict[str, Any]] = []
+    with open(stats_path, encoding="utf-8") as f:
+        for raw_line in f:
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                row = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if row.get("role") != role:
+                continue
+            if int(row.get("rate_bps", 0) or 0) <= 0:
+                continue
+            ts = row.get("ts")
+            if ts is None:
+                continue
+            ts_f = float(ts)
+            if phase_start is not None and ts_f < phase_start:
+                continue
+            if phase_end is not None and ts_f > phase_end:
+                continue
+            cwnd = int(row.get("cwnd_bytes", 0) or 0)
+            if cwnd <= 0:
+                continue
+            filtered.append(row)
+
+    if not filtered:
+        return {"samples": 0}
+
+    filtered.sort(key=lambda r: float(r["ts"]))
+    if len(filtered) >= 5:
+        lo = int(len(filtered) * 0.20)
+        hi = max(lo + 1, len(filtered) - max(1, int(len(filtered) * 0.10)))
+        steady = filtered[lo:hi]
+    else:
+        steady = filtered
+
+    cwnds = sorted(int(r["cwnd_bytes"]) for r in steady)
+    rtts = sorted(float(r.get("rtt_ms", 0.0)) for r in steady)
+    rates = sorted(int(r["rate_bps"]) for r in steady)
+    mtus = sorted(int(r.get("mtu", MTU)) for r in steady)
+    return {
+        "samples": len(steady),
+        "total_phase_samples": len(filtered),
+        "median_cwnd_bytes": cwnds[len(cwnds) // 2],
+        "p95_cwnd_bytes": cwnds[min(len(cwnds) - 1, int(len(cwnds) * 0.95))],
+        "median_rtt_ms": round(rtts[len(rtts) // 2], 3),
+        "rate_bps": rates[len(rates) // 2],
+        "mtu": mtus[len(mtus) // 2],
     }
 
 
@@ -694,6 +764,17 @@ def run_netem_cell(
 
     srv_log = open(os.path.join(workdir, f"{safe}_srv.log"), "w", encoding="utf-8")
     cli_log = open(os.path.join(workdir, f"{safe}_cli.log"), "w", encoding="utf-8")
+    srv_cc_stats_path = os.path.join(workdir, f"{safe}_srv_cc_stats.jsonl")
+    cli_cc_stats_path = os.path.join(workdir, f"{safe}_cli_cc_stats.jsonl")
+    for p in (srv_cc_stats_path, cli_cc_stats_path):
+        try:
+            os.remove(p)
+        except OSError:
+            pass
+    srv_env = os.environ.copy()
+    srv_env["SINGBOX_HY2_CC_STATS_PATH"] = srv_cc_stats_path
+    cli_env = os.environ.copy()
+    cli_env["SINGBOX_HY2_CC_STATS_PATH"] = cli_cc_stats_path
 
     bulk_proc = netns.exec_popen(
         netns.ns_srv, [sys.executable, "-c", BULK_SERVER_CODE, str(bulk_port)],
@@ -701,7 +782,7 @@ def run_netem_cell(
     )
     tcpdump_bin = shutil.which("tcpdump")
     if not tcpdump_bin:
-        raise RuntimeError("tcpdump is required for phase-isolated pcap pacing/burst/cwnd verification")
+        raise RuntimeError("tcpdump is required for phase-isolated pcap pacing/burst verification")
     tcpdump_proc = netns.exec_popen(
         netns.ns_srv,
         [tcpdump_bin, "-i", netns.veth_srv, "-n", "-s", "96", "-w", pcap_path, "udp", "port", str(srv_port)],
@@ -709,9 +790,15 @@ def run_netem_cell(
         stderr=subprocess.DEVNULL,
     )
 
-    srv_proc = netns.exec_popen(netns.ns_srv, [server_bin, "run", "-c", sp], stdout=srv_log, stderr=subprocess.STDOUT)
+    srv_proc = netns.exec_popen(
+        netns.ns_srv, [server_bin, "run", "-c", sp],
+        stdout=srv_log, stderr=subprocess.STDOUT, env=srv_env,
+    )
     time.sleep(0.4)
-    cli_proc = netns.exec_popen(netns.ns_cli, [client_bin, "run", "-c", cp], stdout=cli_log, stderr=subprocess.STDOUT)
+    cli_proc = netns.exec_popen(
+        netns.ns_cli, [client_bin, "run", "-c", cp],
+        stdout=cli_log, stderr=subprocess.STDOUT, env=cli_env,
+    )
 
     try:
         driver = netns.exec_run(
@@ -761,6 +848,26 @@ def run_netem_cell(
         if ul_bytes > 0
         else {}
     )
+    cc_dl = (
+        parse_cc_stats_jsonl(
+            srv_cc_stats_path,
+            role="server",
+            phase_start=m.get("dl_t0"),
+            phase_end=m.get("dl_t1"),
+        )
+        if dl_bytes > 0
+        else {}
+    )
+    cc_ul = (
+        parse_cc_stats_jsonl(
+            cli_cc_stats_path,
+            role="client",
+            phase_start=m.get("ul_t0"),
+            phase_end=m.get("ul_t1"),
+        )
+        if ul_bytes > 0
+        else {}
+    )
     ack_rate = max(0.8, 1.0 - (loss_pct / 100.0))
     comp = 1.0 / ack_rate
     rtt_eff = max(rtt_ms / 1000.0, 0.001)
@@ -793,12 +900,14 @@ def run_netem_cell(
         "max_10ms_burst_bytes": pcap_dl.get("max_10ms_burst_bytes"),
         "max_10ms_burst_limit_bytes": max_burst_limit,
         "cwnd_theory_bytes": cwnd_theory,
+        "cwnd_source": "controller_stats" if cc_dl.get("median_cwnd_bytes") else "unavailable",
+        "cwnd_controller_bytes": cc_dl.get("median_cwnd_bytes"),
+        "cwnd_controller_rtt_ms": cc_dl.get("median_rtt_ms"),
+        "cwnd_controller_samples": cc_dl.get("samples", 0),
+        "ul_cwnd_controller_bytes": cc_ul.get("median_cwnd_bytes"),
+        "ul_cwnd_controller_rtt_ms": cc_ul.get("median_rtt_ms"),
+        "ul_cwnd_controller_samples": cc_ul.get("samples", 0),
         "est_rtt_flight_bytes": pcap_dl.get("median_rtt_flight_bytes"),
-        "cwnd_implied_2x_flight_bytes": (
-            2 * pcap_dl["median_rtt_flight_bytes"]
-            if pcap_dl.get("median_rtt_flight_bytes")
-            else None
-        ),
         "idle_rtt_ms": m["idle_rtt_ms"],
         "loaded_rtt_ms": m["loaded_rtt_ms"],
     }
@@ -819,13 +928,42 @@ def evaluate_gates(
     control_results: list[dict[str, Any]],
     interop_results: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
-    """Enforce all spec §3.2 quantitative acceptance gates (AND, zero silent skips)."""
+    """Enforce all spec §3.2 quantitative acceptance gates (AND, zero silent skips).
+
+    - Validates upstream baseline rows (`dl_sha_ok` / `ul_sha_ok` / non-zero bytes & throughput)
+      and rejects missing or broken upstream baselines loudly (never silent-skipping relative gates).
+    - Enforces `cwnd_alignment` strictly against real controller `cwnd` (`cwnd_controller_bytes` /
+      `ul_cwnd_controller_bytes` from `SINGBOX_HY2_CC_STATS_PATH`), with NO silent fallback to pcap flight.
+    """
     failures: list[dict[str, Any]] = []
 
     by_key: dict[tuple[str, int, float, float], dict[str, Any]] = {}
     for r in matrix_results:
         engine = r["engine"]
         by_key[(engine, r["target_mbps"], r["loss_pct"], r["rtt_ms"])] = r
+
+    # 0) Validate every upstream matrix row directly (integrity + non-zero payload)
+    for r in matrix_results:
+        if r["engine"] != "upstream":
+            continue
+        if not r.get("dl_sha_ok") or r.get("dl_bytes", 1) <= 0 or r.get("dl_mbps", 0) <= 0:
+            failures.append({
+                "gate": "upstream_integrity",
+                "cell": r["label"],
+                "reason": (
+                    f"upstream dl invalid (dl_bytes={r.get('dl_bytes')}, "
+                    f"dl_mbps={r.get('dl_mbps')}, dl_sha_ok={r.get('dl_sha_ok')})"
+                ),
+            })
+        if r.get("ul_sha_ok") is False:
+            failures.append({
+                "gate": "upstream_integrity",
+                "cell": r["label"],
+                "reason": (
+                    f"upstream ul SHA-256 mismatch (ul_bytes={r.get('ul_bytes')}, "
+                    f"ul_mbps={r.get('ul_mbps')}, ul_sha_ok=False)"
+                ),
+            })
 
     # 1) Matrix gates per (rate, loss, rtt)
     for r in matrix_results:
@@ -835,10 +973,58 @@ def evaluate_gates(
         loss = r["loss_pct"]
         rtt = r["rtt_ms"]
         up = by_key.get(("upstream", rate, loss, rtt))
-        has_ul = bool(r.get("ul_bytes", 1 if r.get("ul_mbps", 0) > 0 or r.get("ul_ratio") is not None else 0))
+        has_ul = bool(
+            r.get("ul_bytes", 1 if r.get("ul_mbps", 0) > 0 or r.get("ul_ratio") is not None else 0)
+        ) or (r.get("ul_sha_ok") is False)
 
-        if not r["dl_sha_ok"] or not r["ul_sha_ok"]:
-            failures.append({"gate": "integrity", "cell": r["label"], "reason": "SHA-256 mismatch"})
+        if (
+            not r.get("dl_sha_ok")
+            or r.get("dl_bytes", 1) <= 0
+            or r.get("dl_mbps", 0) <= 0
+            or not r.get("ul_sha_ok")
+        ):
+            failures.append({
+                "gate": "integrity",
+                "cell": r["label"],
+                "reason": (
+                    f"rust integrity/zero-byte failure (dl_bytes={r.get('dl_bytes')}, "
+                    f"dl_sha_ok={r.get('dl_sha_ok')}, ul_sha_ok={r.get('ul_sha_ok')})"
+                ),
+            })
+
+        # Upstream baseline must exist and be valid; relative gates must NEVER silent-skip.
+        up_dl_valid = False
+        up_ul_valid = False
+        if up is None:
+            failures.append({
+                "gate": "upstream_baseline_missing",
+                "cell": r["label"],
+                "reason": f"missing upstream baseline row for ({rate}M, loss={loss:g}%, rtt={rtt:g}ms)",
+            })
+        else:
+            if up.get("dl_sha_ok") and up.get("dl_bytes", 1) > 0 and up.get("dl_mbps", 0) > 0:
+                up_dl_valid = True
+            else:
+                failures.append({
+                    "gate": "upstream_baseline_invalid",
+                    "cell": r["label"],
+                    "reason": (
+                        f"upstream dl baseline invalid for relative gate "
+                        f"(dl_bytes={up.get('dl_bytes')}, dl_mbps={up.get('dl_mbps')}, dl_sha_ok={up.get('dl_sha_ok')})"
+                    ),
+                })
+            if has_ul:
+                if up.get("ul_sha_ok") and up.get("ul_bytes", 1) > 0 and up.get("ul_mbps", 0) > 0:
+                    up_ul_valid = True
+                else:
+                    failures.append({
+                        "gate": "upstream_baseline_invalid",
+                        "cell": r["label"],
+                        "reason": (
+                            f"upstream ul baseline invalid for relative gate "
+                            f"(ul_bytes={up.get('ul_bytes')}, ul_mbps={up.get('ul_mbps')}, ul_sha_ok={up.get('ul_sha_ok')})"
+                        ),
+                    })
 
         # 1a) Download goodput gates
         if loss == 0.0:
@@ -848,7 +1034,7 @@ def evaluate_gates(
                     "cell": r["label"],
                     "reason": f"rust dl {r['dl_mbps']} < 0.90 * {rate}",
                 })
-            if up and up["dl_mbps"] > 0:
+            if up_dl_valid:
                 delta = (r["dl_mbps"] - up["dl_mbps"]) / up["dl_mbps"]
                 if abs(delta) > 0.10:
                     failures.append({
@@ -857,7 +1043,7 @@ def evaluate_gates(
                         "reason": f"rust dl {r['dl_mbps']} vs upstream {up['dl_mbps']} (delta {delta:+.1%}, limit ±10%)",
                     })
         else:
-            if up and up["dl_mbps"] > 0 and r["dl_mbps"] < 0.85 * up["dl_mbps"]:
+            if up_dl_valid and r["dl_mbps"] < 0.85 * up["dl_mbps"]:
                 failures.append({
                     "gate": "goodput_loss_vs_upstream",
                     "cell": r["label"],
@@ -881,7 +1067,7 @@ def evaluate_gates(
                         "cell": r["label"],
                         "reason": f"rust ul {r['ul_mbps']} < 0.90 * {rate}",
                     })
-                if up and up.get("ul_mbps", 0) > 0:
+                if up_ul_valid:
                     ul_delta = (r["ul_mbps"] - up["ul_mbps"]) / up["ul_mbps"]
                     if abs(ul_delta) > 0.10:
                         failures.append({
@@ -890,7 +1076,7 @@ def evaluate_gates(
                             "reason": f"rust ul {r['ul_mbps']} vs upstream {up['ul_mbps']} (delta {ul_delta:+.1%}, limit ±10%)",
                         })
             else:
-                if up and up.get("ul_mbps", 0) > 0 and r["ul_mbps"] < 0.85 * up["ul_mbps"]:
+                if up_ul_valid and r["ul_mbps"] < 0.85 * up["ul_mbps"]:
                     failures.append({
                         "gate": "ul_goodput_loss_vs_upstream",
                         "cell": r["label"],
@@ -945,17 +1131,20 @@ def evaluate_gates(
                 "reason": f"max 10ms burst {max_burst}B > limit {burst_limit}B",
             })
 
-        # 1e) cwnd alignment: spec §3.2 steady-state observed cwnd within ±15% of 2*(rate/8)*rtt/ack_rate
+        # 1e) Real controller cwnd alignment: spec §3.2 steady-state `conn.stats().path.cwnd`
+        #     (exported via `SINGBOX_HY2_CC_STATS_PATH`) within ±15% of 2*(rate/8)*rtt/ack_rate.
+        #     NO silent fallback to pcap flight proxy (an oversized window() must be caught).
         cwnd_theory = r.get("cwnd_theory_bytes")
-        cwnd_obs = r.get("cwnd_observed_bytes")
-        if cwnd_obs is None:
-            cwnd_obs = r.get("cwnd_implied_2x_flight_bytes")
+        cwnd_obs = r.get("cwnd_controller_bytes")
         if rtt > 0:
             if not cwnd_theory or cwnd_obs is None or cwnd_obs <= 0:
                 failures.append({
-                    "gate": "cwnd_alignment",
+                    "gate": "cwnd_stats_missing",
                     "cell": r["label"],
-                    "reason": f"missing steady-state cwnd observation (obs={cwnd_obs}, theory={cwnd_theory})",
+                    "reason": (
+                        f"missing real controller cwnd stats "
+                        f"(cwnd_controller_bytes={cwnd_obs}, theory={cwnd_theory})"
+                    ),
                 })
             else:
                 cwnd_err = abs(cwnd_obs - cwnd_theory) / cwnd_theory
@@ -963,8 +1152,30 @@ def evaluate_gates(
                     failures.append({
                         "gate": "cwnd_alignment",
                         "cell": r["label"],
-                        "reason": f"observed cwnd {cwnd_obs}B vs theory {cwnd_theory}B (err {cwnd_err:.1%}, limit ±15%)",
+                        "reason": f"controller cwnd {cwnd_obs}B vs theory {cwnd_theory}B (err {cwnd_err:.1%}, limit ±15%)",
                     })
+            if has_ul:
+                ul_cwnd_obs = r.get("ul_cwnd_controller_bytes")
+                if not cwnd_theory or ul_cwnd_obs is None or ul_cwnd_obs <= 0:
+                    failures.append({
+                        "gate": "ul_cwnd_stats_missing",
+                        "cell": r["label"],
+                        "reason": (
+                            f"missing real upload controller cwnd stats "
+                            f"(ul_cwnd_controller_bytes={ul_cwnd_obs}, theory={cwnd_theory})"
+                        ),
+                    })
+                else:
+                    ul_cwnd_err = abs(ul_cwnd_obs - cwnd_theory) / cwnd_theory
+                    if ul_cwnd_err > 0.15:
+                        failures.append({
+                            "gate": "ul_cwnd_alignment",
+                            "cell": r["label"],
+                            "reason": (
+                                f"upload controller cwnd {ul_cwnd_obs}B vs theory {cwnd_theory}B "
+                                f"(err {ul_cwnd_err:.1%}, limit ±15%)"
+                            ),
+                        })
 
         # 1f) Bufferbloat RTT gate: loaded_rtt_ms must not spike abnormally above idle/netem RTT
         idle_rtt = r.get("idle_rtt_ms")
@@ -984,11 +1195,31 @@ def evaluate_gates(
                     "reason": f"loaded_rtt_ms {loaded_rtt:.2f}ms > ceiling {rtt_ceiling:.2f}ms (idle={idle_rtt:.2f}ms, netem={rtt}ms)",
                 })
 
-    # 2) Control grid (0ms / 0% low rates: 1, 5, 10 Mbps -> [0.90, 1.10] * target + pacing/burst)
+    # 2) Control grid (0ms / 0% low rates: 1, 5, 10 Mbps -> [0.90, 1.10] * target + integrity + pacing/burst)
     for r in control_results:
+        if r["engine"] == "upstream":
+            if not r.get("dl_sha_ok") or r.get("dl_bytes", 1) <= 0 or r.get("dl_mbps", 0) <= 0:
+                failures.append({
+                    "gate": "upstream_integrity",
+                    "cell": r["label"],
+                    "reason": (
+                        f"upstream 0ms control cell invalid (dl_bytes={r.get('dl_bytes')}, "
+                        f"dl_mbps={r.get('dl_mbps')}, dl_sha_ok={r.get('dl_sha_ok')})"
+                    ),
+                })
+            continue
         if r["engine"] != "rust":
             continue
         rate = r["target_mbps"]
+        if not r.get("dl_sha_ok") or r.get("dl_bytes", 1) <= 0 or r.get("dl_mbps", 0) <= 0:
+            failures.append({
+                "gate": "integrity",
+                "cell": r["label"],
+                "reason": (
+                    f"rust 0ms control cell integrity/zero-byte failure "
+                    f"(dl_bytes={r.get('dl_bytes')}, dl_mbps={r.get('dl_mbps')}, dl_sha_ok={r.get('dl_sha_ok')})"
+                ),
+            })
         if not (0.90 * rate <= r["dl_mbps"] <= 1.10 * rate):
             failures.append({
                 "gate": "control_0ms_pacing",
@@ -1127,12 +1358,50 @@ def run_selftest() -> int:
         f"dl={isolated_dl['mean_100ms_wire_mbps']}M ul={isolated_ul['mean_100ms_wire_mbps']}M flight={isolated_dl['median_rtt_flight_bytes']}B)"
     )
 
-    # 2) evaluate_gates positive & negative oracle coverage for EVERY §3.2 gate
+    # 2) Controller stats JSONL parser test (P4-1: real Brutal::window() extraction, BBR pre-auth & phase isolation)
+    with tempfile.TemporaryDirectory(prefix="hy2-ccstats-selftest-") as td:
+        stats_p = os.path.join(td, "cc_stats.jsonl")
+        rows = [
+            # Pre-auth BBR sample (rate_bps=0) must be ignored
+            {"ts": dl_t0 + 0.05, "role": "server", "tag": "hy2-in", "rate_bps": 0, "cwnd_bytes": 12000, "rtt_ms": 50.0, "mtu": 1200},
+            # Wrong role sample during dl window must be ignored
+            {"ts": dl_t0 + 1.00, "role": "client", "tag": "hy2-out", "rate_bps": 20_000_000, "cwnd_bytes": 999999, "rtt_ms": 50.0, "mtu": 1200},
+        ]
+        # 20 steady-state server samples during [dl_t0, dl_t1] with real cwnd=252000B
+        for i in range(20):
+            ts_i = dl_t0 + 0.1 + i * 0.15
+            cwnd_i = 120000 if i < 2 else (252000 + (i % 3) * 100)  # early ramp-up trimmed
+            rows.append({
+                "ts": ts_i, "role": "server", "tag": "hy2-in",
+                "rate_bps": 20_000_000, "cwnd_bytes": cwnd_i, "rtt_ms": 50.4, "mtu": 1200,
+            })
+        # Out-of-phase server sample during upload window must be ignored for download
+        rows.append({"ts": ul_t0 + 0.5, "role": "server", "tag": "hy2-in", "rate_bps": 20_000_000, "cwnd_bytes": 900000, "rtt_ms": 50.0, "mtu": 1200})
+        # 12 client upload samples during [ul_t0, ul_t1]
+        for i in range(12):
+            rows.append({
+                "ts": ul_t0 + 0.1 + i * 0.15, "role": "client", "tag": "hy2-out",
+                "rate_bps": 20_000_000, "cwnd_bytes": 251000, "rtt_ms": 50.2, "mtu": 1200,
+            })
+        with open(stats_p, "w", encoding="utf-8") as f:
+            for row in rows:
+                f.write(json.dumps(row) + "\n")
+        dl_cc = parse_cc_stats_jsonl(stats_p, role="server", phase_start=dl_t0, phase_end=dl_t1)
+        ul_cc = parse_cc_stats_jsonl(stats_p, role="client", phase_start=ul_t0, phase_end=ul_t1)
+        assert dl_cc["samples"] >= 10 and 251500 <= dl_cc["median_cwnd_bytes"] <= 252500, f"dl cc stats wrong: {dl_cc}"
+        assert ul_cc["samples"] >= 6 and ul_cc["median_cwnd_bytes"] == 251000, f"ul cc stats wrong: {ul_cc}"
+    checks.append(
+        f"cc_stats_jsonl_parser: PASS (dl_cwnd={dl_cc['median_cwnd_bytes']}B n={dl_cc['samples']}, "
+        f"ul_cwnd={ul_cc['median_cwnd_bytes']}B n={ul_cc['samples']})"
+    )
+
+    # 3) evaluate_gates positive & negative oracle coverage for EVERY §3.2 gate (incl. P3-1 upstream & P4-1 real cwnd)
     def make_cell(engine: str, rate: int = 20, loss: float = 0.0, rtt: float = 50.0, **overrides: Any) -> dict[str, Any]:
         ack_rate = max(0.8, 1.0 - loss / 100.0)
         comp = 1.0 / ack_rate
         cwnd_theory = max(4 * MTU, int(2.0 * (rate * 1e6 / 8.0) * (rtt / 1000.0) * comp))
         burst_lim = compute_max_10ms_burst_limit_bytes(rate, loss)
+        is_rust = engine == "rust"
         base = {
             "engine": engine,
             "label": f"netem-{engine}-{rate}M-l{loss:g}-r{rtt:g}",
@@ -1151,7 +1420,10 @@ def run_selftest() -> int:
             "max_10ms_burst_bytes": int(burst_lim * 0.8),
             "max_10ms_burst_limit_bytes": burst_lim,
             "cwnd_theory_bytes": cwnd_theory,
-            "cwnd_implied_2x_flight_bytes": int(cwnd_theory * 1.03),
+            "cwnd_source": "controller_stats" if is_rust else "unavailable",
+            "cwnd_controller_bytes": int(cwnd_theory * 1.03) if is_rust else None,
+            "ul_cwnd_controller_bytes": int(cwnd_theory * 1.02) if is_rust else None,
+            "est_rtt_flight_bytes": int(cwnd_theory / 2),
             "idle_rtt_ms": rtt + 1.0,
             "loaded_rtt_ms": rtt + 6.0,
         }
@@ -1165,7 +1437,8 @@ def run_selftest() -> int:
         make_cell("upstream", 20, 5.0, 50.0, dl_mbps=18.6, ul_mbps=18.4),
     ]
     good_ctrl = [
-        make_cell("rust", 5, 0.0, 0.0, label="ctrl0ms-rust-5M", ul_bytes=0, ul_mbps=0.0, cwnd_implied_2x_flight_bytes=None),
+        make_cell("rust", 5, 0.0, 0.0, label="ctrl0ms-rust-5M", ul_bytes=0, ul_mbps=0.0, cwnd_controller_bytes=4800, ul_cwnd_controller_bytes=None),
+        make_cell("upstream", 5, 0.0, 0.0, label="ctrl0ms-upstream-5M", ul_bytes=0, ul_mbps=0.0),
     ]
     good_interop = [
         {"label": "interop-1", "dl_sha_ok": True, "ul_sha_ok": True, "dl_mbps": 19.0, "ul_mbps": 18.5},
@@ -1175,8 +1448,20 @@ def run_selftest() -> int:
 
     # Negative tests: each must fail on the exact expected gate name
     neg_cases = [
-        ("cwnd_alignment", [make_cell("rust", 20, 0.0, 50.0, cwnd_implied_2x_flight_bytes=160000), make_cell("upstream", 20, 0.0, 50.0)]),
-        ("pacing_overshoot", [make_cell("rust", 20, 0.0, 50.0, pacing_mean_100ms_mbps=21.6), make_cell("upstream", 20, 0.0, 50.0)]),  # 1.08x (>1.05x, previously slipped under 1.12x!)
+        # P4-1 real controller cwnd: catches BOTH undersized (0.8*BDP) AND oversized (2x theory, which pcap proxy missed!) + missing stats (no proxy fallback)
+        ("cwnd_alignment", [make_cell("rust", 20, 0.0, 50.0, cwnd_controller_bytes=160000), make_cell("upstream", 20, 0.0, 50.0)]),
+        ("cwnd_alignment", [make_cell("rust", 20, 0.0, 50.0, cwnd_controller_bytes=500000), make_cell("upstream", 20, 0.0, 50.0)]),
+        ("cwnd_stats_missing", [make_cell("rust", 20, 0.0, 50.0, cwnd_controller_bytes=None, est_rtt_flight_bytes=125000), make_cell("upstream", 20, 0.0, 50.0)]),
+        ("ul_cwnd_alignment", [make_cell("rust", 20, 0.0, 50.0, ul_cwnd_controller_bytes=480000), make_cell("upstream", 20, 0.0, 50.0)]),
+        ("ul_cwnd_stats_missing", [make_cell("rust", 20, 0.0, 50.0, ul_cwnd_controller_bytes=None), make_cell("upstream", 20, 0.0, 50.0)]),
+        # P3-1 upstream integrity & missing/0-byte baseline (must NEVER silent-skip and return [])
+        ("upstream_integrity", [make_cell("rust", 20, 0.0, 50.0), make_cell("upstream", 20, 0.0, 50.0, dl_bytes=0, dl_mbps=0.0, dl_sha_ok=False, ul_bytes=0, ul_mbps=0.0, ul_sha_ok=False)]),
+        ("upstream_baseline_invalid", [make_cell("rust", 20, 3.0, 50.0), make_cell("upstream", 20, 3.0, 50.0, dl_bytes=0, dl_mbps=0.0, dl_sha_ok=False, ul_bytes=0, ul_mbps=0.0, ul_sha_ok=False)]),
+        ("upstream_baseline_missing", [make_cell("rust", 20, 0.0, 50.0)]),
+        ("upstream_integrity", [make_cell("rust", 20, 0.0, 50.0), make_cell("upstream", 20, 0.0, 50.0, dl_sha_ok=False)]),
+        ("upstream_baseline_invalid", [make_cell("rust", 20, 0.0, 50.0), make_cell("upstream", 20, 0.0, 50.0, ul_bytes=0, ul_mbps=0.0, ul_sha_ok=False)]),
+        # Existing pacing / burst / bufferbloat / upload gates
+        ("pacing_overshoot", [make_cell("rust", 20, 0.0, 50.0, pacing_mean_100ms_mbps=21.6), make_cell("upstream", 20, 0.0, 50.0)]),
         ("pcap_missing", [make_cell("rust", 20, 0.0, 50.0, pacing_mean_100ms_mbps=None), make_cell("upstream", 20, 0.0, 50.0)]),
         ("max_burst", [make_cell("rust", 20, 0.0, 50.0, max_10ms_burst_bytes=90000), make_cell("upstream", 20, 0.0, 50.0)]),
         ("bufferbloat_rtt", [make_cell("rust", 20, 0.0, 50.0, loaded_rtt_ms=145.0), make_cell("upstream", 20, 0.0, 50.0)]),
@@ -1187,14 +1472,23 @@ def run_selftest() -> int:
     for expected_gate, mat in neg_cases:
         fails = evaluate_gates(mat, good_ctrl, good_interop)
         got_gates = [f["gate"] for f in fails]
-        assert expected_gate in got_gates, f"expected gate {expected_gate} to fail, got {got_gates}"
-    checks.append(f"evaluate_gates_negative: PASS ({len(neg_cases)}/{len(neg_cases)} gates triggered)")
+        assert fails and expected_gate in got_gates, f"expected gate {expected_gate} to fail, got {got_gates}"
+    checks.append(f"evaluate_gates_negative: PASS ({len(neg_cases)}/{len(neg_cases)} gates triggered incl. P3-1 upstream + P4-1 real cwnd)")
 
-    # Control grid missing pcap & burst checks
-    ctrl_fails = evaluate_gates([], [make_cell("rust", 5, 0.0, 0.0, label="c", pacing_mean_100ms_mbps=None, max_10ms_burst_bytes=None)], [])
+    # Control grid missing pcap, burst & upstream/rust integrity checks
+    ctrl_fails = evaluate_gates(
+        [],
+        [
+            make_cell("rust", 5, 0.0, 0.0, label="c-rust", pacing_mean_100ms_mbps=None, max_10ms_burst_bytes=None, dl_sha_ok=False),
+            make_cell("upstream", 5, 0.0, 0.0, label="c-up", dl_bytes=0, dl_mbps=0.0, dl_sha_ok=False),
+        ],
+        [],
+    )
     ctrl_gates = {f["gate"] for f in ctrl_fails}
-    assert "pcap_missing" in ctrl_gates and "max_burst_missing" in ctrl_gates, f"control missing pcap check failed: {ctrl_gates}"
-    checks.append("control_pcap_required: PASS")
+    assert {"pcap_missing", "max_burst_missing", "integrity", "upstream_integrity"} <= ctrl_gates, (
+        f"control checks failed: {ctrl_gates}"
+    )
+    checks.append("control_pcap_and_integrity_required: PASS")
 
     for line in checks:
         print(f"SELFTEST {line}", flush=True)
@@ -1212,8 +1506,10 @@ def write_csv(path: str, rows: list[dict[str, Any]]) -> None:
         "pacing_mean_100ms_mbps", "pacing_p95_100ms_mbps", "pacing_max_100ms_mbps",
         "ul_pacing_mean_100ms_mbps",
         "max_10ms_burst_bytes", "max_10ms_burst_limit_bytes",
-        "cwnd_theory_bytes", "est_rtt_flight_bytes",
-        "cwnd_implied_2x_flight_bytes", "idle_rtt_ms", "loaded_rtt_ms",
+        "cwnd_source", "cwnd_theory_bytes",
+        "cwnd_controller_bytes", "cwnd_controller_rtt_ms", "cwnd_controller_samples",
+        "ul_cwnd_controller_bytes", "ul_cwnd_controller_rtt_ms", "ul_cwnd_controller_samples",
+        "est_rtt_flight_bytes", "idle_rtt_ms", "loaded_rtt_ms",
     ]
     with open(path, "w", newline="", encoding="utf-8") as f:
         w = csv.DictWriter(f, fieldnames=cols, extrasaction="ignore")

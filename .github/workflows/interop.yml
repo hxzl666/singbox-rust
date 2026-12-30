@@ -179,4 +179,5 @@ jobs:
             /tmp/singbox-hy2-brutal-netem/report.json
             /tmp/singbox-hy2-brutal-netem/report.csv
             /tmp/singbox-hy2-brutal-netem/*.log
+            /tmp/singbox-hy2-brutal-netem/*_cc_stats.jsonl
           if-no-files-found: ignore
