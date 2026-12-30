@@ -20,19 +20,24 @@
 //!     non-empty value or wrong JSON type loud-fails.
 
 use crate::core::{
-    parse_go_duration, s_strict, wrap_timed, Addr, BoxStream, DialContext, Outbound, OutboundRef,
-    UdpSession,
+    b_strict, parse_go_duration, s_strict, wrap_timed, Addr, BoxStream, DialContext, Outbound,
+    OutboundRef, UdpSession,
 };
 use anyhow::{anyhow, Result};
 use arti_client::config::TorClientConfigBuilder;
 use arti_client::{
     BootstrapBehavior, DangerouslyIntoTorAddr, IntoTorAddr, IsolationToken, StreamPrefs, TorAddr,
-    TorClient,
+    TorClient, TorClientConfig,
 };
 use async_trait::async_trait;
 use serde_json::Value;
 use std::collections::{HashMap, VecDeque};
+#[cfg(test)]
+use std::future::Future;
 use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{watch, Mutex as AsyncMutex};
@@ -46,8 +51,13 @@ pub const MAX_BOOTSTRAP_TIMEOUT: Duration = Duration::from_secs(600);
 pub const DEFAULT_BOOTSTRAP_TIMEOUT: Duration = Duration::from_secs(120);
 /// Cooldown after a failed bootstrap before allowing a retry attempt.
 pub const BOOTSTRAP_FAILURE_COOLDOWN: Duration = Duration::from_secs(5);
+/// Minimum interval between successful bootstrap/rebootstrap transitions to prevent thrashing.
+pub const REBOOTSTRAP_MIN_INTERVAL: Duration = Duration::from_secs(5);
 /// Extra headroom added to `bootstrap_timeout` for `Outbound::dial_timeout()`.
-const DIAL_TIMEOUT_HEADROOM: Duration = Duration::from_secs(15);
+const DIAL_TIMEOUT_HEADROOM: Duration = Duration::from_secs(30);
+/// Minimum `Outbound::dial_timeout()` so short `bootstrap_timeout` (e.g. `5s`) still leaves
+/// sufficient budget for initial v3 `.onion` HSDir + rendezvous circuit establishment.
+const MIN_DIAL_TIMEOUT: Duration = Duration::from_secs(60);
 /// Maximum cached entries for `per_domain` circuit isolation tokens.
 const MAX_PER_DOMAIN_ISOLATION_ENTRIES: usize = 4096;
 
@@ -60,6 +70,7 @@ const ALLOWED_TOR_KEYS: &[&str] = &[
     "cache_dir",
     "bootstrap_timeout",
     "circuit_isolation",
+    "prewarm",
     "executable_path",
     "extra_args",
     "torrc",
@@ -104,6 +115,10 @@ pub struct TorConfig {
     pub data_directory: Option<PathBuf>,
     pub bootstrap_timeout: Duration,
     pub circuit_isolation: CircuitIsolation,
+    /// When `false` (default), `start()` stays `Uninitialized` with zero Tor client/RSS
+    /// allocation and bootstrap triggers lazily on the first TCP dial.
+    /// When `true`, `start()` schedules a non-blocking background prewarm bootstrap.
+    pub prewarm: bool,
 }
 
 /// Returns true if `host` is a `.onion` hostname (case-insensitive, ignoring trailing dot).
@@ -263,6 +278,8 @@ pub fn parse_tor_config(v: &Value) -> Result<TorConfig> {
         Some(raw) => CircuitIsolation::parse(raw, &ctx)?,
     };
 
+    let prewarm = b_strict(v, "prewarm", &ctx)?;
+
     Ok(TorConfig {
         tag,
         state_dir,
@@ -270,6 +287,7 @@ pub fn parse_tor_config(v: &Value) -> Result<TorConfig> {
         data_directory,
         bootstrap_timeout,
         circuit_isolation,
+        prewarm,
     })
 }
 
@@ -283,8 +301,18 @@ pub fn validate_outbound_semantics(v: &Value) -> Result<()> {
     Ok(())
 }
 
+/// Build the `arti_client::TorClientConfig` for a `TorConfig` with `.onion` addresses enabled.
+pub(crate) fn build_tor_client_config(cfg: &TorConfig) -> Result<TorClientConfig> {
+    let mut cfg_builder = TorClientConfigBuilder::from_directories(&cfg.state_dir, &cfg.cache_dir);
+    cfg_builder.address_filter().allow_onion_addrs(true);
+    cfg_builder
+        .build()
+        .map_err(|e| anyhow!("invalid arti TorClientConfig: {e}"))
+}
+
 /// Create `state_dir` / `cache_dir` (and `data_directory` if present) and enforce `0700`
 /// permissions on Unix so `arti-client`'s `fs-mistrust` permission checks are satisfied.
+/// Refuses symlinks and non-directory entries so `chmod 0700` can never follow a symlink.
 pub(crate) fn ensure_tor_directories(cfg: &TorConfig) -> Result<()> {
     if let Some(ref base) = cfg.data_directory {
         create_dir_0700(base)?;
@@ -294,18 +322,72 @@ pub(crate) fn ensure_tor_directories(cfg: &TorConfig) -> Result<()> {
     Ok(())
 }
 
+fn check_not_symlink_or_non_dir(path: &Path) -> Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(anyhow!(
+                    "tor directory '{}' must not be a symlink",
+                    path.display()
+                ));
+            }
+            if !meta.file_type().is_dir() {
+                return Err(anyhow!(
+                    "tor directory '{}' exists and is not a directory",
+                    path.display()
+                ));
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(anyhow!(
+            "failed to inspect tor directory '{}': {e}",
+            path.display()
+        )),
+    }
+}
+
 fn create_dir_0700(path: &Path) -> Result<()> {
+    check_not_symlink_or_non_dir(path)?;
     std::fs::create_dir_all(path)
         .map_err(|e| anyhow!("failed to create tor directory '{}': {e}", path.display()))?;
+    let meta = std::fs::symlink_metadata(path)
+        .map_err(|e| anyhow!("failed to inspect tor directory '{}': {e}", path.display()))?;
+    if meta.file_type().is_symlink() {
+        return Err(anyhow!(
+            "tor directory '{}' must not be a symlink",
+            path.display()
+        ));
+    }
+    if !meta.file_type().is_dir() {
+        return Err(anyhow!(
+            "tor directory '{}' exists and is not a directory",
+            path.display()
+        ));
+    }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).map_err(|e| {
-            anyhow!(
-                "failed to chmod 0700 on tor directory '{}': {e}",
-                path.display()
-            )
-        })?;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        // Open with O_NOFOLLOW | O_DIRECTORY and apply fchmod on the verified fd
+        // so chmod 0700 can never follow a symlink swapped in after metadata check.
+        let dir_file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
+            .open(path)
+            .map_err(|e| {
+                anyhow!(
+                    "failed to open tor directory '{}' without following symlinks: {e}",
+                    path.display()
+                )
+            })?;
+        dir_file
+            .set_permissions(std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| {
+                anyhow!(
+                    "failed to chmod 0700 on tor directory '{}': {e}",
+                    path.display()
+                )
+            })?;
     }
     Ok(())
 }
@@ -435,6 +517,20 @@ pub enum TorLifecycleState {
     Failed { message: String, failed_at: Instant },
 }
 
+#[cfg(test)]
+type MockBootstrapFn =
+    Arc<dyn Fn(u64) -> Pin<Box<dyn Future<Output = Result<()>> + Send>> + Send + Sync>;
+
+struct InFlightGuard {
+    flag: Arc<AtomicBool>,
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.flag.store(false, Ordering::Release);
+    }
+}
+
 #[derive(Clone)]
 struct BootstrapInner {
     tag: String,
@@ -443,7 +539,15 @@ struct BootstrapInner {
     state_tx: watch::Sender<TorLifecycleState>,
     _state_rx: watch::Receiver<TorLifecycleState>,
     bootstrap_lock: Arc<AsyncMutex<()>>,
+    in_flight: Arc<AtomicBool>,
+    generation: Arc<AtomicU64>,
+    last_ready_at: Arc<Mutex<Option<Instant>>>,
     cooldown: Duration,
+    rebootstrap_backoff: Duration,
+    #[cfg(test)]
+    mock_bootstrap: Option<MockBootstrapFn>,
+    #[cfg(test)]
+    mock_ready_for_traffic: Option<Arc<AtomicBool>>,
 }
 
 impl BootstrapInner {
@@ -457,7 +561,15 @@ impl BootstrapInner {
             state_tx,
             _state_rx: state_rx,
             bootstrap_lock: Arc::new(AsyncMutex::new(())),
+            in_flight: Arc::new(AtomicBool::new(false)),
+            generation: Arc::new(AtomicU64::new(0)),
+            last_ready_at: Arc::new(Mutex::new(None)),
             cooldown: BOOTSTRAP_FAILURE_COOLDOWN,
+            rebootstrap_backoff: REBOOTSTRAP_MIN_INTERVAL,
+            #[cfg(test)]
+            mock_bootstrap: None,
+            #[cfg(test)]
+            mock_ready_for_traffic: None,
         }
     }
 
@@ -465,27 +577,115 @@ impl BootstrapInner {
         self.state_tx.borrow().clone()
     }
 
-    fn ready_client(&self) -> Option<Arc<TorClient<PreferredRuntime>>> {
+    fn has_client(&self) -> bool {
+        self.client.read().unwrap().is_some()
+    }
+
+    fn current_generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    fn ready_client(&self) -> Option<(Arc<TorClient<PreferredRuntime>>, u64)> {
         if matches!(self.current_state(), TorLifecycleState::Ready) {
-            self.client.read().unwrap().clone()
+            let gen = self.current_generation();
+            self.client.read().unwrap().clone().map(|c| (c, gen))
         } else {
             None
         }
     }
 
-    /// Spawn a non-blocking single-flight bootstrap (or rebootstrap) task if needed.
-    fn trigger_bootstrap_background(&self, force_rebootstrap: bool) {
-        let inner = self.clone();
-        tokio::spawn(async move {
-            let _ = inner.run_bootstrap_singleflight(force_rebootstrap).await;
-        });
+    fn client_is_ready_for_traffic(&self) -> bool {
+        #[cfg(test)]
+        if let Some(ref flag) = self.mock_ready_for_traffic {
+            return flag.load(Ordering::Acquire);
+        }
+        self.client
+            .read()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|c| c.bootstrap_status().ready_for_traffic())
     }
 
-    async fn run_bootstrap_singleflight(&self, force_rebootstrap: bool) -> Result<()> {
+    /// Spawn a non-blocking single-flight bootstrap task if not already in flight or `Ready`.
+    /// Returns `true` if a new background task was spawned, `false` if deduplicated / unneeded.
+    fn trigger_bootstrap_background(&self) -> bool {
+        if matches!(self.current_state(), TorLifecycleState::Ready) {
+            return false;
+        }
+        if self
+            .in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return false;
+        }
+        let guard = InFlightGuard {
+            flag: self.in_flight.clone(),
+        };
+        let inner = self.clone();
+        tokio::spawn(async move {
+            let _ = inner.run_bootstrap_singleflight(None, guard).await;
+        });
+        true
+    }
+
+    /// Spawn a non-blocking single-flight rebootstrap task for a degraded client observed at
+    /// `observed_generation`. Deduplicates concurrent triggers via `in_flight` (preventing
+    /// unbounded task pileup), suppresses stale triggers once `generation > observed_generation`,
+    /// and enforces `rebootstrap_backoff` so `Ready` cannot thrash back to `Bootstrapping`.
+    /// Returns `true` if a new background task was spawned, `false` if deduplicated / suppressed.
+    fn trigger_rebootstrap_background(&self, observed_generation: u64) -> bool {
+        if self.generation.load(Ordering::Acquire) > observed_generation {
+            return false;
+        }
+        if let Some(last_ready) = *self.last_ready_at.lock().unwrap() {
+            if last_ready.elapsed() < self.rebootstrap_backoff {
+                return false;
+            }
+        }
+        if self
+            .in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return false;
+        }
+        let guard = InFlightGuard {
+            flag: self.in_flight.clone(),
+        };
+        let inner = self.clone();
+        tokio::spawn(async move {
+            let _ = inner
+                .run_bootstrap_singleflight(Some(observed_generation), guard)
+                .await;
+        });
+        true
+    }
+
+    async fn run_bootstrap_singleflight(
+        &self,
+        rebootstrap_from_gen: Option<u64>,
+        in_flight_guard: InFlightGuard,
+    ) -> Result<()> {
         let _guard = self.bootstrap_lock.lock().await;
 
         match self.current_state() {
-            TorLifecycleState::Ready if !force_rebootstrap => return Ok(()),
+            TorLifecycleState::Ready => match rebootstrap_from_gen {
+                None => return Ok(()),
+                Some(obs_gen) => {
+                    if self.generation.load(Ordering::Acquire) > obs_gen {
+                        return Ok(());
+                    }
+                    if let Some(last_ready) = *self.last_ready_at.lock().unwrap() {
+                        if last_ready.elapsed() < self.rebootstrap_backoff {
+                            return Ok(());
+                        }
+                    }
+                    if self.client_is_ready_for_traffic() {
+                        return Ok(());
+                    }
+                }
+            },
             TorLifecycleState::Failed {
                 ref message,
                 failed_at,
@@ -504,16 +704,35 @@ impl BootstrapInner {
             state_dir = %self.cfg.state_dir.display(),
             cache_dir = %self.cfg.cache_dir.display(),
             timeout_secs = self.cfg.bootstrap_timeout.as_secs(),
+            rebootstrap = rebootstrap_from_gen.is_some(),
             "starting embedded arti Tor bootstrap"
         );
 
         let started = Instant::now();
-        let res = self.bootstrap_client_impl().await;
-        match res {
+        // Enforce `bootstrap_timeout` across the ENTIRE bootstrap pipeline (directory setup,
+        // `TorClient::create_unbootstrapped_async`, and `client.bootstrap()`) so pre-bootstrap
+        // stalls can never hold `bootstrap_lock` or `in_flight` indefinitely.
+        let res = match tokio::time::timeout(
+            self.cfg.bootstrap_timeout,
+            self.bootstrap_client_impl(),
+        )
+        .await
+        {
+            Ok(inner_res) => inner_res,
+            Err(_) => Err(anyhow!(
+                "tor bootstrap timed out after {}s",
+                self.cfg.bootstrap_timeout.as_secs()
+            )),
+        };
+
+        let result = match res {
             Ok(()) => {
+                let next_gen = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
+                *self.last_ready_at.lock().unwrap() = Some(Instant::now());
                 self.state_tx.send_replace(TorLifecycleState::Ready);
                 tracing::info!(
                     tag = %self.tag,
+                    generation = next_gen,
                     elapsed_ms = started.elapsed().as_millis(),
                     "embedded arti Tor client bootstrapped and ready"
                 );
@@ -533,21 +752,29 @@ impl BootstrapInner {
                 );
                 Err(anyhow!("tor outbound '{}' bootstrap failed: {msg}", self.tag))
             }
-        }
+        };
+
+        // Release `in_flight` right after publishing the terminal state transition.
+        drop(in_flight_guard);
+        result
     }
 
     async fn bootstrap_client_impl(&self) -> Result<()> {
+        #[cfg(test)]
+        if let Some(ref hook) = self.mock_bootstrap {
+            let cur_gen = self.generation.load(Ordering::Acquire);
+            return hook(cur_gen).await;
+        }
+
         let existing = self.client.read().unwrap().clone();
         let client = if let Some(c) = existing {
             c
         } else {
-            ensure_tor_directories(&self.cfg)?;
-            let mut cfg_builder =
-                TorClientConfigBuilder::from_directories(&self.cfg.state_dir, &self.cfg.cache_dir);
-            cfg_builder.address_filter().allow_onion_addrs(true);
-            let tor_cfg = cfg_builder
-                .build()
-                .map_err(|e| anyhow!("invalid arti TorClientConfig: {e}"))?;
+            let cfg_clone = self.cfg.clone();
+            tokio::task::spawn_blocking(move || ensure_tor_directories(&cfg_clone))
+                .await
+                .map_err(|e| anyhow!("tor directory initialization task failed: {e}"))??;
+            let tor_cfg = build_tor_client_config(&self.cfg)?;
             let created = TorClient::builder()
                 .config(tor_cfg)
                 .bootstrap_behavior(BootstrapBehavior::Manual)
@@ -558,32 +785,20 @@ impl BootstrapInner {
             created
         };
 
-        tokio::time::timeout(self.cfg.bootstrap_timeout, client.bootstrap())
-            .await
-            .map_err(|_| {
-                anyhow!(
-                    "tor bootstrap timed out after {}s",
-                    self.cfg.bootstrap_timeout.as_secs()
-                )
-            })?
-            .map_err(|e| anyhow!("{e}"))?;
+        client.bootstrap().await.map_err(|e| anyhow!("{e}"))?;
         Ok(())
     }
 
-    async fn wait_for_ready_client(&self) -> Result<Arc<TorClient<PreferredRuntime>>> {
-        if let Some(c) = self.ready_client() {
-            return Ok(c);
+    async fn wait_until_ready(&self) -> Result<u64> {
+        if matches!(self.current_state(), TorLifecycleState::Ready) {
+            return Ok(self.current_generation());
         }
 
         let mut rx = self.state_tx.subscribe();
         match rx.borrow().clone() {
-            TorLifecycleState::Ready => {
-                if let Some(c) = self.ready_client() {
-                    return Ok(c);
-                }
-            }
+            TorLifecycleState::Ready => return Ok(self.current_generation()),
             TorLifecycleState::Uninitialized => {
-                self.trigger_bootstrap_background(false);
+                self.trigger_bootstrap_background();
             }
             TorLifecycleState::Bootstrapping => {}
             TorLifecycleState::Failed {
@@ -596,21 +811,14 @@ impl BootstrapInner {
                         self.tag
                     ));
                 }
-                self.trigger_bootstrap_background(false);
+                self.trigger_bootstrap_background();
             }
         }
 
         let deadline = tokio::time::Instant::now() + self.cfg.bootstrap_timeout;
         loop {
             match rx.borrow_and_update().clone() {
-                TorLifecycleState::Ready => {
-                    return self.client.read().unwrap().clone().ok_or_else(|| {
-                        anyhow!(
-                            "tor outbound '{}' in Ready state without initialized client",
-                            self.tag
-                        )
-                    });
-                }
+                TorLifecycleState::Ready => return Ok(self.current_generation()),
                 TorLifecycleState::Failed {
                     message,
                     failed_at,
@@ -621,8 +829,13 @@ impl BootstrapInner {
                             self.tag
                         ));
                     }
+                    // Cooldown has expired; ensure a single-flight retry is in flight.
+                    self.trigger_bootstrap_background();
                 }
-                TorLifecycleState::Uninitialized | TorLifecycleState::Bootstrapping => {}
+                TorLifecycleState::Uninitialized => {
+                    self.trigger_bootstrap_background();
+                }
+                TorLifecycleState::Bootstrapping => {}
             }
 
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -644,6 +857,21 @@ impl BootstrapInner {
                 })?
                 .map_err(|_| anyhow!("tor outbound '{}' bootstrap channel closed", self.tag))?;
         }
+    }
+
+    async fn wait_for_ready_client(&self) -> Result<(Arc<TorClient<PreferredRuntime>>, u64)> {
+        if let Some(pair) = self.ready_client() {
+            return Ok(pair);
+        }
+
+        let gen = self.wait_until_ready().await?;
+        let client = self.client.read().unwrap().clone().ok_or_else(|| {
+            anyhow!(
+                "tor outbound '{}' in Ready state without initialized client",
+                self.tag
+            )
+        })?;
+        Ok((client, gen))
     }
 }
 
@@ -671,6 +899,22 @@ impl TorOutbound {
     pub fn lifecycle_state(&self) -> TorLifecycleState {
         self.inner.current_state()
     }
+
+    pub fn has_client(&self) -> bool {
+        self.inner.has_client()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn isolation_token_for(
+        &self,
+        dest: &Addr,
+        ctx: &DialContext,
+    ) -> Result<IsolationToken> {
+        let (_tor_addr, domain_key) = target_to_tor_addr(dest, ctx)?;
+        Ok(self
+            .isolation
+            .token_for(ctx.inbound_tag.as_deref(), &domain_key))
+    }
 }
 
 #[async_trait]
@@ -684,23 +928,33 @@ impl Outbound for TorOutbound {
     }
 
     fn dial_timeout(&self) -> Option<Duration> {
-        Some(self.cfg.bootstrap_timeout + DIAL_TIMEOUT_HEADROOM)
+        Some((self.cfg.bootstrap_timeout + DIAL_TIMEOUT_HEADROOM).max(MIN_DIAL_TIMEOUT))
     }
 
     fn check_summary(&self) -> Option<String> {
         Some(format!(
-            "outbound {} (tor: state_dir={} cache_dir={} isolation={} timeout={}s)",
+            "outbound {} (tor: state_dir={} cache_dir={} isolation={} timeout={}s prewarm={})",
             self.cfg.tag,
             self.cfg.state_dir.display(),
             self.cfg.cache_dir.display(),
             self.cfg.circuit_isolation.as_str(),
-            self.cfg.bootstrap_timeout.as_secs()
+            self.cfg.bootstrap_timeout.as_secs(),
+            self.cfg.prewarm,
         ))
     }
 
     async fn start(&self) -> Result<()> {
-        // Non-blocking background bootstrap: never stalls other inbound listeners.
-        self.inner.trigger_bootstrap_background(false);
+        // Lazy bootstrap by default: do NOT allocate/bootstrap `TorClient` on startup so
+        // configuring `tor` without sending traffic adds zero arti/SQLite RSS overhead.
+        // Only trigger background bootstrap on start when `prewarm: true` is explicitly set.
+        if self.cfg.prewarm {
+            let _ = self.inner.trigger_bootstrap_background();
+        } else {
+            tracing::info!(
+                tag = %self.cfg.tag,
+                "tor outbound configured in lazy bootstrap mode (prewarm=false); client initializes on first TCP dial"
+            );
+        }
         Ok(())
     }
 
@@ -718,17 +972,18 @@ impl Outbound for TorOutbound {
         let mut prefs = StreamPrefs::new();
         prefs.set_isolation(token);
 
-        let client = self.inner.wait_for_ready_client().await?;
+        let (client, client_gen) = self.inner.wait_for_ready_client().await?;
         match client.connect_with_prefs(tor_addr, &prefs).await {
             Ok(stream) => Ok(Box::pin(stream)),
             Err(e) => {
                 if !client.bootstrap_status().ready_for_traffic() {
                     tracing::warn!(
                         tag = %self.cfg.tag,
+                        generation = client_gen,
                         error = %e,
                         "tor client degraded during connect; scheduling single-flight rebootstrap"
                     );
-                    self.inner.trigger_bootstrap_background(true);
+                    self.inner.trigger_rebootstrap_background(client_gen);
                 }
                 Err(anyhow!(
                     "tor outbound '{}' connect to {dest} failed (no fallback): {e}",
@@ -782,7 +1037,7 @@ mod tests {
         });
         let lines = check(&valid_data_dir).expect("valid tor data_directory config should pass");
         assert!(
-            lines.iter().any(|l| l.contains("outbound tor-out (tor: state_dir=/tmp/singbox-tor-test/state cache_dir=/tmp/singbox-tor-test/cache isolation=per_connection timeout=120s)")),
+            lines.iter().any(|l| l.contains("outbound tor-out (tor: state_dir=/tmp/singbox-tor-test/state cache_dir=/tmp/singbox-tor-test/cache isolation=per_connection timeout=120s prewarm=false)")),
             "unexpected check lines: {lines:?}"
         );
 
@@ -988,8 +1243,8 @@ mod tests {
         .unwrap();
         let ob = TorOutbound::from_config(cfg);
 
-        // dial_timeout respects bootstrap_timeout + 15s headroom
-        assert_eq!(ob.dial_timeout(), Some(Duration::from_secs(25)));
+        // dial_timeout respects max(60s, bootstrap_timeout + 30s) headroom
+        assert_eq!(ob.dial_timeout(), Some(Duration::from_secs(60)));
 
         // UDP must loud-fail immediately without bootstrapping or falling back
         let dest = Addr::Domain("dns.google".into(), 53);
@@ -1197,6 +1452,7 @@ mod tests {
             data_directory: Some(dir.clone()),
             bootstrap_timeout: Duration::from_secs(10),
             circuit_isolation: CircuitIsolation::PerConnection,
+            prewarm: false,
         };
         let ob = TorOutbound::from_config(cfg);
         assert!(matches!(
