@@ -3848,6 +3848,65 @@ fn parse_pem_certs_pub(pem: &str) -> Result<Vec<rustls::pki_types::CertificateDe
     Ok(out)
 }
 
+async fn resolve_tunnel_target(
+    kind: &str,
+    tag: &str,
+    dns: Option<&Arc<crate::dns::DnsClient>>,
+    dest: &Addr,
+    ctx: &core::DialContext,
+) -> Result<SocketAddr> {
+    match dest {
+        Addr::Socket(s) => {
+            ctx.constraint.check_ip(s.ip())?;
+            Ok(*s)
+        }
+        Addr::Domain(host, port) => {
+            if let Some(dns_client) = dns {
+                let strat = match ctx.constraint.required_family() {
+                    Some(core::IpFamily::V4) => "ipv4_only",
+                    Some(core::IpFamily::V6) => "ipv6_only",
+                    None => "",
+                };
+                let ips = dns_client
+                    .lookup_with_constraint(host, None, strat, ctx)
+                    .await?;
+                ips.into_iter()
+                    .find(|ip| ctx.constraint.check_ip(*ip).is_ok())
+                    .map(|ip| SocketAddr::new(ip, *port))
+                    .ok_or_else(|| {
+                        anyhow!("{kind} '{tag}': no IP matching egress constraint for '{host}'")
+                    })
+            } else if ctx.constraint != core::EgressConstraint::Unconstrained {
+                bail!(
+                    "{kind} '{tag}': cannot resolve domain '{host}' under constrained DialContext without attached DnsClient (fail-closed)"
+                );
+            } else {
+                dest.resolve().await
+            }
+        }
+    }
+}
+
+struct OvpnConstrainedUdpSession {
+    inner: StackUdpSession,
+    tag: String,
+    dns: Option<Arc<crate::dns::DnsClient>>,
+    ctx: core::DialContext,
+}
+
+#[async_trait]
+impl UdpSession for OvpnConstrainedUdpSession {
+    async fn send(&self, dest: &Addr, data: &[u8]) -> Result<()> {
+        self.ctx.constraint.check_tunnel(&self.tag)?;
+        let sa =
+            resolve_tunnel_target("openvpn", &self.tag, self.dns.as_ref(), dest, &self.ctx).await?;
+        self.inner.send(&Addr::Socket(sa), data).await
+    }
+    async fn recv(&self) -> Result<(Addr, Vec<u8>)> {
+        self.inner.recv().await
+    }
+}
+
 #[async_trait]
 impl Outbound for OvpnOutbound {
     fn tag(&self) -> &str {
@@ -3865,38 +3924,8 @@ impl Outbound for OvpnOutbound {
     }
     async fn dial_tcp_ctx(&self, dest: &Addr, ctx: &core::DialContext) -> Result<BoxStream> {
         ctx.constraint.check_tunnel(&self.tag)?;
-        let sa = match dest {
-            Addr::Socket(s) => {
-                ctx.constraint.check_ip(s.ip())?;
-                *s
-            }
-            Addr::Domain(host, port) => {
-                let dns = self.dns.lock().unwrap().clone();
-                if let Some(dns_client) = dns {
-                    let strat = match ctx.constraint.required_family() {
-                        Some(core::IpFamily::V4) => "ipv4_only",
-                        Some(core::IpFamily::V6) => "ipv6_only",
-                        None => "",
-                    };
-                    let ips = dns_client
-                        .lookup_with_constraint(host, None, strat, ctx)
-                        .await?;
-                    ips.into_iter()
-                        .find(|ip| ctx.constraint.check_ip(*ip).is_ok())
-                        .map(|ip| SocketAddr::new(ip, *port))
-                        .ok_or_else(|| {
-                            anyhow!("openvpn '{}': no IP matching egress constraint for '{host}'", self.tag)
-                        })?
-                } else if ctx.constraint != core::EgressConstraint::Unconstrained {
-                    bail!(
-                        "openvpn '{}': cannot resolve domain '{host}' under constrained DialContext without attached DnsClient (fail-closed)",
-                        self.tag
-                    );
-                } else {
-                    dest.resolve().await?
-                }
-            }
-        };
+        let dns = self.dns.lock().unwrap().clone();
+        let sa = resolve_tunnel_target("openvpn", &self.tag, dns.as_ref(), dest, ctx).await?;
         let stack = self.stack().await?;
         stack.dial_tcp(sa).await
     }
@@ -3909,16 +3938,16 @@ impl Outbound for OvpnOutbound {
         ctx: &core::DialContext,
     ) -> Result<Box<dyn UdpSession>> {
         ctx.constraint.check_tunnel(&self.tag)?;
-        if let Addr::Socket(s) = dest {
-            ctx.constraint.check_ip(s.ip())?;
-        } else if ctx.constraint.required_family().is_some() {
-            bail!(
-                "openvpn '{}': FamilyBound UDP domain target '{dest}' requires pre-resolved SocketAddr",
-                self.tag
-            );
-        }
+        let dns = self.dns.lock().unwrap().clone();
+        let _sa = resolve_tunnel_target("openvpn", &self.tag, dns.as_ref(), dest, ctx).await?;
         let stack = self.stack().await?;
-        Ok(Box::new(stack.dial_udp().await?))
+        let inner = stack.dial_udp().await?;
+        Ok(Box::new(OvpnConstrainedUdpSession {
+            inner,
+            tag: self.tag.clone(),
+            dns,
+            ctx: ctx.clone(),
+        }))
     }
 }
 
@@ -4208,6 +4237,9 @@ struct PsiphonUdpSession<W: tokio::io::AsyncWrite + Unpin + Send + 'static> {
     first_send: AtomicBool,
     writer: Arc<Mutex<W>>,
     rx: Mutex<PsiphonUdpRx>,
+    tag: String,
+    dns: Option<Arc<crate::dns::DnsClient>>,
+    ctx: core::DialContext,
 }
 
 #[async_trait]
@@ -4220,11 +4252,13 @@ impl<W: tokio::io::AsyncWrite + Unpin + Send + 'static> UdpSession for PsiphonUd
                 UDPGW_MAX_PAYLOAD_SIZE
             );
         }
+        self.ctx.constraint.check_tunnel(&self.tag)?;
         // udpgw 协议仅携带 IP 地址；允许同一 session 向不同目标发包（conn_id 不变，remote_addr 随每次 dest 变化）
-        let remote_addr = dest
-            .resolve()
-            .await
-            .map_err(|e| anyhow!("psiphon udpgw resolve {dest}: {e}"))?;
+        // 每次 send() 均通过 resolve_tunnel_target 复检 EgressConstraint（严禁受约束时裸 resolve() 或跨族发包）
+        let remote_addr =
+            resolve_tunnel_target("psiphon", &self.tag, self.dns.as_ref(), dest, &self.ctx)
+                .await
+                .map_err(|e| anyhow!("psiphon udpgw resolve {dest}: {e}"))?;
         // 首包带 REBIND 标志（discard_existing_conn=true），清理服务端同 conn_id 旧绑定
         let discard_existing_conn = self.first_send.swap(false, Ordering::AcqRel);
         // 目的端口 53 时置 forward_dns=true，触发 Psiphon 服务端透明 DNS 转发语义
@@ -4258,13 +4292,34 @@ impl<W: tokio::io::AsyncWrite + Unpin + Send + 'static> UdpSession for PsiphonUd
 }
 
 /// 将任意异步流包装为 Psiphon udpgw UdpSession（可注入真实 SSH channel 或测试用本地 TCP 桩）。
+#[cfg(test)]
 async fn udpgw_session_over_stream<S>(stream: S, dest: &Addr) -> Result<Box<dyn UdpSession>>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
-    // udpgw 仅认 IP，提前解析初始目标域名；解析失败直接报错
-    let _ = dest
-        .resolve()
+    udpgw_session_over_stream_ctx(
+        stream,
+        dest,
+        "psiphon".to_string(),
+        None,
+        core::DialContext::default(),
+    )
+    .await
+}
+
+async fn udpgw_session_over_stream_ctx<S>(
+    stream: S,
+    dest: &Addr,
+    tag: String,
+    dns: Option<Arc<crate::dns::DnsClient>>,
+    ctx: core::DialContext,
+) -> Result<Box<dyn UdpSession>>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    ctx.constraint.check_tunnel(&tag)?;
+    // udpgw 仅认 IP，提前解析初始目标并执行 EgressConstraint 校验；失败直接报错
+    let _ = resolve_tunnel_target("psiphon", &tag, dns.as_ref(), dest, &ctx)
         .await
         .map_err(|e| anyhow!("psiphon udpgw resolve {dest}: {e}"))?;
     let conn_id = alloc_udpgw_conn_id();
@@ -4336,6 +4391,9 @@ where
         first_send: AtomicBool::new(true),
         writer,
         rx: Mutex::new(rx),
+        tag,
+        dns,
+        ctx,
     }))
 }
 
@@ -4378,6 +4436,7 @@ struct PsiphonOutbound {
     manual_entries: Vec<PsiEntry>,
     list_url: String,
     list_file: Option<String>,
+    dns: std::sync::Mutex<Option<Arc<crate::dns::DnsClient>>>,
     session: Mutex<Option<Arc<Held>>>,
 }
 
@@ -4486,6 +4545,9 @@ impl Outbound for PsiphonOutbound {
     fn kind(&self) -> &str {
         "psiphon"
     }
+    fn attach_dns(&self, dns: Arc<crate::dns::DnsClient>) {
+        *self.dns.lock().unwrap() = Some(dns);
+    }
     async fn dial_tcp(&self, dest: &Addr) -> Result<BoxStream> {
         self.dial_tcp_ctx(dest, &core::DialContext::default()).await
     }
@@ -4518,28 +4580,24 @@ impl Outbound for PsiphonOutbound {
         ctx: &core::DialContext,
     ) -> Result<Box<dyn UdpSession>> {
         ctx.constraint.check_tunnel(&self.tag)?;
-        match dest {
-            Addr::Socket(sa) => ctx.constraint.check_ip(sa.ip())?,
-            Addr::Domain(_, _) if ctx.constraint != core::EgressConstraint::Unconstrained => {
-                bail!(
-                    "psiphon '{}': constrained UDP domain target '{dest}' must be pre-resolved (fail-closed)",
-                    self.tag
-                );
-            }
-            Addr::Domain(_, _) => {
-                let _ = dest
-                    .resolve()
-                    .await
-                    .map_err(|e| anyhow!("psiphon udpgw resolve {dest}: {e}"))?;
-            }
-        }
+        let dns = self.dns.lock().unwrap().clone();
+        let initial_sa = resolve_tunnel_target("psiphon", &self.tag, dns.as_ref(), dest, ctx)
+            .await
+            .map_err(|e| anyhow!("psiphon udpgw resolve {dest}: {e}"))?;
         let session = self.session().await?;
         let stream = session
             .session
             .open_direct_tcpip(DEFAULT_UDPGW_INTERCEPT_HOST, DEFAULT_UDPGW_INTERCEPT_PORT)
             .await
             .map_err(|e| anyhow!("psiphon udpgw direct-tcpip: {e}"))?;
-        udpgw_session_over_stream(stream, dest).await
+        udpgw_session_over_stream_ctx(
+            stream,
+            &Addr::Socket(initial_sa),
+            self.tag.clone(),
+            dns,
+            ctx.clone(),
+        )
+        .await
     }
 }
 
@@ -4608,6 +4666,7 @@ fn parse_psiphon_outbound(v: &Value) -> Result<PsiphonOutbound> {
         manual_entries,
         list_url,
         list_file,
+        dns: std::sync::Mutex::new(None),
         session: Mutex::new(None),
     })
 }
@@ -6116,5 +6175,308 @@ mod tests {
         // dest outside all allowed_ips is an explicit error
         let bad = Addr::Socket("192.0.2.1:8080".parse().unwrap());
         assert!(a.dial_tcp(&bad).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn r_p2_1_ovpn_and_psiphon_udp_session_constraint_enforcement() {
+        // 1. OpenVPN: dial_udp_ctx under TunnelOnly without DnsClient MUST fail closed on Domain
+        //    (must NOT fall through to StackUdpSession bare resolve() or touch self.stack()).
+        let ovpn = parse_openvpn(&serde_json::json!({
+            "type": "openvpn",
+            "tag": "ovpn-test",
+            "server": "198.51.100.1",
+            "server_port": 1194,
+            "username": "u",
+            "password": "p",
+            "ca": "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----"
+        }))
+        .unwrap();
+        let ctx_ovpn_tunnel = core::DialContext {
+            constraint: core::EgressConstraint::TunnelOnly {
+                tag: "ovpn-test".into(),
+            },
+            ..Default::default()
+        };
+        let err_ovpn_nodns = ovpn
+            .dial_udp_ctx(&Addr::Domain("example.com".into(), 53), &ctx_ovpn_tunnel)
+            .await
+            .err()
+            .expect("ovpn TunnelOnly domain without DnsClient must fail closed")
+            .to_string();
+        assert!(
+            err_ovpn_nodns.contains("fail-closed"),
+            "unexpected ovpn fail-closed error: {err_ovpn_nodns}"
+        );
+
+        // With local-only DnsClient attached, TunnelOnly MUST still reject domain (no physical NIC DNS leak).
+        let local_dns = Arc::new(
+            crate::dns::DnsClient::new(&serde_json::json!({
+                "dns": {
+                    "servers": [{ "type": "local", "tag": "local" }]
+                }
+            }))
+            .unwrap(),
+        );
+        ovpn.attach_dns(local_dns.clone());
+        let err_ovpn_local = ovpn
+            .dial_udp_ctx(&Addr::Domain("example.com".into(), 53), &ctx_ovpn_tunnel)
+            .await
+            .err()
+            .expect("ovpn TunnelOnly with local DNS must fail closed")
+            .to_string();
+        assert!(
+            err_ovpn_local.contains("local") || err_ovpn_local.contains("forbids"),
+            "unexpected ovpn local-dns rejection: {err_ovpn_local}"
+        );
+
+        // 2. OvpnConstrainedUdpSession: subsequent send() re-checks EgressConstraint and only emits
+        //    pre-resolved SocketAddr to StackUdpSession (never bare resolve()).
+        let (cmd_tx, mut cmd_rx) = mpsc::channel::<StackCmd>(16);
+        let stack_no_dns = StackUdpSession {
+            id: 1,
+            cmd_tx: cmd_tx.clone(),
+            rx: Mutex::new(None),
+        };
+        let sess_nodns = OvpnConstrainedUdpSession {
+            inner: stack_no_dns,
+            tag: "ovpn-test".into(),
+            dns: None,
+            ctx: ctx_ovpn_tunnel.clone(),
+        };
+        let err_sess_dom = sess_nodns
+            .send(&Addr::Domain("leak.example".into(), 53), b"hi")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err_sess_dom.contains("fail-closed"),
+            "OvpnConstrainedUdpSession::send must reject Domain without DnsClient: {err_sess_dom}"
+        );
+        assert!(
+            cmd_rx.try_recv().is_err(),
+            "failed send must emit zero StackCmd packets"
+        );
+
+        let hosts_dns = Arc::new(
+            crate::dns::DnsClient::new(&serde_json::json!({
+                "dns": {
+                    "servers": [{
+                        "type": "hosts",
+                        "tag": "h",
+                        "predefined": {
+                            "dual.test": ["2001:db8::9", "198.51.100.7"],
+                            "v6only.test": ["2001:db8::9"]
+                        }
+                    }]
+                }
+            }))
+            .unwrap(),
+        );
+        let ctx_ovpn_v4 = core::DialContext {
+            constraint: core::EgressConstraint::FamilyBound {
+                family: core::IpFamily::V4,
+                target: Box::new(core::EgressConstraint::TunnelOnly {
+                    tag: "ovpn-test".into(),
+                }),
+            },
+            ..Default::default()
+        };
+        let sess_v4 = OvpnConstrainedUdpSession {
+            inner: StackUdpSession {
+                id: 2,
+                cmd_tx: cmd_tx.clone(),
+                rx: Mutex::new(None),
+            },
+            tag: "ovpn-test".into(),
+            dns: Some(hosts_dns.clone()),
+            ctx: ctx_ovpn_v4,
+        };
+        // Cross-family IPv6 literal MUST be rejected on subsequent send()
+        let err_ovpn_v6 = sess_v4
+            .send(&Addr::Socket("[2001:db8::1]:443".parse().unwrap()), b"x")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err_ovpn_v6.contains("expected IPv4"),
+            "OvpnConstrainedUdpSession must reject IPv6 under FamilyBound(V4): {err_ovpn_v6}"
+        );
+        // IPv6-only domain MUST be rejected under FamilyBound(V4)
+        assert!(
+            sess_v4
+                .send(&Addr::Domain("v6only.test".into(), 443), b"x")
+                .await
+                .is_err(),
+            "OvpnConstrainedUdpSession must reject v6only domain under FamilyBound(V4)"
+        );
+        // Dual-stack domain MUST resolve via attached DnsClient to the IPv4 entry and send SocketAddr
+        sess_v4
+            .send(&Addr::Domain("dual.test".into(), 4444), b"ovpn-ok")
+            .await
+            .unwrap();
+        let mut saw_send = None;
+        while let Ok(cmd) = cmd_rx.try_recv() {
+            if let StackCmd::UdpSend { dest, data, .. } = cmd {
+                saw_send = Some((dest, data));
+            }
+        }
+        assert_eq!(
+            saw_send,
+            Some(("198.51.100.7:4444".parse().unwrap(), b"ovpn-ok".to_vec())),
+            "OvpnConstrainedUdpSession must forward resolved IPv4 SocketAddr"
+        );
+
+        // 3. Psiphon: dial_udp_ctx without DnsClient fails closed on constrained Domain
+        let psi = parse_psiphon(&serde_json::json!({
+            "type": "psiphon",
+            "tag": "psi-test"
+        }))
+        .unwrap();
+        let ctx_psi_tunnel = core::DialContext {
+            constraint: core::EgressConstraint::TunnelOnly {
+                tag: "psi-test".into(),
+            },
+            ..Default::default()
+        };
+        let err_psi_nodns = psi
+            .dial_udp_ctx(&Addr::Domain("example.com".into(), 53), &ctx_psi_tunnel)
+            .await
+            .err()
+            .expect("psiphon TunnelOnly domain without DnsClient must fail closed")
+            .to_string();
+        assert!(
+            err_psi_nodns.contains("fail-closed"),
+            "unexpected psiphon fail-closed error: {err_psi_nodns}"
+        );
+
+        // 4. PsiphonUdpSession: subsequent send() re-checks EgressConstraint (FamilyBound + TunnelOnly)
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let srv_addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut dec = UdpgwStreamDecoder::new();
+                    let mut buf = vec![0u8; 8192];
+                    loop {
+                        let Ok(n) = sock.read(&mut buf).await else {
+                            break;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        dec.push(&buf[..n]);
+                        while let Ok(Some(pkt)) = dec.next_data_packet() {
+                            let echo = UdpgwFrame::Data(UdpgwPacket {
+                                conn_id: pkt.conn_id,
+                                remote_addr: pkt.remote_addr,
+                                discard_existing_conn: false,
+                                forward_dns: pkt.forward_dns,
+                                payload: pkt.payload,
+                            })
+                            .encode()
+                            .unwrap();
+                            if sock.write_all(&echo).await.is_err()
+                                || sock.flush().await.is_err()
+                            {
+                                return;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        let ctx_psi_v4 = core::DialContext {
+            constraint: core::EgressConstraint::FamilyBound {
+                family: core::IpFamily::V4,
+                target: Box::new(core::EgressConstraint::TunnelOnly {
+                    tag: "psi-test".into(),
+                }),
+            },
+            ..Default::default()
+        };
+        let initial_v4 = Addr::Socket("8.8.8.8:53".parse().unwrap());
+
+        // 4a. Without DnsClient: opened on v4 socket, subsequent Domain and IPv6 sends MUST fail closed
+        let s1 = tokio::net::TcpStream::connect(srv_addr).await.unwrap();
+        let psi_sess_nodns =
+            udpgw_session_over_stream_ctx(s1, &initial_v4, "psi-test".into(), None, ctx_psi_v4.clone())
+                .await
+                .unwrap();
+        let err_psi_send_dom = psi_sess_nodns
+            .send(&Addr::Domain("leak.example".into(), 443), b"bad")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err_psi_send_dom.contains("fail-closed"),
+            "PsiphonUdpSession::send must reject Domain without DnsClient: {err_psi_send_dom}"
+        );
+        let err_psi_send_v6 = psi_sess_nodns
+            .send(&Addr::Socket("[2001:db8::1]:443".parse().unwrap()), b"bad")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err_psi_send_v6.contains("expected IPv4"),
+            "PsiphonUdpSession::send must reject IPv6 under FamilyBound(V4): {err_psi_send_v6}"
+        );
+        // Valid IPv4 socket send still succeeds
+        let ok_v4 = Addr::Socket("1.1.1.1:4444".parse().unwrap());
+        psi_sess_nodns.send(&ok_v4, b"psi-v4-ok").await.unwrap();
+        let (src, data) = tokio::time::timeout(Duration::from_secs(5), psi_sess_nodns.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(src, ok_v4);
+        assert_eq!(data, b"psi-v4-ok");
+
+        // 4b. With hosts DnsClient: subsequent dual-stack Domain resolves to IPv4, v6only fails closed
+        let s2 = tokio::net::TcpStream::connect(srv_addr).await.unwrap();
+        let psi_sess_hosts = udpgw_session_over_stream_ctx(
+            s2,
+            &initial_v4,
+            "psi-test".into(),
+            Some(hosts_dns),
+            ctx_psi_v4,
+        )
+        .await
+        .unwrap();
+        assert!(
+            psi_sess_hosts
+                .send(&Addr::Domain("v6only.test".into(), 4444), b"bad")
+                .await
+                .is_err(),
+            "PsiphonUdpSession::send must reject v6only domain under FamilyBound(V4)"
+        );
+        psi_sess_hosts
+            .send(&Addr::Domain("dual.test".into(), 4444), b"psi-dom-ok")
+            .await
+            .unwrap();
+        let (src2, data2) = tokio::time::timeout(Duration::from_secs(5), psi_sess_hosts.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(src2, Addr::Socket("198.51.100.7:4444".parse().unwrap()));
+        assert_eq!(data2, b"psi-dom-ok");
+
+        // 4c. With local-only DnsClient under TunnelOnly: subsequent Domain send MUST fail closed
+        let s3 = tokio::net::TcpStream::connect(srv_addr).await.unwrap();
+        let psi_sess_local = udpgw_session_over_stream_ctx(
+            s3,
+            &initial_v4,
+            "psi-test".into(),
+            Some(local_dns),
+            ctx_psi_tunnel,
+        )
+        .await
+        .unwrap();
+        assert!(
+            psi_sess_local
+                .send(&Addr::Domain("example.com".into(), 53), b"bad")
+                .await
+                .is_err(),
+            "PsiphonUdpSession::send under TunnelOnly must reject local-only DNS"
+        );
     }
 }
