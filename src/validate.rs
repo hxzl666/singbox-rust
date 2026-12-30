@@ -138,6 +138,7 @@ pub const SUPPORTED_INBOUND_TYPES: &[&str] = &[
     "hysteria2",
     "tuic",
     "naive",
+    "sstp",
 ];
 
 /// Outbound types built by `engine::build_outbound`.
@@ -168,10 +169,18 @@ pub const SUPPORTED_OUTBOUND_TYPES: &[&str] = &[
     "ssh",
     "warp",
     "tor",
+    "sstp",
 ];
 
-const DETOUR_OUTBOUND_TYPES: &[&str] =
-    &["shadowsocks", "shadowtls", "snell", "mieru", "naive", "ssh"];
+const DETOUR_OUTBOUND_TYPES: &[&str] = &[
+    "shadowsocks",
+    "shadowtls",
+    "snell",
+    "mieru",
+    "naive",
+    "ssh",
+    "sstp",
+];
 
 /// Route-level wired fields.
 const ROUTE_WIRED_KEYS: &[&str] = &["final", "rules", "rule_set", "find_process"];
@@ -2682,6 +2691,9 @@ pub(crate) fn validate_inbound_schema_for_kind(kind: &str, item: &Value, ctx: &s
     if !SUPPORTED_INBOUND_TYPES.contains(&kind) {
         return Err(anyhow!("unsupported inbound type: {kind}"));
     }
+    if kind == "sstp" {
+        return crate::proto_sstp::validate_inbound(item, ctx);
+    }
     if kind == "tun" {
         // Wrong-typed tun fields must not bypass the
         // unimplemented-field gates (see validate_field_types);
@@ -3327,6 +3339,7 @@ fn validate_inbounds(v: &Value) -> Result<()> {
                 crate::proto_vless_trojan::validate_inbound_semantics(kind, item)?
             }
             "tun" => crate::tun_in::validate_tun_inbound(item)?,
+            "sstp" => {}
             other => return Err(anyhow!("unsupported inbound type: {other}")),
         }
     }
@@ -3354,6 +3367,9 @@ pub(crate) fn validate_outbound_schema_for_kind(kind: &str, item: &Value, ctx: &
     }
     if kind == "tor" {
         return crate::proto_tor::validate_tor_outbound(item, ctx);
+    }
+    if kind == "sstp" {
+        return crate::proto_sstp::validate_outbound(item, ctx);
     }
 
     let (wired, unwired_specific, has_dial, has_tls, has_transport_obj, has_multiplex): (
@@ -4043,7 +4059,7 @@ fn validate_outbounds(v: &Value, seen_tags: &mut HashSet<String>) -> Result<()> 
         if kind != "naive" {
             crate::reality::validate_outbound(item)?;
         }
-        if kind == "wireguard" || kind == "warp" || kind == "tor" {
+        if kind == "wireguard" || kind == "warp" || kind == "tor" || kind == "sstp" {
             continue;
         }
         // Protocol semantics + builder-equivalent required-field checks via

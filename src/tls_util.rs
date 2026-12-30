@@ -1852,6 +1852,219 @@ pub async fn tls_server(stream: BoxStream, cfg: &Value) -> Result<BoxStream> {
     }
 }
 
+/// Client TLS wrap for MS-SSTP: requires TLS enabled (rejects `enabled: false`
+/// and REALITY), performs handshake, and returns `(tls_stream, peer_leaf_cert_der)`
+/// for mandatory `[MS-SSTP]` Crypto Binding `CertHash` calculation.
+pub async fn tls_client_with_peer_cert(
+    stream: BoxStream,
+    cfg: &Value,
+    default_sni: &str,
+) -> Result<(BoxStream, Vec<u8>)> {
+    let effective = if cfg.is_null() {
+        serde_json::json!({"enabled": true})
+    } else {
+        cfg.clone()
+    };
+    validate_tls_client_fields(&effective)?;
+    if crate::reality::reality_enabled_strict(&effective)? {
+        return Err(anyhow!("sstp outbound: tls.reality is not supported"));
+    }
+    if !tls_enabled_strict(&effective)? {
+        return Err(anyhow!("sstp outbound: tls.enabled must not be false"));
+    }
+    let (config, server_name) = plain_client_config(&effective, default_sni)?;
+    let connector = tokio_rustls::TlsConnector::from(config);
+    let tls = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        connector.connect(server_name, stream),
+    )
+    .await
+    .map_err(|_| anyhow!("sstp tls client handshake timeout"))??;
+    let leaf_der = tls
+        .get_ref()
+        .1
+        .peer_certificates()
+        .and_then(|certs| certs.first())
+        .map(|c| c.as_ref().to_vec())
+        .ok_or_else(|| anyhow!("sstp tls client: server presented no leaf certificate"))?;
+    Ok((Box::pin(tls), leaf_der))
+}
+
+#[derive(Debug)]
+struct CapturingCertResolver {
+    inner: Arc<dyn rustls::server::ResolvesServerCert>,
+    leaf_der: Arc<std::sync::Mutex<Option<Vec<u8>>>>,
+}
+
+impl rustls::server::ResolvesServerCert for CapturingCertResolver {
+    fn resolve(
+        &self,
+        client_hello: rustls::server::ClientHello<'_>,
+    ) -> Option<Arc<rustls::sign::CertifiedKey>> {
+        let ck = self.inner.resolve(client_hello)?;
+        if let Some(leaf) = ck.cert.first() {
+            if let Ok(mut g) = self.leaf_der.lock() {
+                *g = Some(leaf.as_ref().to_vec());
+            }
+        }
+        Some(ck)
+    }
+}
+
+/// Prepared server-side TLS acceptor for MS-SSTP inbound that exposes the
+/// presented leaf certificate DER bytes for Crypto Binding verification.
+pub enum SstpTlsServer {
+    Static {
+        acceptor: tokio_rustls::TlsAcceptor,
+        leaf_cert_der: Vec<u8>,
+    },
+    Acme {
+        mgr: Arc<crate::acme::AcmeManager>,
+        alpn: Vec<Vec<u8>>,
+    },
+}
+
+/// Strictly validate an MS-SSTP inbound `tls` object without falling back to
+/// ephemeral self-signed certs: requires `enabled != false`, forbids REALITY and
+/// uTLS, and requires either ACME or a valid static certificate + private key pair.
+pub fn build_sstp_tls_server(cfg: &Value, ctx: &str) -> Result<SstpTlsServer> {
+    if !cfg.is_object() {
+        return Err(anyhow!("{ctx}: tls must be a JSON object"));
+    }
+    validate_tls_server_fields(cfg)?;
+    validate_server_utls(cfg)?;
+    if crate::reality::reality_enabled_strict(cfg)? {
+        return Err(anyhow!("{ctx}: tls.reality is not supported on sstp inbound"));
+    }
+    if cfg.get("enabled") == Some(&Value::Bool(false)) || !tls_enabled_strict(cfg)? {
+        return Err(anyhow!("{ctx}: tls must be enabled (enabled != false)"));
+    }
+    if let Some(acme_cfg) = crate::acme::AcmeConfig::parse(cfg)? {
+        let mgr = crate::acme::manager_for(acme_cfg)?;
+        let alpn = alpn_list_strict(cfg)?;
+        return Ok(SstpTlsServer::Acme { mgr, alpn });
+    }
+    let cert_pem = pem_from_cfg(cfg, "certificate", "certificate_path")?
+        .ok_or_else(|| anyhow!("{ctx}: tls requires certificate/certificate_path (or acme)"))?;
+    let key_pem = pem_from_cfg(cfg, "key", "key_path")?
+        .ok_or_else(|| anyhow!("{ctx}: tls requires key/key_path (or acme)"))?;
+    let certs: Vec<CertificateDer<'static>> = parse_pem(&cert_pem)
+        .into_iter()
+        .filter(|(l, _)| l == "CERTIFICATE")
+        .map(|(_, der)| CertificateDer::from(der))
+        .collect();
+    if certs.is_empty() {
+        return Err(anyhow!("{ctx}: tls: no CERTIFICATE block in certificate PEM"));
+    }
+    let leaf_cert_der = certs[0].as_ref().to_vec();
+    let key = parse_pem(&key_pem)
+        .into_iter()
+        .find_map(|(l, der)| match l.as_str() {
+            "PRIVATE KEY" => Some(PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(der))),
+            "EC PRIVATE KEY" => Some(PrivateKeyDer::Sec1(PrivateSec1KeyDer::from(der))),
+            "RSA PRIVATE KEY" => Some(PrivateKeyDer::Pkcs1(PrivatePkcs1KeyDer::from(der))),
+            _ => None,
+        })
+        .ok_or_else(|| anyhow!("{ctx}: tls: no private key block in key PEM"))?;
+    let provider = Arc::new(ring_provider());
+    let mut config = ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| anyhow!("{ctx}: tls versions: {e}"))?
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .map_err(|e| anyhow!("{ctx}: tls server cert/key invalid: {e}"))?;
+    let alpn = alpn_list_strict(cfg)?;
+    if !alpn.is_empty() {
+        config.alpn_protocols = alpn;
+    }
+    Ok(SstpTlsServer::Static {
+        acceptor: tokio_rustls::TlsAcceptor::from(Arc::new(config)),
+        leaf_cert_der,
+    })
+}
+
+/// Validate an MS-SSTP inbound `tls` object eagerly during `check`.
+pub fn validate_sstp_server_tls(cfg: &Value, ctx: &str) -> Result<()> {
+    build_sstp_tls_server(cfg, ctx).map(|_| ())
+}
+
+/// Accept one TLS connection on an [`SstpTlsServer`] and return `(tls_stream, leaf_cert_der)`.
+/// Returns `Ok(None)` if the connection was an ACME TLS-ALPN-01 challenge probe.
+pub async fn accept_sstp_tls(
+    server: &SstpTlsServer,
+    stream: BoxStream,
+) -> Result<Option<(BoxStream, Vec<u8>)>> {
+    match server {
+        SstpTlsServer::Static {
+            acceptor,
+            leaf_cert_der,
+        } => {
+            let tls = tokio::time::timeout(
+                std::time::Duration::from_secs(30),
+                acceptor.accept(stream),
+            )
+            .await
+            .map_err(|_| anyhow!("sstp tls server handshake timeout"))??;
+            Ok(Some((Box::pin(tls), leaf_cert_der.clone())))
+        }
+        SstpTlsServer::Acme { mgr, alpn } => {
+            let lazy =
+                tokio_rustls::LazyConfigAcceptor::new(rustls::server::Acceptor::default(), stream);
+            let start = tokio::time::timeout(std::time::Duration::from_secs(30), lazy)
+                .await
+                .map_err(|_| anyhow!("sstp tls server handshake timeout"))??;
+            let is_acme_alpn = start
+                .client_hello()
+                .alpn()
+                .is_some_and(|mut iter| iter.any(|p| p == b"acme-tls/1"));
+            if is_acme_alpn && mgr.config().tls_alpn_challenge_enabled() {
+                let provider = Arc::new(ring_provider());
+                let mut alpn_cfg = ServerConfig::builder_with_provider(provider)
+                    .with_safe_default_protocol_versions()
+                    .map_err(|e| anyhow!("acme tls-alpn-01 versions: {e}"))?
+                    .with_no_client_auth()
+                    .with_cert_resolver(mgr.resolver());
+                alpn_cfg.alpn_protocols = vec![b"acme-tls/1".to_vec()];
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_secs(15),
+                    start.into_stream(Arc::new(alpn_cfg)),
+                )
+                .await;
+                return Ok(None);
+            }
+            if !mgr.has_cert() {
+                mgr.wait_ready(std::time::Duration::from_secs(60)).await?;
+            }
+            let captured = Arc::new(std::sync::Mutex::new(None));
+            let resolver = Arc::new(CapturingCertResolver {
+                inner: mgr.resolver(),
+                leaf_der: captured.clone(),
+            });
+            let provider = Arc::new(ring_provider());
+            let mut normal_cfg = ServerConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .map_err(|e| anyhow!("tls versions: {e}"))?
+                .with_no_client_auth()
+                .with_cert_resolver(resolver);
+            if !alpn.is_empty() {
+                normal_cfg.alpn_protocols = alpn.clone();
+            }
+            let tls = tokio::time::timeout(
+                std::time::Duration::from_secs(30),
+                start.into_stream(Arc::new(normal_cfg)),
+            )
+            .await
+            .map_err(|_| anyhow!("sstp tls server handshake timeout"))??;
+            let leaf_der = captured
+                .lock()
+                .ok()
+                .and_then(|g| g.clone())
+                .ok_or_else(|| anyhow!("sstp acme tls: resolved leaf certificate unavailable"))?;
+            Ok(Some((Box::pin(tls), leaf_der)))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

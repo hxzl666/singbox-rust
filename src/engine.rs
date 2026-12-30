@@ -15,7 +15,15 @@ pub struct Engine {
 const GROUP_KINDS: &[&str] = &["selector", "urltest"];
 /// Outbound types that honour the sing-box `detour` dial field in this
 /// kernel. `detour` on any other type is an explicit error, never ignored.
-const DETOUR_KINDS: &[&str] = &["shadowsocks", "shadowtls", "snell", "mieru", "naive", "ssh"];
+const DETOUR_KINDS: &[&str] = &[
+    "shadowsocks",
+    "shadowtls",
+    "snell",
+    "mieru",
+    "naive",
+    "ssh",
+    "sstp",
+];
 /// Inbound types handled by [`serve_inbound`]. Validated eagerly in
 /// [`Engine::new`] so `check` and `run` reject unknown inbound types
 /// identically.
@@ -38,6 +46,7 @@ const KNOWN_INBOUND_KINDS: &[&str] = &[
     "trojan",
     "anytls",
     "naive",
+    "sstp",
 ];
 
 impl Engine {
@@ -144,6 +153,7 @@ impl Engine {
                 "shadowsocks" => crate::proto_ss::validate_inbound(v)?,
                 "anytls" => crate::proto_vless_trojan::validate_anytls_inbound(v)?,
                 "tun" => crate::tun_in::validate_tun_inbound(v)?,
+                "sstp" => crate::proto_sstp::validate_inbound_value(v)?,
                 "vmess" | "vless" | "trojan" => {}
                 other => return Err(anyhow!("unsupported inbound type: {other}")),
             }
@@ -400,6 +410,9 @@ fn build_outbound(v: &Value, reg: &Registry) -> Result<OutboundRef> {
     if let Some(o) = crate::proto_tor::build_outbound(v)? {
         return Ok(o);
     }
+    if let Some(o) = crate::proto_sstp::build_outbound(v, reg)? {
+        return Ok(o);
+    }
     Err(anyhow!("unsupported outbound type: {kind}"))
 }
 
@@ -450,6 +463,7 @@ async fn serve_inbound(
         "hysteria2" | "tuic" => crate::quic_proto::serve_inbound(v, router)
             .await
             .map(|_| ()),
+        "sstp" => crate::proto_sstp::serve_inbound(v, router).await,
         _ => {
             if crate::proto_vless_trojan::serve_inbound(v.clone(), router)
                 .await?
