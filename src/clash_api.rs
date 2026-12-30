@@ -100,12 +100,13 @@ const MAX_UI_SINGLE_FILE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_UI_TOTAL_UNCOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
 const MAX_UI_CONCURRENT_READS: usize = 8;
 
-/// RAII concurrency permit backed by an `AtomicUsize` counter to bound
-/// simultaneous `/ui/*` static file reads and avoid RSS spikes.
-struct UiReadPermit<'a>(&'a std::sync::atomic::AtomicUsize);
+/// RAII concurrency permit backed by a shared `AtomicUsize` counter to bound
+/// simultaneous `/ui/*` static file reads and resident response bodies until
+/// the response finishes writing to the client socket.
+struct UiReadPermit(Arc<std::sync::atomic::AtomicUsize>);
 
-impl<'a> UiReadPermit<'a> {
-    fn try_acquire(counter: &'a std::sync::atomic::AtomicUsize, limit: usize) -> Option<Self> {
+impl UiReadPermit {
+    fn try_acquire(counter: &Arc<std::sync::atomic::AtomicUsize>, limit: usize) -> Option<Self> {
         use std::sync::atomic::Ordering;
         let mut cur = counter.load(Ordering::Acquire);
         loop {
@@ -113,14 +114,14 @@ impl<'a> UiReadPermit<'a> {
                 return None;
             }
             match counter.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
-                Ok(_) => return Some(Self(counter)),
+                Ok(_) => return Some(Self(Arc::clone(counter))),
                 Err(actual) => cur = actual,
             }
         }
     }
 }
 
-impl Drop for UiReadPermit<'_> {
+impl Drop for UiReadPermit {
     fn drop(&mut self) {
         self.0.fetch_sub(1, std::sync::atomic::Ordering::Release);
     }
@@ -1049,7 +1050,7 @@ pub struct ClashApi {
     final_outbound: String,
     rate_sampler: crate::traffic::RateSampler,
     ui_download_done: tokio::sync::watch::Sender<bool>,
-    ui_inflight_reads: std::sync::atomic::AtomicUsize,
+    ui_inflight_reads: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl ClashApi {
@@ -1215,7 +1216,7 @@ impl ClashApi {
             final_outbound,
             rate_sampler: crate::traffic::RateSampler::new(),
             ui_download_done,
-            ui_inflight_reads: std::sync::atomic::AtomicUsize::new(0),
+            ui_inflight_reads: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         })))
     }
 
@@ -1841,8 +1842,7 @@ impl ClashApi {
         if !file_c.starts_with(&root_c) || !file_c.is_file() {
             return HttpResponse::not_found("not found");
         }
-        let Some(_permit) =
-            UiReadPermit::try_acquire(&self.ui_inflight_reads, max_concurrent_reads)
+        let Some(permit) = UiReadPermit::try_acquire(&self.ui_inflight_reads, max_concurrent_reads)
         else {
             return HttpResponse::json(
                 503,
@@ -1883,6 +1883,7 @@ impl ClashApi {
             body: Some(body),
             content_type: Some(ctype),
             extra_headers: Vec::new(),
+            _ui_read_permit: Some(permit),
         }
     }
 
@@ -2309,6 +2310,9 @@ struct HttpResponse {
     body: Option<Vec<u8>>,
     content_type: Option<&'static str>,
     extra_headers: Vec<(String, String)>,
+    /// Keeps `/ui/*` concurrency permit alive while the response body remains
+    /// resident in memory until `write_http_response` completes.
+    _ui_read_permit: Option<UiReadPermit>,
 }
 
 impl HttpResponse {
@@ -2319,6 +2323,7 @@ impl HttpResponse {
             body: Some(serde_json::to_vec(value).unwrap_or_else(|_| b"{}".to_vec())),
             content_type: Some("application/json; charset=utf-8"),
             extra_headers: Vec::new(),
+            _ui_read_permit: None,
         }
     }
 
@@ -2329,6 +2334,7 @@ impl HttpResponse {
             body: None,
             content_type: None,
             extra_headers: Vec::new(),
+            _ui_read_permit: None,
         }
     }
 
@@ -2810,7 +2816,9 @@ async fn handle_connection(mut stream: TcpStream, api: Arc<ClashApi>) -> Result<
         Some(resp) => resp,
         None => api.dispatch(&req),
     };
-    write_http_response(&mut stream, &resp).await
+    let res = write_http_response(&mut stream, &resp).await;
+    drop(resp);
+    res
 }
 
 #[cfg(test)]
@@ -4262,21 +4270,42 @@ mod tests {
             .unwrap()
             .unwrap();
 
-        // Exact limit succeeds.
+        // Exact limit succeeds and holds permit until response is dropped.
         let resp_ok = api.serve_ui_with_limits("/ui/ok.txt", 64, MAX_UI_CONCURRENT_READS);
         assert_eq!(resp_ok.status, 200);
         assert_eq!(resp_ok.body.as_deref(), Some([b'a'; 64].as_slice()));
+        assert_eq!(
+            api.ui_inflight_reads
+                .load(std::sync::atomic::Ordering::Acquire),
+            1
+        );
+        drop(resp_ok);
+        assert_eq!(
+            api.ui_inflight_reads
+                .load(std::sync::atomic::Ordering::Acquire),
+            0
+        );
 
-        // Exceeding injected limit is rejected with 413.
+        // Exceeding injected limit is rejected with 413 and releases permit immediately.
         let resp_small_over =
             api.serve_ui_with_limits("/ui/over-small.txt", 64, MAX_UI_CONCURRENT_READS);
         assert_eq!(resp_small_over.status, 413);
         let msg = String::from_utf8(resp_small_over.body.unwrap_or_default()).unwrap();
         assert!(msg.contains("64 bytes"), "unexpected 413 body: {msg}");
+        assert_eq!(
+            api.ui_inflight_reads
+                .load(std::sync::atomic::Ordering::Acquire),
+            0
+        );
 
         // Exceeding production MAX_UI_SINGLE_FILE_BYTES (32MiB) via sparse file is rejected with 413.
         let resp_huge = api.serve_ui("/ui/huge.bin");
         assert_eq!(resp_huge.status, 413);
+        assert_eq!(
+            api.ui_inflight_reads
+                .load(std::sync::atomic::Ordering::Acquire),
+            0
+        );
 
         // Bounded reader guards against TOCTOU file growth beyond max_bytes (take(max + 1)).
         let growing = vec![b'x'; 80];
@@ -4288,7 +4317,8 @@ mod tests {
         let exact_reader = read_bounded_reader(&growing[..64], 64, 16).unwrap();
         assert_eq!(exact_reader.len(), 64);
 
-        // Concurrency limit: saturating permits returns 503, dropping one restores 200.
+        // Concurrency limit: saturating permits returns 503, dropping one restores 200,
+        // and the returned response continues holding the permit until dropped.
         let p1 = UiReadPermit::try_acquire(&api.ui_inflight_reads, 2).expect("permit 1");
         let p2 = UiReadPermit::try_acquire(&api.ui_inflight_reads, 2).expect("permit 2");
         assert!(UiReadPermit::try_acquire(&api.ui_inflight_reads, 2).is_none());
@@ -4297,7 +4327,108 @@ mod tests {
         drop(p2);
         let resp_after_release = api.serve_ui_with_limits("/ui/ok.txt", 64, 2);
         assert_eq!(resp_after_release.status, 200);
+        assert_eq!(
+            api.ui_inflight_reads
+                .load(std::sync::atomic::Ordering::Acquire),
+            2
+        );
+        drop(resp_after_release);
+        assert_eq!(
+            api.ui_inflight_reads
+                .load(std::sync::atomic::Ordering::Acquire),
+            1
+        );
         drop(p1);
+        assert_eq!(
+            api.ui_inflight_reads
+                .load(std::sync::atomic::Ordering::Acquire),
+            0
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn ui_read_permit_held_until_response_drop_and_caps_at_max_concurrent() {
+        let base = std::env::temp_dir().join(format!(
+            "singbox-ui-permit-hold-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::write(base.join("app.js"), b"console.log('ok');").unwrap();
+
+        let cfg = json!({
+            "experimental": {
+                "clash_api": {
+                    "external_controller": "127.0.0.1:0",
+                    "external_ui": base.to_str().unwrap()
+                }
+            },
+            "outbounds": [{ "type": "direct", "tag": "direct" }]
+        });
+        let api = ClashApi::from_config(&cfg, Registry::default())
+            .unwrap()
+            .unwrap();
+
+        // 1. After serve_ui returns, the permit remains held until the response is dropped.
+        let single = api.serve_ui("/ui/app.js");
+        assert_eq!(single.status, 200);
+        assert_eq!(
+            api.ui_inflight_reads
+                .load(std::sync::atomic::Ordering::Acquire),
+            1
+        );
+        drop(single);
+        assert_eq!(
+            api.ui_inflight_reads
+                .load(std::sync::atomic::Ordering::Acquire),
+            0
+        );
+
+        // 2. Holding MAX_UI_CONCURRENT_READS (8) live responses causes the 9th request to get 503.
+        let mut held = Vec::with_capacity(MAX_UI_CONCURRENT_READS);
+        for expected in 1..=MAX_UI_CONCURRENT_READS {
+            let resp = api.serve_ui("/ui/app.js");
+            assert_eq!(resp.status, 200);
+            assert_eq!(
+                api.ui_inflight_reads
+                    .load(std::sync::atomic::Ordering::Acquire),
+                expected
+            );
+            held.push(resp);
+        }
+        assert_eq!(held.len(), 8);
+
+        let ninth = api.serve_ui("/ui/app.js");
+        assert_eq!(ninth.status, 503);
+        assert_eq!(
+            api.ui_inflight_reads
+                .load(std::sync::atomic::Ordering::Acquire),
+            MAX_UI_CONCURRENT_READS
+        );
+        drop(ninth);
+
+        // 3. Dropping one held response frees a slot for the next request; dropping all returns to 0.
+        held.pop();
+        assert_eq!(
+            api.ui_inflight_reads
+                .load(std::sync::atomic::Ordering::Acquire),
+            MAX_UI_CONCURRENT_READS - 1
+        );
+        let recovered = api.serve_ui("/ui/app.js");
+        assert_eq!(recovered.status, 200);
+        assert_eq!(
+            api.ui_inflight_reads
+                .load(std::sync::atomic::Ordering::Acquire),
+            MAX_UI_CONCURRENT_READS
+        );
+
+        drop(recovered);
+        drop(held);
         assert_eq!(
             api.ui_inflight_reads
                 .load(std::sync::atomic::Ordering::Acquire),

@@ -1662,9 +1662,83 @@ fn url_encode_form(s: &str) -> String {
 // HTTP-01 & TLS-ALPN-01 Challenge Listeners
 // ---------------------------------------------------------------------------
 
+/// Per-listener concurrency cap for ACME HTTP-01 and TLS-ALPN-01 challenge
+/// listeners. Legitimate ACME challenge concurrency is very low (a handful of
+/// CA multi-perspective validation probes per issuance/renewal), so capping
+/// each listener at 32 prevents unbounded task/buffer growth under connection
+/// floods without impacting valid challenges.
+const MAX_CHALLENGE_CONCURRENT_CONNS: usize = 32;
+
+#[derive(Clone, Debug)]
+struct ChallengeConnLimiter {
+    inflight: Arc<std::sync::atomic::AtomicUsize>,
+    limit: usize,
+}
+
+struct ChallengeConnPermit {
+    inflight: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl ChallengeConnLimiter {
+    fn new(limit: usize) -> Self {
+        Self {
+            inflight: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            limit,
+        }
+    }
+
+    #[cfg(test)]
+    fn inflight(&self) -> usize {
+        self.inflight.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn try_acquire(&self) -> Option<ChallengeConnPermit> {
+        use std::sync::atomic::Ordering;
+        let mut cur = self.inflight.load(Ordering::Acquire);
+        loop {
+            if cur >= self.limit {
+                return None;
+            }
+            match self.inflight.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    return Some(ChallengeConnPermit {
+                        inflight: Arc::clone(&self.inflight),
+                    })
+                }
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+}
+
+impl Drop for ChallengeConnPermit {
+    fn drop(&mut self) {
+        self.inflight
+            .fetch_sub(1, std::sync::atomic::Ordering::Release);
+    }
+}
+
 pub(crate) async fn start_http01_listener_on(
     addr: SocketAddr,
     tokens: Arc<RwLock<HashMap<String, String>>>,
+) -> Result<(SocketAddr, tokio::task::JoinHandle<()>)> {
+    start_http01_listener_with_limiter(
+        addr,
+        tokens,
+        ChallengeConnLimiter::new(MAX_CHALLENGE_CONCURRENT_CONNS),
+    )
+    .await
+}
+
+async fn start_http01_listener_with_limiter(
+    addr: SocketAddr,
+    tokens: Arc<RwLock<HashMap<String, String>>>,
+    limiter: ChallengeConnLimiter,
 ) -> Result<(SocketAddr, tokio::task::JoinHandle<()>)> {
     let listener = TcpListener::bind(addr)
         .await
@@ -1674,8 +1748,13 @@ pub(crate) async fn start_http01_listener_on(
         loop {
             match listener.accept().await {
                 Ok((stream, _)) => {
+                    let Some(permit) = limiter.try_acquire() else {
+                        drop(stream);
+                        continue;
+                    };
                     let tokens = tokens.clone();
                     tokio::spawn(async move {
+                        let _permit = permit;
                         let _ = handle_http01_conn(stream, tokens).await;
                     });
                 }
@@ -1738,6 +1817,19 @@ pub(crate) async fn start_tls_alpn01_listener_on(
     addr: SocketAddr,
     resolver: Arc<dyn ResolvesServerCert>,
 ) -> Result<(SocketAddr, tokio::task::JoinHandle<()>)> {
+    start_tls_alpn01_listener_with_limiter(
+        addr,
+        resolver,
+        ChallengeConnLimiter::new(MAX_CHALLENGE_CONCURRENT_CONNS),
+    )
+    .await
+}
+
+async fn start_tls_alpn01_listener_with_limiter(
+    addr: SocketAddr,
+    resolver: Arc<dyn ResolvesServerCert>,
+    limiter: ChallengeConnLimiter,
+) -> Result<(SocketAddr, tokio::task::JoinHandle<()>)> {
     let provider = Arc::new(ring_provider());
     let mut sc = ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
@@ -1755,8 +1847,13 @@ pub(crate) async fn start_tls_alpn01_listener_on(
         loop {
             match listener.accept().await {
                 Ok((stream, _)) => {
+                    let Some(permit) = limiter.try_acquire() else {
+                        drop(stream);
+                        continue;
+                    };
                     let acceptor = acceptor.clone();
                     tokio::spawn(async move {
+                        let _permit = permit;
                         let _ =
                             tokio::time::timeout(Duration::from_secs(15), acceptor.accept(stream))
                                 .await;
@@ -3594,5 +3691,206 @@ mod tests {
 
             assert!(srv.await.unwrap().unwrap().is_none());
         }
+    }
+
+    #[test]
+    fn challenge_conn_limiter_caps_concurrency_and_recovers_on_drop() {
+        let zero = ChallengeConnLimiter::new(0);
+        assert!(zero.try_acquire().is_none());
+        assert_eq!(zero.inflight(), 0);
+
+        let limiter = ChallengeConnLimiter::new(MAX_CHALLENGE_CONCURRENT_CONNS);
+        let mut permits = Vec::with_capacity(MAX_CHALLENGE_CONCURRENT_CONNS);
+        for expected in 1..=MAX_CHALLENGE_CONCURRENT_CONNS {
+            permits.push(limiter.try_acquire().expect("permit within cap"));
+            assert_eq!(limiter.inflight(), expected);
+        }
+        assert!(limiter.try_acquire().is_none());
+        assert_eq!(limiter.inflight(), MAX_CHALLENGE_CONCURRENT_CONNS);
+
+        // Dropping one permit frees exactly one slot.
+        permits.pop();
+        assert_eq!(limiter.inflight(), MAX_CHALLENGE_CONCURRENT_CONNS - 1);
+        let recovered = limiter.try_acquire().expect("permit after release");
+        assert_eq!(limiter.inflight(), MAX_CHALLENGE_CONCURRENT_CONNS);
+        assert!(limiter.try_acquire().is_none());
+
+        drop(recovered);
+        drop(permits);
+        assert_eq!(limiter.inflight(), 0);
+    }
+
+    #[tokio::test]
+    async fn challenge_listeners_reject_over_cap_and_recover_after_release() {
+        // 1. HTTP-01 listener with cap = 1: saturating the limiter closes new
+        //    connections immediately without spawning, and releasing recovers 200 OK.
+        let tokens = Arc::new(RwLock::new(HashMap::new()));
+        tokens
+            .write()
+            .unwrap()
+            .insert("tok_cap".to_string(), "tok_cap.thumb_cap".to_string());
+        let http_limiter = ChallengeConnLimiter::new(1);
+        let (http_addr, http_handle) = start_http01_listener_with_limiter(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            tokens,
+            http_limiter.clone(),
+        )
+        .await
+        .unwrap();
+
+        let held_http = http_limiter.try_acquire().expect("saturate http-01 cap");
+        assert_eq!(http_limiter.inflight(), 1);
+        {
+            let mut rejected = TcpStream::connect(http_addr).await.unwrap();
+            let mut buf = [0u8; 64];
+            let read_res = tokio::time::timeout(Duration::from_secs(2), rejected.read(&mut buf))
+                .await
+                .expect("over-cap http-01 conn should close promptly");
+            match read_res {
+                Ok(0) | Err(_) => {}
+                Ok(n) => panic!("expected immediate close on over-cap http-01, got {n} bytes"),
+            }
+            assert_eq!(http_limiter.inflight(), 1);
+        }
+
+        drop(held_http);
+        assert_eq!(http_limiter.inflight(), 0);
+
+        let client = AcmeHttpClient::new().unwrap();
+        let ok_resp = client
+            .request(
+                "GET",
+                &format!(
+                    "http://127.0.0.1:{}/.well-known/acme-challenge/tok_cap",
+                    http_addr.port()
+                ),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_resp.status, 200);
+        assert_eq!(ok_resp.body, b"tok_cap.thumb_cap");
+
+        for _ in 0..50 {
+            if http_limiter.inflight() == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(http_limiter.inflight(), 0);
+        http_handle.abort();
+        assert_eq!(http_limiter.inflight(), 0);
+
+        // 2. TLS-ALPN-01 listener with cap = 1: saturating the limiter closes new
+        //    connections immediately; releasing allows a real acme-tls/1 handshake
+        //    and returns inflight count to 0.
+        let cfg = AcmeConfig::parse(&json!({
+            "enabled": true,
+            "acme": {
+                "domain": ["cap-alpn.example.test"],
+                "alternative_tls_port": 0
+            }
+        }))
+        .unwrap()
+        .unwrap();
+        let mgr = AcmeManager::new(cfg);
+        let key_auth = "cap-token.cap-thumb";
+        let (_, chal_ck) = generate_tls_alpn01_cert("cap-alpn.example.test", key_auth).unwrap();
+        mgr.alpn_certs
+            .write()
+            .unwrap()
+            .insert("cap-alpn.example.test".to_string(), chal_ck);
+
+        let tls_limiter = ChallengeConnLimiter::new(1);
+        let (tls_addr, tls_handle) = start_tls_alpn01_listener_with_limiter(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            mgr.resolver(),
+            tls_limiter.clone(),
+        )
+        .await
+        .unwrap();
+
+        let held_tls = tls_limiter.try_acquire().expect("saturate tls-alpn-01 cap");
+        assert_eq!(tls_limiter.inflight(), 1);
+        {
+            let mut rejected = TcpStream::connect(tls_addr).await.unwrap();
+            let mut buf = [0u8; 64];
+            let read_res = tokio::time::timeout(Duration::from_secs(2), rejected.read(&mut buf))
+                .await
+                .expect("over-cap tls-alpn-01 conn should close promptly");
+            match read_res {
+                Ok(0) | Err(_) => {}
+                Ok(n) => {
+                    panic!("expected immediate close on over-cap tls-alpn-01, got {n} bytes")
+                }
+            }
+            assert_eq!(tls_limiter.inflight(), 1);
+        }
+
+        drop(held_tls);
+        assert_eq!(tls_limiter.inflight(), 0);
+
+        #[derive(Debug)]
+        struct NoVerifyAlpn;
+        impl rustls::client::danger::ServerCertVerifier for NoVerifyAlpn {
+            fn verify_server_cert(
+                &self,
+                _end_entity: &CertificateDer<'_>,
+                _intermediates: &[CertificateDer<'_>],
+                _server_name: &ServerName<'_>,
+                _ocsp: &[u8],
+                _now: rustls::pki_types::UnixTime,
+            ) -> std::result::Result<rustls::client::danger::ServerCertVerified, rustls::Error>
+            {
+                Ok(rustls::client::danger::ServerCertVerified::assertion())
+            }
+            fn verify_tls12_signature(
+                &self,
+                _message: &[u8],
+                _cert: &CertificateDer<'_>,
+                _dss: &rustls::DigitallySignedStruct,
+            ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error>
+            {
+                Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+            }
+            fn verify_tls13_signature(
+                &self,
+                _message: &[u8],
+                _cert: &CertificateDer<'_>,
+                _dss: &rustls::DigitallySignedStruct,
+            ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error>
+            {
+                Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+            }
+            fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+                vec![SignatureScheme::ECDSA_NISTP256_SHA256]
+            }
+        }
+
+        let provider = Arc::new(ring_provider());
+        let mut cc = ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(NoVerifyAlpn))
+            .with_no_client_auth();
+        cc.alpn_protocols = vec![ACME_TLS_ALPN.to_vec()];
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(cc));
+        let tcp = TcpStream::connect(tls_addr).await.unwrap();
+        let sni = ServerName::try_from("cap-alpn.example.test".to_string()).unwrap();
+        let tls_cli = connector.connect(sni, tcp).await.unwrap();
+        assert_eq!(tls_cli.get_ref().1.alpn_protocol(), Some(ACME_TLS_ALPN));
+        drop(tls_cli);
+
+        for _ in 0..50 {
+            if tls_limiter.inflight() == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(tls_limiter.inflight(), 0);
+        tls_handle.abort();
+        assert_eq!(tls_limiter.inflight(), 0);
     }
 }
