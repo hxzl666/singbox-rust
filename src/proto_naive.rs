@@ -2876,21 +2876,7 @@ fn parse_inbound_config(v: &Value) -> Result<NaiveInboundConfig> {
         Some(other) => bail!("naive inbound: tls must be an object, got {other}"),
     };
     if tls_raw.is_object() {
-        if let Some(ech) = tls_raw.get("ech") {
-            match ech {
-                Value::Null => {}
-                Value::Object(eobj) => match eobj.get("enabled") {
-                    None | Some(Value::Null) | Some(Value::Bool(false)) => {}
-                    Some(Value::Bool(true)) => {
-                        bail!("ECH unsupported in this kernel build");
-                    }
-                    Some(other) => {
-                        bail!("naive inbound: tls.ech.enabled must be a boolean, got {other}")
-                    }
-                },
-                other => bail!("naive inbound: tls.ech must be an object, got {other}"),
-            }
-        }
+        crate::ech::validate_and_parse_ech(&tls_raw, "naive inbound tls", true)?;
         crate::tls_util::validate_utls(&tls_raw)?;
         if crate::tls_util::utls_enabled(&tls_raw) {
             bail!("naive inbound: tls.utls is client-only and not supported on inbounds");
@@ -3697,7 +3683,7 @@ fn check_unsupported_tls_present(tls: &Value, field: &str, err_label: &str) -> R
     Ok(())
 }
 
-fn validate_outbound_tls(v: &Value) -> Result<(String, Option<String>)> {
+fn validate_outbound_tls(v: &Value) -> Result<(String, Option<String>, Option<Value>)> {
     let tls = v.get("tls").ok_or_else(|| anyhow!("tls is required"))?;
     if tls.is_null() {
         bail!("tls is required");
@@ -3760,21 +3746,12 @@ fn validate_outbound_tls(v: &Value) -> Result<(String, Option<String>)> {
             bail!("reality is not supported on naive outbound");
         }
     }
-    if let Some(e) = tls.get("ech") {
-        if !e.is_null() {
-            if !e.is_object() {
-                bail!("naive outbound: tls.ech must be an object, got {e}");
-            }
-            match e.get("enabled") {
-                Some(Value::Bool(false)) => {}
-                Some(Value::Bool(true)) => bail!("ECH unsupported in this kernel build"),
-                Some(other) => {
-                    bail!("naive outbound: tls.ech.enabled must be a boolean, got {other}")
-                }
-                None => bail!("naive outbound: tls.ech.enabled is required"),
-            }
-        }
-    }
+    let ech_raw = if crate::ech::validate_and_parse_ech(tls, "naive outbound tls", false)?.is_some()
+    {
+        tls.get("ech").cloned()
+    } else {
+        None
+    };
 
     let server_name = match tls.get("server_name") {
         None | Some(Value::Null) => String::new(),
@@ -3787,7 +3764,7 @@ fn validate_outbound_tls(v: &Value) -> Result<(String, Option<String>)> {
         let _ = crate::tls_util::root_cert_store_with_pem(Some(pem))
             .map_err(|e| anyhow!("naive outbound tls: {e}"))?;
     }
-    Ok((server_name, trusted_ca_pem))
+    Ok((server_name, trusted_ca_pem, ech_raw))
 }
 
 fn parse_extra_headers(v: &Value) -> Result<Vec<(String, String)>> {
@@ -4000,6 +3977,7 @@ struct ParsedNaiveOutbound {
     server: Addr,
     sni: String,
     trusted_ca_pem: Option<String>,
+    ech_raw: Option<Value>,
     username: String,
     password: String,
     extra_headers: Vec<(String, String)>,
@@ -4028,7 +4006,7 @@ fn parse_outbound_cfg(v: &Value) -> Result<ParsedNaiveOutbound> {
     if server.host().is_empty() {
         bail!("naive outbound: server must not be empty");
     }
-    let (tls_sni, trusted_ca_pem) = validate_outbound_tls(v)?;
+    let (tls_sni, trusted_ca_pem, ech_raw) = validate_outbound_tls(v)?;
     let sni = if !tls_sni.is_empty() {
         tls_sni
     } else {
@@ -4085,6 +4063,7 @@ fn parse_outbound_cfg(v: &Value) -> Result<ParsedNaiveOutbound> {
         server,
         sni,
         trusted_ca_pem,
+        ech_raw,
         username,
         password,
         extra_headers,
@@ -4119,6 +4098,7 @@ pub fn build_outbound(v: &Value, reg: &Registry) -> Result<Option<OutboundRef>> 
         server,
         sni,
         trusted_ca_pem,
+        ech_raw,
         username,
         password,
         extra_headers,
@@ -4141,7 +4121,8 @@ pub fn build_outbound(v: &Value, reg: &Registry) -> Result<Option<OutboundRef>> 
         None => None,
     };
 
-    // Build H2 TLS config JSON for `tls_util::tls_client` (forces ALPN `h2`).
+    // Build H2 TLS config JSON for `tls_util::tls_client` (forces ALPN `h2`);
+    // also carries validated `ech` for both H2 and H3 client builders.
     let mut tls_h2_obj = serde_json::Map::new();
     tls_h2_obj.insert("enabled".into(), Value::Bool(true));
     tls_h2_obj.insert("server_name".into(), Value::String(sni.clone()));
@@ -4151,6 +4132,9 @@ pub fn build_outbound(v: &Value, reg: &Registry) -> Result<Option<OutboundRef>> 
     );
     if let Some(ca) = &trusted_ca_pem {
         tls_h2_obj.insert("certificate".into(), Value::String(ca.clone()));
+    }
+    if let Some(ech) = ech_raw {
+        tls_h2_obj.insert("ech".into(), ech);
     }
     let tls_h2_cfg = Value::Object(tls_h2_obj);
 
@@ -4381,10 +4365,14 @@ impl NaiveOutbound {
         let roots = crate::tls_util::root_cert_store_with_pem(self.trusted_ca_pem.as_deref())
             .map_err(|e| anyhow!("naive h3 {e}"))?;
         let provider = quic_crypto_provider();
-        let mut tls = rustls::ClientConfig::builder_with_provider(provider)
-            .with_protocol_versions(&[&rustls::version::TLS13])?
-            .with_root_certificates(roots)
-            .with_no_client_auth();
+        let mut tls = crate::ech::client_builder_with_ech_or_versions(
+            provider,
+            &self.tls_h2_cfg,
+            "naive h3 tls",
+            Some(&[&rustls::version::TLS13]),
+        )?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
         tls.alpn_protocols = vec![b"h3".to_vec()];
         tls.enable_early_data = true;
 
@@ -5081,7 +5069,7 @@ mod tests {
             ),
             (
                 json!({"enabled": true, "ech": {"enabled": true}}),
-                "ECH unsupported",
+                "DNS HTTPS-RR",
             ),
         ];
         for (tls_cfg, expect_sub) in disallowed_tls_cases {
@@ -6104,7 +6092,7 @@ mod tests {
         // Reuse build_outbound validation/config by constructing directly via same helper.
         let _ = build_outbound(cfg, &reg).unwrap().unwrap();
         let server = server_addr(cfg).unwrap();
-        let (tls_sni, trusted_ca_pem) = validate_outbound_tls(cfg).unwrap();
+        let (tls_sni, trusted_ca_pem, ech_raw) = validate_outbound_tls(cfg).unwrap();
         let sni = if !tls_sni.is_empty() {
             tls_sni
         } else {
@@ -6120,6 +6108,9 @@ mod tests {
         );
         if let Some(ca) = &trusted_ca_pem {
             tls_h2_obj.insert("certificate".into(), Value::String(ca.clone()));
+        }
+        if let Some(ech) = ech_raw {
+            tls_h2_obj.insert("ech".into(), ech);
         }
         NaiveOutbound {
             tag: s_strict(cfg, "tag", "naive outbound")
@@ -6786,6 +6777,25 @@ mod tests {
         )
         .unwrap();
 
+        // Disabled ECH objects (enabled absent or false) are accepted and ignored.
+        build_outbound(&make(json!({"enabled": true, "ech": {}})), &reg).unwrap();
+        build_outbound(
+            &make(json!({"enabled": true, "ech": {"enabled": false, "config": "ignored"}})),
+            &reg,
+        )
+        .unwrap();
+        // Valid client ECH config is accepted on naive outbound (H2 and H3).
+        let ech_kp = crate::generate::generate_ech_keypair("ech-public.example.com").unwrap();
+        build_outbound(
+            &make(json!({"enabled": true, "ech": {"enabled": true, "config": ech_kp.configs_pem}})),
+            &reg,
+        )
+        .unwrap();
+        let mut h3_ech =
+            make(json!({"enabled": true, "ech": {"enabled": true, "config": ech_kp.configs_pem}}));
+        h3_ech["quic"] = json!(true);
+        build_outbound(&h3_ech, &reg).unwrap();
+
         // Empty containers & present non-null unsupported fields must error.
         let must_reject = vec![
             json!({"enabled": true, "alpn": []}),
@@ -6797,7 +6807,8 @@ mod tests {
             json!({"enabled": true, "client_key": {}}),
             json!({"enabled": true, "reality": {}}),
             json!({"enabled": true, "utls": {}}),
-            json!({"enabled": true, "ech": {}}),
+            json!({"enabled": true, "ech": {"enabled": true}}),
+            json!({"enabled": true, "ech": {"enabled": true, "config": "not-a-pem"}}),
             json!({"enabled": true, "cipher_suites": []}),
             json!({"enabled": true, "curve_preferences": []}),
             json!({"enabled": true, "min_version": ""}),

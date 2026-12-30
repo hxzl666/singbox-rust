@@ -14,7 +14,7 @@
 //! VLESS Vision `CommandPaddingDirect (0x02)` raw splice (emit + unwrap, split
 //! read/write direct state via raw bypass of rustls).
 //! NOT implemented (explicit errors, never faked):
-//! - ECH.
+//! - ECH DNS HTTPS-RR fetch (`query_server_name` / config-less ECH) and server-side ECH decryption (`key`/`key_path`). Client-side ECH (`config`/`config_path` PEM `"ECH CONFIGS"`) is implemented in `crate::ech`.
 //! - Byte-identical browser uTLS ClientHello mimicry (GREASE/extension-order/ALPS).
 //!
 //! uTLS capability table (`tls.utls.fingerprint`, e.g. `chrome`): this is
@@ -1289,34 +1289,29 @@ impl ServerCertVerifier for NoVerify {
     }
 }
 
-pub(crate) fn check_unsupported(cfg: &Value) -> Result<()> {
-    if !cfg.is_object() && !cfg.is_null() {
-        return Err(anyhow!("tls must be an object, got {cfg}"));
-    }
-    if let Some(e) = cfg.get("ech").filter(|v| !v.is_null()) {
-        if !e.is_object() {
-            return Err(anyhow!("tls.ech must be an object, got {e}"));
-        }
-        if b_strict(e, "enabled", "tls.ech")? {
-            return Err(anyhow!("ECH unsupported in this kernel build"));
-        }
-    }
-    Ok(())
-}
-
-/// Type-check and schema-validate a `tls` config object regardless of
-/// whether `enabled` or `insecure` is true, reusing `validate::validate_tls`
-/// so direct TLS callers and `validate_config` never drift on unknown or
-/// unwired TLS fields.
-pub(crate) fn validate_tls_fields(cfg: &Value) -> Result<()> {
+/// Type-check and schema-validate a `tls` config object for the given side
+/// (`is_inbound = false` for clients, `true` for servers), reusing
+/// `validate::validate_tls` so direct TLS callers and `validate_config`
+/// never drift on unknown or unwired TLS fields.
+pub(crate) fn validate_tls_fields_for_side(cfg: &Value, is_inbound: bool) -> Result<()> {
     if cfg.is_null() {
         return Ok(());
     }
     if !cfg.is_object() {
         return Err(anyhow!("tls must be an object, got {cfg}"));
     }
-    crate::validate::validate_tls(cfg, "tls", false)?;
+    crate::validate::validate_tls(cfg, "tls", is_inbound)?;
     Ok(())
+}
+
+/// Type-check and schema-validate a client `tls` config object.
+pub(crate) fn validate_tls_fields(cfg: &Value) -> Result<()> {
+    validate_tls_fields_for_side(cfg, false)
+}
+
+/// Type-check and schema-validate a server/inbound `tls` config object.
+pub(crate) fn validate_server_tls_fields(cfg: &Value) -> Result<()> {
+    validate_tls_fields_for_side(cfg, true)
 }
 
 /// Plain-TLS client config + SNI from the sing-box `tls` object.
@@ -1338,9 +1333,8 @@ fn plain_client_config(
         (provider, builder, Some(profile.default_alpn))
     } else {
         let provider = Arc::new(ring_provider());
-        let builder = ClientConfig::builder_with_provider(provider.clone())
-            .with_safe_default_protocol_versions()
-            .map_err(|e| anyhow!("tls versions: {e}"))?;
+        let builder =
+            crate::ech::client_builder_with_ech_or_versions(provider.clone(), cfg, "tls", None)?;
         (provider, builder, None)
     };
     let mut config = if b_strict(cfg, "insecure", "tls")? {
@@ -1434,7 +1428,7 @@ pub async fn tls_accept_alpn(
     stream: BoxStream,
     cfg: &Value,
 ) -> Result<(Option<BoxStream>, Option<Vec<u8>>)> {
-    validate_tls_fields(cfg)?;
+    validate_server_tls_fields(cfg)?;
     validate_server_utls(cfg)?;
     if crate::reality::reality_enabled_strict(cfg)? {
         return Ok(match crate::reality::server(stream, cfg).await? {
@@ -1488,7 +1482,7 @@ pub async fn tls_client_vision(
 /// Server TLS acceptor from the sing-box `tls` object. `Ok(None)` when TLS
 /// disabled. Self-signed (rcgen) when no cert/key supplied.
 pub fn tls_acceptor(cfg: &Value) -> Result<Option<tokio_rustls::TlsAcceptor>> {
-    validate_tls_fields(cfg)?;
+    validate_server_tls_fields(cfg)?;
     validate_server_utls(cfg)?;
     if crate::reality::reality_enabled_strict(cfg)? {
         return Err(anyhow!(
@@ -1561,7 +1555,7 @@ pub enum TlsAccept {
 
 /// Accept-side TLS wrap, REALITY-aware.
 pub async fn tls_accept(stream: BoxStream, cfg: &Value) -> Result<TlsAccept> {
-    validate_tls_fields(cfg)?;
+    validate_server_tls_fields(cfg)?;
     validate_server_utls(cfg)?;
     if crate::reality::reality_enabled_strict(cfg)? {
         return Ok(match crate::reality::server(stream, cfg).await? {
@@ -1589,7 +1583,7 @@ pub enum TlsAcceptVision {
 /// rustls stream sits on a [`RecordGatedStream`] and stays extractable for
 /// `CommandPaddingDirect (0x02)` raw splice.
 pub async fn tls_accept_vision(stream: BoxStream, cfg: &Value) -> Result<TlsAcceptVision> {
-    validate_tls_fields(cfg)?;
+    validate_server_tls_fields(cfg)?;
     validate_server_utls(cfg)?;
     if crate::reality::reality_enabled_strict(cfg)? {
         return Ok(match crate::reality::server_vision(stream, cfg).await? {

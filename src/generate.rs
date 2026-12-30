@@ -13,18 +13,16 @@
 //!   includes `server_name`), PKCS#8 `PRIVATE KEY` PEM block followed by `CERTIFICATE` PEM block.
 //! - `vapid-keypair`: NIST P-256 ECDSA keypair via `p256`, 32-byte private scalar and
 //!   65-byte uncompressed public point (`0x04||X||Y`), base64url without padding.
-//! - `ech-keypair <server_name>`: draft-ietf-tls-esni `ECHConfigList` (version `0xfe0d`,
-//!   KEM `0x0020` DHKEM(X25519,HKDF-SHA256), cipher suites `(0x0001,0x0001)` & `(0x0001,0x0003)`,
-//!   `maximum_name_length=0`, `public_name=server_name`, empty extensions) in
-//!   `ECH CONFIGS` PEM (standard base64 with padding, 64-column wrap), followed by
-//!   `ECH KEYS` PEM.
+//! - `ech-keypair <server_name>`: RFC 9849 `ECHConfigList` (version `0xfe0d`,
+//!   KEM `0x0020` DHKEM(X25519,HKDF-SHA256), cipher suites `(0x0001,0x0001)`,
+//!   `(0x0001,0x0002)`, `(0x0001,0x0003)`, `maximum_name_length=0`,
+//!   `public_name=server_name`, empty extensions) in `ECH CONFIGS` PEM (standard
+//!   base64 with padding, 64-column wrap), followed by `ECH KEYS` PEM matching
+//!   upstream sing-box v1.14.11 (`u16_len(priv) || u16_len(ech_config)`).
 //!
 //! # Unverified / Not implemented
-//! - **EchKeys 序列化未经 sing-box 互验**: `-----BEGIN ECH KEYS-----` currently encodes
-//!   the raw 32-byte X25519 private key in standard base64 (64-column wrap) and has NOT
-//!   been cross-verified against Go/sing-box's `ECHKeySet` wire serialization.
 //! - Optional flags such as `tls-keypair --months` or `ech-keypair --pq-signature-schemes-enabled`
-//!   are not implemented.
+//!   are not implemented (upstream sing-box v1.14.11 removed `--pq-signature-schemes-enabled`).
 //! - No speculative/unverified extra subcommands are fabricated; unknown subcommands
 //!   return an explicit error listing all available subcommands.
 
@@ -220,10 +218,8 @@ fn encode_pem(label: &str, data: &[u8]) -> String {
     out
 }
 
-/// Generate an ECH configuration list (`draft-ietf-tls-esni`, version `0xfe0d`) and X25519 keypair.
-///
-/// NOTE: EchKeys 序列化未经 sing-box 互验 — `ECH KEYS` PEM body currently contains the
-/// standard base64 of the raw 32-byte X25519 private key.
+/// Generate an ECH configuration list (RFC 9849, version `0xfe0d`) and X25519 keypair,
+/// matching upstream sing-box v1.14.11 `common/tls/ech_shared.go::ECHKeygenDefault`.
 pub fn generate_ech_keypair(server_name: &str) -> Result<EchKeyPairOutput> {
     if server_name.is_empty() {
         return Err(anyhow!("ech-keypair: server_name must not be empty"));
@@ -247,18 +243,20 @@ pub fn generate_ech_keypair(server_name: &str) -> Result<EchKeyPairOutput> {
     //   config_id: u8
     //   kem_id: u16 = 0x0020 (DHKEM(X25519, HKDF-SHA256))
     //   public_key: u16 len (32) + 32 bytes X25519 public key
-    //   cipher_suites: u16 len (8) + [(0x0001, 0x0001), (0x0001, 0x0003)]
+    //   cipher_suites: u16 len (12) + [(0x0001, 0x0001), (0x0001, 0x0002), (0x0001, 0x0003)]
     //   maximum_name_length: u8 = 0
     //   public_name: u8 len + server_name bytes
     //   extensions: u16 len = 0
-    let mut contents = Vec::with_capacity(51 + server_name.len());
+    let mut contents = Vec::with_capacity(55 + server_name.len());
     contents.push(config_id);
     contents.extend_from_slice(&0x0020u16.to_be_bytes());
     contents.extend_from_slice(&(pub_bytes.len() as u16).to_be_bytes());
     contents.extend_from_slice(&pub_bytes);
-    contents.extend_from_slice(&8u16.to_be_bytes());
+    contents.extend_from_slice(&12u16.to_be_bytes());
     contents.extend_from_slice(&0x0001u16.to_be_bytes()); // HKDF-SHA256
     contents.extend_from_slice(&0x0001u16.to_be_bytes()); // AES-128-GCM
+    contents.extend_from_slice(&0x0001u16.to_be_bytes()); // HKDF-SHA256
+    contents.extend_from_slice(&0x0002u16.to_be_bytes()); // AES-256-GCM
     contents.extend_from_slice(&0x0001u16.to_be_bytes()); // HKDF-SHA256
     contents.extend_from_slice(&0x0003u16.to_be_bytes()); // ChaCha20Poly1305
     contents.push(0u8);
@@ -277,9 +275,15 @@ pub fn generate_ech_keypair(server_name: &str) -> Result<EchKeyPairOutput> {
     configs_der.extend_from_slice(&(ech_config.len() as u16).to_be_bytes());
     configs_der.extend_from_slice(&ech_config);
 
+    // Upstream sing-box ECH KEYS body: u16_len(priv_key) || priv_key || u16_len(ech_config) || ech_config
+    let mut keys_der = Vec::with_capacity(2 + priv_bytes.len() + 2 + ech_config.len());
+    keys_der.extend_from_slice(&(priv_bytes.len() as u16).to_be_bytes());
+    keys_der.extend_from_slice(&priv_bytes);
+    keys_der.extend_from_slice(&(ech_config.len() as u16).to_be_bytes());
+    keys_der.extend_from_slice(&ech_config);
+
     let configs_pem = encode_pem("ECH CONFIGS", &configs_der);
-    // EchKeys 序列化未经 sing-box 互验: raw 32-byte X25519 private key in standard base64.
-    let keys_pem = encode_pem("ECH KEYS", &priv_bytes);
+    let keys_pem = encode_pem("ECH KEYS", &keys_der);
 
     Ok(EchKeyPairOutput {
         configs_der,
@@ -647,13 +651,13 @@ mod tests {
         idx += pk_len;
 
         let cs_len = u16::from_be_bytes([c[idx], c[idx + 1]]) as usize;
-        assert_eq!(cs_len, 8);
+        assert_eq!(cs_len, 12);
         idx += 2;
         assert_eq!(
-            &c[idx..idx + 8],
-            &[0x00, 0x01, 0x00, 0x01, 0x00, 0x01, 0x00, 0x03]
+            &c[idx..idx + 12],
+            &[0x00, 0x01, 0x00, 0x01, 0x00, 0x01, 0x00, 0x02, 0x00, 0x01, 0x00, 0x03]
         );
-        idx += 8;
+        idx += 12;
 
         let max_name_len = c[idx];
         assert_eq!(max_name_len, 0);
@@ -670,12 +674,17 @@ mod tests {
         idx += 2;
         assert_eq!(idx, c.len());
 
-        // Verify ECH KEYS decodes to 32-byte X25519 private key matching the public key in ECHConfig.
-        let key_bytes = &blocks[1].1;
-        assert_eq!(key_bytes.len(), 32);
-        let key_arr: [u8; 32] = key_bytes.clone().try_into().unwrap();
+        // Verify ECH KEYS decodes using upstream UnmarshalECHKeys wire format
+        // (`u16_len(priv) || u16_len(ech_config)`) and matches the public key in ECHConfig.
+        let parsed_keys = crate::ech::parse_ech_keys_pem(&out.keys_pem).expect("parse ECH KEYS");
+        assert_eq!(parsed_keys.len(), 1);
+        assert_eq!(parsed_keys[0].private_key.len(), 32);
+        assert_eq!(parsed_keys[0].config.as_slice(), cfg);
+        let key_arr: [u8; 32] = parsed_keys[0].private_key.clone().try_into().unwrap();
         let derived_pk = x25519_dalek::x25519(key_arr, x25519_dalek::X25519_BASEPOINT_BYTES);
         assert_eq!(derived_pk.as_slice(), pk_bytes);
+        // Also verify rustls EchConfig parses our generated ECHConfigList.
+        crate::ech::parse_ech_config_list(&out.configs_der).expect("rustls EchConfig");
 
         // Missing / empty / oversized server_name must error.
         assert!(generate_ech_keypair("").is_err());

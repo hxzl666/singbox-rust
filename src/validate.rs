@@ -354,7 +354,7 @@ const TLS_ACME_KEYS: &[&str] = &[
     "dns01_challenge",
 ];
 
-const TLS_ECH_KEYS: &[&str] = &[
+pub(crate) const TLS_ECH_KEYS: &[&str] = &[
     "enabled",
     "pq_signature_schemes_enabled",
     "dynamic_record_sizing_disabled",
@@ -650,7 +650,7 @@ fn reality_field_type(k: &str) -> Option<FieldType> {
     })
 }
 
-fn ech_field_type(k: &str) -> Option<FieldType> {
+pub(crate) fn ech_field_type(k: &str) -> Option<FieldType> {
     use FieldType::*;
     Some(match k {
         "enabled" | "pq_signature_schemes_enabled" | "dynamic_record_sizing_disabled" => Bool,
@@ -2026,31 +2026,7 @@ pub(crate) fn validate_tls(v: &Value, ctx: &str, is_inbound: bool) -> Result<()>
             continue;
         }
         if ks == "ech" {
-            if val.is_null() {
-                continue;
-            }
-            let Some(eobj) = val.as_object() else {
-                return Err(anyhow!("{ctx}.ech not implemented"));
-            };
-            for (ek, ev) in eobj {
-                if !TLS_ECH_KEYS.contains(&ek.as_str()) {
-                    return Err(anyhow!("{ctx}.ech: unknown field '{ek}'"));
-                }
-                if let Some(ty) = ech_field_type(ek) {
-                    check_field_type(&format!("{ctx}.ech"), ek, ev, ty)?;
-                }
-            }
-            let disabled = eobj.get("enabled") == Some(&Value::Bool(false));
-            let has_config = ["config", "config_path", "key", "key_path"]
-                .iter()
-                .any(|f| eobj.get(*f).is_some_and(is_non_default));
-            if !disabled
-                && (eobj.get("enabled") == Some(&Value::Bool(true))
-                    || has_config
-                    || !eobj.is_empty())
-            {
-                return Err(anyhow!("{ctx}.ech not implemented"));
-            }
+            crate::ech::validate_and_parse_ech(v, ctx, is_inbound)?;
             continue;
         }
         if ks == "utls" {
