@@ -753,6 +753,26 @@ struct WgOutbound {
 /// sending to IPv4-mapped addresses is not reliable in every
 /// environment (observed EPERM), and plain V4 send_to on a v6 socket
 /// fails EAFNOSUPPORT.
+/// UDP socket with nonblocking + close-on-exec. SOCK_NONBLOCK /
+/// SOCK_CLOEXEC are Linux-only; on other unix (macOS) set the flags
+/// via fcntl after creation.
+#[cfg(unix)]
+unsafe fn wg_udp_socket(family: libc::c_int) -> libc::c_int {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let ty = libc::SOCK_DGRAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC;
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let ty = libc::SOCK_DGRAM;
+    let fd = libc::socket(family, ty, 0);
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    if fd >= 0 {
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        if flags >= 0 {
+            libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+        }
+        libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+    }
+    fd
+}
 fn wg_bind_sockets(listen_port: u16) -> Result<Vec<Arc<tokio::net::UdpSocket>>> {
     let mut sockets = Vec::new();
     let mut port = listen_port;
@@ -761,11 +781,7 @@ fn wg_bind_sockets(listen_port: u16) -> Result<Vec<Arc<tokio::net::UdpSocket>>> 
     {
         use std::os::unix::io::FromRawFd;
         unsafe {
-            let fd = libc::socket(
-                libc::AF_INET6,
-                libc::SOCK_DGRAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
-                0,
-            );
+            let fd = wg_udp_socket(libc::AF_INET6);
             if fd >= 0 {
                 let one: libc::c_int = 1;
                 libc::setsockopt(
@@ -809,11 +825,7 @@ fn wg_bind_sockets(listen_port: u16) -> Result<Vec<Arc<tokio::net::UdpSocket>>> 
     {
         use std::os::unix::io::FromRawFd;
         unsafe {
-            let fd = libc::socket(
-                libc::AF_INET,
-                libc::SOCK_DGRAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
-                0,
-            );
+            let fd = wg_udp_socket(libc::AF_INET);
             if fd >= 0 {
                 let one: libc::c_int = 1;
                 libc::setsockopt(
@@ -875,11 +887,7 @@ fn wg_connected_socket(endpoint: SocketAddr, bind_port: u16) -> Option<Arc<tokio
             } else {
                 libc::AF_INET6
             };
-            let fd = libc::socket(
-                family,
-                libc::SOCK_DGRAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
-                0,
-            );
+            let fd = wg_udp_socket(family);
             if fd < 0 {
                 return None;
             }
