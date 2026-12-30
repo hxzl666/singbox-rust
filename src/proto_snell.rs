@@ -1,28 +1,62 @@
-//! Snell v1-v5 proxy protocol (outbound + inbound), implemented from public
-//! Snell / OpenSnell / sing-box protocol documentation.
+//! Snell v1-v6 proxy protocol (outbound + inbound), implemented from public
+//! Snell / OpenSnell / sing-box 1.14 protocol documentation.
 //!
 //! Implemented scope:
-//! - Versions 1, 2, 3, 4, 5 (default 4); version 6 and v6 fields (`userkey`,
-//!   `mode`) return explicit unsupported errors (traffic shaping not implemented).
+//! - Versions 1, 2, 3, 4, 5, 6 (default 4; v1-v5 compatibility preserved).
 //! - KDF: Argon2id (t=3, m=8 KiB, p=1, out=32)[:key_len] using per-direction
-//!   stream salt (32B for v1/v2 ChaCha20-Poly1305; 16B for v3/v4/v5 AES-128-GCM).
-//! - Framing: v1-v3 Shadowsocks-AEAD-style length+payload chunks (max 0x3FFF,
-//!   zero-length chunk `AEAD(0u16) || AEAD(&[])` as EOF/reuse marker);
-//!   v4/v5 7-byte header `[0x04,0,0,pad_len_be,payload_len_be]` + padding +
-//!   payload with `swapPadding` interleaving (first frame pad 0x100..=0x1FF,
-//!   subsequent frames 0..=64; zero payload_len frame as EOF/reuse marker).
+//!   stream salt (32B for v1/v2 ChaCha20-Poly1305; 16B for v3-v6 AES-128-GCM).
+//! - Framing:
+//!   - v1-v3: Shadowsocks-AEAD-style length+payload chunks (max 0x3FFF,
+//!     zero-length chunk `AEAD(0u16) || AEAD(&[])` as EOF/reuse marker).
+//!   - v4/v5: 7-byte header `[0x04,0,0,pad_len_be,payload_len_be]` + padding +
+//!     payload with `swapPadding` interleaving (first frame pad 0x100..=0x1FF,
+//!     subsequent frames 0..=64; zero payload_len frame as EOF/reuse marker).
+//!   - v6 (three non-negotiated modes, outbound & inbound must match):
+//!     - `default` (default): AES-128-GCM + 7-byte header
+//!       `[0x06,0x01,0x00,pad_len_be,payload_len_be]` + PSK/salt/frame_seq
+//!       deterministic traffic shaping (HMAC-SHA256 derived padding length and
+//!       record split size, reproducible & verified on both ends) +
+//!       `swapPadding`.
+//!     - `unshaped`: AES-128-GCM + 7-byte header
+//!       `[0x06,0x02,0x00,0,0,payload_len_be]`, no padding/shaping.
+//!     - `unsafe-raw`: **NO encryption, NO traffic shaping** — plaintext 7-byte
+//!       length-framed header `[0x06,0x03,0x00,0,0,payload_len_be]` + payload
+//!       (request header and `userkey` auth still enforced). **WARNING: use
+//!       ONLY inside an already-encrypted trusted tunnel.**
+//! - v6 credentials & validation:
+//!   - `psk` byte length must be `12..=255` (outbound, inbound top-level, and
+//!     `users[].psk`).
+//!   - `userkey` (outbound single value, inbound `users[{name, userkey}]` with
+//!     top-level `psk` as server key; `userkey` <= 255 bytes; `users` entries
+//!     cannot mix `psk` and `userkey`). Carried in the length-prefixed request
+//!     header slot; inbound verifies in constant time and silently disconnects
+//!     on mismatch.
+//!   - `mode` and `userkey` return explicit errors on non-v6 configs.
+//!   - v6 disables obfs (`obfs_mode` other than `""`/`"none"` and non-empty
+//!     `obfs_host` return explicit errors). `reuse` is supported in v6.
+//!   - `multi_user_authentication: true` returns an explicit error.
 //! - Request commands: `0x01` CONNECT, `0x05` PING (replies zero-length frame
 //!   and continues reading next header), `0x06` CONNECT-reuse (server supports
-//!   sequential reuse requests on one stream), `0x07` UDP-over-TCP (v3-v5 only;
+//!   sequential reuse requests on one stream), `0x07` UDP-over-TCP (v3-v6;
 //!   v1/v2 `dial_udp` returns explicit error).
-//! - Multi-user inbound via `psk` and/or `users[{name, psk}]` with trial
-//!   decryption of the first encrypted frame header; silent close on auth failure.
+//! - Multi-user inbound: v1-v5 via `psk` and/or `users[{name, psk}]` (trial
+//!   decryption); v6 via `psk` + `users[{name, userkey}]` (or `users[{name,
+//!   psk}]` in encrypted modes); silent close on auth failure.
 //! - Outbound `detour` (TCP dial via another outbound) and inbound
 //!   `handle_stream` (for ShadowTLS detour stream injection).
 //! - Obfs (`obfs_mode`: `""`/`"none"`, `"http"` v1-v5, `"tls"` v1-v3 only;
-//!   `obfs_host` default `"bing.com"`).
+//!   `obfs_host` default `"bing.com"` for v1-v5).
 //!
-//! Honest limits / unverified interop:
+//! Honest limits / approximations / unverified interop:
+//! - **Snell v6 wire format is an approximation; official interop is UNVERIFIED**:
+//!   official Snell v6 wire details (header magic, PSK-derived shaping schedule,
+//!   `userkey` header layout, `unsafe-raw` framing) are proprietary / not
+//!   publicly specified. This implementation is loopback-tested only and does
+//!   NOT claim byte-level compatibility with official `snell-server`, Surge, or
+//!   upstream `sing-box` 1.14.
+//! - Upstream `sing-box` 1.14 allows `userkey` on v4 outbound / v5 inbound as
+//!   well; this kernel scopes `userkey` strictly to v6 and rejects non-v6
+//!   `userkey` with an explicit error (v1-v5 retain `users[{name, psk}]`).
 //! - Client `reuse=true` sends command `0x06` (CONNECT-reuse), but does not
 //!   maintain a client-side TCP connection pool (each `dial_tcp` opens a new
 //!   TCP connection). Server supports sequential reuse requests on one stream.
@@ -42,9 +76,11 @@ use anyhow::{anyhow, Result};
 use argon2::{Algorithm, Argon2, Params, Version};
 use async_trait::async_trait;
 use base64::{engine::general_purpose::STANDARD, Engine};
+use hmac::{Hmac, Mac};
 use rand::{Rng, RngCore};
 use serde_json::Value;
 use sha1::{Digest, Sha1};
+use sha2::Sha256;
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -55,6 +91,8 @@ use tokio::net::TcpListener;
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, Mutex};
 
+type HmacSha256 = Hmac<Sha256>;
+
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 const AEAD_TAG_LEN: usize = 16;
 const MAX_PAYLOAD_LEN: usize = 0x3FFF;
@@ -63,6 +101,14 @@ const MAX_HTTP_HEAD: usize = 8192;
 const MAX_TLS_RECORD_LEN: usize = 16384 + 2048;
 const MAX_UDP_DATAGRAM_LEN: usize = 65535;
 const MAX_UDP_SESSIONS: usize = crate::relay::UDP_MAX_SESSIONS;
+
+const V6_PSK_MIN_LEN: usize = 12;
+const V6_PSK_MAX_LEN: usize = 255;
+const V6_USERKEY_MAX_LEN: usize = 255;
+const V6_MODE_DEFAULT: u8 = 0x01;
+const V6_MODE_UNSHAPED: u8 = 0x02;
+const V6_MODE_UNSAFE_RAW: u8 = 0x03;
+const V6_SHAPING_MIN_RECORD: usize = 512;
 
 const CMD_CONNECT: u8 = 0x01;
 const CMD_PING: u8 = 0x05;
@@ -80,6 +126,31 @@ enum ObfsMode {
     None,
     Http,
     Tls,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SnellV6Mode {
+    Default,
+    Unshaped,
+    UnsafeRaw,
+}
+
+impl SnellV6Mode {
+    fn wire_byte(self) -> u8 {
+        match self {
+            SnellV6Mode::Default => V6_MODE_DEFAULT,
+            SnellV6Mode::Unshaped => V6_MODE_UNSHAPED,
+            SnellV6Mode::UnsafeRaw => V6_MODE_UNSAFE_RAW,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            SnellV6Mode::Default => "default",
+            SnellV6Mode::Unshaped => "unshaped",
+            SnellV6Mode::UnsafeRaw => "unsafe-raw",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -153,6 +224,8 @@ struct SnellOutboundCfg {
     server: Addr,
     psk: String,
     version: u8,
+    v6_mode: SnellV6Mode,
+    userkey: Option<String>,
     obfs_mode: ObfsMode,
     obfs_host: String,
     reuse: bool,
@@ -163,27 +236,13 @@ struct SnellOutboundCfg {
 struct SnellInboundCfg {
     tag: String,
     psks: Vec<String>,
+    userkeys: Vec<(Option<String>, Vec<u8>)>,
     version: u8,
+    v6_mode: SnellV6Mode,
     obfs_mode: ObfsMode,
     #[allow(dead_code)] // validated for config compat; server obfs does not need host
     obfs_host: String,
     network: NetworkMode,
-}
-
-fn reject_v6_fields(v: &Value) -> Result<()> {
-    if !v.is_object() {
-        return Err(anyhow!("snell config must be an object, got {v}"));
-    }
-    // Explicit "" is the Go zero value (absent upstream) and is
-    // accepted, matching validate's unimplemented-field defaults.
-    for field in ["userkey", "mode"] {
-        if s_strict(v, field, "snell")?.is_some_and(|s| !s.is_empty()) {
-            return Err(anyhow!(
-                "snell field '{field}' (v6) unsupported in this kernel"
-            ));
-        }
-    }
-    Ok(())
 }
 
 /// `validate_config` entry point (outbound): shares `parse_outbound_cfg`
@@ -206,21 +265,73 @@ pub(crate) fn validate_inbound_semantics(v: &Value) -> Result<()> {
 
 fn parse_version(v: &Value) -> Result<u8> {
     let ver = u_strict(v, "version", "snell")?.unwrap_or(4);
-    if ver == 6 {
-        return Err(anyhow!(
-            "snell version 6 unsupported in this kernel (traffic shaping not implemented)"
-        ));
-    }
     if ver == 0 || ver > 6 {
         return Err(anyhow!(
-            "snell: unsupported 'version' {ver} (supported: 1..=5)"
+            "snell: unsupported 'version' {ver} (supported: 1..=6)"
         ));
     }
     Ok(ver as u8)
 }
 
+fn parse_v6_mode(v: &Value, version: u8) -> Result<SnellV6Mode> {
+    let mode_str = s_strict(v, "mode", "snell")?.unwrap_or("");
+    if version < 6 {
+        if !mode_str.is_empty() {
+            return Err(anyhow!(
+                "snell: 'mode' is only supported in version 6 (got version {version})"
+            ));
+        }
+        return Ok(SnellV6Mode::Default);
+    }
+    match mode_str {
+        "" | "default" => Ok(SnellV6Mode::Default),
+        "unshaped" => Ok(SnellV6Mode::Unshaped),
+        "unsafe-raw" => Ok(SnellV6Mode::UnsafeRaw),
+        other => Err(anyhow!(
+            "snell: unsupported v6 'mode' \"{other}\" (expected \"\", \"default\", \"unshaped\", or \"unsafe-raw\")"
+        )),
+    }
+}
+
+fn validate_v6_psk_len(psk: &str, ctx: &str) -> Result<()> {
+    let n = psk.len();
+    if !(V6_PSK_MIN_LEN..=V6_PSK_MAX_LEN).contains(&n) {
+        return Err(anyhow!(
+            "{ctx}: 'psk' length must be {V6_PSK_MIN_LEN}..={V6_PSK_MAX_LEN} bytes for version 6 (got {n} bytes)"
+        ));
+    }
+    Ok(())
+}
+
+fn validate_v6_userkey_len(uk: &str, ctx: &str) -> Result<()> {
+    let n = uk.len();
+    if n > V6_USERKEY_MAX_LEN {
+        return Err(anyhow!(
+            "{ctx}: 'userkey' exceeds {V6_USERKEY_MAX_LEN} bytes (got {n} bytes)"
+        ));
+    }
+    Ok(())
+}
+
 fn parse_obfs(v: &Value, version: u8) -> Result<(ObfsMode, String)> {
     let mode_str = s_strict(v, "obfs_mode", "snell")?.unwrap_or("");
+    let host_opt = s_strict(v, "obfs_host", "snell")?.filter(|x| !x.is_empty());
+    if version == 6 {
+        match mode_str {
+            "" | "none" => {}
+            other => {
+                return Err(anyhow!(
+                    "snell: 'obfs_mode' \"{other}\" is not supported in version 6 (v6 uses 'mode' instead of obfs)"
+                ));
+            }
+        }
+        if host_opt.is_some() {
+            return Err(anyhow!(
+                "snell: 'obfs_host' is not supported in version 6 (v6 does not use obfs)"
+            ));
+        }
+        return Ok((ObfsMode::None, String::new()));
+    }
     let mode = match mode_str {
         "" | "none" => ObfsMode::None,
         "http" => ObfsMode::Http,
@@ -238,10 +349,7 @@ fn parse_obfs(v: &Value, version: u8) -> Result<(ObfsMode, String)> {
             ))
         }
     };
-    let host = s_strict(v, "obfs_host", "snell")?
-        .filter(|x| !x.is_empty())
-        .unwrap_or("bing.com")
-        .to_string();
+    let host = host_opt.unwrap_or("bing.com").to_string();
     if host.len() > 255 {
         return Err(anyhow!("snell: 'obfs_host' exceeds 255 bytes"));
     }
@@ -260,17 +368,35 @@ fn parse_network(v: &Value) -> Result<NetworkMode> {
 }
 
 fn parse_outbound_cfg(v: &Value, has_detour: bool) -> Result<SnellOutboundCfg> {
-    reject_v6_fields(v)?;
+    if !v.is_object() {
+        return Err(anyhow!("snell config must be an object, got {v}"));
+    }
     let tag = s_strict(v, "tag", "snell outbound")?
         .unwrap_or("")
         .to_string();
     let version = parse_version(v)?;
+    let v6_mode = parse_v6_mode(v, version)?;
     let (obfs_mode, obfs_host) = parse_obfs(v, version)?;
     let network = parse_network(v)?;
     let psk = s_strict(v, "psk", "snell outbound")?
         .filter(|x| !x.is_empty())
         .ok_or_else(|| anyhow!("snell outbound: missing required field 'psk'"))?
         .to_string();
+    if version == 6 {
+        validate_v6_psk_len(&psk, "snell outbound")?;
+    }
+    let userkey = match s_strict(v, "userkey", "snell outbound")?.filter(|x| !x.is_empty()) {
+        Some(uk) => {
+            if version < 6 {
+                return Err(anyhow!(
+                    "snell outbound: 'userkey' is only supported in version 6 in this kernel (got version {version})"
+                ));
+            }
+            validate_v6_userkey_len(uk, "snell outbound")?;
+            Some(uk.to_string())
+        }
+        None => None,
+    };
     let server_opt = s_strict(v, "server", "snell outbound")?.filter(|x| !x.is_empty());
     let server = if has_detour && server_opt.is_none() {
         let _ = u_strict_range(v, "server_port", "snell outbound", 1, 65535)?;
@@ -290,6 +416,8 @@ fn parse_outbound_cfg(v: &Value, has_detour: bool) -> Result<SnellOutboundCfg> {
         server,
         psk,
         version,
+        v6_mode,
+        userkey,
         obfs_mode,
         obfs_host,
         reuse,
@@ -298,11 +426,24 @@ fn parse_outbound_cfg(v: &Value, has_detour: bool) -> Result<SnellOutboundCfg> {
 }
 
 fn parse_inbound_cfg(v: &Value) -> Result<SnellInboundCfg> {
-    reject_v6_fields(v)?;
+    if !v.is_object() {
+        return Err(anyhow!("snell config must be an object, got {v}"));
+    }
+    if s_strict(v, "userkey", "snell inbound")?.is_some_and(|s| !s.is_empty()) {
+        return Err(anyhow!(
+            "snell inbound: top-level 'userkey' is unsupported (use 'users[].userkey' for v6 multi-user)"
+        ));
+    }
+    if b_strict(v, "multi_user_authentication", "snell inbound")? {
+        return Err(anyhow!(
+            "snell inbound: field 'multi_user_authentication' is not implemented"
+        ));
+    }
     let tag = s_strict(v, "tag", "snell inbound")?
         .unwrap_or("")
         .to_string();
     let version = parse_version(v)?;
+    let v6_mode = parse_v6_mode(v, version)?;
     let (obfs_mode, obfs_host) = parse_obfs(v, version)?;
     let network = parse_network(v)?;
 
@@ -310,9 +451,17 @@ fn parse_inbound_cfg(v: &Value) -> Result<SnellInboundCfg> {
     let _ = u_strict_range(v, "listen_port", "snell inbound", 1, 65535)?;
 
     let mut psks = Vec::new();
-    if let Some(p) = s_strict(v, "psk", "snell inbound")?.filter(|x| !x.is_empty()) {
+    let mut userkeys: Vec<(Option<String>, Vec<u8>)> = Vec::new();
+    let top_psk = s_strict(v, "psk", "snell inbound")?.filter(|x| !x.is_empty());
+    if let Some(p) = top_psk {
+        if version == 6 {
+            validate_v6_psk_len(p, "snell inbound")?;
+        }
         psks.push(p.to_string());
     }
+
+    let mut saw_userkey = false;
+    let mut saw_user_psk = false;
     for (i, item) in arr_strict(v, "users", "snell inbound")?
         .into_iter()
         .enumerate()
@@ -323,14 +472,72 @@ fn parse_inbound_cfg(v: &Value) -> Result<SnellInboundCfg> {
             ));
         }
         let uctx = format!("snell inbound users[{i}]");
-        let _ = s_strict(item, "name", &uctx)?;
-        let p = s_strict(item, "psk", &uctx)?
+        let name = s_strict(item, "name", &uctx)?
             .filter(|x| !x.is_empty())
-            .ok_or_else(|| anyhow!("{uctx}: missing required field 'psk'"))?;
-        if !psks.iter().any(|existing| existing == p) {
-            psks.push(p.to_string());
+            .map(str::to_string);
+        let user_psk = s_strict(item, "psk", &uctx)?.filter(|x| !x.is_empty());
+        let user_key = s_strict(item, "userkey", &uctx)?.filter(|x| !x.is_empty());
+
+        if version < 6 {
+            if user_key.is_some() {
+                return Err(anyhow!(
+                    "{uctx}: 'userkey' is only supported in version 6 (got version {version})"
+                ));
+            }
+            let p = user_psk.ok_or_else(|| anyhow!("{uctx}: missing required field 'psk'"))?;
+            if !psks.iter().any(|existing| existing == p) {
+                psks.push(p.to_string());
+            }
+        } else {
+            if user_psk.is_some() && user_key.is_some() {
+                return Err(anyhow!(
+                    "{uctx}: 'psk' and 'userkey' are mutually exclusive"
+                ));
+            }
+            match (user_psk, user_key) {
+                (None, Some(uk)) => {
+                    saw_userkey = true;
+                    validate_v6_userkey_len(uk, &uctx)?;
+                    let bytes = uk.as_bytes().to_vec();
+                    if !userkeys.iter().any(|(_, existing)| existing == &bytes) {
+                        userkeys.push((name, bytes));
+                    }
+                }
+                (Some(p), None) => {
+                    saw_user_psk = true;
+                    validate_v6_psk_len(p, &uctx)?;
+                    if !psks.iter().any(|existing| existing == p) {
+                        psks.push(p.to_string());
+                    }
+                }
+                (None, None) => {
+                    return Err(anyhow!(
+                        "{uctx}: missing required field 'userkey' (or 'psk')"
+                    ));
+                }
+                (Some(_), Some(_)) => unreachable!(),
+            }
         }
     }
+
+    if version == 6 {
+        if saw_userkey && saw_user_psk {
+            return Err(anyhow!(
+                "snell v6 inbound: cannot mix 'userkey' and 'psk' across 'users' entries"
+            ));
+        }
+        if saw_userkey && top_psk.is_none() {
+            return Err(anyhow!(
+                "snell v6 inbound: top-level 'psk' is required as server key when using 'users[].userkey'"
+            ));
+        }
+        if v6_mode == SnellV6Mode::UnsafeRaw && psks.len() > 1 {
+            return Err(anyhow!(
+                "snell v6 inbound: mode \"unsafe-raw\" cannot authenticate multiple PSKs without encryption; use 'users[].userkey' instead"
+            ));
+        }
+    }
+
     if psks.is_empty() {
         return Err(anyhow!(
             "snell inbound: missing required 'psk' (or non-empty 'users' with 'psk')"
@@ -340,7 +547,9 @@ fn parse_inbound_cfg(v: &Value) -> Result<SnellInboundCfg> {
     Ok(SnellInboundCfg {
         tag,
         psks,
+        userkeys,
         version,
+        v6_mode,
         obfs_mode,
         obfs_host,
         network,
@@ -363,7 +572,84 @@ fn derive_key(psk: &str, salt: &[u8], version: u8) -> Result<Vec<u8>> {
     Ok(out[..key_len].to_vec())
 }
 
-/// v4/v5 padding interleave (`swapPadding`), involution applied on both send
+/// Derive per-direction v6 traffic-shaping key from PSK + stream salt.
+/// Approximation: official Snell v6 shaping KDF is proprietary/unverified;
+/// both ends derive the exact same key from `(psk, salt)` so padding lengths
+/// and record split targets are deterministic and verified per frame.
+fn derive_v6_shaping_key(psk: &str, salt: &[u8]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(b"snell-v6-shaping-v1\0");
+    h.update((psk.len() as u16).to_be_bytes());
+    h.update(psk.as_bytes());
+    h.update(salt);
+    h.finalize().into()
+}
+
+/// Deterministic per-frame v6 `default` shaping parameters derived from
+/// `(shaping_key, frame_seq)`: returns `(pad_len, record_limit)`.
+/// - Frame 0: `pad_len` in `0x100..=0x1FF` (256..=511).
+/// - Frame >0: `pad_len` in `16..=255`.
+/// - `record_limit` in `V6_SHAPING_MIN_RECORD..=MAX_PAYLOAD_LEN` (512..=16383).
+fn v6_shaping_params(shaping_key: &[u8; 32], frame_seq: u64) -> (usize, usize) {
+    let mut mac =
+        <HmacSha256 as Mac>::new_from_slice(shaping_key).expect("HMAC-SHA256 accepts 32-byte key");
+    mac.update(&frame_seq.to_be_bytes());
+    let digest = mac.finalize().into_bytes();
+    let pad_raw = u16::from_be_bytes([digest[0], digest[1]]) as usize;
+    let split_raw = u16::from_be_bytes([digest[2], digest[3]]) as usize;
+    let pad_len = if frame_seq == 0 {
+        0x100 + (pad_raw % 0x100)
+    } else {
+        16 + (pad_raw % 240)
+    };
+    let span = MAX_PAYLOAD_LEN - V6_SHAPING_MIN_RECORD + 1;
+    let record_limit = V6_SHAPING_MIN_RECORD + (split_raw % span);
+    (pad_len, record_limit)
+}
+
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn verify_v6_userkey(cfg: &SnellInboundCfg, client_id: &[u8]) -> Result<()> {
+    if cfg.version < 6 {
+        return Ok(());
+    }
+    if cfg.userkeys.is_empty() {
+        if !client_id.is_empty() {
+            return Err(anyhow!(
+                "snell v6 inbound: unexpected userkey on single-user inbound"
+            ));
+        }
+        return Ok(());
+    }
+    if client_id.is_empty() {
+        return Err(anyhow!(
+            "snell v6 inbound: authentication failed (missing userkey)"
+        ));
+    }
+    let mut matched = false;
+    for (_name, key) in &cfg.userkeys {
+        if ct_eq(client_id, key) {
+            matched = true;
+        }
+    }
+    if !matched {
+        return Err(anyhow!(
+            "snell v6 inbound: authentication failed (invalid userkey)"
+        ));
+    }
+    Ok(())
+}
+
+/// v4/v5/v6 padding interleave (`swapPadding`), involution applied on both send
 /// and receive: for `i` in `0..padding.len()` while `2*i < payload_ct.len()`,
 /// swap `padding[i]` and `payload_ct[2*i]`.
 fn swap_padding(padding: &mut [u8], payload_ct: &mut [u8]) {
@@ -393,9 +679,12 @@ async fn read_exact_or_eof<R: AsyncRead + Unpin>(r: &mut R, buf: &mut [u8]) -> R
 struct SnellFrameReader<R> {
     inner: R,
     version: u8,
+    v6_mode: SnellV6Mode,
     cipher: SnellCipher,
     key: Vec<u8>,
+    shaping_key: Option<[u8; 32]>,
     nonce: u64,
+    frame_seq: u64,
 }
 
 impl<R: AsyncRead + Unpin> SnellFrameReader<R> {
@@ -403,9 +692,44 @@ impl<R: AsyncRead + Unpin> SnellFrameReader<R> {
         Self {
             inner,
             version,
+            v6_mode: SnellV6Mode::Default,
             cipher,
             key,
+            shaping_key: None,
             nonce: 0,
+            frame_seq: 0,
+        }
+    }
+
+    fn new_v6(
+        inner: R,
+        v6_mode: SnellV6Mode,
+        cipher: SnellCipher,
+        key: Vec<u8>,
+        shaping_key: Option<[u8; 32]>,
+    ) -> Self {
+        Self {
+            inner,
+            version: 6,
+            v6_mode,
+            cipher,
+            key,
+            shaping_key,
+            nonce: 0,
+            frame_seq: 0,
+        }
+    }
+
+    fn new_v6_raw(inner: R) -> Self {
+        Self {
+            inner,
+            version: 6,
+            v6_mode: SnellV6Mode::UnsafeRaw,
+            cipher: SnellCipher::Aes128Gcm,
+            key: Vec::new(),
+            shaping_key: None,
+            nonce: 0,
+            frame_seq: 0,
         }
     }
 
@@ -416,6 +740,15 @@ impl<R: AsyncRead + Unpin> SnellFrameReader<R> {
             .checked_add(1)
             .ok_or_else(|| anyhow!("snell: rx nonce overflow"))?;
         Ok(n)
+    }
+
+    fn next_frame_seq(&mut self) -> Result<u64> {
+        let s = self.frame_seq;
+        self.frame_seq = self
+            .frame_seq
+            .checked_add(1)
+            .ok_or_else(|| anyhow!("snell: rx frame_seq overflow"))?;
+        Ok(s)
     }
 
     /// Returns:
@@ -444,6 +777,53 @@ impl<R: AsyncRead + Unpin> SnellFrameReader<R> {
             let n1 = self.next_nonce()?;
             let plain = self.cipher.decrypt(&self.key, n1, &enc_payload)?;
             Ok(Some(plain))
+        } else if self.version == 6 && self.v6_mode == SnellV6Mode::UnsafeRaw {
+            let mut hdr = [0u8; 7];
+            if !read_exact_or_eof(&mut self.inner, &mut hdr).await? {
+                return Ok(None);
+            }
+            let (_pad_len, payload_len) = parse_v6_header(&hdr, SnellV6Mode::UnsafeRaw)?;
+            let _seq = self.next_frame_seq()?;
+            let mut plain = vec![0u8; payload_len];
+            if payload_len > 0 {
+                self.inner.read_exact(&mut plain).await?;
+            }
+            Ok(Some(plain))
+        } else if self.version == 6 {
+            let mut enc_hdr = [0u8; 7 + AEAD_TAG_LEN];
+            if !read_exact_or_eof(&mut self.inner, &mut enc_hdr).await? {
+                return Ok(None);
+            }
+            let n0 = self.next_nonce()?;
+            let hdr = self.cipher.decrypt(&self.key, n0, &enc_hdr)?;
+            let (pad_len, payload_len) = parse_v6_header(&hdr, self.v6_mode)?;
+            let seq = self.next_frame_seq()?;
+            if self.v6_mode == SnellV6Mode::Default {
+                let sk = self
+                    .shaping_key
+                    .as_ref()
+                    .ok_or_else(|| anyhow!("snell v6 default: missing shaping key"))?;
+                let (expected_pad, _) = v6_shaping_params(sk, seq);
+                if pad_len != expected_pad {
+                    return Err(anyhow!(
+                        "snell v6 default: pad_len mismatch at frame {seq} (got {pad_len}, expected {expected_pad})"
+                    ));
+                }
+            }
+
+            let mut padding = vec![0u8; pad_len];
+            if pad_len > 0 {
+                self.inner.read_exact(&mut padding).await?;
+            }
+            let mut payload_ct = vec![0u8; payload_len + AEAD_TAG_LEN];
+            self.inner.read_exact(&mut payload_ct).await?;
+            if pad_len > 0 {
+                swap_padding(&mut padding, &mut payload_ct);
+            }
+
+            let n1 = self.next_nonce()?;
+            let plain = self.cipher.decrypt(&self.key, n1, &payload_ct)?;
+            Ok(Some(plain))
         } else {
             let mut enc_hdr = [0u8; 7 + AEAD_TAG_LEN];
             if !read_exact_or_eof(&mut self.inner, &mut enc_hdr).await? {
@@ -470,11 +850,11 @@ impl<R: AsyncRead + Unpin> SnellFrameReader<R> {
 
 fn parse_v4_header(hdr: &[u8]) -> Result<(usize, usize)> {
     if hdr.len() != 7 {
-        return Err(anyhow!("snell v4+: invalid header length {}", hdr.len()));
+        return Err(anyhow!("snell v4/v5: invalid header length {}", hdr.len()));
     }
     if hdr[0] != 0x04 || hdr[1] != 0x00 || hdr[2] != 0x00 {
         return Err(anyhow!(
-            "snell v4+: bad header magic [{:#x}, {:#x}, {:#x}]",
+            "snell v4/v5: bad header magic [{:#x}, {:#x}, {:#x}]",
             hdr[0],
             hdr[1],
             hdr[2]
@@ -484,12 +864,46 @@ fn parse_v4_header(hdr: &[u8]) -> Result<(usize, usize)> {
     let payload_len = u16::from_be_bytes([hdr[5], hdr[6]]) as usize;
     if pad_len > MAX_PAD_LEN {
         return Err(anyhow!(
-            "snell v4+: pad_len {pad_len} exceeds max {MAX_PAD_LEN}"
+            "snell v4/v5: pad_len {pad_len} exceeds max {MAX_PAD_LEN}"
         ));
     }
     if payload_len > MAX_PAYLOAD_LEN {
         return Err(anyhow!(
-            "snell v4+: payload_len {payload_len} exceeds max {MAX_PAYLOAD_LEN}"
+            "snell v4/v5: payload_len {payload_len} exceeds max {MAX_PAYLOAD_LEN}"
+        ));
+    }
+    Ok((pad_len, payload_len))
+}
+
+fn parse_v6_header(hdr: &[u8], expected_mode: SnellV6Mode) -> Result<(usize, usize)> {
+    if hdr.len() != 7 {
+        return Err(anyhow!("snell v6: invalid header length {}", hdr.len()));
+    }
+    if hdr[0] != 0x06 || hdr[1] != expected_mode.wire_byte() || hdr[2] != 0x00 {
+        return Err(anyhow!(
+            "snell v6: bad header magic [{:#x}, {:#x}, {:#x}] (expected mode {})",
+            hdr[0],
+            hdr[1],
+            hdr[2],
+            expected_mode.as_str()
+        ));
+    }
+    let pad_len = u16::from_be_bytes([hdr[3], hdr[4]]) as usize;
+    let payload_len = u16::from_be_bytes([hdr[5], hdr[6]]) as usize;
+    if expected_mode != SnellV6Mode::Default && pad_len != 0 {
+        return Err(anyhow!(
+            "snell v6 {}: unexpected non-zero pad_len {pad_len}",
+            expected_mode.as_str()
+        ));
+    }
+    if pad_len > MAX_PAD_LEN {
+        return Err(anyhow!(
+            "snell v6: pad_len {pad_len} exceeds max {MAX_PAD_LEN}"
+        ));
+    }
+    if payload_len > MAX_PAYLOAD_LEN {
+        return Err(anyhow!(
+            "snell v6: payload_len {payload_len} exceeds max {MAX_PAYLOAD_LEN}"
         ));
     }
     Ok((pad_len, payload_len))
@@ -498,9 +912,12 @@ fn parse_v4_header(hdr: &[u8]) -> Result<(usize, usize)> {
 struct SnellFrameWriter<W> {
     inner: W,
     version: u8,
+    v6_mode: SnellV6Mode,
     cipher: SnellCipher,
     key: Vec<u8>,
+    shaping_key: Option<[u8; 32]>,
     nonce: u64,
+    frame_seq: u64,
     salt: Option<Vec<u8>>,
     first_frame: bool,
 }
@@ -510,10 +927,50 @@ impl<W: AsyncWrite + Unpin> SnellFrameWriter<W> {
         Self {
             inner,
             version,
+            v6_mode: SnellV6Mode::Default,
             cipher,
             key,
+            shaping_key: None,
             nonce: 0,
+            frame_seq: 0,
             salt: Some(salt),
+            first_frame: true,
+        }
+    }
+
+    fn new_v6(
+        inner: W,
+        v6_mode: SnellV6Mode,
+        cipher: SnellCipher,
+        key: Vec<u8>,
+        salt: Vec<u8>,
+        shaping_key: Option<[u8; 32]>,
+    ) -> Self {
+        Self {
+            inner,
+            version: 6,
+            v6_mode,
+            cipher,
+            key,
+            shaping_key,
+            nonce: 0,
+            frame_seq: 0,
+            salt: Some(salt),
+            first_frame: true,
+        }
+    }
+
+    fn new_v6_raw(inner: W) -> Self {
+        Self {
+            inner,
+            version: 6,
+            v6_mode: SnellV6Mode::UnsafeRaw,
+            cipher: SnellCipher::Aes128Gcm,
+            key: Vec::new(),
+            shaping_key: None,
+            nonce: 0,
+            frame_seq: 0,
+            salt: None,
             first_frame: true,
         }
     }
@@ -525,6 +982,15 @@ impl<W: AsyncWrite + Unpin> SnellFrameWriter<W> {
             .checked_add(1)
             .ok_or_else(|| anyhow!("snell: tx nonce overflow"))?;
         Ok(n)
+    }
+
+    fn next_frame_seq(&mut self) -> Result<u64> {
+        let s = self.frame_seq;
+        self.frame_seq = self
+            .frame_seq
+            .checked_add(1)
+            .ok_or_else(|| anyhow!("snell: tx frame_seq overflow"))?;
+        Ok(s)
     }
 
     async fn write_frame(&mut self, data: &[u8]) -> Result<()> {
@@ -549,6 +1015,59 @@ impl<W: AsyncWrite + Unpin> SnellFrameWriter<W> {
             let enc_payload = self.cipher.encrypt(&self.key, n1, data)?;
             wire_buf.extend_from_slice(&enc_len);
             wire_buf.extend_from_slice(&enc_payload);
+        } else if self.version == 6 && self.v6_mode == SnellV6Mode::UnsafeRaw {
+            let _seq = self.next_frame_seq()?;
+            let pay_be = (data.len() as u16).to_be_bytes();
+            let hdr = [
+                0x06,
+                V6_MODE_UNSAFE_RAW,
+                0x00,
+                0x00,
+                0x00,
+                pay_be[0],
+                pay_be[1],
+            ];
+            wire_buf.extend_from_slice(&hdr);
+            wire_buf.extend_from_slice(data);
+        } else if self.version == 6 {
+            let seq = self.next_frame_seq()?;
+            let pad_len = match self.v6_mode {
+                SnellV6Mode::Default => {
+                    let sk = self
+                        .shaping_key
+                        .as_ref()
+                        .ok_or_else(|| anyhow!("snell v6 default: missing shaping key"))?;
+                    v6_shaping_params(sk, seq).0
+                }
+                SnellV6Mode::Unshaped => 0,
+                SnellV6Mode::UnsafeRaw => unreachable!(),
+            };
+            let pad_be = (pad_len as u16).to_be_bytes();
+            let pay_be = (data.len() as u16).to_be_bytes();
+            let hdr = [
+                0x06,
+                self.v6_mode.wire_byte(),
+                0x00,
+                pad_be[0],
+                pad_be[1],
+                pay_be[0],
+                pay_be[1],
+            ];
+            let n0 = self.next_nonce()?;
+            let enc_hdr = self.cipher.encrypt(&self.key, n0, &hdr)?;
+            let mut padding = vec![0u8; pad_len];
+            if pad_len > 0 {
+                rand::thread_rng().fill_bytes(&mut padding);
+            }
+            let n1 = self.next_nonce()?;
+            let mut payload_ct = self.cipher.encrypt(&self.key, n1, data)?;
+            if pad_len > 0 {
+                swap_padding(&mut padding, &mut payload_ct);
+            }
+
+            wire_buf.extend_from_slice(&enc_hdr);
+            wire_buf.extend_from_slice(&padding);
+            wire_buf.extend_from_slice(&payload_ct);
         } else {
             let pad_len: usize = {
                 let mut rng = rand::thread_rng();
@@ -584,7 +1103,16 @@ impl<W: AsyncWrite + Unpin> SnellFrameWriter<W> {
 
     async fn write_bytes(&mut self, mut data: &[u8]) -> Result<()> {
         while !data.is_empty() {
-            let take = data.len().min(MAX_PAYLOAD_LEN);
+            let cap = if self.version == 6 && self.v6_mode == SnellV6Mode::Default {
+                let sk = self
+                    .shaping_key
+                    .as_ref()
+                    .ok_or_else(|| anyhow!("snell v6 default: missing shaping key"))?;
+                v6_shaping_params(sk, self.frame_seq).1
+            } else {
+                MAX_PAYLOAD_LEN
+            };
+            let take = data.len().min(cap);
             self.write_frame(&data[..take]).await?;
             data = &data[take..];
         }
@@ -986,7 +1514,7 @@ fn parse_host_port(host: String, port: u16) -> Addr {
     }
 }
 
-fn encode_connect_header(cmd: u8, dest: &Addr) -> Result<Vec<u8>> {
+fn encode_connect_header(cmd: u8, dest: &Addr, userkey: Option<&str>) -> Result<Vec<u8>> {
     let host = dest.host();
     if host.is_empty() || host.len() > 255 {
         return Err(anyhow!(
@@ -994,18 +1522,32 @@ fn encode_connect_header(cmd: u8, dest: &Addr) -> Result<Vec<u8>> {
             host.len()
         ));
     }
-    let mut out = Vec::with_capacity(6 + host.len());
+    let uk = userkey.map(str::as_bytes).unwrap_or(&[]);
+    if uk.len() > V6_USERKEY_MAX_LEN {
+        return Err(anyhow!("snell: userkey exceeds {V6_USERKEY_MAX_LEN} bytes"));
+    }
+    let mut out = Vec::with_capacity(6 + uk.len() + host.len());
     out.push(0x01); // request header version
     out.push(cmd);
-    out.push(0x00); // client_id_len = 0
+    out.push(uk.len() as u8); // client_id / v6 userkey length prefix
+    out.extend_from_slice(uk);
     out.push(host.len() as u8);
     out.extend_from_slice(host.as_bytes());
     out.extend_from_slice(&dest.port().to_be_bytes());
     Ok(out)
 }
 
-fn encode_udp_header() -> [u8; 3] {
-    [0x01, CMD_UDP_OVER_TCP, 0x00]
+fn encode_udp_header(userkey: Option<&str>) -> Result<Vec<u8>> {
+    let uk = userkey.map(str::as_bytes).unwrap_or(&[]);
+    if uk.len() > V6_USERKEY_MAX_LEN {
+        return Err(anyhow!("snell: userkey exceeds {V6_USERKEY_MAX_LEN} bytes"));
+    }
+    let mut out = Vec::with_capacity(3 + uk.len());
+    out.push(0x01);
+    out.push(CMD_UDP_OVER_TCP);
+    out.push(uk.len() as u8);
+    out.extend_from_slice(uk);
+    Ok(out)
 }
 
 #[derive(Debug)]
@@ -1050,7 +1592,7 @@ async fn ensure_bytes<R: AsyncRead + Unpin>(
 async fn read_request_header<R: AsyncRead + Unpin>(
     frames: &mut SnellFrameReader<R>,
     buf: &mut Vec<u8>,
-) -> Result<Option<SnellReq>> {
+) -> Result<Option<(Vec<u8>, SnellReq)>> {
     if !ensure_bytes(frames, buf, 3, true).await? {
         return Ok(None);
     }
@@ -1064,15 +1606,16 @@ async fn read_request_header<R: AsyncRead + Unpin>(
     let client_id_len = buf[2] as usize;
     let after_cid = 3 + client_id_len;
     ensure_bytes(frames, buf, after_cid, false).await?;
+    let client_id = buf[3..after_cid].to_vec();
 
     match cmd {
         CMD_PING => {
             buf.drain(..after_cid);
-            Ok(Some(SnellReq::Ping))
+            Ok(Some((client_id, SnellReq::Ping)))
         }
         CMD_UDP_OVER_TCP => {
             buf.drain(..after_cid);
-            Ok(Some(SnellReq::UdpOverTcp))
+            Ok(Some((client_id, SnellReq::UdpOverTcp)))
         }
         CMD_CONNECT | CMD_CONNECT_REUSE => {
             ensure_bytes(frames, buf, after_cid + 1, false).await?;
@@ -1086,10 +1629,13 @@ async fn read_request_header<R: AsyncRead + Unpin>(
                 .map_err(|_| anyhow!("snell: invalid utf-8 destination host"))?;
             let port = u16::from_be_bytes([buf[total - 2], buf[total - 1]]);
             buf.drain(..total);
-            Ok(Some(SnellReq::Connect {
-                dest: parse_host_port(host, port),
-                reuse: cmd == CMD_CONNECT_REUSE,
-            }))
+            Ok(Some((
+                client_id,
+                SnellReq::Connect {
+                    dest: parse_host_port(host, port),
+                    reuse: cmd == CMD_CONNECT_REUSE,
+                },
+            )))
         }
         other => Err(anyhow!("snell: unknown request command {other:#x}")),
     }
@@ -1171,12 +1717,28 @@ impl SnellOutbound {
     )> {
         let wire = self.dial_transport().await?;
         let (wire_r, wire_w) = tokio::io::split(wire);
-        let cipher = SnellCipher::for_version(self.cfg.version);
-        let mut client_salt = vec![0u8; cipher.salt_len()];
-        rand::thread_rng().fill_bytes(&mut client_salt);
-        let enc_key = derive_key(&self.cfg.psk, &client_salt, self.cfg.version)?;
-        let mut snell_w =
-            SnellFrameWriter::new(wire_w, self.cfg.version, cipher, enc_key, client_salt);
+        let mut snell_w = if self.cfg.version == 6 && self.cfg.v6_mode == SnellV6Mode::UnsafeRaw {
+            SnellFrameWriter::new_v6_raw(wire_w)
+        } else {
+            let cipher = SnellCipher::for_version(self.cfg.version);
+            let mut client_salt = vec![0u8; cipher.salt_len()];
+            rand::thread_rng().fill_bytes(&mut client_salt);
+            let enc_key = derive_key(&self.cfg.psk, &client_salt, self.cfg.version)?;
+            if self.cfg.version == 6 {
+                let shaping_key = (self.cfg.v6_mode == SnellV6Mode::Default)
+                    .then(|| derive_v6_shaping_key(&self.cfg.psk, &client_salt));
+                SnellFrameWriter::new_v6(
+                    wire_w,
+                    self.cfg.v6_mode,
+                    cipher,
+                    enc_key,
+                    client_salt,
+                    shaping_key,
+                )
+            } else {
+                SnellFrameWriter::new(wire_w, self.cfg.version, cipher, enc_key, client_salt)
+            }
+        };
         snell_w.write_frame(first_header).await?;
         Ok((wire_r, snell_w))
     }
@@ -1232,13 +1794,14 @@ impl Outbound for SnellOutbound {
         } else {
             CMD_CONNECT
         };
-        let hdr = encode_connect_header(cmd, dest)?;
+        let hdr = encode_connect_header(cmd, dest, self.cfg.userkey.as_deref())?;
         let (mut wire_r, mut snell_w) =
             tokio::time::timeout(HANDSHAKE_TIMEOUT, self.open_snell_channel(&hdr))
                 .await
                 .map_err(|_| anyhow!("snell outbound '{}': handshake timed out", self.cfg.tag))??;
 
         let version = self.cfg.version;
+        let v6_mode = self.cfg.v6_mode;
         let cipher = SnellCipher::for_version(version);
         let salt_len = cipher.salt_len();
         let psk = self.cfg.psk.clone();
@@ -1255,7 +1818,7 @@ impl Outbound for SnellOutbound {
                             break;
                         }
                         Ok(n) => {
-                            if let Err(e) = snell_w.write_frame(&buf[..n]).await {
+                            if let Err(e) = snell_w.write_bytes(&buf[..n]).await {
                                 tracing::debug!("snell client write error: {e}");
                                 break;
                             }
@@ -1265,21 +1828,31 @@ impl Outbound for SnellOutbound {
                 }
             };
             let read_task = async move {
-                let mut server_salt = vec![0u8; salt_len];
-                if let Err(e) = wire_r.read_exact(&mut server_salt).await {
-                    tracing::debug!("snell client salt read failed: {e}");
-                    let _ = far_w.shutdown().await;
-                    return false;
-                }
-                let dec_key = match derive_key(&psk, &server_salt, version) {
-                    Ok(k) => k,
-                    Err(e) => {
-                        tracing::debug!("snell client kdf error: {e}");
+                let mut snell_r = if version == 6 && v6_mode == SnellV6Mode::UnsafeRaw {
+                    SnellFrameReader::new_v6_raw(wire_r)
+                } else {
+                    let mut server_salt = vec![0u8; salt_len];
+                    if let Err(e) = wire_r.read_exact(&mut server_salt).await {
+                        tracing::debug!("snell client salt read failed: {e}");
                         let _ = far_w.shutdown().await;
                         return false;
                     }
+                    let dec_key = match derive_key(&psk, &server_salt, version) {
+                        Ok(k) => k,
+                        Err(e) => {
+                            tracing::debug!("snell client kdf error: {e}");
+                            let _ = far_w.shutdown().await;
+                            return false;
+                        }
+                    };
+                    if version == 6 {
+                        let shaping_key = (v6_mode == SnellV6Mode::Default)
+                            .then(|| derive_v6_shaping_key(&psk, &server_salt));
+                        SnellFrameReader::new_v6(wire_r, v6_mode, cipher, dec_key, shaping_key)
+                    } else {
+                        SnellFrameReader::new(wire_r, version, cipher, dec_key)
+                    }
                 };
-                let mut snell_r = SnellFrameReader::new(wire_r, version, cipher, dec_key);
                 loop {
                     match snell_r.read_frame().await {
                         Ok(Some(plain)) if plain.is_empty() => {
@@ -1327,7 +1900,7 @@ impl Outbound for SnellOutbound {
     async fn dial_udp(&self, _dest: &Addr) -> Result<Box<dyn UdpSession>> {
         if self.cfg.version <= 2 {
             return Err(anyhow!(
-                "snell outbound '{}': UDP unsupported in version {} (requires v3-v5)",
+                "snell outbound '{}': UDP unsupported in version {} (requires v3-v6)",
                 self.cfg.tag,
                 self.cfg.version
             ));
@@ -1338,7 +1911,7 @@ impl Outbound for SnellOutbound {
                 self.cfg.tag
             ));
         }
-        let hdr = encode_udp_header();
+        let hdr = encode_udp_header(self.cfg.userkey.as_deref())?;
         let (mut wire_r, snell_w) =
             tokio::time::timeout(HANDSHAKE_TIMEOUT, self.open_snell_channel(&hdr))
                 .await
@@ -1347,20 +1920,31 @@ impl Outbound for SnellOutbound {
                 })??;
 
         let version = self.cfg.version;
+        let v6_mode = self.cfg.v6_mode;
         let cipher = SnellCipher::for_version(version);
         let salt_len = cipher.salt_len();
         let psk = self.cfg.psk.clone();
 
         let (tx, rx) = mpsc::channel(64);
         let reader_task = tokio::spawn(async move {
-            let mut server_salt = vec![0u8; salt_len];
-            if wire_r.read_exact(&mut server_salt).await.is_err() {
-                return;
-            }
-            let Ok(dec_key) = derive_key(&psk, &server_salt, version) else {
-                return;
+            let frames = if version == 6 && v6_mode == SnellV6Mode::UnsafeRaw {
+                SnellFrameReader::new_v6_raw(wire_r)
+            } else {
+                let mut server_salt = vec![0u8; salt_len];
+                if wire_r.read_exact(&mut server_salt).await.is_err() {
+                    return;
+                }
+                let Ok(dec_key) = derive_key(&psk, &server_salt, version) else {
+                    return;
+                };
+                if version == 6 {
+                    let shaping_key = (v6_mode == SnellV6Mode::Default)
+                        .then(|| derive_v6_shaping_key(&psk, &server_salt));
+                    SnellFrameReader::new_v6(wire_r, v6_mode, cipher, dec_key, shaping_key)
+                } else {
+                    SnellFrameReader::new(wire_r, version, cipher, dec_key)
+                }
             };
-            let frames = SnellFrameReader::new(wire_r, version, cipher, dec_key);
             let mut reader = SnellByteReader::new(frames, Vec::new());
             while let Ok(Some(pkt)) = read_udp_datagram(&mut reader).await {
                 if tx.send(pkt).await.is_err() {
@@ -1392,6 +1976,12 @@ pub fn build_outbound(v: &Value, reg: &Registry) -> Result<Option<OutboundRef>> 
     };
     let cfg = parse_outbound_cfg(v, detour.is_some())?;
     crate::validate::validate_outbound_schema_for_kind("snell", v, "snell outbound")?;
+    if cfg.version == 6 && cfg.v6_mode == SnellV6Mode::UnsafeRaw {
+        tracing::warn!(
+            "snell v6 outbound '{}': mode \"unsafe-raw\" disables encryption and traffic shaping — use ONLY inside an already-encrypted trusted tunnel",
+            cfg.tag
+        );
+    }
     Ok(Some(Arc::new(SnellOutbound { cfg, detour })))
 }
 
@@ -1408,6 +1998,12 @@ pub fn validate_inbound(v: &Value) -> Result<()> {
 pub async fn serve_inbound(v: Value, router: Arc<crate::route::Router>) -> Result<()> {
     let cfg = Arc::new(parse_inbound_cfg(&v)?);
     crate::validate::validate_inbound_schema_for_kind("snell", &v, "snell inbound")?;
+    if cfg.version == 6 && cfg.v6_mode == SnellV6Mode::UnsafeRaw {
+        tracing::warn!(
+            "snell v6 inbound '{}': mode \"unsafe-raw\" disables encryption and traffic shaping — use ONLY inside an already-encrypted trusted tunnel",
+            cfg.tag
+        );
+    }
     let listen = parse_listen_ip(&v, "snell inbound", "0.0.0.0")?;
     let port = u_strict_range(&v, "listen_port", "snell inbound", 1, 65535)?
         .ok_or_else(|| anyhow!("snell inbound: missing required field 'listen_port'"))?
@@ -1438,6 +2034,12 @@ pub async fn handle_stream(
 ) -> Result<()> {
     let cfg = Arc::new(parse_inbound_cfg(v)?);
     crate::validate::validate_inbound_schema_for_kind("snell", v, "snell inbound")?;
+    if cfg.version == 6 && cfg.v6_mode == SnellV6Mode::UnsafeRaw {
+        tracing::warn!(
+            "snell v6 inbound '{}': mode \"unsafe-raw\" disables encryption and traffic shaping — use ONLY inside an already-encrypted trusted tunnel",
+            cfg.tag
+        );
+    }
     handle_conn(stream, cfg, router).await
 }
 
@@ -1446,6 +2048,7 @@ fn trial_decrypt_first_header(
     client_salt: &[u8],
     first_hdr_ct: &[u8],
     version: u8,
+    v6_mode: SnellV6Mode,
     cipher: SnellCipher,
 ) -> Option<(String, Vec<u8>)> {
     for psk in psks {
@@ -1458,6 +2061,18 @@ fn trial_decrypt_first_header(
         let valid = if version <= 3 {
             plain.len() == 2
                 && (u16::from_be_bytes([plain[0], plain[1]]) as usize) <= MAX_PAYLOAD_LEN
+        } else if version == 6 {
+            match parse_v6_header(&plain, v6_mode) {
+                Ok((pad_len, _)) => {
+                    if v6_mode == SnellV6Mode::Default {
+                        let sk = derive_v6_shaping_key(psk, client_salt);
+                        pad_len == v6_shaping_params(&sk, 0).0
+                    } else {
+                        true
+                    }
+                }
+                Err(_) => false,
+            }
         } else {
             parse_v4_header(&plain).is_ok()
         };
@@ -1478,35 +2093,76 @@ async fn server_handshake(
     Option<SnellReq>,
 )> {
     let mut wire = apply_obfs_server(wire, cfg.obfs_mode).await?;
-    let cipher = SnellCipher::for_version(cfg.version);
-    let salt_len = cipher.salt_len();
 
-    let mut client_salt = vec![0u8; salt_len];
-    wire.read_exact(&mut client_salt).await?;
-
-    let hdr_ct_len = if cfg.version <= 3 {
-        2 + AEAD_TAG_LEN
+    let (mut snell_r, snell_w) = if cfg.version == 6 && cfg.v6_mode == SnellV6Mode::UnsafeRaw {
+        let (wire_r, wire_w) = tokio::io::split(wire);
+        (
+            SnellFrameReader::new_v6_raw(wire_r),
+            SnellFrameWriter::new_v6_raw(wire_w),
+        )
     } else {
-        7 + AEAD_TAG_LEN
+        let cipher = SnellCipher::for_version(cfg.version);
+        let salt_len = cipher.salt_len();
+
+        let mut client_salt = vec![0u8; salt_len];
+        wire.read_exact(&mut client_salt).await?;
+
+        let hdr_ct_len = if cfg.version <= 3 {
+            2 + AEAD_TAG_LEN
+        } else {
+            7 + AEAD_TAG_LEN
+        };
+        let mut first_hdr_ct = vec![0u8; hdr_ct_len];
+        wire.read_exact(&mut first_hdr_ct).await?;
+
+        let (winning_psk, dec_key) = trial_decrypt_first_header(
+            &cfg.psks,
+            &client_salt,
+            &first_hdr_ct,
+            cfg.version,
+            cfg.v6_mode,
+            cipher,
+        )
+        .ok_or_else(|| anyhow!("snell inbound: authentication failed (no matching psk)"))?;
+
+        let mut server_salt = vec![0u8; salt_len];
+        rand::thread_rng().fill_bytes(&mut server_salt);
+        let enc_key = derive_key(&winning_psk, &server_salt, cfg.version)?;
+
+        let wire = PrefixStream::wrap(first_hdr_ct, wire);
+        let (wire_r, wire_w) = tokio::io::split(wire);
+        if cfg.version == 6 {
+            let rx_shaping = (cfg.v6_mode == SnellV6Mode::Default)
+                .then(|| derive_v6_shaping_key(&winning_psk, &client_salt));
+            let tx_shaping = (cfg.v6_mode == SnellV6Mode::Default)
+                .then(|| derive_v6_shaping_key(&winning_psk, &server_salt));
+            (
+                SnellFrameReader::new_v6(wire_r, cfg.v6_mode, cipher, dec_key, rx_shaping),
+                SnellFrameWriter::new_v6(
+                    wire_w,
+                    cfg.v6_mode,
+                    cipher,
+                    enc_key,
+                    server_salt,
+                    tx_shaping,
+                ),
+            )
+        } else {
+            (
+                SnellFrameReader::new(wire_r, cfg.version, cipher, dec_key),
+                SnellFrameWriter::new(wire_w, cfg.version, cipher, enc_key, server_salt),
+            )
+        }
     };
-    let mut first_hdr_ct = vec![0u8; hdr_ct_len];
-    wire.read_exact(&mut first_hdr_ct).await?;
-
-    let (winning_psk, dec_key) =
-        trial_decrypt_first_header(&cfg.psks, &client_salt, &first_hdr_ct, cfg.version, cipher)
-            .ok_or_else(|| anyhow!("snell inbound: authentication failed (no matching psk)"))?;
-
-    let mut server_salt = vec![0u8; salt_len];
-    rand::thread_rng().fill_bytes(&mut server_salt);
-    let enc_key = derive_key(&winning_psk, &server_salt, cfg.version)?;
-
-    let wire = PrefixStream::wrap(first_hdr_ct, wire);
-    let (wire_r, wire_w) = tokio::io::split(wire);
-    let mut snell_r = SnellFrameReader::new(wire_r, cfg.version, cipher, dec_key);
-    let snell_w = SnellFrameWriter::new(wire_w, cfg.version, cipher, enc_key, server_salt);
 
     let mut buf = Vec::new();
-    let first_req = read_request_header(&mut snell_r, &mut buf).await?;
+    let first_req = match read_request_header(&mut snell_r, &mut buf).await? {
+        Some((cid, req)) => {
+            verify_v6_userkey(cfg, &cid)?;
+            Some(req)
+        }
+        None => None,
+    };
     Ok((snell_r, snell_w, buf, first_req))
 }
 
@@ -1548,12 +2204,19 @@ async fn handle_conn(
                 // Idle bound between requests: a ping-only or
                 // silent reuse connection must not pin its
                 // established slot forever.
-                next_req = tokio::time::timeout(
+                next_req = match tokio::time::timeout(
                     std::time::Duration::from_secs(900),
                     read_request_header(&mut snell_r, &mut buf),
                 )
                 .await
-                .map_err(|_| anyhow!("snell inbound: idle between requests"))??;
+                .map_err(|_| anyhow!("snell inbound: idle between requests"))??
+                {
+                    Some((cid, req)) => {
+                        verify_v6_userkey(&cfg, &cid)?;
+                        Some(req)
+                    }
+                    None => None,
+                };
             }
             SnellReq::Connect { dest, reuse: false } => {
                 if cfg.network == NetworkMode::Udp {
@@ -1574,7 +2237,7 @@ async fn handle_conn(
                                     break;
                                 }
                                 Ok(n) => {
-                                    if snell_w.write_frame(&tmp[..n]).await.is_err() {
+                                    if snell_w.write_bytes(&tmp[..n]).await.is_err() {
                                         break;
                                     }
                                 }
@@ -1636,12 +2299,19 @@ async fn handle_conn(
                 if !keep_going {
                     return Ok(());
                 }
-                next_req = tokio::time::timeout(
+                next_req = match tokio::time::timeout(
                     std::time::Duration::from_secs(900),
                     read_request_header(&mut snell_r, &mut buf),
                 )
                 .await
-                .map_err(|_| anyhow!("snell inbound: idle between requests"))??;
+                .map_err(|_| anyhow!("snell inbound: idle between requests"))??
+                {
+                    Some((cid, req)) => {
+                        verify_v6_userkey(&cfg, &cid)?;
+                        Some(req)
+                    }
+                    None => None,
+                };
             }
             SnellReq::UdpOverTcp => {
                 establish!();
@@ -1720,7 +2390,7 @@ async fn handle_reuse_connect(
                 }
                 Ok(n) => {
                     activity.touch();
-                    snell_w.write_frame(&tmp[..n]).await?;
+                    snell_w.write_bytes(&tmp[..n]).await?;
                 }
                 Err(_) => {
                     let _ = snell_w.write_eof_frame().await;
@@ -2226,8 +2896,8 @@ mod tests {
                 b"first-reuse-req".as_slice(),
                 b"second-reuse-req".as_slice(),
             ] {
-                let hdr =
-                    encode_connect_header(CMD_CONNECT_REUSE, &Addr::Socket(echo_addr)).unwrap();
+                let hdr = encode_connect_header(CMD_CONNECT_REUSE, &Addr::Socket(echo_addr), None)
+                    .unwrap();
                 w.write_frame(&hdr).await.unwrap();
                 w.write_frame(msg).await.unwrap();
                 w.write_eof_frame().await.unwrap();
@@ -2253,18 +2923,27 @@ mod tests {
     fn validate_config_errors() {
         let reg = Registry::default();
 
-        // Version 6 explicit error
+        // Version 6 with valid 12-byte psk is accepted; short psk fails
+        assert!(build_outbound(
+            &json!({"type":"snell","tag":"s","server":"1.2.3.4","server_port":443,"psk":"0123456789ab","version":6}),
+            &reg,
+        )
+        .unwrap()
+        .is_some());
+        validate_inbound(&json!({"type":"snell","tag":"s","psk":"0123456789ab","version":6}))
+            .unwrap();
+
         let e = build_outbound(
             &json!({"type":"snell","tag":"s","server":"1.2.3.4","server_port":443,"psk":"k","version":6}),
             &reg,
         )
         .err()
         .unwrap();
-        assert!(e.to_string().contains("snell version 6 unsupported"));
+        assert!(e.to_string().contains("psk"));
 
         let e =
             validate_inbound(&json!({"type":"snell","tag":"s","psk":"k","version":6})).unwrap_err();
-        assert!(e.to_string().contains("snell version 6 unsupported"));
+        assert!(e.to_string().contains("psk"));
 
         // TLS obfs with v4/v5 error
         let e = build_outbound(
@@ -2293,7 +2972,7 @@ mod tests {
         let e = validate_inbound(&json!({"type":"snell","tag":"s","version":4})).unwrap_err();
         assert!(e.to_string().contains("psk"));
 
-        // v6 fields userkey/mode rejected
+        // v6 fields userkey/mode rejected on non-v6 (default version 4)
         assert!(validate_inbound(&json!({"type":"snell","psk":"k","userkey":"u"})).is_err());
         assert!(validate_inbound(&json!({"type":"snell","psk":"k","mode":"a"})).is_err());
 
@@ -2430,5 +3109,729 @@ mod tests {
             assert_eq!(pad, orig_pad);
             assert_eq!(ct, orig_ct);
         }
+    }
+
+    // ========================================================================
+    // Snell v6 Tests
+    // ========================================================================
+
+    #[test]
+    fn v6_psk_length_boundaries() {
+        let reg = Registry::default();
+        let psk11 = "a".repeat(11);
+        let psk12 = "a".repeat(12);
+        let psk255 = "a".repeat(255);
+        let psk256 = "a".repeat(256);
+        // UTF-8 byte-length checks (each CJK char is 3 bytes)
+        let utf8_11 = "测试啊ab"; // 3*3 + 2 = 11 bytes
+        let utf8_12 = "测试啊一"; // 4*3 = 12 bytes
+        let utf8_256 = format!("{}x", "测".repeat(85)); // 85*3 + 1 = 256 bytes
+
+        for (psk, ok) in [
+            (&psk11, false),
+            (&psk12, true),
+            (&psk255, true),
+            (&psk256, false),
+            (&utf8_11.to_string(), false),
+            (&utf8_12.to_string(), true),
+            (&utf8_256, false),
+        ] {
+            let out_cfg = json!({
+                "type": "snell",
+                "tag": "s6-out",
+                "server": "127.0.0.1",
+                "server_port": 443,
+                "version": 6,
+                "psk": psk
+            });
+            assert_eq!(
+                build_outbound(&out_cfg, &reg).is_ok(),
+                ok,
+                "outbound psk len {} expected ok={ok}",
+                psk.len()
+            );
+
+            let in_cfg = json!({
+                "type": "snell",
+                "tag": "s6-in",
+                "listen": "127.0.0.1",
+                "listen_port": 8443,
+                "version": 6,
+                "psk": psk
+            });
+            assert_eq!(
+                validate_inbound(&in_cfg).is_ok(),
+                ok,
+                "inbound psk len {} expected ok={ok}",
+                psk.len()
+            );
+
+            let in_users_psk_cfg = json!({
+                "type": "snell",
+                "tag": "s6-in-u",
+                "listen": "127.0.0.1",
+                "listen_port": 8443,
+                "version": 6,
+                "users": [{"name": "u1", "psk": psk}]
+            });
+            assert_eq!(
+                validate_inbound(&in_users_psk_cfg).is_ok(),
+                ok,
+                "inbound users[].psk len {} expected ok={ok}",
+                psk.len()
+            );
+        }
+    }
+
+    #[test]
+    fn v6_mode_obfs_and_non_v6_rejection() {
+        let reg = Registry::default();
+        let valid_psk = "snell-v6-valid-psk";
+
+        // Valid v6 modes (both outbound and inbound)
+        for mode in ["", "default", "unshaped", "unsafe-raw"] {
+            assert!(build_outbound(
+                &json!({
+                    "type": "snell", "tag": "s6", "server": "127.0.0.1",
+                    "server_port": 443, "version": 6, "psk": valid_psk, "mode": mode
+                }),
+                &reg,
+            )
+            .is_ok());
+            assert!(validate_inbound(&json!({
+                "type": "snell", "tag": "s6", "listen_port": 8443,
+                "version": 6, "psk": valid_psk, "mode": mode
+            }))
+            .is_ok());
+        }
+
+        // Invalid v6 mode values loud fail
+        for bad_mode in ["bogus", "raw", "shaped", "DEFAULT"] {
+            let err = build_outbound(
+                &json!({
+                    "type": "snell", "tag": "s6", "server": "127.0.0.1",
+                    "server_port": 443, "version": 6, "psk": valid_psk, "mode": bad_mode
+                }),
+                &reg,
+            )
+            .err()
+            .expect("bad v6 mode must fail on outbound");
+            assert!(err.to_string().contains("mode"));
+
+            let err = validate_inbound(&json!({
+                "type": "snell", "tag": "s6", "listen_port": 8443,
+                "version": 6, "psk": valid_psk, "mode": bad_mode
+            }))
+            .unwrap_err();
+            assert!(err.to_string().contains("mode"));
+        }
+
+        // Non-v6 using mode loud fails
+        for ver in [1u8, 3, 4, 5] {
+            for mode in ["default", "unshaped", "unsafe-raw"] {
+                assert!(build_outbound(
+                    &json!({
+                        "type": "snell", "tag": "s", "server": "127.0.0.1",
+                        "server_port": 443, "version": ver, "psk": valid_psk, "mode": mode
+                    }),
+                    &reg,
+                )
+                .is_err());
+                assert!(validate_inbound(&json!({
+                    "type": "snell", "tag": "s", "listen_port": 8443,
+                    "version": ver, "psk": valid_psk, "mode": mode
+                }))
+                .is_err());
+            }
+        }
+
+        // v6 obfs loud fail (obfs_mode other than ""/"none", or non-empty obfs_host)
+        for bad_obfs in ["http", "tls", "bogus"] {
+            let err = build_outbound(
+                &json!({
+                    "type": "snell", "tag": "s6", "server": "127.0.0.1",
+                    "server_port": 443, "version": 6, "psk": valid_psk, "obfs_mode": bad_obfs
+                }),
+                &reg,
+            )
+            .err()
+            .expect("v6 obfs_mode must loud fail on outbound");
+            assert!(err.to_string().contains("obfs_mode"));
+
+            let err = validate_inbound(&json!({
+                "type": "snell", "tag": "s6", "listen_port": 8443,
+                "version": 6, "psk": valid_psk, "obfs_mode": bad_obfs
+            }))
+            .unwrap_err();
+            assert!(err.to_string().contains("obfs_mode"));
+        }
+        assert!(build_outbound(
+            &json!({
+                "type": "snell", "tag": "s6", "server": "127.0.0.1",
+                "server_port": 443, "version": 6, "psk": valid_psk, "obfs_mode": "none"
+            }),
+            &reg,
+        )
+        .is_ok());
+        assert!(build_outbound(
+            &json!({
+                "type": "snell", "tag": "s6", "server": "127.0.0.1",
+                "server_port": 443, "version": 6, "psk": valid_psk, "obfs_host": "bing.com"
+            }),
+            &reg,
+        )
+        .is_err());
+        assert!(validate_inbound(&json!({
+            "type": "snell", "tag": "s6", "listen_port": 8443,
+            "version": 6, "psk": valid_psk, "obfs_host": "bing.com"
+        }))
+        .is_err());
+
+        // Unknown field loud fails
+        assert!(build_outbound(
+            &json!({
+                "type": "snell", "tag": "s6", "server": "127.0.0.1",
+                "server_port": 443, "version": 6, "psk": valid_psk, "unknown_xyz": 1
+            }),
+            &reg,
+        )
+        .is_err());
+        assert!(validate_inbound(&json!({
+            "type": "snell", "tag": "s6", "listen_port": 8443,
+            "version": 6, "psk": valid_psk, "unknown_xyz": 1
+        }))
+        .is_err());
+    }
+
+    #[test]
+    fn v6_userkey_and_users_rules() {
+        let reg = Registry::default();
+        let valid_psk = "snell-v6-server-psk";
+        let uk255 = "u".repeat(255);
+        let uk256 = "u".repeat(256);
+
+        // Outbound userkey: <=255 ok, 256 err, non-v6 err
+        assert!(build_outbound(
+            &json!({
+                "type": "snell", "tag": "s6", "server": "127.0.0.1",
+                "server_port": 443, "version": 6, "psk": valid_psk, "userkey": uk255
+            }),
+            &reg,
+        )
+        .is_ok());
+        assert!(build_outbound(
+            &json!({
+                "type": "snell", "tag": "s6", "server": "127.0.0.1",
+                "server_port": 443, "version": 6, "psk": valid_psk, "userkey": uk256
+            }),
+            &reg,
+        )
+        .is_err());
+        assert!(build_outbound(
+            &json!({
+                "type": "snell", "tag": "s4", "server": "127.0.0.1",
+                "server_port": 443, "version": 4, "psk": valid_psk, "userkey": "alice"
+            }),
+            &reg,
+        )
+        .is_err());
+
+        // Inbound users[{name, userkey}] requires top-level psk; <=255 ok, 256 err
+        assert!(validate_inbound(&json!({
+            "type": "snell", "tag": "s6", "listen_port": 8443, "version": 6,
+            "psk": valid_psk,
+            "users": [{"name": "alice", "userkey": uk255}]
+        }))
+        .is_ok());
+        assert!(validate_inbound(&json!({
+            "type": "snell", "tag": "s6", "listen_port": 8443, "version": 6,
+            "psk": valid_psk,
+            "users": [{"name": "alice", "userkey": uk256}]
+        }))
+        .is_err());
+        assert!(validate_inbound(&json!({
+            "type": "snell", "tag": "s6", "listen_port": 8443, "version": 6,
+            "users": [{"name": "alice", "userkey": "alice-uk"}]
+        }))
+        .is_err());
+
+        // Mutual exclusion: psk + userkey in same entry or mixed across entries
+        assert!(validate_inbound(&json!({
+            "type": "snell", "tag": "s6", "listen_port": 8443, "version": 6,
+            "psk": valid_psk,
+            "users": [{"name": "alice", "psk": "alice-psk-1234", "userkey": "alice-uk"}]
+        }))
+        .is_err());
+        assert!(validate_inbound(&json!({
+            "type": "snell", "tag": "s6", "listen_port": 8443, "version": 6,
+            "psk": valid_psk,
+            "users": [
+                {"name": "alice", "userkey": "alice-uk"},
+                {"name": "bob", "psk": "bob-psk-123456"}
+            ]
+        }))
+        .is_err());
+        assert!(validate_inbound(&json!({
+            "type": "snell", "tag": "s6", "listen_port": 8443, "version": 6,
+            "psk": valid_psk,
+            "users": [{"name": "empty"}]
+        }))
+        .is_err());
+
+        // Non-v6 inbound users[].userkey rejected
+        assert!(validate_inbound(&json!({
+            "type": "snell", "tag": "s5", "listen_port": 8443, "version": 5,
+            "psk": valid_psk,
+            "users": [{"name": "alice", "userkey": "alice-uk"}]
+        }))
+        .is_err());
+
+        // Top-level userkey on inbound rejected even in v6
+        assert!(validate_inbound(&json!({
+            "type": "snell", "tag": "s6", "listen_port": 8443, "version": 6,
+            "psk": valid_psk, "userkey": "top-uk"
+        }))
+        .is_err());
+
+        // multi_user_authentication: true loud fails, false accepted
+        assert!(validate_inbound(&json!({
+            "type": "snell", "tag": "s6", "listen_port": 8443, "version": 6,
+            "psk": valid_psk, "multi_user_authentication": true
+        }))
+        .is_err());
+        assert!(validate_inbound(&json!({
+            "type": "snell", "tag": "s6", "listen_port": 8443, "version": 6,
+            "psk": valid_psk, "multi_user_authentication": false
+        }))
+        .is_ok());
+
+        // unsafe-raw with multiple PSKs without encryption rejected
+        assert!(validate_inbound(&json!({
+            "type": "snell", "tag": "s6", "listen_port": 8443, "version": 6,
+            "mode": "unsafe-raw",
+            "users": [
+                {"name": "a", "psk": "aaaaaaaaaaaa"},
+                {"name": "b", "psk": "bbbbbbbbbbbb"}
+            ]
+        }))
+        .is_err());
+    }
+
+    #[test]
+    fn v6_shaping_params_are_deterministic() {
+        let salt = [0x42u8; 16];
+        let sk1 = derive_v6_shaping_key("snell-v6-psk-alpha", &salt);
+        let sk1_again = derive_v6_shaping_key("snell-v6-psk-alpha", &salt);
+        let sk2 = derive_v6_shaping_key("snell-v6-psk-bravo", &salt);
+        assert_eq!(sk1, sk1_again);
+        assert_ne!(sk1, sk2);
+
+        let (p0, r0) = v6_shaping_params(&sk1, 0);
+        assert!((0x100..=0x1FF).contains(&p0));
+        assert!((V6_SHAPING_MIN_RECORD..=MAX_PAYLOAD_LEN).contains(&r0));
+        assert_eq!(v6_shaping_params(&sk1, 0), (p0, r0));
+
+        let (p1, r1) = v6_shaping_params(&sk1, 1);
+        assert!((16..=255).contains(&p1));
+        assert!((V6_SHAPING_MIN_RECORD..=MAX_PAYLOAD_LEN).contains(&r1));
+        assert_ne!(v6_shaping_params(&sk1, 1), v6_shaping_params(&sk1, 2));
+        assert_ne!(v6_shaping_params(&sk1, 1), v6_shaping_params(&sk2, 1));
+    }
+
+    async fn run_v6_echo_case(mode: &str, payload: &[u8]) {
+        let echo_addr = spawn_tcp_echo().await;
+        let snell_port = free_tcp_port().await;
+        let router = direct_router();
+        let psk = "snell-v6-loopback-psk-01";
+
+        let in_cfg = json!({
+            "type": "snell",
+            "tag": "snell-v6-in",
+            "listen": "127.0.0.1",
+            "listen_port": snell_port,
+            "psk": psk,
+            "version": 6,
+            "mode": mode
+        });
+        validate_inbound(&in_cfg).unwrap();
+        let server_task = tokio::spawn(serve_inbound(in_cfg, router));
+        wait_port_ready(snell_port).await;
+
+        let out_cfg = json!({
+            "type": "snell",
+            "tag": "snell-v6-out",
+            "server": "127.0.0.1",
+            "server_port": snell_port,
+            "psk": psk,
+            "version": 6,
+            "mode": mode
+        });
+        let ob = build_outbound(&out_cfg, &Registry::default())
+            .unwrap()
+            .unwrap();
+
+        let result = tokio::time::timeout(Duration::from_secs(10), async {
+            let mut stream = ob.dial_tcp(&Addr::Socket(echo_addr)).await.unwrap();
+            stream.write_all(payload).await.unwrap();
+            stream.shutdown().await.unwrap();
+            let mut got = Vec::new();
+            stream.read_to_end(&mut got).await.unwrap();
+            got
+        })
+        .await
+        .expect("v6 echo timed out");
+
+        assert_eq!(result, payload);
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn loopback_echo_v6_default_50kb() {
+        let mut data = vec![0u8; 50 * 1024];
+        for (i, b) in data.iter_mut().enumerate() {
+            *b = (i.wrapping_mul(29) ^ (i >> 4)) as u8;
+        }
+        run_v6_echo_case("default", &data).await;
+    }
+
+    #[tokio::test]
+    async fn loopback_echo_v6_unshaped_50kb() {
+        let mut data = vec![0u8; 50 * 1024];
+        for (i, b) in data.iter_mut().enumerate() {
+            *b = (i.wrapping_mul(17) ^ (i >> 3)) as u8;
+        }
+        run_v6_echo_case("unshaped", &data).await;
+    }
+
+    #[tokio::test]
+    async fn loopback_echo_v6_unsafe_raw_50kb() {
+        let mut data = vec![0u8; 50 * 1024];
+        for (i, b) in data.iter_mut().enumerate() {
+            *b = (i.wrapping_mul(13) ^ (i >> 2)) as u8;
+        }
+        run_v6_echo_case("unsafe-raw", &data).await;
+    }
+
+    #[tokio::test]
+    async fn loopback_v6_mode_mismatch_rejected() {
+        let echo_addr = spawn_tcp_echo().await;
+        let psk = "snell-v6-mismatch-psk-99";
+        for (in_mode, out_mode) in [
+            ("default", "unshaped"),
+            ("unshaped", "default"),
+            ("default", "unsafe-raw"),
+            ("unsafe-raw", "default"),
+            ("unshaped", "unsafe-raw"),
+        ] {
+            let snell_port = free_tcp_port().await;
+            let server_task = tokio::spawn(serve_inbound(
+                json!({
+                    "type": "snell",
+                    "tag": "s6-in",
+                    "listen": "127.0.0.1",
+                    "listen_port": snell_port,
+                    "psk": psk,
+                    "version": 6,
+                    "mode": in_mode
+                }),
+                direct_router(),
+            ));
+            wait_port_ready(snell_port).await;
+
+            let ob = build_outbound(
+                &json!({
+                    "type": "snell",
+                    "tag": "s6-out",
+                    "server": "127.0.0.1",
+                    "server_port": snell_port,
+                    "psk": psk,
+                    "version": 6,
+                    "mode": out_mode
+                }),
+                &Registry::default(),
+            )
+            .unwrap()
+            .unwrap();
+
+            let mut stream = tokio::time::timeout(
+                Duration::from_secs(10),
+                ob.dial_tcp(&Addr::Socket(echo_addr)),
+            )
+            .await
+            .expect("dial timed out")
+            .unwrap();
+            let _ = stream.write_all(b"mismatch").await;
+            let mut buf = [0u8; 8];
+            let read_res =
+                tokio::time::timeout(Duration::from_secs(5), stream.read_exact(&mut buf)).await;
+            if let Ok(Ok(_)) = read_res {
+                panic!(
+                    "expected mode mismatch ({out_mode} -> {in_mode}) to fail, but got echoed bytes"
+                );
+            }
+            server_task.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn udp_v6_all_three_modes() {
+        let udp_addr: SocketAddr = "127.0.0.1:5353".parse().unwrap();
+        let psk = "snell-v6-udp-psk-1234";
+        for mode in ["default", "unshaped", "unsafe-raw"] {
+            let snell_port = free_tcp_port().await;
+            let in_cfg = json!({
+                "type": "snell",
+                "tag": "snell-v6-in",
+                "listen": "127.0.0.1",
+                "listen_port": snell_port,
+                "psk": psk,
+                "version": 6,
+                "mode": mode,
+                "users": [
+                    {"name": "alice", "userkey": "alice-udp-key"}
+                ]
+            });
+            validate_inbound(&in_cfg).unwrap();
+            let server_task = tokio::spawn(serve_inbound(in_cfg, echo_udp_router()));
+            wait_port_ready(snell_port).await;
+
+            let out_cfg = json!({
+                "type": "snell",
+                "tag": "snell-v6-out",
+                "server": "127.0.0.1",
+                "server_port": snell_port,
+                "psk": psk,
+                "version": 6,
+                "mode": mode,
+                "userkey": "alice-udp-key"
+            });
+            let ob = build_outbound(&out_cfg, &Registry::default())
+                .unwrap()
+                .unwrap();
+
+            let msg = format!("snell-v6-udp-mode-{mode}");
+            let (src, data) = tokio::time::timeout(Duration::from_secs(10), async {
+                let dest = Addr::Socket(udp_addr);
+                let sess = ob.dial_udp(&dest).await.unwrap();
+                sess.send(&dest, msg.as_bytes()).await.unwrap();
+                sess.recv().await.unwrap()
+            })
+            .await
+            .unwrap_or_else(|_| panic!("udp v6 mode {mode} timed out"));
+
+            assert_eq!(src, Addr::Socket(udp_addr));
+            assert_eq!(data, msg.as_bytes());
+            server_task.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn v6_multi_user_userkey_accept_and_reject() {
+        let echo_addr = spawn_tcp_echo().await;
+        let psk = "snell-v6-multiuser-psk";
+
+        for mode in ["default", "unshaped", "unsafe-raw"] {
+            let snell_port = free_tcp_port().await;
+            let in_cfg = json!({
+                "type": "snell",
+                "tag": "snell-v6-mu",
+                "listen": "127.0.0.1",
+                "listen_port": snell_port,
+                "psk": psk,
+                "version": 6,
+                "mode": mode,
+                "users": [
+                    {"name": "alice", "userkey": "alice-secret-key"},
+                    {"name": "bob", "userkey": "bob-secret-key"}
+                ]
+            });
+            validate_inbound(&in_cfg).unwrap();
+            let server_task = tokio::spawn(serve_inbound(in_cfg, direct_router()));
+            wait_port_ready(snell_port).await;
+
+            // Authorized users succeed
+            for (uk, msg) in [
+                ("alice-secret-key", b"hello from alice".as_slice()),
+                ("bob-secret-key", b"hello from bob".as_slice()),
+            ] {
+                let ob = build_outbound(
+                    &json!({
+                        "type": "snell",
+                        "tag": "s6-out",
+                        "server": "127.0.0.1",
+                        "server_port": snell_port,
+                        "psk": psk,
+                        "version": 6,
+                        "mode": mode,
+                        "userkey": uk
+                    }),
+                    &Registry::default(),
+                )
+                .unwrap()
+                .unwrap();
+
+                let got = tokio::time::timeout(Duration::from_secs(10), async {
+                    let mut stream = ob.dial_tcp(&Addr::Socket(echo_addr)).await.unwrap();
+                    stream.write_all(msg).await.unwrap();
+                    stream.shutdown().await.unwrap();
+                    let mut out = Vec::new();
+                    stream.read_to_end(&mut out).await.unwrap();
+                    out
+                })
+                .await
+                .unwrap();
+                assert_eq!(got, msg, "mode {mode} userkey {uk} should echo");
+            }
+
+            // Wrong userkey and missing userkey are silently disconnected
+            for bad_uk in ["eve-wrong-key", ""] {
+                let ob = build_outbound(
+                    &json!({
+                        "type": "snell",
+                        "tag": "s6-bad",
+                        "server": "127.0.0.1",
+                        "server_port": snell_port,
+                        "psk": psk,
+                        "version": 6,
+                        "mode": mode,
+                        "userkey": bad_uk
+                    }),
+                    &Registry::default(),
+                )
+                .unwrap()
+                .unwrap();
+
+                let mut stream = tokio::time::timeout(
+                    Duration::from_secs(10),
+                    ob.dial_tcp(&Addr::Socket(echo_addr)),
+                )
+                .await
+                .expect("dial timed out")
+                .unwrap();
+                let _ = stream.write_all(b"secret").await;
+                let mut buf = [0u8; 6];
+                let read_res =
+                    tokio::time::timeout(Duration::from_secs(5), stream.read_exact(&mut buf)).await;
+                if let Ok(Ok(_)) = read_res {
+                    panic!(
+                        "mode {mode} bad userkey '{bad_uk}' must be silently closed, but read echoed bytes"
+                    );
+                }
+            }
+
+            server_task.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn v6_reuse_and_ping_with_userkey() {
+        let echo_addr = spawn_tcp_echo().await;
+        let snell_port = free_tcp_port().await;
+        let psk = "snell-v6-reuse-psk-42";
+        let uk = "reuse-user-key";
+
+        let in_cfg = json!({
+            "type": "snell",
+            "tag": "snell-v6-in",
+            "listen": "127.0.0.1",
+            "listen_port": snell_port,
+            "psk": psk,
+            "version": 6,
+            "mode": "default",
+            "users": [{"name": "ru", "userkey": uk}]
+        });
+        validate_inbound(&in_cfg).unwrap();
+        let server_task = tokio::spawn(serve_inbound(in_cfg, direct_router()));
+        wait_port_ready(snell_port).await;
+
+        // 1. Outbound with reuse=true works
+        let ob = build_outbound(
+            &json!({
+                "type": "snell",
+                "tag": "snell-v6-out",
+                "server": "127.0.0.1",
+                "server_port": snell_port,
+                "psk": psk,
+                "version": 6,
+                "mode": "default",
+                "userkey": uk,
+                "reuse": true
+            }),
+            &Registry::default(),
+        )
+        .unwrap()
+        .unwrap();
+        let echoed = tokio::time::timeout(Duration::from_secs(10), async {
+            let mut s = ob.dial_tcp(&Addr::Socket(echo_addr)).await.unwrap();
+            s.write_all(b"v6-reuse-outbound").await.unwrap();
+            s.shutdown().await.unwrap();
+            let mut got = Vec::new();
+            s.read_to_end(&mut got).await.unwrap();
+            got
+        })
+        .await
+        .unwrap();
+        assert_eq!(echoed, b"v6-reuse-outbound");
+
+        // 2. Raw v6 default stream: PING + two sequential CMD_CONNECT_REUSE requests
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let tcp = TcpStream::connect(("127.0.0.1", snell_port)).await.unwrap();
+            let (mut wire_r, wire_w) = tokio::io::split(Box::pin(tcp) as BoxStream);
+            let cipher = SnellCipher::for_version(6);
+            let mut client_salt = vec![0u8; cipher.salt_len()];
+            rand::thread_rng().fill_bytes(&mut client_salt);
+            let enc_key = derive_key(psk, &client_salt, 6).unwrap();
+            let tx_sk = derive_v6_shaping_key(psk, &client_salt);
+            let mut w = SnellFrameWriter::new_v6(
+                wire_w,
+                SnellV6Mode::Default,
+                cipher,
+                enc_key,
+                client_salt,
+                Some(tx_sk),
+            );
+
+            // PING with userkey
+            let mut ping_hdr = vec![0x01, CMD_PING, uk.len() as u8];
+            ping_hdr.extend_from_slice(uk.as_bytes());
+            w.write_frame(&ping_hdr).await.unwrap();
+
+            let mut server_salt = vec![0u8; cipher.salt_len()];
+            wire_r.read_exact(&mut server_salt).await.unwrap();
+            let dec_key = derive_key(psk, &server_salt, 6).unwrap();
+            let rx_sk = derive_v6_shaping_key(psk, &server_salt);
+            let mut r = SnellFrameReader::new_v6(
+                wire_r,
+                SnellV6Mode::Default,
+                cipher,
+                dec_key,
+                Some(rx_sk),
+            );
+            let pong = r.read_frame().await.unwrap().unwrap();
+            assert!(pong.is_empty(), "v6 PING reply must be zero-length frame");
+
+            for msg in [b"v6-reuse-one".as_slice(), b"v6-reuse-two".as_slice()] {
+                let hdr =
+                    encode_connect_header(CMD_CONNECT_REUSE, &Addr::Socket(echo_addr), Some(uk))
+                        .unwrap();
+                w.write_frame(&hdr).await.unwrap();
+                w.write_bytes(msg).await.unwrap();
+                w.write_eof_frame().await.unwrap();
+
+                let mut got = Vec::new();
+                loop {
+                    let f = r.read_frame().await.unwrap().unwrap();
+                    if f.is_empty() {
+                        break;
+                    }
+                    got.extend_from_slice(&f);
+                }
+                assert_eq!(got, msg);
+            }
+        })
+        .await
+        .expect("v6 reuse+ping timed out");
+
+        server_task.abort();
     }
 }
