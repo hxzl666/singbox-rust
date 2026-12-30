@@ -38,4 +38,5 @@ pub mod tun_in;
 pub mod uot;
 pub mod validate;
 pub mod vpn;
+pub mod warp;
 pub mod xhttp;

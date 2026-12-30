@@ -142,6 +142,10 @@ pub trait Outbound: Send + Sync {
     fn group_select(&self, _tag: &str) -> Option<Result<()>> {
         None
     }
+    /// Optional custom summary line for `sing-box check` (e.g. warp compilation expansion).
+    fn check_summary(&self) -> Option<String> {
+        None
+    }
 }
 
 #[async_trait]
@@ -542,6 +546,9 @@ impl Outbound for TimedOutbound {
     }
     fn group_select(&self, tag: &str) -> Option<Result<()>> {
         self.0.group_select(tag)
+    }
+    fn check_summary(&self) -> Option<String> {
+        self.0.check_summary()
     }
 }
 

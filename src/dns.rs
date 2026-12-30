@@ -130,6 +130,7 @@ struct DnsServer {
     kind: ServerKind,
     strategy: Option<String>,
     client_subnet: Option<ClientSubnet>,
+    detour: Option<String>,
 }
 
 enum ServerKind {
@@ -1357,6 +1358,7 @@ impl DnsClient {
                 kind: ServerKind::Local,
                 strategy: None,
                 client_subnet: None,
+                detour: None,
             });
         }
 
@@ -1431,6 +1433,7 @@ impl DnsClient {
                 kind: ServerKind::Local,
                 strategy: None,
                 client_subnet: None,
+                detour: None,
             }],
             rules: Vec::new(),
             has_query_type_rule: false,
@@ -2741,9 +2744,32 @@ fn parse_server(
         }
     }
 
+    // Parse `detour`: wired for udp/tcp/tls/https, loud-fail on local/fakeip/hosts/quic/h3.
+    let detour = match obj.get("detour") {
+        None | Some(Value::Null) => None,
+        Some(fv) => {
+            crate::validate::check_field_type(&ctx, "detour", fv, crate::validate::FieldType::Str)?;
+            let d = fv.as_str().unwrap_or("");
+            if d.is_empty() {
+                None
+            } else if matches!(
+                kind_tag,
+                ParsedKindTag::Udp
+                    | ParsedKindTag::Tcp
+                    | ParsedKindTag::Tls
+                    | ParsedKindTag::Https
+            ) {
+                Some(d.to_string())
+            } else {
+                return Err(anyhow!(
+                    "{ctx}: field 'detour' is not supported for dns server type '{kind_label}'"
+                ));
+            }
+        }
+    };
+
     // Reject unimplemented fields explicitly when present and non-default.
     for unimpl_field in [
-        "detour",
         "domain_resolver",
         "tls",
         "address_resolver",
@@ -2757,12 +2783,10 @@ fn parse_server(
         }
         if let Some(fv) = obj.get(unimpl_field) {
             // Type-check before the non-default gate: a default-like
-            // wrong-typed value (detour: false, tls: false,
-            // address_strategy: 0) must not slip past as "unset".
+            // wrong-typed value (tls: false, address_strategy: 0)
+            // must not slip past as "unset".
             let ty = match unimpl_field {
-                "detour" | "address_strategy" | "address_fallback_delay" => {
-                    crate::validate::FieldType::Str
-                }
+                "address_strategy" | "address_fallback_delay" => crate::validate::FieldType::Str,
                 "domain_resolver" | "address_resolver" => crate::validate::FieldType::StrOrObject,
                 _ => crate::validate::FieldType::Object,
             };
@@ -2878,6 +2902,7 @@ fn parse_server(
         kind,
         strategy,
         client_subnet,
+        detour,
     })
 }
 

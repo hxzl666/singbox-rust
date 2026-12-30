@@ -626,7 +626,7 @@ pub(crate) fn spawn_stack_udp_timeout(
 
 // ================= WireGuard =================
 
-fn b64_key(s: &str) -> Result<[u8; 32]> {
+pub(crate) fn b64_key(s: &str) -> Result<[u8; 32]> {
     use base64::Engine;
     let v = base64::engine::general_purpose::STANDARD
         .decode(s.trim())
@@ -671,14 +671,14 @@ fn cidr_contains(net: &(IpAddr, u8), ip: IpAddr) -> bool {
 }
 
 #[derive(Clone)]
-struct WgPeer {
-    public_key: [u8; 32],
+pub(crate) struct WgPeer {
+    pub(crate) public_key: [u8; 32],
     /// None = server-side peer: endpoint learned from handshake (roaming).
-    endpoint: Option<Addr>,
-    allowed_ips: Vec<(IpAddr, u8)>,
-    preshared_key: Option<[u8; 32]>,
-    keepalive: Option<u16>,
-    reserved: [u8; 3],
+    pub(crate) endpoint: Option<Addr>,
+    pub(crate) allowed_ips: Vec<(IpAddr, u8)>,
+    pub(crate) preshared_key: Option<[u8; 32]>,
+    pub(crate) keepalive: Option<u16>,
+    pub(crate) reserved: [u8; 3],
 }
 
 fn peer_route_prefix(peer: &WgPeer, ip: IpAddr) -> Option<u8> {
@@ -733,7 +733,7 @@ struct WgPeerState {
     endpoint: Mutex<Option<SocketAddr>>,
 }
 
-struct WgOutbound {
+pub(crate) struct WgOutbound {
     tag: String,
     private_key: [u8; 32],
     peers: Vec<WgPeer>,
@@ -1369,7 +1369,7 @@ fn parse_wg_duration(v: &Value, key: &str) -> Result<Option<Duration>> {
 /// IPv6 address (`:51820`, `[]:51820`, `[not-v6]:51820` are not
 /// endpoints). Shared by the builder and `validate_config`
 /// (VALIDATE-WIREGUARD-ENDPOINT-SEMANTICS-01).
-fn parse_wg_endpoint(ep: &str) -> Result<Addr> {
+pub(crate) fn parse_wg_endpoint(ep: &str) -> Result<Addr> {
     let (h, port, bracketed) = if let Some(rest) = ep.strip_prefix('[') {
         let (host, tail) = rest
             .split_once(']')
@@ -1593,24 +1593,49 @@ pub(crate) fn validate_wireguard_semantics(v: &Value) -> Result<()> {
     parse_wireguard_cfg(v).map(|_| ())
 }
 
+impl WgOutbound {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_parts(
+        tag: String,
+        private_key: [u8; 32],
+        peers: Vec<WgPeer>,
+        local_addrs: Vec<IpAddr>,
+        mtu: usize,
+        listen_port: u16,
+        udp_timeout: Duration,
+        endpoint_form: bool,
+    ) -> Arc<Self> {
+        let ob = Arc::new(WgOutbound {
+            tag,
+            private_key,
+            peers,
+            local_addrs,
+            mtu,
+            listen_port,
+            udp_timeout,
+            endpoint_form,
+            stack: Mutex::new(None),
+            router: std::sync::Mutex::new(None),
+            self_weak: std::sync::Mutex::new(None),
+        });
+        *ob.self_weak.lock().unwrap() = Some(Arc::downgrade(&ob));
+        ob
+    }
+}
+
 fn parse_wireguard(v: &Value) -> Result<OutboundRef> {
     crate::validate::validate_wireguard_schema(v, "wireguard")?;
     let cfg = parse_wireguard_cfg(v)?;
-    let ob = Arc::new(WgOutbound {
-        tag: cfg.tag,
-        private_key: cfg.private_key,
-        peers: cfg.peers,
-        local_addrs: cfg.local_addrs,
-        mtu: cfg.mtu,
-        listen_port: cfg.listen_port,
-        udp_timeout: cfg.udp_timeout,
-        endpoint_form: cfg.endpoint_form,
-        stack: Mutex::new(None),
-        router: std::sync::Mutex::new(None),
-        self_weak: std::sync::Mutex::new(None),
-    });
-    *ob.self_weak.lock().unwrap() = Some(Arc::downgrade(&ob));
-    Ok(ob)
+    Ok(WgOutbound::from_parts(
+        cfg.tag,
+        cfg.private_key,
+        cfg.peers,
+        cfg.local_addrs,
+        cfg.mtu,
+        cfg.listen_port,
+        cfg.udp_timeout,
+        cfg.endpoint_form,
+    ))
 }
 
 // ================= OpenVPN client =================

@@ -166,6 +166,7 @@ pub const SUPPORTED_OUTBOUND_TYPES: &[&str] = &[
     "openvpn",
     "psiphon",
     "ssh",
+    "warp",
 ];
 
 const DETOUR_OUTBOUND_TYPES: &[&str] =
@@ -204,6 +205,7 @@ const ROUTE_RULE_MATCHER_KEYS: &[&str] = &[
     "domain_regex",
     "ip_cidr",
     "ip_is_private",
+    "ip_version",
     "source_ip_cidr",
     "source_ip_is_private",
     "port",
@@ -253,7 +255,6 @@ pub const ROUTE_UNSUPPORTED_METADATA_MATCHERS: &[&str] = &[
 
 /// Other upstream route-rule fields not wired in this kernel (error if set non-default).
 const ROUTE_RULE_UNWIRED_KEYS: &[&str] = &[
-    "ip_version",
     "rule_set_ip_cidr_match_source",
     "rule_set_ip_cidr_accept_empty",
     "geoip",
@@ -720,7 +721,7 @@ fn route_rule_unwired_field_type(k: &str) -> Option<FieldType> {
         | "udp_connect"
         | "tls_fragment"
         | "tls_record_fragment" => Bool,
-        "ip_version" | "rewrite_ttl" | "override_port" => Uint,
+        "rewrite_ttl" | "override_port" => Uint,
         "timeout"
         | "override_address"
         | "network_strategy"
@@ -1138,6 +1139,23 @@ pub fn validate_config(cfg: &Value) -> Result<()> {
     // (DnsClient::new), including required fields and
     // server_port type/range (DNS-SERVER-SHAPE-02).
     crate::dns::validate_dns_section(cfg)?;
+
+    // 12. Cross-references for warp outbounds and dns.servers[].detour.
+    let mut outbound_kinds: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+    for section in ["outbounds", "endpoints"] {
+        if let Some(arr) = obj.get(section).and_then(|x| x.as_array()) {
+            for item in arr {
+                if let (Some(t), Some(k)) = (
+                    item.get("tag").and_then(|x| x.as_str()),
+                    item.get("type").and_then(|x| x.as_str()),
+                ) {
+                    outbound_kinds.insert(t.to_string(), k.to_string());
+                }
+            }
+        }
+    }
+    crate::warp::validate_warp_and_dns_cross_refs(cfg, &outbound_kinds, &outbound_tags)?;
 
     Ok(())
 }
@@ -1911,6 +1929,14 @@ fn validate_route_rule_with_sets(
                 "query_type" => {
                     validate_query_type_val(val, &format!("{ctx}.query_type"))?;
                 }
+                "ip_version" => match val.as_u64() {
+                    Some(4 | 6) => {}
+                    _ => {
+                        return Err(anyhow!(
+                            "{ctx}.ip_version must be integer 4 or 6, got {val}"
+                        ));
+                    }
+                },
                 _ => {}
             }
             continue;
@@ -3322,6 +3348,9 @@ pub(crate) fn validate_outbound_schema_for_kind(kind: &str, item: &Value, ctx: &
     if kind == "wireguard" {
         return validate_wireguard_endpoint(item, ctx);
     }
+    if kind == "warp" {
+        return crate::warp::validate_warp_outbound(item, ctx);
+    }
 
     let (wired, unwired_specific, has_dial, has_tls, has_transport_obj, has_multiplex): (
         &[&str],
@@ -4010,7 +4039,7 @@ fn validate_outbounds(v: &Value, seen_tags: &mut HashSet<String>) -> Result<()> 
         if kind != "naive" {
             crate::reality::validate_outbound(item)?;
         }
-        if kind == "wireguard" {
+        if kind == "wireguard" || kind == "warp" {
             continue;
         }
         // Protocol semantics + builder-equivalent required-field checks via
@@ -4080,6 +4109,16 @@ fn validate_outbound_dependencies(cfg: &Value, known_tags: &HashSet<String>) -> 
                             deps.push(t.to_string());
                         }
                     }
+                }
+            }
+            if kind == "warp" {
+                for dep in crate::warp::warp_outbound_deps(v)? {
+                    if !known_tags.contains(&dep) {
+                        return Err(anyhow!(
+                            "outbound '{tag}': direct_outbound not found: '{dep}'"
+                        ));
+                    }
+                    deps.push(dep);
                 }
             }
             nodes.push((tag, deps));

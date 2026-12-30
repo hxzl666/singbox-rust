@@ -69,9 +69,9 @@ impl Engine {
             if kind != "naive" {
                 crate::reality::validate_outbound(v)?;
             }
-            // mieru/openvpn `transport` is a string enum, not a
+            // mieru/openvpn/warp `transport` is a string enum, not a
             // transport object; their builders parse it.
-            if !matches!(kind, "mieru" | "openvpn") {
+            if !matches!(kind, "mieru" | "openvpn" | "warp") {
                 if let Some(tr) = v.get("transport").filter(|x| !x.is_null()) {
                     if !tr.is_object() {
                         return Err(anyhow!("outbound transport must be an object, got {tr}"));
@@ -338,6 +338,9 @@ fn outbound_deps(v: &Value) -> Result<Vec<String>> {
             deps.push(t.to_string());
         }
     }
+    if kind == "warp" {
+        deps.extend(crate::warp::warp_outbound_deps(v)?);
+    }
     Ok(deps)
 }
 
@@ -386,6 +389,9 @@ fn build_outbound(v: &Value, reg: &Registry) -> Result<OutboundRef> {
         return Ok(o);
     }
     if let Some(o) = crate::vpn::build_outbound(v)? {
+        return Ok(o);
+    }
+    if let Some(o) = crate::warp::build_outbound(v, reg)? {
         return Ok(o);
     }
     Err(anyhow!("unsupported outbound type: {kind}"))
@@ -456,7 +462,11 @@ pub fn check(cfg: &Value) -> Result<Vec<String>> {
     let mut lines = Vec::new();
     for tag in &eng.registry.order {
         let ob = eng.registry.get(tag)?;
-        lines.push(format!("outbound {} ({})", ob.tag(), ob.kind()));
+        if let Some(summary) = ob.check_summary() {
+            lines.push(summary);
+        } else {
+            lines.push(format!("outbound {} ({})", ob.tag(), ob.kind()));
+        }
     }
     for v in arr_strict(cfg, "inbounds", "config")? {
         let kind = s_strict(v, "type", "inbound")?.unwrap_or("");

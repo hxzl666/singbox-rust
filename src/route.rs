@@ -437,6 +437,7 @@ struct DefaultRuleMatcher {
     source_ip_cidr: IpRangeList,
     ip_is_private: bool,
     source_ip_is_private: bool,
+    ip_version: Option<u8>,
     port: Vec<u16>,
     port_range: Vec<(u16, u16)>,
     source_port: Vec<u16>,
@@ -628,6 +629,18 @@ impl DefaultRuleMatcher {
 
         let ip_is_private = b_strict(v, "ip_is_private", "route rule")?;
         let source_ip_is_private = b_strict(v, "source_ip_is_private", "route rule")?;
+        let ip_version = match v.get("ip_version") {
+            None | Some(Value::Null) => None,
+            Some(val) => match val.as_u64() {
+                Some(4) => Some(4u8),
+                Some(6) => Some(6u8),
+                _ => {
+                    return Err(anyhow!(
+                        "route rule ip_version must be integer 4 or 6, got {val}"
+                    ));
+                }
+            },
+        };
 
         let port = u16_list(v, "port")?;
         let mut port_range = Vec::new();
@@ -697,6 +710,7 @@ impl DefaultRuleMatcher {
             source_ip_cidr,
             ip_is_private,
             source_ip_is_private,
+            ip_version,
             port,
             port_range,
             source_port,
@@ -822,6 +836,19 @@ impl DefaultRuleMatcher {
             }
             if !addr_hit {
                 matched = false;
+            }
+        }
+
+        if matched {
+            if let Some(iv) = self.ip_version {
+                let iv_hit = match eval.match_ip() {
+                    Some(IpAddr::V4(_)) => iv == 4,
+                    Some(IpAddr::V6(_)) => iv == 6,
+                    None => false,
+                };
+                if !iv_hit {
+                    matched = false;
+                }
             }
         }
 
