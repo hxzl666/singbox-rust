@@ -18,7 +18,9 @@
 ///
 /// Included by `src/quic_proto.rs` (bound to `std::sync::atomic`) and by
 /// `tests/loom_hy2_cc_seqlock.rs` (bound to `loom::sync::atomic`) so the
-/// loom model exhaustively verifies the exact production code.
+/// loom model tests verify the exact production code (unbounded for
+/// single-writer/causality and negative-control cases; `preemption_bound = Some(2)`
+/// for multi-op and two-writer cases).
 pub(crate) struct Hy2CcState {
     /// Seqlock sequence counter: even = stable (`generation = seq >> 1`),
     /// odd = writer in progress.

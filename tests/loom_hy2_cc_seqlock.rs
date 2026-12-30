@@ -1,15 +1,20 @@
-//! Exhaustive C++11/Rust memory-model verification of `Hy2CcState` seqlock
-//! using `loom` (dev-dependency only, zero production dependency impact).
+//! C++11/Rust memory-model verification of `Hy2CcState` seqlock using `loom`
+//! (dev-dependency only, zero production dependency impact).
 //!
 //! Includes the exact production `src/hy2_cc_state.rs` bound to
-//! `loom::sync::atomic` and proves:
+//! `loom::sync::atomic` and verifies:
 //! 1. Production `Hy2CcState::snapshot()` (`s1(Acquire) -> rate(Relaxed) ->
 //!    fence(Acquire) -> s2(Relaxed)`) paired with `set()` (`CAS(s->s+1) ->
 //!    fence(Release) -> rate(Relaxed) -> seq(s+2, Release)`) and
-//!    `reset_estimator()` NEVER produces a torn `(rate_bps, generation)` pair,
-//!    preserves causal visibility of prior writer stores, and is monotonic
-//!    across consecutive snapshots under all C++11/Rust interleavings.
-//! 2. Negative control (reproducing chat2api review #1's proposed change):
+//!    `reset_estimator()` NEVER produces a torn `(rate_bps, generation)` pair
+//!    and preserves causal visibility of prior writer stores:
+//!    - Case 1 (`loom_hy2_cc_state_single_writer_and_causality_never_tears`):
+//!      unbounded `loom::model` (exhaustive over all C++11/Rust interleavings).
+//!    - Case 2 (`loom_hy2_cc_state_noop_set_and_reset_estimator_never_tears`)
+//!      and Case 3 (`loom_hy2_cc_state_two_writers_set_and_reset_mutual_exclusion`):
+//!      preemption-bounded exploration (`preemption_bound = Some(2)`).
+//! 2. Negative control (`loom_hy2_cc_state_fence_after_s2_is_unsound_and_tears`,
+//!    unbounded `loom::model`, reproducing chat2api review #1's proposed change):
 //!    moving the reader `Acquire` fence *after* `s2` — even while upgrading
 //!    `s2` from `Relaxed` to `Acquire` — breaks Boehm seqlock release-fence /
 //!    acquire-fence synchronization on `rate_bps` and IS caught by `loom`

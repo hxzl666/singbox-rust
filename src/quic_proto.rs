@@ -9747,7 +9747,11 @@ mod tests {
             );
         }
 
-        // ---- Sequence 2: 16 Mbps (2_000_000 B/s), dynamic RTT via Controller::on_ack + MTU ----
+        // ---- Sequence 2: 16 Mbps (2_000_000 B/s), dynamic RTT (direct b2.rtt injection) + MTU ----
+        // Note: `quinn_proto::RttEstimator::new` is `pub(crate)`, so this unit-level golden
+        // sequence injects RTT directly via `b2.rtt = Some(rtt_dur)` (end-to-end
+        // `Controller::on_ack` RTT wiring is covered by
+        // `brutal_quinn_connection_wires_on_ack_on_lost_packets_and_pacing`).
         // Each RTT transition injects 9 ack + 1 lost (maintaining exact ack_rate = 0.9:
         // 90/100 -> 99/110 -> 108/120 -> 117/130 -> 126/140 -> 135/150), verifying that
         // cwnd tracks RTT/MTU while independent pacing_rate stays invariant at round(2e6/0.9)=2_222_222.
@@ -10503,8 +10507,14 @@ mod tests {
         }
     }
 
+    /// Process-wide lock serializing wall-clock loopback pacing tests so default
+    /// multi-threaded `cargo test` runs do not contend for loopback UDP/CPU timers
+    /// and artificially depress measured throughput below the strict lower bounds.
+    static HY2_LOOPBACK_PACING_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     #[tokio::test]
     async fn hy2_loopback_pacing_does_not_overshoot_low_rate() {
+        let _pacing_lock = HY2_LOOPBACK_PACING_LOCK.lock().await;
         // Regression: cfg 1/5/10Mbps on zero-delay loopback all ran
         // ~33Mbps (cwnd floor dominated). Pace the client upload at
         // 2 Mbps (`up_mbps=2` matched by server `down_mbps=2`, with
@@ -10515,7 +10525,7 @@ mod tests {
         // goodput).
         let (tcp_echo, _udp_echo) = echo_servers().await;
         let port = free_udp_port();
-        tokio::spawn(serve_inbound(
+        let server_task = tokio::spawn(serve_inbound(
             serde_json::json!({"type":"hysteria2","tag":"hy2-pace-in","listen":"127.0.0.1",
                 "listen_port":port,"password":"secret","up_mbps":20,"down_mbps":2,
                 "obfs":{"type":"salamander","password":"obfs-pw"}}),
@@ -10551,6 +10561,7 @@ mod tests {
             .unwrap();
         writer.await.unwrap();
         let elapsed = t0.elapsed();
+        server_task.abort();
         assert_eq!(got.len(), size);
         let target_mbps = 2.0_f64;
         let mbps = got.len() as f64 * 8.0 / elapsed.as_secs_f64() / 1e6;
@@ -10576,6 +10587,7 @@ mod tests {
     /// are paced strictly by `quinn-proto`'s transport `Pacer` (`Brutal::pacing_rate()`).
     #[tokio::test]
     async fn hy2_udp_datagram_loopback_pacing() {
+        let _pacing_lock = HY2_LOOPBACK_PACING_LOCK.lock().await;
         // Dedicated local UDP sink measuring delivered payload bytes and elapsed span
         // without adding a second return-path pacing leg.
         let sink = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
