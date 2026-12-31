@@ -237,7 +237,30 @@ impl Engine {
                 }
             }
         }
-        let router = Arc::new(Router::new(cfg, reg.clone())?);
+        let cache_store = if let Some(compat) = crate::compat::parse_experimental(cfg)? {
+            if compat.cache.enabled {
+                Some(if readonly_cache {
+                    crate::clash_api::CacheStore::open_readonly(
+                        &compat.cache.path,
+                        &compat.cache.cache_id,
+                    )?
+                } else {
+                    crate::clash_api::CacheStore::open(
+                        &compat.cache.path,
+                        &compat.cache.cache_id,
+                    )?
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let router = Arc::new(Router::new_with_cache(
+            cfg,
+            reg.clone(),
+            cache_store.clone(),
+        )?);
         let dns_client = router.dns_client();
         dns_client.attach_registry(reg.clone());
         for tag in &reg.order {
@@ -249,10 +272,11 @@ impl Engine {
         let inbounds = inbounds_arr.into_iter().cloned().collect();
         // Single Clash API: dns-branch server + vmess cache_file/
         // external_ui/providers/dns-query grafted in clash_api.rs.
-        let clash_api = crate::clash_api::ClashApi::from_config_with_router_and_mode(
+        let clash_api = crate::clash_api::ClashApi::from_config_with_router_and_store(
             cfg,
             reg.clone(),
             router.clone(),
+            cache_store,
             readonly_cache,
         )?;
         Ok(Self {

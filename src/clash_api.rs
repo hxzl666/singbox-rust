@@ -1018,6 +1018,32 @@ impl CacheStore {
         &self.cache_id
     }
 
+    pub(crate) fn is_readonly(&self) -> bool {
+        self.readonly
+    }
+
+    pub(crate) fn load_rule_set_raw(&self, tag: &str) -> Option<Vec<u8>> {
+        self.with_tree(|tree| {
+            bbolt_container_bucket(tree, &self.cache_id)?
+                .get_bucket(b"rule_set")?
+                .get_value(tag.as_bytes())
+                .map(|b| b.to_vec())
+        })
+    }
+
+    pub(crate) fn save_rule_set_raw(&self, tag: &str, raw: Vec<u8>) -> Result<()> {
+        if self.readonly {
+            return Ok(());
+        }
+        let cid = self.cache_id.clone();
+        let tag_bytes = tag.as_bytes().to_vec();
+        self.mutate_tree_and_flush(|tree| {
+            bbolt_ensure_container_bucket(tree, &cid)
+                .ensure_bucket(b"rule_set")
+                .set_value(tag_bytes, raw);
+        })
+    }
+
     pub(crate) fn with_tree<R>(&self, f: impl FnOnce(&BboltTree) -> R) -> R {
         let g = self.inner.lock().unwrap();
         f(&g.tree)
@@ -1250,10 +1276,6 @@ impl CacheStore {
             }
             out
         })
-    }
-
-    pub(crate) fn save_dns_cache_bbolt(&self, entries: &[crate::dns::BboltDnsEntry]) -> Result<()> {
-        self.save_dns_and_rdrc_bbolt(Some(entries), None)
     }
 
     pub(crate) fn load_rdrc_bbolt(&self) -> Vec<crate::dns::BboltRdrcEntry> {
@@ -1796,7 +1818,7 @@ impl ClashApi {
         registry: Registry,
         mode: Arc<RwLock<String>>,
     ) -> Result<Option<Arc<Self>>> {
-        Self::build(cfg, registry, mode, None, false)
+        Self::build(cfg, registry, mode, None, None, false)
     }
 
     /// Engine entry point: also wires the router (DNS query endpoint,
@@ -1806,19 +1828,20 @@ impl ClashApi {
         registry: Registry,
         router: Arc<Router>,
     ) -> Result<Option<Arc<Self>>> {
-        Self::from_config_with_router_and_mode(cfg, registry, router, false)
+        Self::from_config_with_router_and_store(cfg, registry, router, None, false)
     }
 
-    /// Engine entry point with explicit read-only cache flag (`true` for
-    /// `engine::check()` so config validation never mutates disk state).
-    pub(crate) fn from_config_with_router_and_mode(
+    /// Engine entry point with an optional pre-opened `CacheStore` (shared with
+    /// `Router` for remote `rule_set` caching) and explicit read-only flag.
+    pub(crate) fn from_config_with_router_and_store(
         cfg: &Value,
         registry: Registry,
         router: Arc<Router>,
+        preopened_store: Option<Arc<CacheStore>>,
         readonly_cache: bool,
     ) -> Result<Option<Arc<Self>>> {
         let mode = router.clash_mode();
-        Self::build(cfg, registry, mode, Some(router), readonly_cache)
+        Self::build(cfg, registry, mode, Some(router), preopened_store, readonly_cache)
     }
 
     pub fn acquire_cache_lock(&self) -> Result<()> {
@@ -1833,6 +1856,7 @@ impl ClashApi {
         registry: Registry,
         mode: Arc<RwLock<String>>,
         router: Option<Arc<Router>>,
+        preopened_store: Option<Arc<CacheStore>>,
         readonly_cache: bool,
     ) -> Result<Option<Arc<Self>>> {
         if !cfg.is_object() {
@@ -1874,11 +1898,14 @@ impl ClashApi {
             None => (Vec::new(), String::new()),
         };
         let store = if compat.cache.enabled {
-            Some(if readonly_cache {
-                CacheStore::open_readonly(&compat.cache.path, &compat.cache.cache_id)?
-            } else {
-                CacheStore::open(&compat.cache.path, &compat.cache.cache_id)?
-            })
+            match preopened_store {
+                Some(s) => Some(s),
+                None => Some(if readonly_cache {
+                    CacheStore::open_readonly(&compat.cache.path, &compat.cache.cache_id)?
+                } else {
+                    CacheStore::open(&compat.cache.path, &compat.cache.cache_id)?
+                }),
+            }
         } else {
             None
         };

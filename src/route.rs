@@ -434,7 +434,7 @@ enum RuleAction {
 // ============================================================================
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum LogicalMode {
+pub(crate) enum LogicalMode {
     And,
     Or,
 }
@@ -1173,6 +1173,14 @@ fn is_private_ipv4(v4: Ipv4Addr) -> bool {
 
 impl Router {
     pub fn new(cfg: &Value, reg: Registry) -> Result<Self> {
+        Self::new_with_cache(cfg, reg, None)
+    }
+
+    pub(crate) fn new_with_cache(
+        cfg: &Value,
+        reg: Registry,
+        cache: Option<Arc<crate::clash_api::CacheStore>>,
+    ) -> Result<Self> {
         let dns = Arc::new(DnsClient::new(cfg)?);
         let bg_stop = Arc::new((Mutex::new(false), Condvar::new()));
         let initial_mode = {
@@ -1263,7 +1271,7 @@ impl Router {
                 }
                 Some(_) => return Err(anyhow!("rule_set '{tag}': type must be a string")),
             };
-            let (loaded, refresh) = load_rule_set(tag, rs_type, rs)?;
+            let (loaded, refresh) = load_rule_set(tag, rs_type, rs, cache.as_ref())?;
             initial_sets.insert(tag.to_string(), loaded);
             if let Some(job) = refresh {
                 remote_jobs.push(job);
@@ -2639,6 +2647,8 @@ struct RemoteRefreshJob {
     format: String,
     tls_insecure: bool,
     interval: Duration,
+    etag: String,
+    cache: Option<Weak<crate::clash_api::CacheStore>>,
 }
 
 fn infer_format(v: &Value, loc: &str) -> Result<String> {
@@ -2694,10 +2704,165 @@ pub(crate) fn validate_local_rule_set(tag: &str, v: &Value) -> Result<()> {
     load_local_rule_set(tag, v).map(|_| ())
 }
 
+/// Upstream `sing-box 1.14.11` bbolt `rule_set` bucket binary layout:
+/// - v2: `0x02 || uvarint(len(body)) || body || i64_be(last_updated) ||
+///        uvarint(len(etag)) || etag || uvarint(32) || sha256(url)`
+/// - v1 (read compat): `0x01 || uvarint(len(body)) || body ||
+///        i64_be(last_updated) || uvarint(len(etag)) || etag`
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SavedRuleSet {
+    body: Vec<u8>,
+    last_updated: i64,
+    etag: String,
+    url_sha256: Option<[u8; 32]>,
+}
+
+fn encode_uvarint(mut n: u64, out: &mut Vec<u8>) {
+    while n >= 0x80 {
+        out.push(((n as u8) & 0x7f) | 0x80);
+        n >>= 7;
+    }
+    out.push(n as u8);
+}
+
+fn decode_uvarint(data: &[u8], pos: &mut usize) -> Result<u64> {
+    let mut x: u64 = 0;
+    let mut shift: u32 = 0;
+    for _ in 0..10 {
+        if *pos >= data.len() {
+            return Err(anyhow!("rule_set cache: truncated uvarint"));
+        }
+        let b = data[*pos];
+        *pos += 1;
+        if b < 0x80 {
+            if shift == 63 && b > 1 {
+                return Err(anyhow!("rule_set cache: uvarint overflow"));
+            }
+            return Ok(x | ((b as u64) << shift));
+        }
+        x |= ((b & 0x7f) as u64) << shift;
+        shift += 7;
+    }
+    Err(anyhow!("rule_set cache: uvarint too long"))
+}
+
+fn sha256_url(url: &str) -> [u8; 32] {
+    use sha2::Digest as _;
+    let digest = sha2::Sha256::digest(url.as_bytes());
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest);
+    out
+}
+
+impl SavedRuleSet {
+    fn encode_v2(body: &[u8], last_updated: i64, etag: &str, url: &str) -> Vec<u8> {
+        let hash = sha256_url(url);
+        let mut out = Vec::with_capacity(1 + 10 + body.len() + 8 + 10 + etag.len() + 1 + 32);
+        out.push(0x02);
+        encode_uvarint(body.len() as u64, &mut out);
+        out.extend_from_slice(body);
+        out.extend_from_slice(&last_updated.to_be_bytes());
+        encode_uvarint(etag.len() as u64, &mut out);
+        out.extend_from_slice(etag.as_bytes());
+        encode_uvarint(32, &mut out);
+        out.extend_from_slice(&hash);
+        out
+    }
+
+    fn decode(raw: &[u8]) -> Result<Self> {
+        if raw.is_empty() {
+            return Err(anyhow!("rule_set cache: empty entry"));
+        }
+        let ver = raw[0];
+        if ver != 0x01 && ver != 0x02 {
+            return Err(anyhow!("rule_set cache: unsupported version {ver}"));
+        }
+        let mut pos = 1usize;
+        let body_len = usize::try_from(decode_uvarint(raw, &mut pos)?)
+            .map_err(|_| anyhow!("rule_set cache: body len overflow"))?;
+        let body_end = pos
+            .checked_add(body_len)
+            .ok_or_else(|| anyhow!("rule_set cache: body end overflow"))?;
+        let body = raw
+            .get(pos..body_end)
+            .ok_or_else(|| anyhow!("rule_set cache: truncated body"))?
+            .to_vec();
+        pos = body_end;
+
+        let ts_end = pos
+            .checked_add(8)
+            .ok_or_else(|| anyhow!("rule_set cache: ts end overflow"))?;
+        let ts_slice = raw
+            .get(pos..ts_end)
+            .ok_or_else(|| anyhow!("rule_set cache: truncated timestamp"))?;
+        let last_updated = i64::from_be_bytes(ts_slice.try_into().unwrap());
+        pos = ts_end;
+
+        let etag_len = usize::try_from(decode_uvarint(raw, &mut pos)?)
+            .map_err(|_| anyhow!("rule_set cache: etag len overflow"))?;
+        let etag_end = pos
+            .checked_add(etag_len)
+            .ok_or_else(|| anyhow!("rule_set cache: etag end overflow"))?;
+        let etag_bytes = raw
+            .get(pos..etag_end)
+            .ok_or_else(|| anyhow!("rule_set cache: truncated etag"))?;
+        let etag = std::str::from_utf8(etag_bytes)
+            .map_err(|e| anyhow!("rule_set cache: invalid etag utf-8: {e}"))?
+            .to_string();
+        pos = etag_end;
+
+        let url_sha256 = if ver == 0x02 {
+            let hash_len = usize::try_from(decode_uvarint(raw, &mut pos)?)
+                .map_err(|_| anyhow!("rule_set cache: hash len overflow"))?;
+            if hash_len != 32 {
+                return Err(anyhow!("rule_set cache: expected 32B url sha256, got {hash_len}"));
+            }
+            let hash_end = pos
+                .checked_add(32)
+                .ok_or_else(|| anyhow!("rule_set cache: hash end overflow"))?;
+            let hash_slice = raw
+                .get(pos..hash_end)
+                .ok_or_else(|| anyhow!("rule_set cache: truncated url sha256"))?;
+            let mut h = [0u8; 32];
+            h.copy_from_slice(hash_slice);
+            Some(h)
+        } else {
+            None
+        };
+
+        Ok(Self {
+            body,
+            last_updated,
+            etag,
+            url_sha256,
+        })
+    }
+
+    fn matches_url(&self, url: &str) -> bool {
+        match self.url_sha256 {
+            Some(h) => h == sha256_url(url),
+            None => true, // v1 entry has no URL hash
+        }
+    }
+}
+
+fn unix_now_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs().min(i64::MAX as u64) as i64)
+        .unwrap_or(0)
+}
+
+enum ConditionalFetch {
+    NotModified { etag: Option<String> },
+    Modified { body: Vec<u8>, etag: Option<String> },
+}
+
 fn load_rule_set(
     tag: &str,
     rs_type: &str,
     v: &Value,
+    cache: Option<&Arc<crate::clash_api::CacheStore>>,
 ) -> Result<(Vec<HeadlessRule>, Option<RemoteRefreshJob>)> {
     match rs_type {
         "inline" => {
@@ -2732,16 +2897,118 @@ fn load_rule_set(
             // Non-official extension: `tls.insecure: true` for self-signed HTTPS tests.
             let tls_insecure = parse_remote_rule_set_tls(v, url, &format!("rule_set '{tag}'"))?;
 
-            let body = fetch_url_blocking(url, tls_insecure)
-                .map_err(|e| anyhow!("rule_set '{tag}': failed to fetch '{url}': {e}"))?;
-            let rules = parse_rule_set_bytes(tag, &fmt, &body)?;
-            let refresh = if interval > Duration::ZERO {
+            // Try loading cached bbolt `rule_set[tag]` first (validating URL sha256 on v2).
+            let cached: Option<(SavedRuleSet, Vec<HeadlessRule>)> = cache
+                .and_then(|st| st.load_rule_set_raw(tag))
+                .and_then(|raw| match SavedRuleSet::decode(&raw) {
+                    Ok(saved) if saved.matches_url(url) => {
+                        match parse_rule_set_bytes(tag, &fmt, &saved.body) {
+                            Ok(rules) => Some((saved, rules)),
+                            Err(e) => {
+                                tracing::warn!(
+                                    tag = %tag,
+                                    "cached rule_set corrupt ({e}); redownloading"
+                                );
+                                None
+                            }
+                        }
+                    }
+                    Ok(_) => {
+                        tracing::debug!(
+                            tag = %tag,
+                            "cached rule_set URL changed; invalidating cache"
+                        );
+                        None
+                    }
+                    Err(e) => {
+                        tracing::warn!(tag = %tag, "cached rule_set decode failed ({e}); redownloading");
+                        None
+                    }
+                });
+
+            let is_readonly = cache.is_some_and(|st| st.is_readonly());
+            let (rules, active_etag) = if let Some((saved, cached_rules)) = cached {
+                if is_readonly {
+                    // `check` mode: validate cached rules with zero network/disk writes.
+                    (cached_rules, saved.etag)
+                } else {
+                    let inm = (!saved.etag.is_empty()).then_some(saved.etag.as_str());
+                    match fetch_url_conditional(url, tls_insecure, MAX_HTTP_BODY_BYTES, inm) {
+                        Ok(ConditionalFetch::NotModified { etag }) => {
+                            let eff_etag = etag.unwrap_or(saved.etag);
+                            if let Some(st) = cache {
+                                let encoded = SavedRuleSet::encode_v2(
+                                    &saved.body,
+                                    unix_now_secs(),
+                                    &eff_etag,
+                                    url,
+                                );
+                                let _ = st.save_rule_set_raw(tag, encoded);
+                            }
+                            (cached_rules, eff_etag)
+                        }
+                        Ok(ConditionalFetch::Modified { body, etag }) => {
+                            let new_rules = parse_rule_set_bytes(tag, &fmt, &body)?;
+                            let eff_etag = etag.unwrap_or_default();
+                            if let Some(st) = cache {
+                                let encoded = SavedRuleSet::encode_v2(
+                                    &body,
+                                    unix_now_secs(),
+                                    &eff_etag,
+                                    url,
+                                );
+                                let _ = st.save_rule_set_raw(tag, encoded);
+                            }
+                            (new_rules, eff_etag)
+                        }
+                        Err(e) => {
+                            tracing::warn!(
+                                tag = %tag,
+                                url = %url,
+                                error = %e,
+                                "remote rule_set fetch failed; starting offline from bbolt cache"
+                            );
+                            (cached_rules, saved.etag)
+                        }
+                    }
+                }
+            } else {
+                match fetch_url_conditional(url, tls_insecure, MAX_HTTP_BODY_BYTES, None)
+                    .map_err(|e| anyhow!("rule_set '{tag}': failed to fetch '{url}': {e}"))?
+                {
+                    ConditionalFetch::Modified { body, etag } => {
+                        let new_rules = parse_rule_set_bytes(tag, &fmt, &body)?;
+                        let eff_etag = etag.unwrap_or_default();
+                        if let Some(st) = cache {
+                            if !st.is_readonly() {
+                                let encoded = SavedRuleSet::encode_v2(
+                                    &body,
+                                    unix_now_secs(),
+                                    &eff_etag,
+                                    url,
+                                );
+                                let _ = st.save_rule_set_raw(tag, encoded);
+                            }
+                        }
+                        (new_rules, eff_etag)
+                    }
+                    ConditionalFetch::NotModified { .. } => {
+                        return Err(anyhow!(
+                            "rule_set '{tag}': unexpected 304 without If-None-Match"
+                        ));
+                    }
+                }
+            };
+
+            let refresh = if interval > Duration::ZERO && !is_readonly {
                 Some(RemoteRefreshJob {
                     tag: tag.to_string(),
                     url: url.to_string(),
                     format: fmt,
                     tls_insecure,
                     interval,
+                    etag: active_etag,
+                    cache: cache.map(Arc::downgrade),
                 })
             } else {
                 None
@@ -2808,7 +3075,7 @@ fn parse_source_rule_set(tag: &str, text: &str) -> Result<Vec<HeadlessRule>> {
 }
 
 fn spawn_remote_refresh(
-    job: RemoteRefreshJob,
+    mut job: RemoteRefreshJob,
     rule_sets: Weak<RwLock<HashMap<String, Vec<HeadlessRule>>>>,
     stop: Arc<(Mutex<bool>, Condvar)>,
 ) {
@@ -2829,14 +3096,43 @@ fn spawn_remote_refresh(
             let Some(sets) = rule_sets.upgrade() else {
                 break;
             };
-            match fetch_url_blocking(&job.url, job.tls_insecure)
-                .and_then(|bytes| parse_rule_set_bytes(&job.tag, &job.format, &bytes))
-            {
-                Ok(new_rules) => {
-                    if let Ok(mut map) = sets.write() {
-                        map.insert(job.tag.clone(), new_rules);
+            let inm = (!job.etag.is_empty()).then_some(job.etag.as_str());
+            match fetch_url_conditional(&job.url, job.tls_insecure, MAX_HTTP_BODY_BYTES, inm) {
+                Ok(ConditionalFetch::NotModified { etag }) => {
+                    if let Some(et) = etag {
+                        job.etag = et;
                     }
-                    tracing::debug!(tag = %job.tag, "remote rule_set refreshed");
+                    tracing::debug!(tag = %job.tag, "remote rule_set 304 Not Modified");
+                }
+                Ok(ConditionalFetch::Modified { body, etag }) => {
+                    match parse_rule_set_bytes(&job.tag, &job.format, &body) {
+                        Ok(new_rules) => {
+                            if let Ok(mut map) = sets.write() {
+                                map.insert(job.tag.clone(), new_rules);
+                            }
+                            if let Some(et) = etag {
+                                job.etag = et;
+                            }
+                            if let Some(st) = job.cache.as_ref().and_then(|w| w.upgrade()) {
+                                let encoded = SavedRuleSet::encode_v2(
+                                    &body,
+                                    unix_now_secs(),
+                                    &job.etag,
+                                    &job.url,
+                                );
+                                let _ = st.save_rule_set_raw(&job.tag, encoded);
+                            }
+                            tracing::debug!(tag = %job.tag, "remote rule_set refreshed");
+                        }
+                        Err(e) => {
+                            tracing::warn!(
+                                tag = %job.tag,
+                                url = %job.url,
+                                error = %e,
+                                "remote rule_set parse failed; keeping previous rules"
+                            );
+                        }
+                    }
                 }
                 Err(e) => {
                     tracing::warn!(
@@ -3198,6 +3494,20 @@ fn fetch_url_blocking_bounded(
     tls_insecure: bool,
     max_body_bytes: usize,
 ) -> Result<Vec<u8>> {
+    match fetch_url_conditional(url, tls_insecure, max_body_bytes, None)? {
+        ConditionalFetch::Modified { body, .. } => Ok(body),
+        ConditionalFetch::NotModified { .. } => {
+            Err(anyhow!("unexpected HTTP 304 without If-None-Match"))
+        }
+    }
+}
+
+fn fetch_url_conditional(
+    url: &str,
+    tls_insecure: bool,
+    max_body_bytes: usize,
+    if_none_match: Option<&str>,
+) -> Result<ConditionalFetch> {
     let mut current = url.to_string();
     for redirect in 0..=MAX_HTTP_REDIRECTS {
         let parsed = parse_http_url(&current)?;
@@ -3209,13 +3519,20 @@ fn fetch_url_blocking_bounded(
         let _ = tcp.set_read_timeout(Some(Duration::from_secs(10)));
         let _ = tcp.set_write_timeout(Some(Duration::from_secs(10)));
 
+        let inm_hdr = match if_none_match {
+            Some(etag) if !etag.is_empty() && !etag.contains('\r') && !etag.contains('\n') => {
+                format!("If-None-Match: {etag}\r\n")
+            }
+            _ => String::new(),
+        };
         let req = format!(
             "GET {} HTTP/1.1\r\n\
              Host: {}\r\n\
              User-Agent: sing-box\r\n\
              Accept-Encoding: gzip\r\n\
+             {}\
              Connection: close\r\n\r\n",
-            parsed.path, parsed.authority
+            parsed.path, parsed.authority, inm_hdr
         );
 
         let raw = if parsed.scheme == "https" {
@@ -3257,6 +3574,7 @@ fn fetch_url_blocking_bounded(
 
         let mut location: Option<String> = None;
         let mut content_length: Option<usize> = None;
+        let mut etag: Option<String> = None;
         let mut is_chunked = false;
         let mut is_gzip = false;
         for line in hdr_str.split("\r\n").skip(1) {
@@ -3267,6 +3585,8 @@ fn fetch_url_blocking_bounded(
                     location = Some(v.to_string());
                 } else if k.eq_ignore_ascii_case("content-length") {
                     content_length = v.parse::<usize>().ok();
+                } else if k.eq_ignore_ascii_case("etag") {
+                    etag = Some(v.to_string());
                 } else if k.eq_ignore_ascii_case("transfer-encoding")
                     && v.to_ascii_lowercase().contains("chunked")
                 {
@@ -3287,6 +3607,10 @@ fn fetch_url_blocking_bounded(
                 location.ok_or_else(|| anyhow!("HTTP {code} redirect missing Location header"))?;
             current = resolve_redirect_url(&parsed, &loc);
             continue;
+        }
+
+        if code == "304" {
+            return Ok(ConditionalFetch::NotModified { etag });
         }
 
         if code != "200" {
@@ -3318,7 +3642,7 @@ fn fetch_url_blocking_bounded(
             raw_body.to_vec()
         };
 
-        if is_gzip {
+        let final_body = if is_gzip {
             let gzip_limit = MAX_DECOMPRESSED_BYTES.min(max_body_bytes);
             let mut gz = GzDecoder::new(&body[..]).take((gzip_limit + 1) as u64);
             let mut out = Vec::new();
@@ -3327,9 +3651,14 @@ fn fetch_url_blocking_bounded(
             if out.len() > gzip_limit {
                 return Err(anyhow!("gzip response exceeds limit"));
             }
-            return Ok(out);
-        }
-        return Ok(body);
+            out
+        } else {
+            body
+        };
+        return Ok(ConditionalFetch::Modified {
+            body: final_body,
+            etag,
+        });
     }
     Err(anyhow!("HTTP redirect limit exceeded"))
 }
@@ -3536,6 +3865,227 @@ pub(crate) fn parse_duration(input: &str) -> Result<Duration> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remote_rule_set_bbolt_v2_encode_decode_url_hash() {
+        let body = br#"{"version":2,"rules":[{"domain":["cached.test"]}]}"#;
+        let url = "http://127.0.0.1:8080/rs.json";
+        let etag = "\"abc-123\"";
+        let ts = 1_798_700_000i64;
+
+        let encoded = SavedRuleSet::encode_v2(body, ts, etag, url);
+        // Exact v2 wire header & trailing 0x20 || sha256(url) check.
+        assert_eq!(encoded[0], 0x02);
+        assert_eq!(encoded[encoded.len() - 33], 0x20);
+        assert_eq!(&encoded[encoded.len() - 32..], &sha256_url(url));
+
+        let decoded = SavedRuleSet::decode(&encoded).unwrap();
+        assert_eq!(decoded.body, body);
+        assert_eq!(decoded.last_updated, ts);
+        assert_eq!(decoded.etag, etag);
+        assert!(decoded.matches_url(url));
+        assert!(!decoded.matches_url("http://127.0.0.1:8080/other.json"));
+
+        // v1 format compatibility (no trailing url hash).
+        let mut v1 = vec![0x01];
+        encode_uvarint(body.len() as u64, &mut v1);
+        v1.extend_from_slice(body);
+        v1.extend_from_slice(&ts.to_be_bytes());
+        encode_uvarint(etag.len() as u64, &mut v1);
+        v1.extend_from_slice(etag.as_bytes());
+        let dec1 = SavedRuleSet::decode(&v1).unwrap();
+        assert_eq!(dec1.body, body);
+        assert_eq!(dec1.etag, etag);
+        assert!(dec1.url_sha256.is_none());
+        assert!(dec1.matches_url("http://any-url.test/rs.json"));
+    }
+
+    #[test]
+    fn remote_rule_set_etag_304_and_offline_fallback() {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let ln = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = ln.local_addr().unwrap().port();
+        let body = br#"{"version":2,"rules":[{"domain":["offline-ok.test"]}]}"#.to_vec();
+        let stop = Arc::new(AtomicBool::new(false));
+        let got_304 = Arc::new(AtomicUsize::new(0));
+        let got_200 = Arc::new(AtomicUsize::new(0));
+
+        let stop_c = stop.clone();
+        let got_304_c = got_304.clone();
+        let got_200_c = got_200.clone();
+        let body_c = body.clone();
+        ln.set_nonblocking(true).unwrap();
+        let srv = std::thread::spawn(move || {
+            while !stop_c.load(Ordering::SeqCst) {
+                match ln.accept() {
+                    Ok((mut s, _)) => {
+                        let _ = s.set_nonblocking(false);
+                        let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut buf = [0u8; 4096];
+                        let n = s.read(&mut buf).unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        if req.contains("If-None-Match: \"v1\"") {
+                            got_304_c.fetch_add(1, Ordering::SeqCst);
+                            let _ = s.write_all(
+                                b"HTTP/1.1 304 Not Modified\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n",
+                            );
+                        } else {
+                            got_200_c.fetch_add(1, Ordering::SeqCst);
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nETag: \"v1\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body_c.len()
+                            );
+                            let _ = s.write_all(hdr.as_bytes());
+                            let _ = s.write_all(&body_c);
+                        }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!(
+            "sb-rs-cache-etag-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cache_path = dir.join("cache.db");
+        let url = format!("http://127.0.0.1:{port}/rules.json");
+
+        let cfg = serde_json::json!({
+            "outbounds": [
+                {"type": "direct", "tag": "direct"},
+                {"type": "block", "tag": "block"}
+            ],
+            "route": {
+                "rule_set": [{
+                    "type": "remote",
+                    "tag": "rs-net",
+                    "format": "source",
+                    "url": url,
+                    "update_interval": "0"
+                }],
+                "rules": [{"rule_set": ["rs-net"], "outbound": "block"}],
+                "final": "direct"
+            },
+            "experimental": {
+                "cache_file": {
+                    "enabled": true,
+                    "path": cache_path.to_str().unwrap()
+                }
+            }
+        });
+
+        // 1. Cold start: 200 OK, written to bbolt `rule_set` bucket.
+        let eng1 = crate::engine::Engine::new(&cfg).unwrap();
+        assert_eq!(got_200.load(Ordering::SeqCst), 1);
+        assert_eq!(got_304.load(Ordering::SeqCst), 0);
+        drop(eng1);
+
+        // 2. Warm start: sends If-None-Match: "v1" and receives 304 Not Modified.
+        let eng2 = crate::engine::Engine::new(&cfg).unwrap();
+        assert_eq!(got_200.load(Ordering::SeqCst), 1);
+        assert_eq!(got_304.load(Ordering::SeqCst), 1);
+        drop(eng2);
+
+        // 3. Stop HTTP server completely -> offline start succeeds from bbolt cache!
+        stop.store(true, Ordering::SeqCst);
+        srv.join().unwrap();
+        let eng3 = crate::engine::Engine::new(&cfg).unwrap();
+        assert!(eng3.router.rule_sets.read().unwrap().contains_key("rs-net"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remote_rule_set_url_change_invalidates_cache() {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let ln = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = ln.local_addr().unwrap().port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_c = stop.clone();
+        ln.set_nonblocking(true).unwrap();
+        let srv = std::thread::spawn(move || {
+            while !stop_c.load(Ordering::SeqCst) {
+                match ln.accept() {
+                    Ok((mut s, _)) => {
+                        let _ = s.set_nonblocking(false);
+                        let mut buf = [0u8; 4096];
+                        let n = s.read(&mut buf).unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let body = if req.contains("GET /v2.json") {
+                            br#"{"version":2,"rules":[{"domain":["new-url.test"]}]}"#.as_slice()
+                        } else {
+                            br#"{"version":2,"rules":[{"domain":["old-url.test"]}]}"#.as_slice()
+                        };
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nETag: \"same\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = s.write_all(hdr.as_bytes());
+                        let _ = s.write_all(body);
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!(
+            "sb-rs-url-inval-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cache_path = dir.join("cache.db");
+
+        let make_cfg = |path: &str| {
+            serde_json::json!({
+                "outbounds": [{"type": "direct", "tag": "direct"}],
+                "route": {
+                    "rule_set": [{
+                        "type": "remote",
+                        "tag": "rs-tag",
+                        "format": "source",
+                        "url": format!("http://127.0.0.1:{port}{path}"),
+                        "update_interval": "0"
+                    }],
+                    "final": "direct"
+                },
+                "experimental": {
+                    "cache_file": {
+                        "enabled": true,
+                        "path": cache_path.to_str().unwrap()
+                    }
+                }
+            })
+        };
+
+        let eng1 = crate::engine::Engine::new(&make_cfg("/v1.json")).unwrap();
+        assert!(eng1.router.rule_sets.read().unwrap()["rs-tag"][0].matches_dns_domain("old-url.test"));
+        drop(eng1);
+
+        // Changing URL must invalidate the v2 sha256(url) entry and fetch /v2.json.
+        let eng2 = crate::engine::Engine::new(&make_cfg("/v2.json")).unwrap();
+        assert!(eng2.router.rule_sets.read().unwrap()["rs-tag"][0].matches_dns_domain("new-url.test"));
+        assert!(!eng2.router.rule_sets.read().unwrap()["rs-tag"][0].matches_dns_domain("old-url.test"));
+
+        stop.store(true, Ordering::SeqCst);
+        srv.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
     use crate::outbound_basic;
     use flate2::write::{GzEncoder, ZlibEncoder};
     use flate2::Compression;
