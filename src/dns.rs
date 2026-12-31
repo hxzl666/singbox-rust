@@ -105,13 +105,9 @@ pub struct DnsClient {
     /// Global EDNS0 client subnet (RFC 7871) applied when neither rule nor server overrides it.
     client_subnet: Option<ClientSubnet>,
     /// Bounded response cache for lookups and wire exchanges.
-    /// Notes on top-level cache flags:
-    /// - `disable_cache`: bypasses cache read/write completely when true.
-    /// - `cache_capacity`: bounds entries with LRU eviction (default 4096; values <1024 use default).
-    /// - `disable_expire`: keeps expired entries alive until evicted by capacity.
-    /// - `independent_cache`: false (default) shares cache across servers; true keys per server tag.
-    /// - `reverse_mapping` / `optimistic`: rejected with explicit error when true.
     cache: DnsCache,
+    /// Bounded Rejected DNS Response Cache (RDRC) for legacy address-filter DNS rules.
+    rdrc: RdrcCache,
     /// Concurrency cap: exchange/lookup are spawned per query by
     /// several inbounds; without a bound a query flood accumulates
     /// unbounded sockets/tasks. Excess queues briefly (burst
@@ -265,6 +261,188 @@ impl ClientSubnet {
             }
             _ => String::new(),
         }
+    }
+}
+
+/// Upstream `sing-box 1.14.11` bbolt `rdrc2` entry:
+/// `rdrc2/<server_tag>/<u16_be(qtype) || fqdn_dot> = i64_be(expire_unix_secs)`.
+/// Secondary bucket is ALWAYS `transport_tag` (never includes `\x00<ecs>`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BboltRdrcEntry {
+    pub server_tag: String,
+    pub key: Vec<u8>,
+    pub expire_unix_secs: i64,
+}
+
+const RDRC_MAX_ENTRIES: usize = 16384;
+const RDRC_DEFAULT_TIMEOUT_SECS: u64 = 7 * 24 * 3600;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct RdrcKey {
+    server_tag: String,
+    qtype: u16,
+    fqdn_dot: String,
+    egress_scope: String,
+}
+
+struct RdrcInner {
+    map: HashMap<RdrcKey, (i64, u64)>,
+    order: VecDeque<(u64, RdrcKey)>,
+    seq: u64,
+}
+
+struct RdrcCache {
+    inner: Mutex<RdrcInner>,
+    timeout_secs: AtomicU64,
+    persist_enabled: AtomicBool,
+}
+
+impl RdrcCache {
+    fn new() -> Self {
+        Self {
+            inner: Mutex::new(RdrcInner {
+                map: HashMap::new(),
+                order: VecDeque::new(),
+                seq: 0,
+            }),
+            timeout_secs: AtomicU64::new(RDRC_DEFAULT_TIMEOUT_SECS),
+            persist_enabled: AtomicBool::new(false),
+        }
+    }
+
+    fn configure(&self, timeout: Duration, persist: bool) {
+        let secs = timeout.as_secs().max(1);
+        self.timeout_secs.store(secs, Ordering::SeqCst);
+        self.persist_enabled.store(persist, Ordering::SeqCst);
+    }
+
+    fn make_key(server_tag: &str, qtype: u16, host: &str, egress_scope: &str) -> RdrcKey {
+        let trimmed = host.trim_end_matches('.').to_ascii_lowercase();
+        let mut fqdn_dot = String::with_capacity(trimmed.len() + 1);
+        fqdn_dot.push_str(&trimmed);
+        fqdn_dot.push('.');
+        RdrcKey {
+            server_tag: server_tag.to_string(),
+            qtype,
+            fqdn_dot,
+            egress_scope: egress_scope.to_string(),
+        }
+    }
+
+    fn is_rejected(&self, server_tag: &str, qtype: u16, host: &str, egress_scope: &str) -> bool {
+        let now_unix = (unix_time_ms() / 1000).min(i64::MAX as u64) as i64;
+        let key = Self::make_key(server_tag, qtype, host, egress_scope);
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        match g.map.get(&key) {
+            Some(&(exp, _)) if now_unix < exp => true,
+            Some(_) => {
+                g.map.remove(&key);
+                false
+            }
+            None => false,
+        }
+    }
+
+    fn record_rejected_with_exp(&self, key: RdrcKey, expire_unix_secs: i64) -> bool {
+        let now_unix = (unix_time_ms() / 1000).min(i64::MAX as u64) as i64;
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if g.map.len() >= RDRC_MAX_ENTRIES && !g.map.contains_key(&key) {
+            // First purge expired entries.
+            g.map.retain(|_, (exp, _)| *exp > now_unix);
+            // If still at capacity, evict oldest entries.
+            while g.map.len() >= RDRC_MAX_ENTRIES {
+                let Some((old_seq, old_k)) = g.order.pop_front() else {
+                    break;
+                };
+                if g.map.get(&old_k).is_some_and(|&(_, s)| s == old_seq) {
+                    g.map.remove(&old_k);
+                }
+            }
+        }
+        g.seq = g.seq.wrapping_add(1);
+        let seq = g.seq;
+        let is_public_scope = key.egress_scope.is_empty();
+        g.map.insert(key.clone(), (expire_unix_secs, seq));
+        g.order.push_back((seq, key));
+        let inner = &mut *g;
+        if inner.order.len() > (inner.map.len() * 2).max(1024) {
+            let map = &inner.map;
+            inner
+                .order
+                .retain(|(s, k)| map.get(k).is_some_and(|&(_, cur)| cur == *s));
+        }
+        is_public_scope && self.persist_enabled.load(Ordering::SeqCst)
+    }
+
+    fn record_rejected(
+        &self,
+        server_tag: &str,
+        qtype: u16,
+        host: &str,
+        egress_scope: &str,
+    ) -> bool {
+        let now_unix = (unix_time_ms() / 1000).min(i64::MAX as u64) as i64;
+        let ttl = self.timeout_secs.load(Ordering::SeqCst).min(i32::MAX as u64) as i64;
+        let exp = now_unix.saturating_add(ttl);
+        let key = Self::make_key(server_tag, qtype, host, egress_scope);
+        self.record_rejected_with_exp(key, exp)
+    }
+
+    fn cleanup_expired(&self) -> usize {
+        let now_unix = (unix_time_ms() / 1000).min(i64::MAX as u64) as i64;
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let inner = &mut *g;
+        let before = inner.map.len();
+        inner.map.retain(|_, (exp, _)| *exp > now_unix);
+        let map = &inner.map;
+        inner
+            .order
+            .retain(|(s, k)| map.get(k).is_some_and(|&(_, cur)| cur == *s));
+        before.saturating_sub(inner.map.len())
+    }
+
+    /// Export non-expired public-scope RDRC entries for upstream bbolt `rdrc2`.
+    /// Entries with non-empty `egress_scope` (WARP/detour isolation) are NEVER persisted.
+    fn snapshot_bbolt(&self) -> Vec<BboltRdrcEntry> {
+        let now_unix = (unix_time_ms() / 1000).min(i64::MAX as u64) as i64;
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out = Vec::new();
+        for (k, &(exp, _)) in &g.map {
+            if !k.egress_scope.is_empty() || exp <= now_unix {
+                continue;
+            }
+            let mut bkey = Vec::with_capacity(2 + k.fqdn_dot.len());
+            bkey.extend_from_slice(&k.qtype.to_be_bytes());
+            bkey.extend_from_slice(k.fqdn_dot.as_bytes());
+            out.push(BboltRdrcEntry {
+                server_tag: k.server_tag.clone(),
+                key: bkey,
+                expire_unix_secs: exp,
+            });
+        }
+        out
+    }
+
+    fn restore_bbolt(&self, entries: &[BboltRdrcEntry]) -> usize {
+        let now_unix = (unix_time_ms() / 1000).min(i64::MAX as u64) as i64;
+        let mut restored = 0usize;
+        for e in entries {
+            if e.server_tag.is_empty() || e.key.len() < 3 || e.expire_unix_secs <= now_unix {
+                continue;
+            }
+            let qtype = u16::from_be_bytes([e.key[0], e.key[1]]);
+            let Ok(qname) = std::str::from_utf8(&e.key[2..]) else {
+                continue;
+            };
+            let trimmed = qname.trim_end_matches('.').to_ascii_lowercase();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let key = Self::make_key(&e.server_tag, qtype, &trimmed, "");
+            self.record_rejected_with_exp(key, e.expire_unix_secs);
+            restored += 1;
+        }
+        restored
     }
 }
 
@@ -2212,6 +2390,7 @@ impl DnsClient {
                 independent_cache,
                 cache_capacity,
             ),
+            rdrc: RdrcCache::new(),
             sem: Arc::new(tokio::sync::Semaphore::new(DNS_MAX_CONCURRENT)),
             waiters: Arc::new(tokio::sync::Semaphore::new(DNS_MAX_WAITERS)),
             registry: std::sync::RwLock::new(None),
@@ -2234,6 +2413,7 @@ impl DnsClient {
             default_strategy: "prefer_ipv4".into(),
             client_subnet: None,
             cache: DnsCache::new(false, false, false, DEFAULT_CACHE_CAPACITY),
+            rdrc: RdrcCache::new(),
             sem: Arc::new(tokio::sync::Semaphore::new(DNS_MAX_CONCURRENT)),
             waiters: Arc::new(tokio::sync::Semaphore::new(DNS_MAX_WAITERS)),
             registry: std::sync::RwLock::new(None),
@@ -2917,6 +3097,45 @@ impl DnsClient {
         self.cache.enable_persistence();
     }
 
+    pub(crate) fn configure_rdrc(&self, timeout: Duration, persist: bool) {
+        self.rdrc.configure(timeout, persist);
+        if persist {
+            self.cache.enable_persistence();
+        }
+    }
+
+    pub(crate) fn rdrc_snapshot_bbolt(&self) -> Vec<BboltRdrcEntry> {
+        self.rdrc.snapshot_bbolt()
+    }
+
+    pub(crate) fn restore_rdrc_bbolt(&self, entries: &[BboltRdrcEntry]) -> usize {
+        self.rdrc.restore_bbolt(entries)
+    }
+
+    pub(crate) fn cleanup_expired_rdrc(&self) -> usize {
+        self.rdrc.cleanup_expired()
+    }
+
+    fn rdrc_scope_for_server(sv: &DnsServer, egress_scope: &str) -> String {
+        match &sv.detour {
+            Some(det) if !egress_scope.is_empty() => format!("detour:{det}|{egress_scope}"),
+            Some(det) => format!("detour:{det}"),
+            None => egress_scope.to_string(),
+        }
+    }
+
+    fn record_rdrc_rejection(
+        &self,
+        server_tag: &str,
+        qtype: u16,
+        host: &str,
+        egress_scope: &str,
+    ) {
+        if self.rdrc.record_rejected(server_tag, qtype, host, egress_scope) {
+            self.cache.mark_dirty();
+        }
+    }
+
     pub(crate) fn dns_cache_generation(&self) -> u64 {
         self.cache.persist_generation.load(Ordering::SeqCst)
     }
@@ -3223,7 +3442,23 @@ impl DnsClient {
                     )
                     .await;
             }
-            // MatchNeedsAddressFilter: query rule's server and filter returned IPs.
+            // MatchNeedsAddressFilter: check RDRC first, then query rule's server and filter returned IPs.
+            let rdrc_info = if let DnsRuleAction::Route { server_idx, .. } = &rule.action {
+                let sv = &self.servers[*server_idx];
+                let qt = qtype_hint.unwrap_or(QTYPE_A);
+                let scope = Self::rdrc_scope_for_server(sv, egress_scope);
+                if self.rdrc.is_rejected(&sv.tag, qt, &norm_host, &scope) {
+                    tracing::debug!(
+                        host = %norm_host,
+                        server = %sv.tag,
+                        "dns response rejected: cached (RDRC)"
+                    );
+                    continue;
+                }
+                Some((sv.tag.as_str(), qt, scope))
+            } else {
+                None
+            };
             let res = self
                 .exec_lookup_action(
                     &rule.action,
@@ -3245,6 +3480,9 @@ impl DnsClient {
                 } else {
                     Ok(ips)
                 };
+            }
+            if let Some((sv_tag, qt, scope)) = rdrc_info {
+                self.record_rdrc_rejection(sv_tag, qt, &norm_host, &scope);
             }
         }
         if is_onion {
@@ -3333,6 +3571,21 @@ impl DnsClient {
                     )
                     .await;
             }
+            let rdrc_info = if let DnsRuleAction::Route { server_idx, .. } = &rule.action {
+                let sv = &self.servers[*server_idx];
+                let scope = Self::rdrc_scope_for_server(sv, egress_scope);
+                if self.rdrc.is_rejected(&sv.tag, qtype, norm_host, &scope) {
+                    tracing::debug!(
+                        host = %norm_host,
+                        server = %sv.tag,
+                        "dns response rejected: cached (RDRC)"
+                    );
+                    continue;
+                }
+                Some((sv.tag.as_str(), scope))
+            } else {
+                None
+            };
             let res = self
                 .exec_lookup_action(
                     &rule.action,
@@ -3354,6 +3607,9 @@ impl DnsClient {
                 } else {
                     Ok(ips)
                 };
+            }
+            if let Some((sv_tag, scope)) = rdrc_info {
+                self.record_rdrc_rejection(sv_tag, qtype, norm_host, &scope);
             }
         }
         if is_onion {
@@ -3704,6 +3960,20 @@ impl DnsClient {
                         return Ok(build_rcode_response(query, q_end, RCODE_NXDOMAIN));
                     }
                     let sv = &self.servers[*server_idx];
+                    let rdrc_scope = if pre == PreMatchResult::MatchNeedsAddressFilter {
+                        let scope = Self::rdrc_scope_for_server(sv, &egress_scope);
+                        if self.rdrc.is_rejected(&sv.tag, qtype, &qname, &scope) {
+                            tracing::debug!(
+                                qname = %qname,
+                                server = %sv.tag,
+                                "dns response rejected: cached (RDRC)"
+                            );
+                            continue;
+                        }
+                        Some(scope)
+                    } else {
+                        None
+                    };
                     let resp = self
                         .exchange_on_server(
                             sv,
@@ -3726,6 +3996,9 @@ impl DnsClient {
                     let ips = parse_response(&resp).unwrap_or_default();
                     if self.eval_rule_response_ips(idx, &match_ctx, &ips) {
                         return Ok(resp);
+                    }
+                    if let Some(scope) = rdrc_scope {
+                        self.record_rdrc_rejection(&sv.tag, qtype, &qname, &scope);
                     }
                 }
             }
@@ -9740,5 +10013,154 @@ mod tests {
         t_empty.abort();
         t_p1.abort();
         t_fb.abort();
+    }
+
+    #[tokio::test]
+    async fn rdrc_cache_hit_skips_upstream_dns_and_persists_rdrc2() {
+        let (p1_port, p1_hits, t_p1) =
+            spawn_mock_tcp_dns_server(Some(Ipv4Addr::new(5, 6, 7, 8))).await;
+        let (fb_port, fb_hits, t_fb) =
+            spawn_mock_tcp_dns_server(Some(Ipv4Addr::new(8, 8, 8, 8))).await;
+
+        let dir = std::env::temp_dir().join(format!(
+            "sb-rdrc-persist-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cache_path = dir.join("cache.db");
+
+        let cfg = json!({
+            "dns": {
+                "disable_cache": true,
+                "servers": [
+                    {"tag": "p1", "type": "tcp", "server": "127.0.0.1", "server_port": p1_port},
+                    {"tag": "fb", "type": "tcp", "server": "127.0.0.1", "server_port": fb_port}
+                ],
+                "rules": [
+                    {"ip_cidr": ["1.2.3.4/32"], "client_subnet": "1.2.3.0/24", "server": "p1"}
+                ],
+                "final": "fb"
+            },
+            "experimental": {
+                "cache_file": {
+                    "enabled": true,
+                    "path": cache_path.to_str().unwrap(),
+                    "store_rdrc": true,
+                    "rdrc_timeout": "2h"
+                }
+            },
+            "outbounds": [{"type": "direct", "tag": "direct"}]
+        });
+
+        let q = build_query(0x7777, "blocked.test", QTYPE_A).unwrap();
+        {
+            let eng = crate::engine::Engine::new(&cfg).unwrap();
+            let dns = eng.router.dns_client();
+            // 1st query: p1 returns 5.6.7.8 (rejected by 1.2.3.4/32), falls back to fb (8.8.8.8).
+            let r1 = dns.exchange(&q).await.unwrap();
+            assert_eq!(
+                parse_response(&r1).unwrap(),
+                vec![IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))]
+            );
+            assert_eq!(p1_hits.load(Ordering::SeqCst), 1);
+            assert_eq!(fb_hits.load(Ordering::SeqCst), 1);
+
+            // 2nd query: RDRC hit -> p1 MUST be skipped (p1_hits stays 1!), goes straight to fb!
+            let r2 = dns.exchange(&q).await.unwrap();
+            assert_eq!(
+                parse_response(&r2).unwrap(),
+                vec![IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))]
+            );
+            assert_eq!(p1_hits.load(Ordering::SeqCst), 1, "RDRC hit must skip p1");
+            assert_eq!(fb_hits.load(Ordering::SeqCst), 2);
+
+            eng.clash_api().unwrap().flush_persisted_cache();
+        }
+
+        // Verify on-disk bbolt `rdrc2` bucket layout: secondary bucket MUST be "p1" (NO "\x00<ecs>"!).
+        let raw = std::fs::read(&cache_path).unwrap();
+        let bf = crate::cache_bbolt::BboltReader::parse(&raw).unwrap();
+        let rdrc2 = bf.root.get_bucket(b"rdrc2").expect("rdrc2 bucket missing");
+        let p1_bucket = rdrc2
+            .get_bucket(b"p1")
+            .expect("rdrc2/p1 secondary bucket must be transport_tag without ECS");
+        assert!(
+            p1_bucket.get_value(b"\x00\x01blocked.test.").is_some(),
+            "rdrc2/p1 key must be u16_be(1)||fqdn_dot"
+        );
+        assert_eq!(p1_bucket.get_value(b"\x00\x01blocked.test.").unwrap().len(), 8);
+
+        // Restart fresh Engine from persisted cache.db: 3rd query MUST skip p1!
+        {
+            let eng2 = crate::engine::Engine::new(&cfg).unwrap();
+            let r3 = eng2.router.dns_client().exchange(&q).await.unwrap();
+            assert_eq!(
+                parse_response(&r3).unwrap(),
+                vec![IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))]
+            );
+            assert_eq!(
+                p1_hits.load(Ordering::SeqCst),
+                1,
+                "restored rdrc2 must skip p1 after restart"
+            );
+        }
+
+        t_p1.abort();
+        t_fb.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rdrc_timeout_expiry_and_capacity_eviction() {
+        let cache = RdrcCache::new();
+        let now_unix = (unix_time_ms() / 1000) as i64;
+
+        // Expired entry is not rejected and is cleaned up.
+        let exp_key = RdrcCache::make_key("p1", QTYPE_A, "expired.test", "");
+        cache.record_rejected_with_exp(exp_key, now_unix - 10);
+        assert!(!cache.is_rejected("p1", QTYPE_A, "expired.test", ""));
+
+        // Active entry IS rejected.
+        let live_key = RdrcCache::make_key("p1", QTYPE_A, "live.test", "");
+        cache.record_rejected_with_exp(live_key, now_unix + 3600);
+        assert!(cache.is_rejected("p1", QTYPE_A, "live.test", ""));
+
+        // Capacity bound: inserting RDRC_MAX_ENTRIES + 50 keeps map <= RDRC_MAX_ENTRIES.
+        for i in 0..(RDRC_MAX_ENTRIES + 50) {
+            let k = RdrcCache::make_key("p1", QTYPE_A, &format!("cap-{i}.test"), "");
+            cache.record_rejected_with_exp(k, now_unix + 3600);
+        }
+        let len = cache.inner.lock().unwrap().map.len();
+        assert!(
+            len <= RDRC_MAX_ENTRIES,
+            "RDRC map len {len} exceeded cap {RDRC_MAX_ENTRIES}"
+        );
+    }
+
+    #[test]
+    fn rdrc_warp_egress_scope_not_persisted() {
+        let cache = RdrcCache::new();
+        cache.configure(Duration::from_secs(3600), true);
+        // Non-empty egress_scope (WARP/detour) works in memory but never exports to rdrc2!
+        let dirty_warp = cache.record_rejected("p1", QTYPE_A, "warp.test", "warp-dual");
+        assert!(
+            !dirty_warp,
+            "WARP-scoped RDRC must not trigger public persistence"
+        );
+        assert!(cache.is_rejected("p1", QTYPE_A, "warp.test", "warp-dual"));
+        assert!(!cache.is_rejected("p1", QTYPE_A, "warp.test", ""));
+        assert!(
+            cache.snapshot_bbolt().is_empty(),
+            "WARP-scoped RDRC must NEVER be persisted to rdrc2"
+        );
+
+        // Public-scope entry DOES export.
+        let dirty_pub = cache.record_rejected("p1", QTYPE_A, "pub.test", "");
+        assert!(dirty_pub);
+        let snap = cache.snapshot_bbolt();
+        assert_eq!(snap.len(), 1);
+        assert_eq!(snap[0].server_tag, "p1");
+        assert_eq!(snap[0].key, b"\x00\x01pub.test.");
     }
 }

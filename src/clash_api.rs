@@ -1253,18 +1253,68 @@ impl CacheStore {
     }
 
     pub(crate) fn save_dns_cache_bbolt(&self, entries: &[crate::dns::BboltDnsEntry]) -> Result<()> {
+        self.save_dns_and_rdrc_bbolt(Some(entries), None)
+    }
+
+    pub(crate) fn load_rdrc_bbolt(&self) -> Vec<crate::dns::BboltRdrcEntry> {
+        self.with_tree(|tree| {
+            let Some(container) = bbolt_container_bucket(tree, &self.cache_id) else {
+                return Vec::new();
+            };
+            let Some(rdrc_root) = container.get_bucket(b"rdrc2") else {
+                return Vec::new();
+            };
+            let mut out = Vec::new();
+            for (tag_bytes, sub_bucket) in rdrc_root.iter_buckets() {
+                let Ok(server_tag) = std::str::from_utf8(tag_bytes) else {
+                    continue;
+                };
+                for (k, v) in sub_bucket.iter_values() {
+                    if v.len() < 8 {
+                        continue;
+                    }
+                    let exp = i64::from_be_bytes(v[..8].try_into().unwrap());
+                    out.push(crate::dns::BboltRdrcEntry {
+                        server_tag: server_tag.to_string(),
+                        key: k.to_vec(),
+                        expire_unix_secs: exp,
+                    });
+                }
+            }
+            out
+        })
+    }
+
+    /// Atomically persist `dns_cache` and/or `rdrc2` in one bbolt flush to
+    /// avoid double-write amplification when both `store_dns` and `store_rdrc` are enabled.
+    pub(crate) fn save_dns_and_rdrc_bbolt(
+        &self,
+        dns_entries: Option<&[crate::dns::BboltDnsEntry]>,
+        rdrc_entries: Option<&[crate::dns::BboltRdrcEntry]>,
+    ) -> Result<()> {
         let cid = self.cache_id.clone();
         self.mutate_tree_and_flush(|tree| {
             let container = bbolt_ensure_container_bucket(tree, &cid);
-            let dns_root = container.ensure_bucket(b"dns_cache");
-            dns_root.entries.clear();
-            for e in entries {
-                let mut val = Vec::with_capacity(8 + e.wire.len());
-                val.extend_from_slice(&e.expire_unix_secs.to_be_bytes());
-                val.extend_from_slice(&e.wire);
-                dns_root
-                    .ensure_bucket(e.subbucket.clone())
-                    .set_value(e.key.clone(), val);
+            if let Some(entries) = dns_entries {
+                let dns_root = container.ensure_bucket(b"dns_cache");
+                dns_root.entries.clear();
+                for e in entries {
+                    let mut val = Vec::with_capacity(8 + e.wire.len());
+                    val.extend_from_slice(&e.expire_unix_secs.to_be_bytes());
+                    val.extend_from_slice(&e.wire);
+                    dns_root
+                        .ensure_bucket(e.subbucket.clone())
+                        .set_value(e.key.clone(), val);
+                }
+            }
+            if let Some(entries) = rdrc_entries {
+                let rdrc_root = container.ensure_bucket(b"rdrc2");
+                rdrc_root.entries.clear();
+                for e in entries {
+                    rdrc_root
+                        .ensure_bucket(e.server_tag.as_bytes().to_vec())
+                        .set_value(e.key.clone(), e.expire_unix_secs.to_be_bytes().to_vec());
+                }
             }
         })
     }
@@ -1907,6 +1957,21 @@ impl ClashApi {
                     ),
                 }
             }
+            if let Some(r) = &router {
+                let dns = r.dns_client();
+                dns.configure_rdrc(compat.cache.rdrc_timeout, compat.cache.store_rdrc);
+                if compat.cache.store_rdrc {
+                    let rdrc_entries = store.load_rdrc_bbolt();
+                    if !rdrc_entries.is_empty() {
+                        let n = dns.restore_rdrc_bbolt(&rdrc_entries);
+                        tracing::debug!("cache_file: restored {n} rdrc2 bbolt entries");
+                    }
+                }
+            } else if compat.cache.store_rdrc {
+                tracing::warn!(
+                    "cache_file: store_rdrc set but no router wired; rdrc not persisted"
+                );
+            }
         }
         *mode.write().unwrap() = initial_mode;
         let (ui_download_done, _) = tokio::sync::watch::channel(false);
@@ -1931,7 +1996,9 @@ impl ClashApi {
     pub fn needs_serve(&self) -> bool {
         self.listen_addr().is_some()
             || (self.compat.cache.store_fakeip && self.store.is_some() && self.router.is_some())
-            || (self.compat.cache.store_dns && self.store.is_some() && self.router.is_some())
+            || ((self.compat.cache.store_dns || self.compat.cache.store_rdrc)
+                && self.store.is_some()
+                && self.router.is_some())
     }
 
     fn spawn_fakeip_saver(self: &Arc<Self>) {
@@ -1953,7 +2020,9 @@ impl ClashApi {
     }
 
     fn spawn_dns_saver(self: &Arc<Self>) {
-        if !(self.compat.cache.store_dns && self.store.is_some() && self.router.is_some()) {
+        let save_dns = self.compat.cache.store_dns;
+        let save_rdrc = self.compat.cache.store_rdrc;
+        if !((save_dns || save_rdrc) && self.store.is_some() && self.router.is_some()) {
             return;
         }
         let store = self.store.clone().unwrap();
@@ -1962,6 +2031,10 @@ impl ClashApi {
             let mut tick = tokio::time::interval_at(
                 tokio::time::Instant::now() + Duration::from_secs(30),
                 Duration::from_secs(30),
+            );
+            let mut cleanup_tick = tokio::time::interval_at(
+                tokio::time::Instant::now() + Duration::from_secs(3600),
+                Duration::from_secs(3600),
             );
             let mut last_generation = dns.dns_cache_generation();
             loop {
@@ -1975,10 +2048,17 @@ impl ClashApi {
                     _ = tick.tick() => {
                         last_generation = dns.dns_cache_generation();
                     }
+                    _ = cleanup_tick.tick() => {
+                        let _ = dns.cleanup_expired_rdrc();
+                        last_generation = dns.dns_cache_generation();
+                    }
                 }
-                let entries = dns.dns_cache_snapshot_bbolt();
-                if let Err(e) = store.save_dns_cache_bbolt(&entries) {
-                    tracing::warn!("cache_file: persist dns cache: {e}");
+                let dns_snap = save_dns.then(|| dns.dns_cache_snapshot_bbolt());
+                let rdrc_snap = save_rdrc.then(|| dns.rdrc_snapshot_bbolt());
+                if let Err(e) =
+                    store.save_dns_and_rdrc_bbolt(dns_snap.as_deref(), rdrc_snap.as_deref())
+                {
+                    tracing::warn!("cache_file: persist dns/rdrc cache: {e}");
                 }
             }
         });
@@ -1997,12 +2077,22 @@ impl ClashApi {
                 }
             }
         }
-        if self.compat.cache.store_dns {
-            let entries = router.dns_client().dns_cache_snapshot_bbolt();
-            if !entries.is_empty() {
-                if let Err(e) = store.save_dns_cache_bbolt(&entries) {
-                    tracing::warn!("cache_file: flush dns cache: {e}");
-                }
+        let dns_snap = if self.compat.cache.store_dns {
+            let v = router.dns_client().dns_cache_snapshot_bbolt();
+            (!v.is_empty()).then_some(v)
+        } else {
+            None
+        };
+        let rdrc_snap = if self.compat.cache.store_rdrc {
+            let v = router.dns_client().rdrc_snapshot_bbolt();
+            (!v.is_empty()).then_some(v)
+        } else {
+            None
+        };
+        if dns_snap.is_some() || rdrc_snap.is_some() {
+            if let Err(e) = store.save_dns_and_rdrc_bbolt(dns_snap.as_deref(), rdrc_snap.as_deref())
+            {
+                tracing::warn!("cache_file: flush dns/rdrc cache: {e}");
             }
         }
     }

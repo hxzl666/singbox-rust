@@ -402,11 +402,26 @@ fn reject_14_experimental_cache_file_enabled() {
     );
     let cfg_rdrc = json!({
         "experimental": {
-            "cache_file": { "enabled": true, "store_rdrc": true }
+            "cache_file": {
+                "enabled": true,
+                "path": dir.join("cache-rdrc.db").to_str().unwrap(),
+                "store_rdrc": true,
+                "rdrc_timeout": "12h"
+            }
         },
         "outbounds": [{ "type": "direct", "tag": "direct" }]
     });
-    assert_reject(&cfg_rdrc, "store_rdrc");
+    assert!(
+        check(&cfg_rdrc).is_ok(),
+        "cache_file store_rdrc + rdrc_timeout must be accepted"
+    );
+    let cfg_bad_rdrc = json!({
+        "experimental": {
+            "cache_file": { "enabled": true, "rdrc_timeout": "bogus" }
+        },
+        "outbounds": [{ "type": "direct", "tag": "direct" }]
+    });
+    assert_reject(&cfg_bad_rdrc, "rdrc_timeout");
 }
 
 #[test]

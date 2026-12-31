@@ -59,11 +59,6 @@ pub const UNSUPPORTED: &[FieldSupport] = &[
         note: "approximate stock quinn/rustls Chrome QUIC shaping (idle 30s, 6/15MiB windows, 100/103 streams, 1250 MTU, 8B random initial dst CID, 0-len src CID, TLS 1.3 cipher/kx/8-scheme sigalgs order, no 0-RTT/resumption); NOT byte-identical or JA4-equivalent (missing Initial packet chaos/split, Chrome TP encoding/GREASE, X25519MLKEM768 key share, ALPS, trust_anchors, ECH GREASE, extension shuffling, Brotli cert compression, rsa_pkcs1_sha1)",
     },
     FieldSupport {
-        field: "experimental.cache_file.store_rdrc",
-        status: SupportStatus::UnsupportedFeature,
-        note: "RDRC (DNS response cache persistence for rule-set matching) not implemented",
-    },
-    FieldSupport {
         field: "experimental.clash_api.external_ui_download_detour|external_ui_http_client",
         status: SupportStatus::UnsupportedFeature,
         note: "UI auto-download uses direct built-in HTTP/HTTPS only; custom detour/http_client not implemented",
@@ -87,13 +82,32 @@ pub const UNSUPPORTED: &[FieldSupport] = &[
 // Typed AST for experimental.clash_api / experimental.cache_file
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Default, PartialEq)]
+/// Default RDRC TTL matching upstream `sing-box v1.14.11` (`7d = 604800s`).
+pub const DEFAULT_RDRC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 3600);
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct CacheFileConfig {
     pub enabled: bool,
     pub path: String,
     pub cache_id: String,
     pub store_fakeip: bool,
     pub store_dns: bool,
+    pub store_rdrc: bool,
+    pub rdrc_timeout: std::time::Duration,
+}
+
+impl Default for CacheFileConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            path: String::new(),
+            cache_id: String::new(),
+            store_fakeip: false,
+            store_dns: false,
+            store_rdrc: false,
+            rdrc_timeout: DEFAULT_RDRC_TIMEOUT,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -203,6 +217,7 @@ pub(crate) fn parse_experimental_section(exp: &Value) -> Result<Option<ClashApiC
     let mut sec_id: Option<String> = None;
     let mut sec_fakeip: Option<bool> = None;
     let mut sec_dns: Option<bool> = None;
+    let mut sec_rdrc: Option<bool> = None;
     if let Some(sec) = cache_sec {
         reject_unknown(sec, CACHE_FILE_FIELDS, "experimental.cache_file")?;
         out.cache.enabled = opt_bool(sec, "enabled", "experimental.cache_file")?.unwrap_or(false);
@@ -210,16 +225,13 @@ pub(crate) fn parse_experimental_section(exp: &Value) -> Result<Option<ClashApiC
         sec_id = opt_string(sec, "cache_id", "experimental.cache_file")?;
         sec_fakeip = opt_bool(sec, "store_fakeip", "experimental.cache_file")?;
         sec_dns = opt_bool(sec, "store_dns", "experimental.cache_file")?;
-        if opt_bool(sec, "store_rdrc", "experimental.cache_file")? == Some(true) {
-            return Err(anyhow!(
-                "experimental.cache_file.store_rdrc: unsupported feature (RDRC persistence for rule-set matching is not implemented in this kernel)"
-            ));
-        }
+        sec_rdrc = opt_bool(sec, "store_rdrc", "experimental.cache_file")?;
         if let Some(t) = opt_string(sec, "rdrc_timeout", "experimental.cache_file")? {
-            if !t.is_empty() {
-                return Err(anyhow!(
-                    "experimental.cache_file.rdrc_timeout: unsupported feature (only used with store_rdrc, which is not implemented in this kernel)"
-                ));
+            if !t.trim().is_empty() {
+                let d = crate::route::parse_duration(&t).map_err(|e| {
+                    anyhow!("experimental.cache_file.rdrc_timeout: invalid duration '{t}': {e}")
+                })?;
+                out.cache.rdrc_timeout = if d.is_zero() { DEFAULT_RDRC_TIMEOUT } else { d };
             }
         }
     }
@@ -279,6 +291,7 @@ pub(crate) fn parse_experimental_section(exp: &Value) -> Result<Option<ClashApiC
         _ => {}
     }
     out.cache.store_dns = sec_dns.unwrap_or(false);
+    out.cache.store_rdrc = sec_rdrc.unwrap_or(false);
     // Legacy clash_api.cache_file path (or store_*=true) implies enabled,
     // matching pre-1.8 behaviour where the path alone turned the cache on.
     if legacy_path
@@ -298,6 +311,15 @@ pub(crate) fn parse_experimental_section(exp: &Value) -> Result<Option<ClashApiC
         out.store_selected = false;
         out.cache.store_fakeip = false;
         out.cache.store_dns = false;
+        out.cache.store_rdrc = false;
+    }
+    if out.cache.store_rdrc {
+        static RDRC_DEPRECATION_WARN: std::sync::Once = std::sync::Once::new();
+        RDRC_DEPRECATION_WARN.call_once(|| {
+            tracing::warn!(
+                "experimental.cache_file.store_rdrc is deprecated in sing-box 1.14.0 and will be removed in 1.16.0"
+            );
+        });
     }
     Ok(Some(out))
 }
@@ -378,6 +400,78 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn compat_store_rdrc_and_timeout_parsing_defaults() {
+        // Default rdrc_timeout is 7d (604800s).
+        let cfg = json!({
+            "experimental": {
+                "cache_file": {
+                    "enabled": true,
+                    "store_rdrc": true
+                }
+            }
+        });
+        let parsed = parse_experimental(&cfg).unwrap().unwrap();
+        assert!(parsed.cache.store_rdrc);
+        assert_eq!(parsed.cache.rdrc_timeout, DEFAULT_RDRC_TIMEOUT);
+
+        // Explicit "0" / "0s" / "" fall back to 7d default (matching upstream 1.14.11).
+        for zero in ["", "0", "0s"] {
+            let c = json!({
+                "experimental": {
+                    "cache_file": {
+                        "enabled": true,
+                        "store_rdrc": true,
+                        "rdrc_timeout": zero
+                    }
+                }
+            });
+            let p = parse_experimental(&c).unwrap().unwrap();
+            assert_eq!(p.cache.rdrc_timeout, DEFAULT_RDRC_TIMEOUT, "for '{zero}'");
+        }
+
+        // Custom duration ("12h", "2d") parses accurately.
+        let c_12h = json!({
+            "experimental": {
+                "cache_file": {
+                    "enabled": true,
+                    "store_rdrc": true,
+                    "rdrc_timeout": "12h"
+                }
+            }
+        });
+        let p_12h = parse_experimental(&c_12h).unwrap().unwrap();
+        assert_eq!(p_12h.cache.rdrc_timeout, std::time::Duration::from_secs(12 * 3600));
+
+        // Disabled cache clears store_rdrc.
+        let c_off = json!({
+            "experimental": {
+                "cache_file": {
+                    "enabled": false,
+                    "store_rdrc": true
+                }
+            }
+        });
+        let p_off = parse_experimental(&c_off).unwrap().unwrap();
+        assert!(!p_off.cache.store_rdrc);
+
+        // Invalid duration fails loudly.
+        for bad in ["bogus", "-1s", "7w"] {
+            let c_bad = json!({
+                "experimental": {
+                    "cache_file": {
+                        "enabled": true,
+                        "rdrc_timeout": bad
+                    }
+                }
+            });
+            assert!(
+                parse_experimental(&c_bad).is_err(),
+                "invalid rdrc_timeout '{bad}' must be rejected"
+            );
+        }
+    }
+
+    #[test]
     fn legacy_clash_cache_migration() {
         let cfg = json!({"experimental": {"clash_api": {
             "external_controller": "127.0.0.1:9090",
@@ -409,10 +503,9 @@ mod tests {
             .to_string()
             .contains("unknown field"));
         let rdrc = json!({"experimental": {"cache_file": {"enabled": true, "store_rdrc": true}}});
-        assert!(parse_experimental(&rdrc)
-            .unwrap_err()
-            .to_string()
-            .contains("unsupported"));
+        let parsed_rdrc = parse_experimental(&rdrc).unwrap().unwrap();
+        assert!(parsed_rdrc.cache.store_rdrc);
+        assert_eq!(parsed_rdrc.cache.rdrc_timeout, DEFAULT_RDRC_TIMEOUT);
         let dns = json!({"experimental": {"cache_file": {"enabled": true, "store_dns": true}}});
         assert!(parse_experimental(&dns).unwrap().unwrap().cache.store_dns);
         let ui_dl = json!({"experimental": {"clash_api": {
