@@ -2,19 +2,19 @@
 
 A native Rust implementation of a sing-box configuration-compatible core. The engine, routing, DNS, and protocols are all implemented within this repository; the binary name is `sing-box` and the package name is `singbox-native`; the bundled `crates/psiphon-rust` is an in-house Psiphon core.
 
-Current version: **v0.4.5**. License: GPL-3.0-or-later.
+Current version: **v0.4.13**. License: GPL-3.0-or-later.
 
 ## Installation
 
-Prebuilt binaries are available on [GitHub Releases](https://github.com/hxzl666/singbox-rust/releases). Each release includes `SHA256SUMS.txt`; verify the hash after downloading before extracting and using. v0.4.5 assets:
+Prebuilt binaries are available on [GitHub Releases](https://github.com/hxzl666/singbox-rust/releases). Each release includes `SHA256SUMS.txt`; verify the hash after downloading before extracting and using. v0.4.13 assets:
 
 | Platform | Asset |
 |---|---|
-| Linux x86_64 (musl / gnu) | `sing-box-v0.4.5-x86_64-unknown-linux-musl.tar.gz` / `-gnu.tar.gz` |
-| Linux aarch64 (musl) | `sing-box-v0.4.5-aarch64-unknown-linux-musl.tar.gz` |
-| Linux armv7 / arm (musl) | `sing-box-v0.4.5-armv7-unknown-linux-musleabihf.tar.gz` / `arm-unknown-linux-musleabi.tar.gz` |
-| Windows x86_64 | `sing-box-v0.4.5-x86_64-pc-windows-msvc.zip` |
-| macOS x86_64 / aarch64 | `sing-box-v0.4.5-x86_64-apple-darwin.tar.gz` / `aarch64-apple-darwin.tar.gz` |
+| Linux x86_64 (musl / gnu) | `sing-box-v0.4.13-x86_64-unknown-linux-musl.tar.gz` / `-gnu.tar.gz` |
+| Linux aarch64 (musl) | `sing-box-v0.4.13-aarch64-unknown-linux-musl.tar.gz` |
+| Linux armv7 / arm (musl) | `sing-box-v0.4.13-armv7-unknown-linux-musleabihf.tar.gz` / `arm-unknown-linux-musleabi.tar.gz` |
+| Windows x86_64 | `sing-box-v0.4.13-x86_64-pc-windows-msvc.zip` |
+| macOS x86_64 / aarch64 | `sing-box-v0.4.13-x86_64-apple-darwin.tar.gz` / `aarch64-apple-darwin.tar.gz` |
 
 To upgrade, download the latest release and replace the binary (upgrade only, no downgrade); back up the old binary and configuration before replacing, and run `check` before restarting the service.
 
@@ -57,16 +57,18 @@ The configuration structure follows sing-box JSON: `inbounds` / `outbounds` / `e
 
 ### Inbounds
 
-socks, http, mixed, shadowsocks (AEAD + 2022, TCP+UDP, plugins), vmess (AEAD, TCP+UDP), vless (TCP+UDP, XUDP, xtls-rprx-vision, mlkem768x25519plus encryption), trojan (TCP+UDP), anytls, naive (H1/H2/H3, padding, UoT v1/v2), hysteria (v1, xplus obfs, TCP+UDP), hysteria2, tuic, shadowtls (v1/v2/v3, detour), snell (v1–v5), mieru (TCP+UDP), tun, tproxy, redirect (the last three are Linux-only).
+socks, http, mixed, shadowsocks (AEAD + 2022, TCP+UDP, plugins), vmess (AEAD, TCP+UDP), vless (TCP+UDP, XUDP, xtls-rprx-vision, mlkem768x25519plus encryption), trojan (TCP+UDP), anytls, naive (H1/H2/H3, padding, UoT v1/v2), hysteria (v1, xplus obfs, TCP+UDP), hysteria2, tuic, shadowtls (v1/v2/v3, detour), snell (v1–v5, v6 approximation — see Known Limitations), mieru (TCP+UDP), tun, tproxy, redirect (the last three are Linux-only).
 
 ### Outbounds
 
-direct, block, dns, selector, urltest, socks, http, shadowsocks (AEAD + 2022 TCP+UDP, simple-obfs / v2ray-plugin), vmess (AEAD, TCP+UDP), vless (TCP+UDP, XUDP, vision, encryption), trojan (TCP+UDP), anytls, naive (H2/H3, padding, UoT v1/v2), hysteria (v1, xplus obfs, TCP+UDP), hysteria2, tuic, shadowtls (v1/v2/v3), snell (v1–v5), mieru (TCP+UDP), masque (CONNECT-UDP / CONNECT-TCP / CONNECT-IP), wireguard, openvpn, psiphon.
+direct, block, dns, selector, urltest, socks, http, shadowsocks (AEAD + 2022 TCP+UDP, simple-obfs / v2ray-plugin), vmess (AEAD, TCP+UDP), vless (TCP+UDP, XUDP, vision, encryption), trojan (TCP+UDP), anytls, naive (H2/H3, padding, UoT v1/v2), hysteria (v1, xplus obfs, TCP+UDP), hysteria2, tuic, shadowtls (v1/v2/v3), snell (v1–v5, v6 approximation), mieru (TCP+UDP), ssh, masque (CONNECT-UDP / CONNECT-TCP / CONNECT-IP), wireguard, openvpn, psiphon.
 
 - **openvpn**: UDP/TCP transport, client certificates, AES-CBC+HMAC-SHA1 and AES-GCM data channels, TAP mode (DHCP/ARP); field-tested against SoftEther/VPN Gate TCP nodes. Long-lived sessions may expire and require restarting the process to recover; automatic keepalive/reconnection is not yet implemented.
 - **psiphon**: official server list, egress region `egress_region`, parallel multi-instance support (independent instances per tag, capable of connecting to different countries simultaneously); protocols OSSH / TLS-OSSH / unfronted meek / meek-HTTPS, UDP via udpgw. fronted meek / inproxy are not integrated.
 - Outbound `detour` is only supported for shadowsocks / shadowtls / snell / mieru / naive (TCP/H2 only; QUIC+detour returns an error); specifying it on other types returns an error.
-- tailscale endpoint is not implemented.
+- **ssh** outbound: TCP-only, password/private-key auth, host-key verification; loopback-tested, interop against OpenSSH sshd not yet verified. Empty algorithm lists use russh defaults rather than Go x/crypto/ssh defaults (labelled approximation).
+- **hysteria2**: masquerade (file/proxy/string), port hopping (`server_ports`/`hop_interval`), and Realm rendezvous are wired and loopback-tested; approximations and interop gaps are listed under Known Limitations. Brutal congestion control in v0.4.13 is this kernel's own approximation, not yet a 1:1 port of upstream sing-quic Brutal (see Unreleased).
+- tailscale endpoint is not implemented (explicit error).
 
 ### Transports & TLS
 
@@ -76,17 +78,18 @@ direct, block, dns, selector, urltest, socks, http, shadowsocks (AEAD + 2022 TCP
 
 ### Routing & DNS
 
-- Routing: sniff / resolve / hijack-dns actions, logical rules, binary `.srs` rule sets, remote http/https rule sets.
-- DNS: local, udp (including TC fallback to TCP), tcp, tls (DoT), https (DoH), fakeip (IPv4 only), and 4 strategies.
+- Routing: sniff / resolve / hijack-dns actions, logical rules, binary `.srs` rule sets, remote http/https rule sets, process matchers (Linux-only, procfs-based approximation).
+- DNS: local, udp (including TC fallback to TCP), tcp, tls (DoT), https (DoH), quic (DoQ) and h3 (DoH3) wired with interop pending, fakeip (IPv4 only), DNS rules and response cache, and 4 strategies. DHCP/mDNS DNS types are explicit errors.
+- Experimental: Clash API subset (REST + WebSocket traffic/logs/connections, Bearer secret, external UI) and `cache_file` persistence (this kernel's JSON format, not upstream bbolt; `store_rdrc` is an explicit error).
 
 ## Known Limitations
 
 Principle: unsupported features return explicit errors rather than being silently ignored or producing faked results.
 
 - **Not interoperability-tested against upstream**: vless XUDP (`cmd=3`, Mux.Cool UDP subset; loopback-tested only; GlobalID is random per outbound session / echoed inbound without cross-connection reuse; `packetaddr`, general mux, and VMess XUDP remain explicit errors), hysteria (v1) against official sing-box / hysteria v1 binaries (loopback-tested only; congestion control uses this kernel's Brutal-like approximation, not official Brutal; port hopping `server_ports`/`hop_interval` and array-form `network` return explicit errors), shadowtls / snell / mieru against official binaries, masque against real servers, `.srs` against officially generated files, `generate ech-keypair` serialization, psiphon udpgw against official servers, and openvpn against standard OpenVPN servers (including tls-crypt).
-- **Protocol gaps**: snell v6, mieru traffic_pattern, vless multiplex, v2ray-plugin mux/quic, anytls multi-stream per session, wireguard multiple peers in parallel.
+- **Protocol gaps / approximations**: snell v6 wire format is a self-consistent approximation (official format is proprietary; not interop-verified against snell-server/Surge), mieru traffic_pattern, vless multiplex, v2ray-plugin mux/quic, anytls multi-stream per session, wireguard multiple peers in parallel, Chrome QUIC parrot and uTLS shaping (not JA3/JA4-equivalent), masquerade size caps and HTTP/1.1 proxy mode, port-hopping `hop_interval` below 5s clamped to 5s, XUDP Mux.Cool subset. See `docs/FEATURE-GAP.md` for the full labelled list.
 - **Vision 0x02 direct**: implemented bidirectionally for plain TLS and REALITY over raw TCP; stays at 0x01 when using vless encryption or non-TCP transports, and explicitly errors if 0x02 is received.
-- **ECH is not supported**.
+- **ECH**: client-side static PEM config wired for TCP/QUIC/naive (RFC 9180 HPKE); server-side ECH decryption, dynamic DNS HTTPS-RR fetch, and combinations with uTLS/REALITY are explicit errors; upstream interop pending.
 - **uTLS is best-effort rustls shaping, not a browser fingerprint.** `tls.utls.fingerprint` (including `chrome`) does **not** produce a Chrome-identical ClientHello and does **not** claim JA3/JA4 equivalence with any browser:
 
   | Aspect | Status |
@@ -100,12 +103,16 @@ Principle: unsupported features return explicit errors rather than being silentl
   | QUIC / REALITY / shadowtls transports | shaping not applied; one-time warning, standard rustls ClientHello |
 
   On plain TLS, shaping is per-profile cipher-suite, key-exchange group, and protocol-version order plus default ALPN, with a one-time warning per fingerprint stating it is not JA3/JA4-equivalent. HTTP/1.1-only transports `ws`/`httpupgrade`/`xhttp` pin `http/1.1` ALPN when no explicit ALPN is set.
-- **REALITY** does not mimic dest ServerHello/packet lengths, does not spider on authentication failure, and has no ML-DSA-65.
-- **Routing/DNS**: matchers without metadata sources such as process/wifi/network_type do not match; no `dns.rules`, no DNS cache; remote rule sets have no `download_detour`; no Clash API / experimental control interface, so selector cannot be dynamically switched via API.
+- **REALITY** does not mimic dest ServerHello/flight lengths; `spider_x` is a single-GET HTTP/1.1 approximation of Xray's crawler; ML-DSA-65 is an explicit error.
+- **Routing/DNS**: package/Wi-Fi/network_type matchers are explicit errors; process matchers are Linux-only; remote rule sets have no `download_detour`. V2Ray QUIC transport and gVisor/mixed TUN stacks are explicit errors.
 - **Transparent proxy**: tun/tproxy/redirect are Linux-only and have not been fully verified in a real root/routing environment; tun TCP is a minimal userspace state machine.
 - **Shadowsocks 2022 multi-user / multi-layer**: single-layer multi-user (inbound `password`=iPSK + `users[]` uPSK) for `2022-blake3-aes-128/256-gcm` (chacha multi-user is an explicit error), and multi-layer relay via inbound `destinations[]` (`password`=iPSK1, destinations carry iPSK2 to the final server; client password `iPSK1:iPSK2:uPSK`). `users`+`destinations` combined, a chain inside `users[].password`, destinations on classic/chacha methods, destinations on an outbound, and plugin+destinations are explicit config errors. Not a claim of full sing-box alignment: `managed`/SSM dynamic users are not implemented, and interop of the relay path against official sing-box 1.14.11 was not re-verified in this change (loopback-tested only).
 - **TUN**: unsupported upstream parameters (`strict_route`, `stack=gvisor/mixed`, `auto_redirect`, `multi_queue`, `netns`, `*_uid`/`*_interface`/`*_package` filters, `route_*_set`, `iproute2_table/rule_index`, non-empty `platform`, and unknown fields) are loud config errors naming the parameter. On SIGTERM/SIGINT, `serve_tun` best-effort deletes installed routes and downs the link via a process registry; SIGKILL cannot clean up (routes via the tun device vanish with it, exclude routes may remain). DNS hijack divergence: traffic to a `dns_hijack_addrs` address on port 53 is answered by `router.dns_client()` before route rules are consulted (TCP and UDP), bypassing route rules; non-hijack TUN traffic goes through `router.route`/`route_decision` (which still supports route-level `hijack-dns` for UDP).
 - **Configuration generation script notice**: if an external script is used to regenerate the configuration, manually added inbounds/outbounds (such as psiphon, openvpn, or extra port inbounds) may be overwritten and lost; verify the full inbound list after generation before restarting.
+
+## Unreleased (not in v0.4.13)
+
+The following are implemented on development branches and under review, but are **not** part of the v0.4.13 release and must not be assumed available in the published binaries: a 1:1 port of upstream sing-quic Brutal congestion control for hysteria2, WARP split-stack outbounds (native/WARP IPv4+IPv6 combinations), an embedded Tor outbound, and PPP/MS-SSTP inbound+outbound. This section will move into Features only when a release containing them is published.
 
 ## Build & Release
 
