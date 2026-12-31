@@ -145,13 +145,13 @@ packet counting**:
 - Outbound port hopping (`server_ports` / `hop_interval` /
   `hop_interval_max`) is wired in `src/quic_proto.rs` (`HopSocket`,
   outbound-only; inbound non-zero values loud-fail while explicit zero
-  values `""`/`[]` are accepted). Approximations vs upstream sing-box:
-  `hop_interval` below 5s is clamped to 5s (matching mihomo's 5s floor),
-  incoming packet source ports from the peer IP are rewritten back to
-  the initial peer port so quinn does not treat hops as path migration
-  (matching upstream udphop `ReadFrom`), and the EPERM connected-peer
-  fallback socket cache is capped at 8 peers on hopping clients to bound
-  fd usage.
+  values `""`/`[]` are accepted). Alignment/approximations vs upstream sing-box:
+  `hop_interval`/`hop_interval_max` below 5s are rejected (matching upstream
+  `sing-quic/hysteria.NewHopConn`'s 5s floor), incoming packet source ports
+  from the peer IP are rewritten back to the initial peer port so quinn does
+  not treat hops as path migration (matching upstream udphop `ReadFrom`), and
+  the EPERM connected-peer fallback socket cache is capped at 16 peers with
+  idle TTL and atomic active-peer protection on hopping clients.
 - Inbound `masquerade` (`file`, `proxy`, `string`, and string URL
   shorthands) is implemented for HTTP/3 responses on unauthenticated/failed-auth
   requests (approximations: `file` mode is Unix-only at serve startup /

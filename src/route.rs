@@ -35,7 +35,7 @@
 //!   on DNS resolution failure we log a warning and retain the original domain rather than
 //!   failing the route (minor divergence from official sing-box depending on error policy).
 //! - `remote` rule_set: `download_detour` returns an explicit unsupported error; ETag /
-//!   on-disk cache file is not implemented.
+//!   bbolt `rule_set` on-disk cache persistence is wired when `experimental.cache_file` is enabled.
 //! - Process rules require Linux procfs access to the source socket and process
 //!   (`/proc/net/*` + `/proc/<pid>/fd` + `/proc/<pid>/exe`, offloaded via
 //!   `spawn_blocking` with a bounded short-TTL inode cache and a global concurrency cap
@@ -3483,10 +3483,6 @@ fn read_all_bounded<R: Read>(reader: &mut R, limit: usize) -> Result<Vec<u8>> {
 /// bounded to `max_body_bytes`. Used by `clash_api` external UI auto-download.
 pub(crate) fn fetch_http_url_blocking(url: &str, max_body_bytes: usize) -> Result<Vec<u8>> {
     fetch_url_blocking_bounded(url, false, max_body_bytes)
-}
-
-fn fetch_url_blocking(url: &str, tls_insecure: bool) -> Result<Vec<u8>> {
-    fetch_url_blocking_bounded(url, tls_insecure, MAX_HTTP_BODY_BYTES)
 }
 
 fn fetch_url_blocking_bounded(

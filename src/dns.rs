@@ -3442,25 +3442,35 @@ impl DnsClient {
                     )
                     .await;
             }
-            // MatchNeedsAddressFilter: check RDRC first, then query rule's server and filter returned IPs.
-            let rdrc_info = if let DnsRuleAction::Route { server_idx, .. } = &rule.action {
-                let sv = &self.servers[*server_idx];
-                let qt = qtype_hint.unwrap_or(QTYPE_A);
-                let scope = Self::rdrc_scope_for_server(sv, egress_scope);
-                if self.rdrc.is_rejected(&sv.tag, qt, &norm_host, &scope) {
-                    tracing::debug!(
-                        host = %norm_host,
-                        server = %sv.tag,
-                        "dns response rejected: cached (RDRC)"
-                    );
-                    continue;
+            // MatchNeedsAddressFilter: check RDRC first (unless caching is disabled),
+            // then query rule's server and filter returned IPs.
+            let rdrc_info = if let DnsRuleAction::Route {
+                server_idx,
+                disable_cache: rule_disable_cache,
+                ..
+            } = &rule.action
+            {
+                if !(self.cache.disable_cache || caller_disable_cache || *rule_disable_cache) {
+                    let sv = &self.servers[*server_idx];
+                    let qt = qtype_hint.unwrap_or(QTYPE_A);
+                    let scope = Self::rdrc_scope_for_server(sv, egress_scope);
+                    if self.rdrc.is_rejected(&sv.tag, qt, &norm_host, &scope) {
+                        tracing::debug!(
+                            host = %norm_host,
+                            server = %sv.tag,
+                            "dns response rejected: cached (RDRC)"
+                        );
+                        continue;
+                    }
+                    Some((sv.tag.as_str(), qt, scope))
+                } else {
+                    None
                 }
-                Some((sv.tag.as_str(), qt, scope))
             } else {
                 None
             };
             let res = self
-                .exec_lookup_action(
+                .exec_lookup_action_deferred(
                     &rule.action,
                     host,
                     &norm_host,
@@ -3468,13 +3478,17 @@ impl DnsClient {
                     caller_disable_cache,
                     egress_scope,
                     forbid_local_fallback,
+                    true,
                 )
                 .await;
-            let ips = match res {
+            let (ips, pending_cache) = match res {
                 Ok(v) => v,
-                Err(_) => Vec::new(),
+                Err(_) => (Vec::new(), None),
             };
             if self.eval_rule_response_ips(idx, &match_ctx, &ips) {
+                if let Some((ckey, tag, ttl)) = pending_cache {
+                    self.cache.put_lookup_tagged(ckey, tag, ips.clone(), ttl);
+                }
                 return if ips.is_empty() {
                     Err(anyhow!("dns address filter accepted empty result for {host}"))
                 } else {
@@ -3571,23 +3585,32 @@ impl DnsClient {
                     )
                     .await;
             }
-            let rdrc_info = if let DnsRuleAction::Route { server_idx, .. } = &rule.action {
-                let sv = &self.servers[*server_idx];
-                let scope = Self::rdrc_scope_for_server(sv, egress_scope);
-                if self.rdrc.is_rejected(&sv.tag, qtype, norm_host, &scope) {
-                    tracing::debug!(
-                        host = %norm_host,
-                        server = %sv.tag,
-                        "dns response rejected: cached (RDRC)"
-                    );
-                    continue;
+            let rdrc_info = if let DnsRuleAction::Route {
+                server_idx,
+                disable_cache: rule_disable_cache,
+                ..
+            } = &rule.action
+            {
+                if !(self.cache.disable_cache || caller_disable_cache || *rule_disable_cache) {
+                    let sv = &self.servers[*server_idx];
+                    let scope = Self::rdrc_scope_for_server(sv, egress_scope);
+                    if self.rdrc.is_rejected(&sv.tag, qtype, norm_host, &scope) {
+                        tracing::debug!(
+                            host = %norm_host,
+                            server = %sv.tag,
+                            "dns response rejected: cached (RDRC)"
+                        );
+                        continue;
+                    }
+                    Some((sv.tag.as_str(), scope))
+                } else {
+                    None
                 }
-                Some((sv.tag.as_str(), scope))
             } else {
                 None
             };
             let res = self
-                .exec_lookup_action(
+                .exec_lookup_action_deferred(
                     &rule.action,
                     host,
                     norm_host,
@@ -3595,13 +3618,17 @@ impl DnsClient {
                     caller_disable_cache,
                     egress_scope,
                     forbid_local_fallback,
+                    true,
                 )
                 .await;
-            let ips = match res {
+            let (ips, pending_cache) = match res {
                 Ok(v) => v,
-                Err(_) => Vec::new(),
+                Err(_) => (Vec::new(), None),
             };
             if self.eval_rule_response_ips(idx, &match_ctx, &ips) {
+                if let Some((ckey, tag, ttl)) = pending_cache {
+                    self.cache.put_lookup_tagged(ckey, tag, ips.clone(), ttl);
+                }
                 return if ips.is_empty() {
                     Err(anyhow!("dns address filter accepted empty result for {host}"))
                 } else {
@@ -3640,6 +3667,32 @@ impl DnsClient {
         egress_scope: &str,
         forbid_local_fallback: bool,
     ) -> Result<Vec<IpAddr>> {
+        self.exec_lookup_action_deferred(
+            action,
+            host,
+            norm_host,
+            caller_strat,
+            caller_disable_cache,
+            egress_scope,
+            forbid_local_fallback,
+            false,
+        )
+        .await
+        .map(|(ips, _)| ips)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn exec_lookup_action_deferred(
+        &self,
+        action: &DnsRuleAction,
+        host: &str,
+        norm_host: &str,
+        caller_strat: Option<&str>,
+        caller_disable_cache: bool,
+        egress_scope: &str,
+        forbid_local_fallback: bool,
+        defer_cache: bool,
+    ) -> Result<(Vec<IpAddr>, Option<(LookupCacheKey, String, u32)>)> {
         match action {
             DnsRuleAction::Reject {
                 method,
@@ -3671,7 +3724,7 @@ impl DnsClient {
                 }
                 let ips: Vec<IpAddr> = pred.answer.iter().filter_map(|rr| rr.ip).collect();
                 let strat = caller_strat.unwrap_or(self.default_strategy.as_str());
-                apply_strategy(ips, strat, host)
+                Ok((apply_strategy(ips, strat, host)?, None))
             }
             DnsRuleAction::Route {
                 server_idx,
@@ -3695,7 +3748,7 @@ impl DnsClient {
                         .as_deref()
                         .unwrap_or(self.default_strategy.as_str()),
                 };
-                self.lookup_on_server(
+                self.lookup_on_server_inner(
                     sv,
                     host,
                     norm_host,
@@ -3705,6 +3758,7 @@ impl DnsClient {
                     client_subnet.as_ref(),
                     egress_scope,
                     forbid_local_fallback,
+                    defer_cache,
                 )
                 .await
             }
@@ -3820,6 +3874,36 @@ impl DnsClient {
         egress_scope: &str,
         forbid_direct: bool,
     ) -> Result<Vec<IpAddr>> {
+        self.lookup_on_server_inner(
+            sv,
+            host,
+            norm_host,
+            strategy,
+            disable_cache,
+            rewrite_ttl,
+            rule_ecs,
+            egress_scope,
+            forbid_direct,
+            false,
+        )
+        .await
+        .map(|(ips, _)| ips)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn lookup_on_server_inner(
+        &self,
+        sv: &DnsServer,
+        host: &str,
+        norm_host: &str,
+        strategy: &str,
+        disable_cache: bool,
+        rewrite_ttl: Option<u32>,
+        rule_ecs: Option<&ClientSubnet>,
+        egress_scope: &str,
+        forbid_direct: bool,
+        defer_cache: bool,
+    ) -> Result<(Vec<IpAddr>, Option<(LookupCacheKey, String, u32)>)> {
         let eff_ecs = rule_ecs
             .or(sv.client_subnet.as_ref())
             .or(self.client_subnet.as_ref());
@@ -3836,9 +3920,13 @@ impl DnsClient {
             rewrite_ttl,
             effective_scope,
         );
-        if use_cache {
+        // When `defer_cache` is set (address-filter rule) and `independent_cache`
+        // is false, do not read from the shared unkeyed cache (which may hold a
+        // fallback server's accepted answer), and defer cache insertion until
+        // after the address filter accepts the response.
+        if use_cache && (!defer_cache || self.cache.independent_cache) {
             if let Some(cached) = self.cache.get_lookup(&cache_key) {
-                return Ok(cached);
+                return Ok((cached, None));
             }
         }
 
@@ -3852,10 +3940,13 @@ impl DnsClient {
             let ttl = rewrite_ttl
                 .or(upstream_ttl)
                 .unwrap_or(DEFAULT_CACHE_TTL_SECS);
+            if defer_cache {
+                return Ok((ips, Some((cache_key, sv.tag.clone(), ttl))));
+            }
             self.cache
                 .put_lookup_tagged(cache_key, sv.tag.clone(), ips.clone(), ttl);
         }
-        Ok(ips)
+        Ok((ips, None))
     }
 
     /// Forward a raw DNS query packet through `dns.rules[]` (or default server)
@@ -3960,7 +4051,9 @@ impl DnsClient {
                         return Ok(build_rcode_response(query, q_end, RCODE_NXDOMAIN));
                     }
                     let sv = &self.servers[*server_idx];
-                    let rdrc_scope = if pre == PreMatchResult::MatchNeedsAddressFilter {
+                    let rdrc_scope = if pre == PreMatchResult::MatchNeedsAddressFilter
+                        && !(self.cache.disable_cache || *disable_cache)
+                    {
                         let scope = Self::rdrc_scope_for_server(sv, &egress_scope);
                         if self.rdrc.is_rejected(&sv.tag, qtype, &qname, &scope) {
                             tracing::debug!(
@@ -3974,8 +4067,9 @@ impl DnsClient {
                     } else {
                         None
                     };
-                    let resp = self
-                        .exchange_on_server(
+                    let defer_cache = pre == PreMatchResult::MatchNeedsAddressFilter;
+                    let (resp, pending_cache) = self
+                        .exchange_on_server_inner(
                             sv,
                             query,
                             &qname,
@@ -3988,6 +4082,7 @@ impl DnsClient {
                             ctx,
                             forbid_local_fallback,
                             &egress_scope,
+                            defer_cache,
                         )
                         .await?;
                     if pre == PreMatchResult::MatchDirect {
@@ -3995,6 +4090,9 @@ impl DnsClient {
                     }
                     let ips = parse_response(&resp).unwrap_or_default();
                     if self.eval_rule_response_ips(idx, &match_ctx, &ips) {
+                        if let Some((wkey, tag, ttl)) = pending_cache {
+                            self.cache.put_wire_tagged(wkey, tag, resp.clone(), ttl);
+                        }
                         return Ok(resp);
                     }
                     if let Some(scope) = rdrc_scope {
@@ -4045,6 +4143,42 @@ impl DnsClient {
         forbid_local_fallback: bool,
         egress_scope: &str,
     ) -> Result<Vec<u8>> {
+        self.exchange_on_server_inner(
+            sv,
+            query,
+            qname,
+            qtype,
+            qclass,
+            q_end,
+            rule_disable_cache,
+            rewrite_ttl,
+            rule_ecs,
+            ctx,
+            forbid_local_fallback,
+            egress_scope,
+            false,
+        )
+        .await
+        .map(|(resp, _)| resp)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn exchange_on_server_inner(
+        &self,
+        sv: &DnsServer,
+        query: &[u8],
+        qname: &str,
+        qtype: u16,
+        qclass: u16,
+        q_end: usize,
+        rule_disable_cache: bool,
+        rewrite_ttl: Option<u32>,
+        rule_ecs: Option<&ClientSubnet>,
+        ctx: &crate::core::DialContext,
+        forbid_local_fallback: bool,
+        egress_scope: &str,
+        defer_cache: bool,
+    ) -> Result<(Vec<u8>, Option<(WireCacheKey, String, u32)>)> {
         self.check_tunnel_dns_server(sv, forbid_local_fallback)?;
 
         let eff_ecs = rule_ecs
@@ -4078,7 +4212,7 @@ impl DnsClient {
             flags & 0x0010 != 0, // CD
             wire_scope,
         );
-        if use_cache {
+        if use_cache && (!defer_cache || self.cache.independent_cache) {
             if let Some((mut cached, age)) = self.cache.get_wire(&wire_key) {
                 if cached.len() >= 2 {
                     cached[0] = query[0];
@@ -4092,7 +4226,7 @@ impl DnsClient {
                     }
                 }
                 decrement_response_ttls(&mut cached, age.as_secs());
-                return Ok(cached);
+                return Ok((cached, None));
             }
         }
 
@@ -4264,6 +4398,9 @@ impl DnsClient {
                 // (rewrite_ttl, when set, is the operator's explicit TTL).
                 if rcode == RCODE_NOERROR as u16 && !truncated {
                     if let Some(ttl) = rewrite_ttl.or(min_ttl) {
+                        if defer_cache {
+                            return Ok((resp, Some((wire_key, sv.tag.clone(), ttl))));
+                        }
                         self.cache
                             .put_wire_tagged(wire_key, sv.tag.clone(), resp.clone(), ttl);
                     }
@@ -4271,7 +4408,7 @@ impl DnsClient {
             }
         }
 
-        Ok(resp)
+        Ok((resp, None))
     }
 
     pub fn reverse_fakeip(&self, ip: IpAddr) -> Option<String> {
@@ -7279,7 +7416,7 @@ mod tests {
         let client = DnsClient::new(&cfg).unwrap();
 
         let ip1 = client.lookup("example.com").await.unwrap();
-        assert_eq!(ip1, vec![IpAddr::V4(Ipv4Addr::new(198, 18, 0, 1))]);
+        assert_eq!(ip1, vec![IpAddr::V4(Ipv4Addr::new(198, 18, 0, 2))]);
         assert!(client.is_fakeip(ip1[0]));
         assert_eq!(
             client.reverse_fakeip(ip1[0]).as_deref(),
@@ -7292,7 +7429,7 @@ mod tests {
 
         // Different host gets next IP.
         let ip2 = client.lookup("other.org").await.unwrap();
-        assert_eq!(ip2, vec![IpAddr::V4(Ipv4Addr::new(198, 18, 0, 2))]);
+        assert_eq!(ip2, vec![IpAddr::V4(Ipv4Addr::new(198, 18, 0, 3))]);
         assert_eq!(client.reverse_fakeip(ip2[0]).as_deref(), Some("other.org"));
 
         // Outside range is not fakeip.
@@ -7571,7 +7708,7 @@ mod tests {
         let resp = client.exchange(&q).await.unwrap();
         assert_eq!(&resp[0..2], &[0xCA, 0xFE]);
         let ips = parse_response(&resp).unwrap();
-        assert_eq!(ips, vec![IpAddr::V4(Ipv4Addr::new(198, 18, 0, 1))]);
+        assert_eq!(ips, vec![IpAddr::V4(Ipv4Addr::new(198, 18, 0, 2))]);
         assert_eq!(
             client.reverse_fakeip(ips[0]).as_deref(),
             Some("fake.example.com")
@@ -7741,13 +7878,13 @@ mod tests {
 
         // Route to fakeip via lookup & exchange.
         let ips = client.lookup("fake.example").await.unwrap();
-        assert_eq!(ips, vec![IpAddr::V4(Ipv4Addr::new(198, 18, 0, 1))]);
+        assert_eq!(ips, vec![IpAddr::V4(Ipv4Addr::new(198, 18, 0, 2))]);
         let q = build_query(0x1001, "fake.example", QTYPE_A).unwrap();
         let resp = client.exchange(&q).await.unwrap();
         assert_eq!(&resp[0..2], &[0x10, 0x01]);
         assert_eq!(
             parse_response(&resp).unwrap(),
-            vec![IpAddr::V4(Ipv4Addr::new(198, 18, 0, 1))]
+            vec![IpAddr::V4(Ipv4Addr::new(198, 18, 0, 2))]
         );
 
         // Reject default: REFUSED (rcode=5) in exchange, Err in lookup.
@@ -10032,13 +10169,13 @@ mod tests {
 
         let cfg = json!({
             "dns": {
-                "disable_cache": true,
                 "servers": [
                     {"tag": "p1", "type": "tcp", "server": "127.0.0.1", "server_port": p1_port},
                     {"tag": "fb", "type": "tcp", "server": "127.0.0.1", "server_port": fb_port}
                 ],
                 "rules": [
-                    {"ip_cidr": ["1.2.3.4/32"], "client_subnet": "1.2.3.0/24", "server": "p1"}
+                    {"ip_cidr": ["1.2.3.4/32"], "client_subnet": "1.2.3.0/24", "server": "p1"},
+                    {"domain": ["blocked.test"], "server": "fb", "disable_cache": true}
                 ],
                 "final": "fb"
             },
@@ -10162,5 +10299,109 @@ mod tests {
         assert_eq!(snap.len(), 1);
         assert_eq!(snap[0].server_tag, "p1");
         assert_eq!(snap[0].key, b"\x00\x01pub.test.");
+    }
+
+    #[tokio::test]
+    async fn rdrc_rejected_response_never_pollutes_shared_dns_cache() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        async fn spawn_tcp_dns(
+            answer: Ipv4Addr,
+            hits: Arc<AtomicUsize>,
+        ) -> (u16, tokio::task::JoinHandle<()>) {
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = l.local_addr().unwrap().port();
+            let h = tokio::spawn(async move {
+                loop {
+                    let Ok((mut s, _)) = l.accept().await else {
+                        break;
+                    };
+                    let hits = Arc::clone(&hits);
+                    tokio::spawn(async move {
+                        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                        let mut len_buf = [0u8; 2];
+                        if s.read_exact(&mut len_buf).await.is_err() {
+                            return;
+                        }
+                        let n = u16::from_be_bytes(len_buf) as usize;
+                        let mut req = vec![0u8; n];
+                        if s.read_exact(&mut req).await.is_err() {
+                            return;
+                        }
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        let Ok((_, _, _, q_end)) = parse_dns_query_details(&req) else {
+                            return;
+                        };
+                        let resp =
+                            build_synthetic_response_ttl(&req, q_end, &[IpAddr::V4(answer)], 1, 600);
+                        let mut framed = Vec::with_capacity(2 + resp.len());
+                        framed.extend_from_slice(&(resp.len() as u16).to_be_bytes());
+                        framed.extend_from_slice(&resp);
+                        let _ = s.write_all(&framed).await;
+                    });
+                }
+            });
+            (port, h)
+        }
+
+        let p1_hits = Arc::new(AtomicUsize::new(0));
+        let fb_hits = Arc::new(AtomicUsize::new(0));
+        let (p1_port, t_p1) = spawn_tcp_dns(Ipv4Addr::new(5, 6, 7, 8), Arc::clone(&p1_hits)).await;
+        let (fb_port, t_fb) = spawn_tcp_dns(Ipv4Addr::new(8, 8, 8, 8), Arc::clone(&fb_hits)).await;
+
+        // independent_cache defaults to false (shared server_key = "")!
+        let cfg = serde_json::json!({
+            "dns": {
+                "servers": [
+                    {"tag": "p1", "type": "tcp", "server": "127.0.0.1", "server_port": p1_port},
+                    {"tag": "fb", "type": "tcp", "server": "127.0.0.1", "server_port": fb_port}
+                ],
+                "rules": [
+                    {"ip_cidr": ["1.2.3.4/32"], "server": "p1"}
+                ],
+                "final": "fb"
+            },
+            "outbounds": [{"type": "direct", "tag": "direct"}],
+            "route": {"final": "direct"}
+        });
+        let eng = crate::engine::Engine::new(&cfg).unwrap();
+        let dns = eng.router.dns_client();
+        dns.configure_rdrc(Duration::from_secs(3600), true);
+
+        // 1. Wire exchange: p1's rejected 5.6.7.8 must NOT pollute shared cache; fb's 8.8.8.8 wins!
+        let q = build_query(0x3344, "rej-wire.test", QTYPE_A).unwrap();
+        let r1 = dns.exchange(&q).await.unwrap();
+        assert_eq!(
+            parse_response(&r1).unwrap(),
+            vec![IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))]
+        );
+        assert_eq!(p1_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(fb_hits.load(Ordering::SeqCst), 1);
+
+        // Snapshot must contain ONLY fb's accepted response, never p1's rejected response.
+        let snap = dns.dns_cache_snapshot_bbolt();
+        assert_eq!(snap.len(), 1, "only fb's accepted answer should be cached");
+        assert_eq!(snap[0].subbucket, b"fb");
+
+        // 2. Lookup path (separate domain): p1's rejected 5.6.7.8 must NOT pollute shared lookup cache!
+        let ips = dns
+            .lookup_with("rej-lookup.test", None, "ipv4_only")
+            .await
+            .unwrap();
+        assert_eq!(ips, vec![IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))]);
+        assert_eq!(p1_hits.load(Ordering::SeqCst), 2);
+        assert_eq!(fb_hits.load(Ordering::SeqCst), 2);
+
+        // 3. Second lookup hits RDRC (skips p1) and returns cached fb answer (fb_hits stays 2).
+        let ips2 = dns
+            .lookup_with("rej-lookup.test", None, "ipv4_only")
+            .await
+            .unwrap();
+        assert_eq!(ips2, vec![IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))]);
+        assert_eq!(p1_hits.load(Ordering::SeqCst), 2);
+        assert_eq!(fb_hits.load(Ordering::SeqCst), 2);
+
+        t_p1.abort();
+        t_fb.abort();
     }
 }

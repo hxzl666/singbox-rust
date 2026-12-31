@@ -43,6 +43,12 @@ jobs:
         env:
           UPSTREAM_BIN: /tmp/sing-box-1.14.11-linux-amd64/sing-box
         run: set -o pipefail; python3 tests/interop/check_matrix.py 2>&1 | tee /tmp/check-matrix.log
+      - name: cache_file bbolt bidirectional interop vs upstream
+        if: always()
+        env:
+          RUST_BIN: ./target/debug/sing-box
+          UPSTREAM_BIN: /tmp/sing-box-1.14.11-linux-amd64/sing-box
+        run: set -o pipefail; python3 tests/interop/cache_bbolt_interop.py --strict 2>&1 | tee /tmp/cache-bbolt-interop.log
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -52,6 +58,7 @@ jobs:
             /tmp/interop.log
             /tmp/ss2022-udp-interop.log
             /tmp/check-matrix.log
+            /tmp/cache-bbolt-interop.log
             /tmp/singbox-interop-test/*.log
             /tmp/singbox-ss2022-udp-interop/*.log
           if-no-files-found: ignore

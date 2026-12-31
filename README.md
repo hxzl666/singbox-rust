@@ -79,8 +79,8 @@ direct, block, dns, selector, urltest, socks, http, shadowsocks (AEAD + 2022 TCP
 ### Routing & DNS
 
 - Routing: sniff / resolve / hijack-dns actions, logical rules, binary `.srs` rule sets, remote http/https rule sets, process matchers (Linux-only, procfs-based approximation).
-- DNS: local, udp (including TC fallback to TCP), tcp, tls (DoT), https (DoH), quic (DoQ) and h3 (DoH3) wired with interop pending, fakeip (IPv4 only), DNS rules and response cache, and 4 strategies. DHCP/mDNS DNS types are explicit errors.
-- Experimental: Clash API subset (REST + WebSocket traffic/logs/connections, Bearer secret, external UI) and `cache_file` persistence (this kernel's JSON format, not upstream bbolt; `store_rdrc` is an explicit error).
+- DNS: local, udp (including TC fallback to TCP), tcp, tls (DoT), https (DoH), quic (DoQ) and h3 (DoH3) wired with interop pending, fakeip (IPv4/IPv6), DNS rules and response cache, and 4 strategies. DHCP/mDNS DNS types are explicit errors.
+- Experimental: Clash API subset (REST + WebSocket traffic/logs/connections, Bearer secret, external UI) and upstream-compatible bbolt v2 `cache_file` persistence (`selected`, `clash_mode`, FakeIP v4/v6 + `fakeip_metadata`, `store_dns`, `store_rdrc`/`rdrc_timeout`, and remote `rule_set` ETag caching, with automatic legacy JSON migration).
 
 ## Known Limitations
 

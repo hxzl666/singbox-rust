@@ -3054,7 +3054,7 @@ mod tests {
         let resp = &ip.payload[8..];
         assert_eq!(&resp[0..2], &[0x55, 0xAA]);
         let ips = crate::dns::parse_response(resp).unwrap();
-        assert_eq!(ips, vec![IpAddr::V4(Ipv4Addr::new(198, 18, 0, 1))]);
+        assert_eq!(ips, vec![IpAddr::V4(Ipv4Addr::new(198, 18, 0, 2))]);
     }
     struct CountingUdpOutbound {
         dials: Arc<std::sync::atomic::AtomicUsize>,
@@ -4105,7 +4105,7 @@ mod tests {
         let resp = &got[2..2 + rlen];
         assert_eq!(&resp[0..2], &[0x66, 0xBB]);
         let ips = crate::dns::parse_response(resp).unwrap();
-        assert_eq!(ips, vec![IpAddr::V4(Ipv4Addr::new(198, 18, 0, 1))]);
+        assert_eq!(ips, vec![IpAddr::V4(Ipv4Addr::new(198, 18, 0, 2))]);
     }
 
     #[tokio::test]
