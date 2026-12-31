@@ -2708,12 +2708,32 @@ mod tests {
                 resp.msg
             );
 
-            // Server must close the connection cleanly after sending ServerHello(ok=false).
-            let closed = tokio::time::timeout(Duration::from_secs(5), conn.closed()).await;
-            assert!(
-                closed.is_ok(),
-                "server did not close conn for zero-speed ({send_bps}, {recv_bps})"
-            );
+            // Server must close the connection with application code 0 and reason "invalid speed"
+            // after sending ServerHello(ok=false).
+            let close_err = tokio::time::timeout(Duration::from_secs(5), conn.closed())
+                .await
+                .unwrap_or_else(|_| {
+                    panic!(
+                        "server did not close conn for zero-speed ({send_bps}, {recv_bps})"
+                    )
+                });
+            match close_err {
+                quinn::ConnectionError::ApplicationClosed(close) => {
+                    assert_eq!(
+                        close.error_code,
+                        quinn::VarInt::from_u32(0),
+                        "unexpected server close code for zero-speed ({send_bps}, {recv_bps})"
+                    );
+                    assert_eq!(
+                        close.reason.as_ref(),
+                        b"invalid speed",
+                        "unexpected server close reason for zero-speed ({send_bps}, {recv_bps})"
+                    );
+                }
+                other => panic!(
+                    "expected server ApplicationClosed(\"invalid speed\") for zero-speed ({send_bps}, {recv_bps}), got: {other:?}"
+                ),
+            }
         }
 
         srv_task.abort();
@@ -2751,7 +2771,30 @@ mod tests {
                 .encode()
                 .unwrap();
                 send.write_all(&resp).await.unwrap();
-                let _ = tokio::time::timeout(Duration::from_secs(5), conn.closed()).await;
+                let close_err = tokio::time::timeout(Duration::from_secs(5), conn.closed())
+                    .await
+                    .unwrap_or_else(|_| {
+                        panic!(
+                            "mock server timed out waiting for client close on zero-speed ({srv_send_bps}, {srv_recv_bps})"
+                        )
+                    });
+                match close_err {
+                    quinn::ConnectionError::ApplicationClosed(close) => {
+                        assert_eq!(
+                            close.error_code,
+                            quinn::VarInt::from_u32(0),
+                            "unexpected client close code for ({srv_send_bps}, {srv_recv_bps})"
+                        );
+                        assert_eq!(
+                            close.reason.as_ref(),
+                            b"invalid server speed",
+                            "unexpected client close reason for ({srv_send_bps}, {srv_recv_bps})"
+                        );
+                    }
+                    other => panic!(
+                        "expected client ApplicationClosed(\"invalid server speed\") for ({srv_send_bps}, {srv_recv_bps}), got: {other:?}"
+                    ),
+                }
             });
 
             let client = build_outbound(&json!({
