@@ -548,12 +548,12 @@ impl ConnActivity {
 
 /// RAII guard for ConnActivity active stream accounting so early
 /// returns cannot leak `active_streams` and wedge the idle watchdog.
-struct StreamActivityGuard {
+pub(crate) struct StreamActivityGuard {
     activity: Arc<ConnActivity>,
 }
 
 impl StreamActivityGuard {
-    fn new(activity: &Arc<ConnActivity>) -> Self {
+    pub(crate) fn new(activity: &Arc<ConnActivity>) -> Self {
         activity.stream_started();
         Self {
             activity: activity.clone(),

@@ -779,6 +779,10 @@ pub(crate) fn is_http1_only_transport(cfg: &Value) -> bool {
     )
 }
 
+pub(crate) fn is_quic_transport(cfg: &Value) -> bool {
+    matches!(transport_type(cfg).as_deref(), Some("quic"))
+}
+
 fn pin_http1_alpn_for_utls(tls_cfg: &Value) -> Value {
     if !crate::tls_util::tls_enabled(tls_cfg)
         || !crate::tls_util::utls_enabled(tls_cfg)
@@ -819,6 +823,9 @@ pub async fn wrap_client(stream: BoxStream, cfg: &Value, server: &Addr) -> Resul
         Some("http") => crate::transport_http::client(stream, cfg, server).await,
         Some("httpupgrade") => httpupgrade_client(stream, cfg, server).await,
         Some("xhttp") | Some("splithttp") => crate::xhttp::wrap_client(stream, cfg, server).await,
+        Some("quic") => Err(anyhow!(
+            "quic transport runs directly over UDP QUIC and cannot be wrapped over a TCP stream"
+        )),
         Some("grpc") => {
             let service = s_strict(cfg, "service_name", "grpc transport")?
                 .filter(|x| !x.is_empty())
@@ -841,6 +848,9 @@ pub async fn wrap_server(stream: BoxStream, cfg: &Value) -> Result<BoxStream> {
         Some("http") => crate::transport_http::server(stream, cfg).await,
         Some("httpupgrade") => httpupgrade_server(stream, cfg).await,
         Some("xhttp") | Some("splithttp") => crate::xhttp::wrap_server(stream, cfg).await,
+        Some("quic") => Err(anyhow!(
+            "quic transport runs directly over UDP QUIC and cannot be wrapped over a TCP stream"
+        )),
         Some("grpc") => {
             let service = s_strict(cfg, "service_name", "grpc transport")?
                 .filter(|x| !x.is_empty())

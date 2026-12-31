@@ -38,6 +38,7 @@ pub mod tls_util;
 pub mod traffic;
 pub mod transport;
 pub mod transport_http;
+pub mod transport_quic;
 pub mod tun_in;
 pub mod uot;
 pub mod validate;
