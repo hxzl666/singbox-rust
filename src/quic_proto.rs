@@ -1410,7 +1410,7 @@ fn format_hy2_cc_stats_line(
     line
 }
 
-fn spawn_hy2_cc_stats_sampler_to_path(
+pub(crate) fn spawn_hy2_cc_stats_sampler_to_path(
     path: std::path::PathBuf,
     role: &'static str,
     tag: Arc<str>,
@@ -1460,7 +1460,7 @@ fn spawn_hy2_cc_stats_sampler_to_path(
     })
 }
 
-fn spawn_hy2_cc_stats_sampler(
+pub(crate) fn spawn_hy2_cc_stats_sampler(
     role: &'static str,
     tag: Arc<str>,
     conn: &quinn::Connection,

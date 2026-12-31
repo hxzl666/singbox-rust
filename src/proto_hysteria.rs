@@ -23,7 +23,8 @@ use crate::core::{self, Addr, BoxStream, Outbound, OutboundRef, UdpSession};
 use crate::quic_proto::{
     build_client_config, client_config, evict_cached_conn, evict_if_dead, fresh_open_fail,
     listen_addr, log_server_conn_closed, make_endpoint, open_bi_timed, relay_bidi, router_dialers,
-    server_config, shared_open_fail, spawn_auth_deadline, spawn_conn_watchdog, tls_str,
+    server_config, shared_open_fail, spawn_auth_deadline, spawn_conn_watchdog,
+    spawn_hy2_cc_stats_sampler, tls_str,
     transport_config_for, trim_allocator, udp_route_dispatch, udp_route_register,
     udp_route_unregister, validate_server_tls_fields, write_all_timed, BrutalConfig,
     CachedConnState, ConnActivity, Hy2CcState, ObfsKind, TcpDialer, UdpDialer, UdpRoutes, QUIC_MAX_UDP_SESSIONS, QUIC_STREAM_IO_TIMEOUT, QUIC_UDP_IDLE,
@@ -1174,6 +1175,12 @@ impl Hy1Outbound {
         if let Some(cc) = &self.cc {
             cc.set(resp.recv_bps.max(HY1_MIN_SPEED_BPS).saturating_mul(8));
         }
+        spawn_hy2_cc_stats_sampler(
+            "hy1-client",
+            Arc::from(self.tag.as_str()),
+            &conn,
+            self.cc.clone(),
+        );
 
         // 本连接专属 UDP datagram 分发循环（带分片重组）
         let udp_routes: UdpRoutes<u32> = Arc::new(std::sync::Mutex::new(HashMap::new()));
@@ -1513,6 +1520,7 @@ async fn hy1_serve_conn(
     cc.set(negotiated_send_bps.max(HY1_MIN_SPEED_BPS).saturating_mul(8));
     authed.store(true, Ordering::Relaxed);
     activity.touch();
+    spawn_hy2_cc_stats_sampler("hy1-server", tag.clone(), &conn, Some(cc.clone()));
 
     let ok_hello = match (ServerHello {
         ok: true,
@@ -2779,5 +2787,99 @@ mod tests {
                 .unwrap()
                 .unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn hy1_cc_stats_sampler_exports_negotiated_rate_and_cwnd() {
+        let certified = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let cert_pem = certified.cert.pem();
+        let key_pem = certified.key_pair.serialize_pem();
+        let srv_cfg_json = json!({
+            "type": "hysteria",
+            "up": "40 Mbps",
+            "down": "40 Mbps",
+            "tls": {"enabled": true, "certificate": cert_pem, "key": key_pem}
+        });
+        let srv_cc = Hy2CcState::new(0);
+        let (srv_transport, _) = transport_config_for(&srv_cfg_json, true, None).unwrap();
+        let mut srv_transport = srv_transport;
+        srv_transport.congestion_controller_factory(Arc::new(BrutalConfig { cc: srv_cc.clone() }));
+        let mut srv_cfg = server_config(&srv_cfg_json, HY1_DEFAULT_ALPN, "hy1-stats-srv").unwrap();
+        srv_cfg.transport_config(Arc::new(srv_transport));
+
+        let cli_cfg_json = json!({
+            "type": "hysteria",
+            "up": "20 Mbps",
+            "down": "30 Mbps",
+            "tls": {"enabled": true, "insecure": true, "server_name": "localhost"}
+        });
+        let (cli_cfg, cli_cc) = client_config(&cli_cfg_json, HY1_DEFAULT_ALPN, "hy1-stats-cli").unwrap();
+        let cli_cc = cli_cc.unwrap();
+
+        let srv_ep = make_endpoint("127.0.0.1:0".parse().unwrap(), Some(srv_cfg), None).unwrap();
+        let srv_addr = srv_ep.local_addr().unwrap();
+        let cli_ep = make_endpoint("0.0.0.0:0".parse().unwrap(), None, None).unwrap();
+
+        let accept_task = tokio::spawn(async move {
+            let incoming = srv_ep.accept().await.unwrap();
+            incoming.await.unwrap()
+        });
+        let cli_conn = cli_ep
+            .connect_with(cli_cfg, srv_addr, "localhost")
+            .unwrap()
+            .await
+            .unwrap();
+        let srv_conn = accept_task.await.unwrap();
+
+        let expected_cli_bps = 20_000_000u64;
+        let expected_srv_bps = 30_000_000u64;
+        cli_cc.set(expected_cli_bps);
+        srv_cc.set(expected_srv_bps);
+
+        let stats_path = std::env::temp_dir().join(format!(
+            "singbox-hy1-cc-stats-{}-{}.jsonl",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let h_cli = crate::quic_proto::spawn_hy2_cc_stats_sampler_to_path(
+            stats_path.clone(),
+            "hy1-client",
+            Arc::from("hy1-cli-tag"),
+            &cli_conn,
+            Some(cli_cc),
+        );
+        let h_srv = crate::quic_proto::spawn_hy2_cc_stats_sampler_to_path(
+            stats_path.clone(),
+            "hy1-server",
+            Arc::from("hy1-srv-tag"),
+            &srv_conn,
+            Some(srv_cc),
+        );
+
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        cli_conn.close(0u32.into(), b"done");
+        srv_conn.close(0u32.into(), b"done");
+        let _ = tokio::time::timeout(Duration::from_secs(2), h_cli).await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), h_srv).await;
+
+        let raw = std::fs::read_to_string(&stats_path).unwrap();
+        let _ = std::fs::remove_file(&stats_path);
+        let entries: Vec<Value> = raw
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert!(
+            entries.iter().any(|e| e["role"] == "hy1-client"
+                && e["rate_bps"] == expected_cli_bps
+                && e["cwnd_bytes"].as_u64().unwrap_or(0) > 0),
+            "missing hy1-client telemetry with negotiated rate & cwnd>0: {entries:?}"
+        );
+        assert!(
+            entries.iter().any(|e| e["role"] == "hy1-server"
+                && e["rate_bps"] == expected_srv_bps
+                && e["cwnd_bytes"].as_u64().unwrap_or(0) > 0),
+            "missing hy1-server telemetry with negotiated rate & cwnd>0: {entries:?}"
+        );
     }
 }
