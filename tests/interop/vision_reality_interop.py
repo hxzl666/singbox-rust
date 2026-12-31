@@ -757,6 +757,7 @@ class TapConnRecord:
     c2s: bytearray = field(default_factory=bytearray)
     s2c: bytearray = field(default_factory=bytearray)
     coalesced_sends: int = 0
+    done: threading.Event = field(default_factory=threading.Event)
 
 
 class TcpWireTap:
@@ -792,6 +793,16 @@ class TcpWireTap:
     def reset_captures(self) -> None:
         with self.lock:
             self.conns.clear()
+
+    def has_captures(self) -> bool:
+        with self.lock:
+            return bool(self.conns)
+
+    def first_capture(self) -> TapConnRecord:
+        with self.lock:
+            if not self.conns:
+                raise RuntimeError("TcpWireTap recorded zero connections")
+            return self.conns[0]
 
     def latest_capture(self) -> TapConnRecord:
         with self.lock:
@@ -840,116 +851,127 @@ class TcpWireTap:
         return sent_so_far + len(data)
 
     def _handle_conn(self, client: socket.socket, rec: TapConnRecord) -> None:
+        upstream: Optional[socket.socket] = None
         try:
-            upstream = socket.create_connection(("127.0.0.1", self.target_port), timeout=10)
-        except OSError:
-            client.close()
-            return
-        try:
-            client.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-            upstream.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        except OSError:
-            pass
-
-        def pump(src: socket.socket, dst: socket.socket, buf: bytearray, is_c2s: bool) -> None:
-            sent = 0
-            coalescer = TlsRecordBoundaryCoalescer() if self.coalesce_after_appdata else None
-            # Optional s2c TLS 1.3 handshake flight shaping for T1 >8192B pre-splice fragmentation.
-            s2c_flight_mode = (
-                "split_before_appdata"
-                if (not is_c2s and self.split_s2c_before_first_appdata)
-                else None
-            )
-            flight_buf = bytearray()
             try:
-                while True:
-                    if s2c_flight_mode is not None and len(flight_buf) > 0:
-                        rlist, _, _ = select.select([src], [], [], 0.04)
-                        if not rlist:
-                            # Complete TLS 1.3 server handshake flight accumulated.
-                            recs, end_off = parse_tls_records(bytes(flight_buf))
-                            if s2c_flight_mode == "split_before_appdata" and recs:
-                                pre = bytearray()
-                                app = bytearray()
-                                hit_app = False
-                                for ct, ver, raw_r, _s, _e in recs:
-                                    if ct == 23 and ver == 0x0303:
-                                        hit_app = True
-                                    if hit_app:
-                                        app.extend(raw_r)
-                                    else:
-                                        pre.extend(raw_r)
-                                if pre:
-                                    dst.sendall(bytes(pre))
-                                    sent += len(pre)
-                                    time.sleep(0.04)
-                                if app:
-                                    dst.sendall(bytes(app))
-                                    sent += len(app)
-                                if end_off < len(flight_buf):
-                                    tail = bytes(flight_buf[end_off:])
-                                    dst.sendall(tail)
-                                    sent += len(tail)
-                            else:
-                                dst.sendall(bytes(flight_buf))
-                                sent += len(flight_buf)
-                            flight_buf.clear()
-                            s2c_flight_mode = None
-                            continue
-
-                    if coalescer is not None and coalescer.has_pending():
-                        rlist, _, _ = select.select([src], [], [], 0.04)
-                        if not rlist:
-                            flushed = coalescer.flush_pending()
-                            if flushed:
-                                dst.sendall(flushed)
-                                sent += len(flushed)
-                            continue
-
-                    data = src.recv(65536)
-                    if not data:
-                        if flight_buf:
-                            dst.sendall(bytes(flight_buf))
-                            flight_buf.clear()
-                        if coalescer is not None:
-                            for piece in coalescer.finish():
-                                dst.sendall(piece)
-                            with self.lock:
-                                rec.coalesced_sends += coalescer.coalesced_bursts
-                        try:
-                            dst.shutdown(socket.SHUT_WR)
-                        except OSError:
-                            pass
-                        break
-                    with self.lock:
-                        buf.extend(data)
-
-                    if s2c_flight_mode is not None:
-                        flight_buf.extend(data)
-                        continue
-
-                    if coalescer is not None:
-                        prev_bursts = coalescer.coalesced_bursts
-                        for piece in coalescer.feed(data):
-                            dst.sendall(piece)
-                            sent += len(piece)
-                        if coalescer.coalesced_bursts > prev_bursts:
-                            with self.lock:
-                                rec.coalesced_sends += (coalescer.coalesced_bursts - prev_bursts)
-                        continue
-
-                    sent = self._send_fuzzed(dst, data, sent, is_c2s)
+                upstream = socket.create_connection(("127.0.0.1", self.target_port), timeout=10)
+            except OSError:
+                client.close()
+                return
+            try:
+                client.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                upstream.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             except OSError:
                 pass
 
-        t1 = threading.Thread(target=pump, args=(client, upstream, rec.c2s, True), daemon=True)
-        t2 = threading.Thread(target=pump, args=(upstream, client, rec.s2c, False), daemon=True)
-        t1.start()
-        t2.start()
-        t1.join()
-        t2.join()
-        client.close()
-        upstream.close()
+            def pump(src: socket.socket, dst: socket.socket, buf: bytearray, is_c2s: bool) -> None:
+                sent = 0
+                coalescer = TlsRecordBoundaryCoalescer() if self.coalesce_after_appdata else None
+                # Optional s2c TLS 1.3 handshake flight shaping for T1 >8192B pre-splice fragmentation.
+                s2c_flight_mode = (
+                    "split_before_appdata"
+                    if (not is_c2s and self.split_s2c_before_first_appdata)
+                    else None
+                )
+                flight_buf = bytearray()
+                try:
+                    while True:
+                        if s2c_flight_mode is not None and len(flight_buf) > 0:
+                            rlist, _, _ = select.select([src], [], [], 0.04)
+                            if not rlist:
+                                # Complete TLS 1.3 server handshake flight accumulated.
+                                recs, end_off = parse_tls_records(bytes(flight_buf))
+                                if s2c_flight_mode == "split_before_appdata" and recs:
+                                    pre = bytearray()
+                                    app = bytearray()
+                                    hit_app = False
+                                    for ct, ver, raw_r, _s, _e in recs:
+                                        if ct == 23 and ver == 0x0303:
+                                            hit_app = True
+                                        if hit_app:
+                                            app.extend(raw_r)
+                                        else:
+                                            pre.extend(raw_r)
+                                    if pre:
+                                        dst.sendall(bytes(pre))
+                                        sent += len(pre)
+                                        time.sleep(0.04)
+                                    if app:
+                                        dst.sendall(bytes(app))
+                                        sent += len(app)
+                                    if end_off < len(flight_buf):
+                                        tail = bytes(flight_buf[end_off:])
+                                        dst.sendall(tail)
+                                        sent += len(tail)
+                                else:
+                                    dst.sendall(bytes(flight_buf))
+                                    sent += len(flight_buf)
+                                flight_buf.clear()
+                                s2c_flight_mode = None
+                                continue
+
+                        if coalescer is not None and coalescer.has_pending():
+                            rlist, _, _ = select.select([src], [], [], 0.04)
+                            if not rlist:
+                                flushed = coalescer.flush_pending()
+                                if flushed:
+                                    dst.sendall(flushed)
+                                    sent += len(flushed)
+                                continue
+
+                        data = src.recv(65536)
+                        if not data:
+                            if flight_buf:
+                                dst.sendall(bytes(flight_buf))
+                                flight_buf.clear()
+                            if coalescer is not None:
+                                for piece in coalescer.finish():
+                                    dst.sendall(piece)
+                                with self.lock:
+                                    rec.coalesced_sends += coalescer.coalesced_bursts
+                            try:
+                                dst.shutdown(socket.SHUT_WR)
+                            except OSError:
+                                pass
+                            break
+                        with self.lock:
+                            buf.extend(data)
+
+                        if s2c_flight_mode is not None:
+                            flight_buf.extend(data)
+                            continue
+
+                        if coalescer is not None:
+                            prev_bursts = coalescer.coalesced_bursts
+                            for piece in coalescer.feed(data):
+                                dst.sendall(piece)
+                                sent += len(piece)
+                            if coalescer.coalesced_bursts > prev_bursts:
+                                with self.lock:
+                                    rec.coalesced_sends += (coalescer.coalesced_bursts - prev_bursts)
+                            continue
+
+                        sent = self._send_fuzzed(dst, data, sent, is_c2s)
+                except OSError:
+                    pass
+
+            t1 = threading.Thread(target=pump, args=(client, upstream, rec.c2s, True), daemon=True)
+            t2 = threading.Thread(target=pump, args=(upstream, client, rec.s2c, False), daemon=True)
+            t1.start()
+            t2.start()
+            t1.join()
+            t2.join()
+        finally:
+            try:
+                client.close()
+            except OSError:
+                pass
+            if upstream is not None:
+                try:
+                    upstream.close()
+                except OSError:
+                    pass
+            rec.done.set()
 
     def close(self) -> None:
         self._stop.set()
@@ -2353,7 +2375,7 @@ class HarnessRunner:
                 c2s_b = hashlib.sha256(bytes(dst_cap.c2s)).hexdigest()
                 s2c_a = hashlib.sha256(bytes(out_cap.s2c)).hexdigest()
                 s2c_b = hashlib.sha256(bytes(dst_cap.s2c)).hexdigest()
-                if not out_cap.c2s or c2s_a != c2s_b or s2c_a != s2c_b:
+                if not out_cap.c2s or not out_cap.s2c or c2s_a != c2s_b or s2c_a != s2c_b:
                     raise AssertionError(
                         f"T6[{name}] fallback byte mismatch: c2s {len(out_cap.c2s)}/{len(dst_cap.c2s)} "
                         f"({c2s_a[:12]} vs {c2s_b[:12]}), s2c {len(out_cap.s2c)}/{len(dst_cap.s2c)} "
@@ -2392,13 +2414,33 @@ class HarnessRunner:
                     try:
                         s = socks5_connect(socks, "127.0.0.1", 9, timeout=8.0)
                         s.sendall(b"probe")
-                        s.settimeout(3.0)
+                        s.settimeout(max(3.0, delay_s + 2.5))
                         _ = s.recv(1024)
                         s.close()
                     except (SocksConnectError, OSError):
                         pass
-                    time.sleep(0.4)
-                    check_fallback_bytes(cname, outer_tap.latest_capture(), dest_tap.latest_capture())
+                    # Wait for the first fallback connection (conns[0]) to finish on both
+                    # taps before stopping the peer client and asserting byte-for-byte
+                    # identity. Xray's vless outbound retries failed dials via
+                    # retry.ExponentialBackoff(5, 200); when delay_s > 0 (e.g. 2.2s for
+                    # expired_max_time_diff), retry #2 can still be sleeping inside
+                    # outer_tap (s2c=0) when latest_capture() runs, pairing retry #2 on
+                    # outer_tap against completed attempt #1 on dest_tap.
+                    wait_deadline = time.monotonic() + max(4.0, delay_s + 4.0)
+                    while time.monotonic() < wait_deadline:
+                        if outer_tap.has_captures() and dest_tap.has_captures():
+                            if (
+                                outer_tap.first_capture().done.is_set()
+                                and dest_tap.first_capture().done.is_set()
+                            ):
+                                break
+                        time.sleep(0.05)
+                    cli_p.stop()
+                    if outer_tap.has_captures():
+                        outer_tap.first_capture().done.wait(timeout=3.0)
+                    if dest_tap.has_captures():
+                        dest_tap.first_capture().done.wait(timeout=3.0)
+                    check_fallback_bytes(cname, outer_tap.first_capture(), dest_tap.first_capture())
                 finally:
                     cli_p.stop()
                     outer_tap.close()

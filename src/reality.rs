@@ -2020,7 +2020,9 @@ fn authenticate(cfg: &ServerCfg, ch: &ClientHello, hs: &[u8]) -> Option<[u8; 32]
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs() as i64)
             .unwrap_or(0);
-        if (now - client_time).unsigned_abs() > max_diff.as_secs() {
+        // Compare full Duration without truncating sub-second max_time_difference
+        // (aligned with XTLS/reality `abs(t.Unix()-clientTime)*1000 > MaxTimeDiff`).
+        if Duration::from_secs((now - client_time).unsigned_abs()) > max_diff {
             return None;
         }
     }
@@ -4113,5 +4115,69 @@ mod tests {
         let mut bad_side_in = ok_cfg.clone();
         bad_side_in["inbounds"][0]["tls"]["reality"]["spider_x"] = json!("/x");
         assert!(crate::validate::validate_config(&bad_side_in).is_err());
+    }
+
+    #[tokio::test]
+    async fn expired_max_time_difference_falls_back_verbatim_to_dest() {
+        let (priv_key, pub_key) = test_keypair();
+        let dest_ln = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dest_port = dest_ln.local_addr().unwrap().port();
+        let dest_reply = b"REALITY-DEST-FALLBACK-OK-200\r\n";
+
+        let dest_task = tokio::spawn(async move {
+            let (mut sock, _) = dest_ln.accept().await.unwrap();
+            let mut got = vec![0u8; 4096];
+            let n = sock.read(&mut got).await.unwrap();
+            got.truncate(n);
+            sock.write_all(dest_reply).await.unwrap();
+            sock.shutdown().await.unwrap();
+            got
+        });
+
+        let mut srv_cfg = server_tls(priv_key, vec!["abcd"], dest_port);
+        srv_cfg["reality"]["max_time_difference"] = json!("500ms");
+
+        // Build a valid REALITY ClientHello encrypted with a timestamp 2s in the past
+        // (> 500ms max_time_difference) and verify verbatim c2s+s2c transparent splice.
+        let cli_cfg = parse_client_cfg(&client_tls(pub_key, "abcd")).unwrap();
+        let mut raw_ch = {
+            let (a, mut b) = tokio::io::duplex(16 * 1024);
+            let c_task = tokio::spawn(async move {
+                let _ = client(Box::pin(a), &client_tls(pub_key, "abcd"), "example.com").await;
+            });
+            let mut buf = vec![0u8; 8192];
+            let n = b.read(&mut buf).await.unwrap();
+            c_task.abort();
+            buf.truncate(n);
+            buf
+        };
+        assert!(!raw_ch.is_empty());
+        // Wait >1s so the ClientHello's embedded Unix-second timestamp exceeds 500ms max_time_difference.
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        let _ = cli_cfg;
+
+        let (mut cli_end, srv_end) = tokio::io::duplex(16 * 1024);
+        let srv_task = tokio::spawn(async move { server(Box::pin(srv_end), &srv_cfg).await });
+
+        cli_end.write_all(&raw_ch).await.unwrap();
+        cli_end.shutdown().await.unwrap();
+        let mut s2c = Vec::new();
+        cli_end.read_to_end(&mut s2c).await.unwrap();
+
+        let outcome = srv_task.await.unwrap().unwrap();
+        assert!(
+            matches!(outcome, ServerOutcome::Proxied),
+            "expired max_time_difference must transparently splice to dest"
+        );
+        let dest_got = dest_task.await.unwrap();
+        assert_eq!(
+            dest_got, raw_ch,
+            "c2s bytes forwarded to dest must match ClientHello verbatim"
+        );
+        assert_eq!(
+            s2c, dest_reply,
+            "s2c bytes returned from dest must reach client verbatim"
+        );
+        raw_ch.clear();
     }
 }
