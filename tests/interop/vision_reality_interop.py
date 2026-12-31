@@ -1104,6 +1104,97 @@ class TcpWireTap:
             self._idle_cond.notify_all()
 
 
+def match_fallback_captures(
+    name: str,
+    out_caps: list[TapConnRecord],
+    dst_caps: list[TapConnRecord],
+) -> dict[str, Any]:
+    """Verify 1-to-1 bidirectional byte equality across outer/dest WireTaps without assuming accept order.
+
+    Pairs captures as a multiset keyed by (c2s_len, c2s_sha256, s2c_len, s2c_sha256), enforces
+    non-empty c2s and s2c on every capture from both taps, verifies literal byte equality on each
+    matched pair, and requires every outer capture to consume a unique dest capture with equal counts.
+    """
+    if not out_caps or len(out_caps) != len(dst_caps):
+        raise AssertionError(
+            f"T6[{name}] fallback connection count mismatch: outer={len(out_caps)} dest={len(dst_caps)}"
+        )
+
+    def _sig(cap: TapConnRecord) -> tuple[int, str, int, str]:
+        c2s_b = bytes(cap.c2s)
+        s2c_b = bytes(cap.s2c)
+        return (
+            len(c2s_b),
+            hashlib.sha256(c2s_b).hexdigest(),
+            len(s2c_b),
+            hashlib.sha256(s2c_b).hexdigest(),
+        )
+
+    def _fmt_sig(idx: int, sig: tuple[int, str, int, str]) -> str:
+        c2s_len, c2s_sha, s2c_len, s2c_sha = sig
+        return f"#{idx}(c2s={c2s_len}:{c2s_sha[:12]}, s2c={s2c_len}:{s2c_sha[:12]})"
+
+    out_sigs = [_sig(oc) for oc in out_caps]
+    dst_sigs = [_sig(dc) for dc in dst_caps]
+
+    for idx, sig in enumerate(out_sigs):
+        if sig[0] == 0 or sig[2] == 0:
+            raise AssertionError(
+                f"T6[{name}] outer capture #{idx} has empty direction: {_fmt_sig(idx, sig)}"
+            )
+    for idx, sig in enumerate(dst_sigs):
+        if sig[0] == 0 or sig[2] == 0:
+            raise AssertionError(
+                f"T6[{name}] dest capture #{idx} has empty direction: {_fmt_sig(idx, sig)}"
+            )
+
+    dst_pool: dict[tuple[int, str, int, str], list[int]] = {}
+    for dst_idx, sig in enumerate(dst_sigs):
+        dst_pool.setdefault(sig, []).append(dst_idx)
+
+    pairs: list[tuple[int, int]] = []
+    unmatched_out: list[int] = []
+    for out_idx, sig in enumerate(out_sigs):
+        bucket = dst_pool.get(sig)
+        if bucket:
+            dst_idx = bucket.pop(0)
+            oc = out_caps[out_idx]
+            dc = dst_caps[dst_idx]
+            if bytes(oc.c2s) != bytes(dc.c2s) or bytes(oc.s2c) != bytes(dc.s2c):
+                raise AssertionError(
+                    f"T6[{name}] raw byte mismatch on matched pair out#{out_idx}/dst#{dst_idx}"
+                )
+            pairs.append((out_idx, dst_idx))
+        else:
+            unmatched_out.append(out_idx)
+
+    unmatched_dst = [idx for bucket in dst_pool.values() for idx in bucket]
+    if unmatched_out or unmatched_dst or len(pairs) != len(out_caps):
+        if len(out_caps) == 1:
+            o0 = out_sigs[0]
+            d0 = dst_sigs[0]
+            raise AssertionError(
+                f"T6[{name}] fallback byte mismatch: c2s {o0[0]}/{d0[0]} "
+                f"({o0[1][:12]} vs {d0[1][:12]}), s2c {o0[2]}/{d0[2]} "
+                f"({o0[3][:12]} vs {d0[3][:12]})"
+            )
+        out_desc = ", ".join(_fmt_sig(i, out_sigs[i]) for i in unmatched_out)
+        dst_desc = ", ".join(_fmt_sig(i, dst_sigs[i]) for i in unmatched_dst)
+        raise AssertionError(
+            f"T6[{name}] fallback content-multiset mismatch ({len(pairs)}/{len(out_caps)} matched): "
+            f"unmatched outer=[{out_desc}] unmatched dest=[{dst_desc}]"
+        )
+
+    last_out = out_caps[-1]
+    return {
+        "attempts": len(out_caps),
+        "c2s_bytes": len(last_out.c2s),
+        "s2c_bytes": len(last_out.s2c),
+        "sha_match": True,
+        "out_of_order_pairs": sum(1 for o_i, d_i in pairs if o_i != d_i),
+    }
+
+
 # ---------------------------------------------------------------------------
 # Local Inner Target Servers & Camouflage HTTPS Dest Server
 # ---------------------------------------------------------------------------
@@ -2493,19 +2584,6 @@ class HarnessRunner:
         _, wrong_pub = generate_reality_keypair(self.rust_bin)
         evidence: dict[str, Any] = {}
         try:
-            def check_fallback_bytes(name: str, out_cap: TapConnRecord, dst_cap: TapConnRecord) -> dict[str, Any]:
-                c2s_a = hashlib.sha256(bytes(out_cap.c2s)).hexdigest()
-                c2s_b = hashlib.sha256(bytes(dst_cap.c2s)).hexdigest()
-                s2c_a = hashlib.sha256(bytes(out_cap.s2c)).hexdigest()
-                s2c_b = hashlib.sha256(bytes(dst_cap.s2c)).hexdigest()
-                if not out_cap.c2s or not out_cap.s2c or c2s_a != c2s_b or s2c_a != s2c_b:
-                    raise AssertionError(
-                        f"T6[{name}] fallback byte mismatch: c2s {len(out_cap.c2s)}/{len(dst_cap.c2s)} "
-                        f"({c2s_a[:12]} vs {c2s_b[:12]}), s2c {len(out_cap.s2c)}/{len(dst_cap.s2c)} "
-                        f"({s2c_a[:12]} vs {s2c_b[:12]})"
-                    )
-                return {"c2s_bytes": len(out_cap.c2s), "s2c_bytes": len(out_cap.s2c), "sha_match": True}
-
             def check_all_fallback_conns(
                 name: str, out_tap: TcpWireTap, dst_tap: TcpWireTap, idle_timeout: float
             ) -> None:
@@ -2528,16 +2606,7 @@ class HarnessRunner:
                         break
                 out_caps = out_tap.all_captures()
                 dst_caps = dst_tap.all_captures()
-                if not out_caps or len(out_caps) != len(dst_caps):
-                    raise AssertionError(
-                        f"T6[{name}] fallback connection count mismatch: outer={len(out_caps)} dest={len(dst_caps)}"
-                    )
-                last_ev: dict[str, Any] = {}
-                for idx, (oc, dc) in enumerate(zip(out_caps, dst_caps)):
-                    label = f"{name}#{idx}" if len(out_caps) > 1 else name
-                    last_ev = check_fallback_bytes(label, oc, dc)
-                last_ev["attempts"] = len(out_caps)
-                evidence[name] = last_ev
+                evidence[name] = match_fallback_captures(name, out_caps, dst_caps)
 
             # Triggers 1-4: real peer client (M2=Xray, M4=sing-box 1.14.11) with auth failure
             peer_cases = [
@@ -3439,10 +3508,8 @@ def run_selftest() -> int:
         assert tap_dst.wait_idle(timeout=3.0, min_conns=3, quiet_sec=0.05), "tap_dst.wait_idle timed out"
         oc = tap_out.all_captures()
         dc = tap_dst.all_captures()
-        assert len(oc) == 3 and len(dc) == 3, f"expected 3 pairs, got {len(oc)}/{len(dc)}"
-        for i, (o, d) in enumerate(zip(oc, dc)):
-            assert o.c2s and o.s2c, f"pair #{i} empty capture"
-            assert bytes(o.c2s) == bytes(d.c2s) and bytes(o.s2c) == bytes(d.s2c), f"pair #{i} mismatch"
+        ev_delayed = match_fallback_captures("selftest-delayed-3", oc, dc)
+        assert ev_delayed["attempts"] == 3 and ev_delayed["sha_match"] is True
 
         # 8) Pending-accept race guard: connection sits in kernel listen backlog while accept thread
         # is paused (_active_conns == 0). wait_idle() must NOT return early; it must atomically
@@ -3513,6 +3580,121 @@ def run_selftest() -> int:
         assert late_reply == [b"ACK:late-hop"]
         assert len(tap_dst.all_captures()) == 1
         assert not tap_dst.wait_idle(timeout=0.12, min_conns=2), "wait_idle falsely succeeded with unmet min_conns"
+
+        # 9) Content-based multiset fallback pairing (order-independent, unique 1-to-1, non-empty duplex)
+        def _mk_cap(c2s: bytes, s2c: bytes) -> TapConnRecord:
+            return TapConnRecord(c2s=bytearray(c2s), s2c=bytearray(s2c))
+
+        cap_a = _mk_cap(b"req-A", b"resp-A")
+        cap_b = _mk_cap(b"req-B-longer", b"resp-B")
+        cap_c = _mk_cap(b"req-C", b"resp-C-longer")
+        cap_b_bad = _mk_cap(b"req-B-longer", b"resp-X")
+
+        # 9a) Shuffled distinct captures & shuffled duplicate multiset must PASS
+        ev_ooo = match_fallback_captures("selftest-ooo-distinct", [cap_a, cap_b, cap_c], [cap_c, cap_a, cap_b])
+        assert ev_ooo["attempts"] == 3 and ev_ooo["sha_match"] is True and ev_ooo["out_of_order_pairs"] == 3
+        ev_dup = match_fallback_captures("selftest-ooo-multiset", [cap_a, cap_b, cap_a], [cap_b, cap_a, cap_a])
+        assert ev_dup["attempts"] == 3 and ev_dup["sha_match"] is True
+
+        # 9b) Negative cases: uniqueness violation, count mismatch, empty direction, 1-byte tamper
+        for neg_label, neg_out, neg_dst in [
+            ("dup-outer-vs-distinct-dst", [cap_a, cap_a], [cap_a, cap_b]),
+            ("distinct-outer-vs-dup-dst", [cap_a, cap_b], [cap_a, cap_a]),
+            ("count-mismatch", [cap_a, cap_b], [cap_a]),
+            ("empty-both", [], []),
+            ("empty-s2c-both", [_mk_cap(b"req", b"")], [_mk_cap(b"req", b"")]),
+            ("empty-c2s-both", [_mk_cap(b"", b"resp")], [_mk_cap(b"", b"resp")]),
+            ("shuffled-1byte-tamper", [cap_a, cap_b, cap_c], [cap_c, cap_a, cap_b_bad]),
+        ]:
+            try:
+                match_fallback_captures(f"selftest-neg-{neg_label}", neg_out, neg_dst)
+                raise AssertionError(f"negative case {neg_label} unexpectedly passed match_fallback_captures")
+            except AssertionError as e:
+                if "unexpectedly passed" in str(e):
+                    raise
+
+        # 9c) Live two-WireTap out-of-order accept test: conn0 accepted first by tap_out, conn1 accepted first by tap_dst
+        tap_dst.reset_captures()
+        ooo_stop = threading.Event()
+        slow_arrived = threading.Event()
+        fast_accepted_by_dst = threading.Event()
+        ooo_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        ooo_srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        ooo_srv.bind(("127.0.0.1", 0))
+        ooo_srv.listen(16)
+        ooo_srv.settimeout(0.2)
+        ooo_port = ooo_srv.getsockname()[1]
+
+        def _ooo_handle(c: socket.socket) -> None:
+            u: Optional[socket.socket] = None
+            try:
+                c.settimeout(5.0)
+                data = c.recv(4096)
+                if not data:
+                    return
+                is_slow = data.startswith(b"ooo-slow-")
+                if is_slow:
+                    slow_arrived.set()
+                    fast_accepted_by_dst.wait(timeout=3.0)
+                u = socket.create_connection(("127.0.0.1", tap_dst.port), timeout=5.0)
+                u.settimeout(5.0)
+                u.sendall(data)
+                resp = u.recv(4096)
+                if not is_slow:
+                    deadline_dst = time.monotonic() + 3.0
+                    while len(tap_dst.all_captures()) < 1 and time.monotonic() < deadline_dst:
+                        time.sleep(0.005)
+                    fast_accepted_by_dst.set()
+                c.sendall(resp)
+            except OSError:
+                pass
+            finally:
+                c.close()
+                if u is not None:
+                    u.close()
+
+        def _ooo_loop() -> None:
+            while not ooo_stop.is_set():
+                try:
+                    c, _ = ooo_srv.accept()
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                threading.Thread(target=_ooo_handle, args=(c,), daemon=True).start()
+
+        threading.Thread(target=_ooo_loop, daemon=True).start()
+        tap_out_ooo = TcpWireTap(ooo_port)
+        try:
+            ooo_replies: dict[str, bytes] = {}
+
+            def _ooo_client(tag: str, payload: bytes) -> None:
+                cs = socket.create_connection(("127.0.0.1", tap_out_ooo.port), timeout=5.0)
+                cs.settimeout(5.0)
+                cs.sendall(payload)
+                ooo_replies[tag] = cs.recv(4096)
+                cs.close()
+
+            t_slow = threading.Thread(target=_ooo_client, args=("slow", b"ooo-slow-0"), daemon=True)
+            t_slow.start()
+            assert slow_arrived.wait(timeout=3.0), "slow conn did not reach out-of-order relay"
+            t_fast = threading.Thread(target=_ooo_client, args=("fast", b"ooo-fast-1"), daemon=True)
+            t_fast.start()
+            t_slow.join(timeout=5.0)
+            t_fast.join(timeout=5.0)
+            assert ooo_replies == {"slow": b"ACK:ooo-slow-0", "fast": b"ACK:ooo-fast-1"}, f"ooo replies: {ooo_replies!r}"
+            assert tap_out_ooo.wait_idle(timeout=3.0, min_conns=2, quiet_sec=0.05)
+            assert tap_dst.wait_idle(timeout=3.0, min_conns=2, quiet_sec=0.05)
+            oc_ooo = tap_out_ooo.all_captures()
+            dc_ooo = tap_dst.all_captures()
+            assert [bytes(x.c2s) for x in oc_ooo] == [b"ooo-slow-0", b"ooo-fast-1"], f"unexpected outer order: {[bytes(x.c2s) for x in oc_ooo]!r}"
+            assert [bytes(x.c2s) for x in dc_ooo] == [b"ooo-fast-1", b"ooo-slow-0"], f"unexpected dest order: {[bytes(x.c2s) for x in dc_ooo]!r}"
+            ev_live_ooo = match_fallback_captures("selftest-live-ooo", oc_ooo, dc_ooo)
+            assert ev_live_ooo["attempts"] == 2 and ev_live_ooo["sha_match"] is True and ev_live_ooo["out_of_order_pairs"] == 2
+        finally:
+            tap_out_ooo.close()
+            ooo_stop.set()
+            ooo_srv.close()
     finally:
         tap_out.close()
         tap_dst.close()
@@ -3520,6 +3702,7 @@ def run_selftest() -> int:
         echo_raw_srv.close()
     checks.append("t6_delayed_multi_attempt_wait_idle: PASS (3/3 delayed pairs matched)")
     checks.append("t6_wait_idle_pending_accept_race: PASS (queued-out + queued-dst + delayed min_conns + neg timeout)")
+    checks.append("t6_fallback_content_multiset_out_of_order: PASS (shuffled + multiset + 7 neg + live 2-tap reversed accept)")
 
     for line in checks:
         print(f"SELFTEST {line}", flush=True)
