@@ -826,11 +826,21 @@ pub fn wrap_timed(ob: OutboundRef) -> OutboundRef {
 /// Shared constraint verifier for `#[cfg(test)]` `kind() == "direct"` outbound mocks so
 /// test stubs implement `dial_tcp_ctx`/`dial_udp_ctx` without weakening the trait-level C3
 /// fail-closed default or silently dropping `DirectOnly` / `TunnelOnly` / `FamilyBound` checks.
+///
+/// Mirrors production `Direct` fail-closed semantics for `FamilyBound`: test mocks do not
+/// carry a controlled `DnsClient`, so an unresolved `Addr::Domain` under `FamilyBound` cannot
+/// verify the remote IP family and MUST fail closed.
 #[cfg(test)]
 pub(crate) fn check_test_direct_ctx(tag: &str, dest: &Addr, ctx: &DialContext) -> Result<()> {
     ctx.constraint.check_direct(tag)?;
-    if let Addr::Socket(sa) = dest {
-        ctx.constraint.check_ip(sa.ip())?;
+    match dest {
+        Addr::Socket(sa) => ctx.constraint.check_ip(sa.ip())?,
+        Addr::Domain(_, _) if ctx.constraint.required_family().is_some() => {
+            return Err(anyhow!(
+                "test direct mock '{tag}': FamilyBound domain target '{dest}' cannot enforce IP family without controlled DNS (fail-closed)"
+            ));
+        }
+        Addr::Domain(_, _) => {}
     }
     Ok(())
 }
@@ -1016,5 +1026,100 @@ mod tests {
         assert!(fam_t.check_ip("::1".parse().unwrap()).is_ok());
         assert!(fam_t.check_ip("127.0.0.1".parse().unwrap()).is_err());
         assert!(fam_t.check_direct("direct").is_err());
+    }
+
+    #[test]
+    fn check_test_direct_ctx_domain_and_empty_tag_semantics() {
+        let v4 = Addr::Socket("127.0.0.1:443".parse().unwrap());
+        let v6 = Addr::Socket("[::1]:443".parse().unwrap());
+        let domain = Addr::Domain("example.com".into(), 443);
+
+        let unc = DialContext::default();
+        let d_named = DialContext {
+            constraint: EgressConstraint::DirectOnly { tag: "d1".into() },
+            ..Default::default()
+        };
+        let d_empty = DialContext {
+            constraint: EgressConstraint::DirectOnly { tag: String::new() },
+            ..Default::default()
+        };
+        let t_only = DialContext {
+            constraint: EgressConstraint::TunnelOnly {
+                tag: "warp".into(),
+            },
+            ..Default::default()
+        };
+        let fam_v4_named = DialContext {
+            constraint: EgressConstraint::FamilyBound {
+                family: IpFamily::V4,
+                target: Box::new(EgressConstraint::DirectOnly { tag: "d1".into() }),
+            },
+            ..Default::default()
+        };
+        let fam_v6_named = DialContext {
+            constraint: EgressConstraint::FamilyBound {
+                family: IpFamily::V6,
+                target: Box::new(EgressConstraint::DirectOnly { tag: "d1".into() }),
+            },
+            ..Default::default()
+        };
+        let fam_v4_unc = DialContext {
+            constraint: EgressConstraint::FamilyBound {
+                family: IpFamily::V4,
+                target: Box::new(EgressConstraint::Unconstrained),
+            },
+            ..Default::default()
+        };
+        let fam_v4_empty = DialContext {
+            constraint: EgressConstraint::FamilyBound {
+                family: IpFamily::V4,
+                target: Box::new(EgressConstraint::DirectOnly { tag: String::new() }),
+            },
+            ..Default::default()
+        };
+
+        // 1. Domain + FamilyBound MUST fail closed (cannot enforce IP family without controlled DNS).
+        for (label, tag, ctx) in [
+            ("FamilyBound(V4, DirectOnly(d1))", "d1", &fam_v4_named),
+            ("FamilyBound(V6, DirectOnly(d1))", "d1", &fam_v6_named),
+            ("FamilyBound(V4, Unconstrained)", "d1", &fam_v4_unc),
+            ("FamilyBound(V4, DirectOnly(''))", "d1", &fam_v4_empty),
+            ("FamilyBound(V4, DirectOnly('')) empty mock tag", "", &fam_v4_empty),
+        ] {
+            let err = check_test_direct_ctx(tag, &domain, ctx)
+                .err()
+                .unwrap_or_else(|| panic!("expected fail-closed for domain under {label}"))
+                .to_string();
+            assert!(
+                err.contains("fail-closed"),
+                "expected fail-closed error for domain under {label}, got: {err}"
+            );
+        }
+
+        // 2. Domain + DirectOnly / Unconstrained / TunnelOnly
+        assert!(check_test_direct_ctx("d1", &domain, &d_named).is_ok());
+        assert!(check_test_direct_ctx("d2", &domain, &d_named).is_err());
+        assert!(check_test_direct_ctx("d1", &domain, &unc).is_ok());
+        assert!(check_test_direct_ctx("d1", &domain, &t_only).is_err());
+
+        // 3. Empty tag positive & negative semantics:
+        //    - empty mock tag "" MUST be rejected by named DirectOnly("d1"), FamilyBound(..., DirectOnly("d1")), and TunnelOnly
+        assert!(check_test_direct_ctx("", &v4, &d_named).is_err());
+        assert!(check_test_direct_ctx("", &domain, &d_named).is_err());
+        assert!(check_test_direct_ctx("", &v4, &fam_v4_named).is_err());
+        assert!(check_test_direct_ctx("", &v4, &t_only).is_err());
+        //    - empty mock tag "" is allowed under Unconstrained
+        assert!(check_test_direct_ctx("", &v4, &unc).is_ok());
+        assert!(check_test_direct_ctx("", &domain, &unc).is_ok());
+        //    - wildcard DirectOnly("") matches any direct outbound tag (named or empty),
+        //      while FamilyBound still enforces IP family on Socket targets
+        assert!(check_test_direct_ctx("d1", &v4, &d_empty).is_ok());
+        assert!(check_test_direct_ctx("", &v4, &d_empty).is_ok());
+        assert!(check_test_direct_ctx("d1", &domain, &d_empty).is_ok());
+        assert!(check_test_direct_ctx("", &domain, &d_empty).is_ok());
+        assert!(check_test_direct_ctx("d1", &v4, &fam_v4_empty).is_ok());
+        assert!(check_test_direct_ctx("", &v4, &fam_v4_empty).is_ok());
+        assert!(check_test_direct_ctx("d1", &v6, &fam_v4_empty).is_err());
+        assert!(check_test_direct_ctx("", &v6, &fam_v4_empty).is_err());
     }
 }
