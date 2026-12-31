@@ -2659,6 +2659,12 @@ class HarnessRunner:
                                 s.close()
                             except OSError:
                                 pass
+                    # Stop the peer client before waiting for tap idle: Xray's REALITY
+                    # UClient may keep fallback TCP sockets open (background spider /
+                    # unclosed rawConn on cert rejection) even after vless/outbound has
+                    # closed the SOCKS5 stream. Stopping cli_p triggers clean FIN drain
+                    # through outer_tap -> Rust server -> dest_tap -> dest_srv.
+                    cli_p.stop()
                     check_all_fallback_conns(cname, outer_tap, dest_tap, idle_timeout=max(5.0, delay_s + 3.0))
                 finally:
                     cli_p.stop()
