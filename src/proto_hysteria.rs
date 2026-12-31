@@ -2708,12 +2708,33 @@ mod tests {
                 resp.msg
             );
 
-            // Server must close the connection cleanly after sending ServerHello(ok=false).
-            let closed = tokio::time::timeout(Duration::from_secs(5), conn.closed()).await;
-            assert!(
-                closed.is_ok(),
-                "server did not close conn for zero-speed ({send_bps}, {recv_bps})"
-            );
+            // Server must close the connection with application error code 0
+            // and reason "invalid speed" after sending ServerHello(ok=false).
+            let close_err = tokio::time::timeout(Duration::from_secs(5), conn.closed())
+                .await
+                .unwrap_or_else(|_| {
+                    panic!(
+                        "server did not close conn for zero-speed ({send_bps}, {recv_bps})"
+                    )
+                });
+            match close_err {
+                quinn::ConnectionError::ApplicationClosed(ref app) => {
+                    assert_eq!(
+                        app.error_code,
+                        quinn::VarInt::from_u32(0),
+                        "unexpected server close error_code for ({send_bps}, {recv_bps}): {app:?}"
+                    );
+                    assert_eq!(
+                        app.reason.as_ref(),
+                        b"invalid speed",
+                        "unexpected server close reason for ({send_bps}, {recv_bps}): {:?}",
+                        String::from_utf8_lossy(&app.reason)
+                    );
+                }
+                other => panic!(
+                    "expected server ApplicationClosed(0, 'invalid speed') for ({send_bps}, {recv_bps}), got: {other:?}"
+                ),
+            }
         }
 
         srv_task.abort();
@@ -2751,7 +2772,26 @@ mod tests {
                 .encode()
                 .unwrap();
                 send.write_all(&resp).await.unwrap();
-                let _ = tokio::time::timeout(Duration::from_secs(5), conn.closed()).await;
+                let close_err = tokio::time::timeout(Duration::from_secs(5), conn.closed())
+                    .await
+                    .map_err(|_| "timed out waiting for client to close zero-speed connection")?;
+                match close_err {
+                    quinn::ConnectionError::ApplicationClosed(ref app) => {
+                        if app.error_code != quinn::VarInt::from_u32(0)
+                            || app.reason.as_ref() != b"invalid server speed"
+                        {
+                            return Err(format!(
+                                "unexpected client ApplicationClosed: code={} reason={:?}",
+                                app.error_code,
+                                String::from_utf8_lossy(&app.reason)
+                            ));
+                        }
+                        Ok::<(), String>(())
+                    }
+                    other => Err(format!(
+                        "expected client ApplicationClosed(0, 'invalid server speed'), got: {other:?}"
+                    )),
+                }
             });
 
             let client = build_outbound(&json!({
@@ -2781,11 +2821,18 @@ mod tests {
                 "unexpected client error for ({srv_send_bps}, {srv_recv_bps}): {err}"
             );
 
-            // Mock server must observe client closing the rejected connection.
-            tokio::time::timeout(Duration::from_secs(5), mock_srv)
+            // Mock server must observe client explicitly closing the rejected
+            // connection with ApplicationClosed(0, "invalid server speed"),
+            // distinguishing timeout, normal close, and abnormal close.
+            let srv_res = tokio::time::timeout(Duration::from_secs(5), mock_srv)
                 .await
-                .unwrap()
-                .unwrap();
+                .expect("mock server task timed out")
+                .expect("mock server task panicked");
+            assert!(
+                srv_res.is_ok(),
+                "mock server did not observe expected client close for ({srv_send_bps}, {srv_recv_bps}): {:?}",
+                srv_res
+            );
         }
     }
 
@@ -2859,8 +2906,14 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(250)).await;
         cli_conn.close(0u32.into(), b"done");
         srv_conn.close(0u32.into(), b"done");
-        let _ = tokio::time::timeout(Duration::from_secs(2), h_cli).await;
-        let _ = tokio::time::timeout(Duration::from_secs(2), h_srv).await;
+        tokio::time::timeout(Duration::from_secs(2), h_cli)
+            .await
+            .expect("hy1-client cc stats sampler did not exit after conn close")
+            .expect("hy1-client cc stats sampler panicked");
+        tokio::time::timeout(Duration::from_secs(2), h_srv)
+            .await
+            .expect("hy1-server cc stats sampler did not exit after conn close")
+            .expect("hy1-server cc stats sampler panicked");
 
         let raw = std::fs::read_to_string(&stats_path).unwrap();
         let _ = std::fs::remove_file(&stats_path);
