@@ -1,4 +1,5 @@
 pub mod acme;
+pub mod cache_bbolt;
 pub mod chrome_parrot;
 pub mod clash_api;
 pub mod compat;
