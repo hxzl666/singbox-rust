@@ -66,18 +66,20 @@ const QUIC_CONN_IDLE: Duration = Duration::from_secs(900);
 const QUIC_WATCHDOG_TICK: Duration = Duration::from_secs(30);
 /// QUIC transport keep-alive interval shared by all QUIC kinds using
 /// `transport_config_for` (hysteria2, hysteria, tuic, masque).
-/// RFC 9000 negotiates effective idle timeout as `min(local, peer)`:
-/// official Hysteria2 / Concord peers advertise ~30s, so effective
-/// idle can be 30s even though our local idle is 60s. 10s sends 3
-/// PINGs per 30s (`<= peer_idle / 3`) instead of 15s (`idle / 2`,
-/// where a single lost/delayed PING raced idle expiry) and gives 3
-/// chances to keep short carrier/campus NAT UDP mappings (~30s) live.
+/// Aligned with upstream `sing-box v1.14.11` (`sing-quic/hysteria2`,
+/// `sing-quic/hysteria`, `sing-quic/tuic`: `KeepAlivePeriod = 10s`,
+/// `MaxIdleTimeout = 30s`). 10s sends 3 PINGs per 30s window
+/// (`<= max_idle / 3`) and gives 3 chances to keep short carrier/campus
+/// NAT UDP mappings (~30s) live.
 const QUIC_KEEP_ALIVE: Duration = Duration::from_secs(10);
-/// Local QUIC transport `max_idle_timeout`. Kept at 60s (more
-/// tolerant than Concord's 30s for slower-pinging peers); effective
-/// idle is `min(local, peer)` anyway, and `QUIC_KEEP_ALIVE` (10s)
-/// still satisfies `<= 30s / 3` against a 30s peer.
-const QUIC_MAX_IDLE: Duration = Duration::from_secs(60);
+/// Local QUIC transport `max_idle_timeout`. Aligned with upstream
+/// `sing-box v1.14.11` (`quic-go.populateConfig` default and
+/// `sing-quic/hysteria2` / `hysteria` / `tuic` client+server all set
+/// `MaxIdleTimeout = 30s`). RFC 9000 negotiates effective idle timeout
+/// as `min(local, peer)` (with 0 meaning disabled), so effective idle
+/// is capped at `<= 30s` while `QUIC_KEEP_ALIVE = 10s` keeps live
+/// connections alive without pinning dead peers past 30s.
+const QUIC_MAX_IDLE: Duration = Duration::from_secs(30);
 
 pub(crate) enum OpenStreamFail {
     /// Connection is truly dead: close it and evict from cache.
@@ -1636,23 +1638,22 @@ pub(crate) fn transport_config_for(
     // = conn 窗口 20MiB。RSS 风险：香港2 等 488MB 内存小机大窗口下多连接
     // 慢读时物化占用风险上升，部署后需盯 RSS，必要时用 env 调小。
     t.datagram_receive_buffer_size(Some(QUIC_DATAGRAM_RECV_BUFFER));
-    // Keep-alive on both sides for all QUIC kinds sharing
+    // Keep-alive and idle timeout on both sides for all QUIC kinds sharing
     // transport_config_for (hysteria2, hysteria, tuic, masque):
-    // RFC 9000 negotiates effective idle timeout as min(local, peer).
-    // Official hy2/Concord peers (and Chrome QUIC parrot clients)
-    // advertise ~30s, so effective idle can be 30s even though non-parrot
-    // local QUIC_MAX_IDLE is kept at 60s (more tolerant for slower-pinging
-    // peers). QUIC_KEEP_ALIVE=10s (<= 30s/3) gives 3 PINGs per 30s window
-    // instead of 15s (idle/2, where one lost/delayed PING raced idle
-    // expiry) and 3 chances to refresh short carrier/campus NAT UDP
-    // mappings (~30s). Disabling keep-alive server-side also dropped
-    // authenticated idle connections whose clients do not ping. Lifetime
-    // is bounded at the application layer instead: unauthenticated
-    // connections die at the 10s auth deadline, authenticated connections
-    // with no active stream/datagram activity die at the 900s watchdog,
-    // and active streams are bounded by the relay clocks. A silently dead
-    // peer still hits effective QUIC idle timeout when PINGs go
-    // unanswered.
+    // Upstream `sing-box v1.14.11` (`quic-go.populateConfig`,
+    // `sing-quic/hysteria2`, `hysteria`, `tuic`) sets `MaxIdleTimeout=30s`
+    // and `KeepAlivePeriod=10s` on both client and server. RFC 9000
+    // negotiates effective idle timeout as `min(local, peer)` (0 = opt-out),
+    // so advertising 30s locally caps effective idle at <= 30s while
+    // `QUIC_KEEP_ALIVE=10s` (`<= 30s/3`) gives 3 PINGs per 30s window and
+    // refreshes ~30s NAT UDP mappings. Disabling keep-alive server-side
+    // also dropped authenticated idle connections whose clients do not
+    // ping. Lifetime is bounded at the application layer instead:
+    // unauthenticated connections die at the 10s auth deadline,
+    // authenticated connections with no active stream/datagram activity
+    // die at the 900s watchdog, and active streams are bounded by the
+    // relay clocks. A silently dead peer still hits effective QUIC idle
+    // timeout (<= 30s) when PINGs go unanswered.
     t.keep_alive_interval(Some(QUIC_KEEP_ALIVE));
     if let Ok(idle) = quinn::IdleTimeout::try_from(QUIC_MAX_IDLE) {
         t.max_idle_timeout(Some(idle));
@@ -8382,10 +8383,10 @@ mod tests {
         let _cw_guard = EnvVarGuard::unset("SINGBOX_HY2_CONN_WINDOW");
 
         assert_eq!(QUIC_KEEP_ALIVE, Duration::from_secs(10));
-        assert_eq!(QUIC_MAX_IDLE, Duration::from_secs(60));
-        // Official hy2/Concord peers advertise ~30s idle timeout, and
-        // QUIC negotiates min(local, peer): keep-alive must allow at
-        // least 3 PINGs per 30s peer idle window and local max idle.
+        assert_eq!(QUIC_MAX_IDLE, Duration::from_secs(30));
+        // Upstream sing-box 1.14.11 (hy2/hysteria/tuic/quic-go) sets
+        // MaxIdleTimeout=30s and KeepAlivePeriod=10s on both client and
+        // server; RFC 9000 negotiates min(local, peer) <= 30s.
         assert!(QUIC_KEEP_ALIVE * 3 <= Duration::from_secs(30));
         assert!(QUIC_KEEP_ALIVE * 3 <= QUIC_MAX_IDLE);
         assert_eq!(HY2_STREAM_WINDOW_DEFAULT, 8 << 20);
@@ -8399,9 +8400,10 @@ mod tests {
         // Verify transport_config_for wires Chrome QUIC parrot defaults on
         // hysteria2 client when disable_chrome_parrot is absent/false/null
         // (Chrome 6MiB/15MiB = 6291456/15728640 windows + 30s idle + 100/103
-        // streams + 1250 MTU), and keeps hy2 default 8/20MiB windows + 60s
-        // idle + 512/256 streams on server and when disable_chrome_parrot=true
-        // (explicit env overrides take precedence).
+        // streams + 1250 MTU), and keeps hy2 default 8/20MiB windows + 30s
+        // idle (aligned with upstream sing-box 1.14.11) + 512/256 streams on
+        // server and when disable_chrome_parrot=true (explicit env overrides
+        // take precedence).
         let hy2_default = serde_json::json!({"type": "hysteria2"});
         let (t_parrot, _) = transport_config_for(&hy2_default, false, None).unwrap();
         let dbg_parrot = format!("{t_parrot:?}");
@@ -8471,13 +8473,13 @@ mod tests {
                 "{label} missing 10s keep_alive_interval: {dbg}"
             );
             assert!(
-                dbg.contains("max_idle_timeout: Some(60000)"),
-                "{label} missing 60s max_idle_timeout: {dbg}"
+                dbg.contains("max_idle_timeout: Some(30000)"),
+                "{label} missing 30s max_idle_timeout: {dbg}"
             );
         }
 
-        // Shared QUIC kinds (tuic, masque) also receive 10s keep-alive
-        // and 60s max_idle_timeout while keeping their 128KiB/1MiB windows.
+        // Shared QUIC kinds (hysteria, tuic, masque) also receive 10s keep-alive
+        // and 30s max_idle_timeout aligned with upstream sing-box 1.14.11.
         for kind in ["tuic", "masque"] {
             let cfg = serde_json::json!({"type": kind});
             let (t, _) = transport_config_for(&cfg, false, None).unwrap();
@@ -8487,8 +8489,8 @@ mod tests {
                 "{kind} missing 10s keep_alive_interval: {dbg}"
             );
             assert!(
-                dbg.contains("max_idle_timeout: Some(60000)"),
-                "{kind} missing 60s max_idle_timeout: {dbg}"
+                dbg.contains("max_idle_timeout: Some(30000)"),
+                "{kind} missing 30s max_idle_timeout: {dbg}"
             );
             assert!(
                 dbg.contains(&format!("stream_receive_window: {}", 128u32 << 10)),
@@ -12356,6 +12358,71 @@ mod tests {
             "last_rx_ms should be >= 30250ms, got {:?}",
             timing.last_rx_ms
         );
+    }
+
+    #[tokio::test]
+    async fn hy2_default_server_and_non_parrot_client_negotiate_30s_idle_timeout() {
+        // Verify default production hy2 server + non-parrot hy2 client both
+        // advertise 30s (matching upstream sing-box 1.14.11) and negotiate
+        // min(30s, 30s) = 30s; and against a 60s peer, server caps at min(30s, 60s) = 30s.
+        let srv_cfg_json = serde_json::json!({"type": "hysteria2", "tag": "hy2-30s-in"});
+        let cli_non_parrot_json = serde_json::json!({
+            "type": "hysteria2",
+            "disable_chrome_parrot": true,
+            "tls": {"insecure": true, "server_name": "localhost"}
+        });
+        let srv_cfg = server_config(&srv_cfg_json, "h3", "test hy2 30s").unwrap();
+        let (cli_cfg, _) = client_config(&cli_non_parrot_json, "h3", "test hy2 30s").unwrap();
+
+        let srv_ep = make_endpoint("127.0.0.1:0".parse().unwrap(), Some(srv_cfg), None).unwrap();
+        let srv_addr = srv_ep.local_addr().unwrap();
+        let cli_ep = make_endpoint("127.0.0.1:0".parse().unwrap(), None, None).unwrap();
+
+        let accept_task = tokio::spawn(async move {
+            let inc1 = srv_ep.accept().await.unwrap().await.unwrap();
+            let inc2 = srv_ep.accept().await.unwrap().await.unwrap();
+            (inc1, inc2)
+        });
+
+        // Conn 1: default server (30s) + non-parrot client (30s) -> negotiated 30s.
+        let cli_conn1 = cli_ep
+            .connect_with(cli_cfg, srv_addr, "localhost")
+            .unwrap()
+            .await
+            .unwrap();
+        // Conn 2: default server (30s) + 60s peer -> RFC 9000 min(30s, 60s) = 30s.
+        let (mut cli_cfg60, _) =
+            client_config(&cli_non_parrot_json, "h3", "test hy2 60s peer").unwrap();
+        let mut tc60 = quinn::TransportConfig::default();
+        tc60.max_idle_timeout(Some(
+            quinn::IdleTimeout::try_from(Duration::from_secs(60)).unwrap(),
+        ));
+        cli_cfg60.transport_config(Arc::new(tc60));
+        let cli_conn2 = cli_ep
+            .connect_with(cli_cfg60, srv_addr, "localhost")
+            .unwrap()
+            .await
+            .unwrap();
+
+        let (srv_conn1, srv_conn2) = accept_task.await.unwrap();
+        assert_eq!(
+            cli_conn1.stats().negotiated_idle_timeout,
+            Some(Duration::from_secs(30))
+        );
+        assert_eq!(
+            srv_conn1.stats().negotiated_idle_timeout,
+            Some(Duration::from_secs(30))
+        );
+        assert_eq!(
+            cli_conn2.stats().negotiated_idle_timeout,
+            Some(Duration::from_secs(30))
+        );
+        assert_eq!(
+            srv_conn2.stats().negotiated_idle_timeout,
+            Some(Duration::from_secs(30))
+        );
+        cli_conn1.close(0u32.into(), b"done");
+        cli_conn2.close(0u32.into(), b"done");
     }
 
     #[tokio::test]
