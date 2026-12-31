@@ -4016,17 +4016,17 @@ impl Outbound for Hy2Outbound {
 // - `file` mode is Unix-only at runtime: `serve_inbound` /
 //   `Hy2MasqueradeRuntime::prepare` pins the root directory fd once at
 //   startup and opens targets via fd-relative `openat` + `O_NOFOLLOW`
-//   (no symlink TOCTOU escape), streaming responses in 16 KiB H3 DATA
-//   chunks up to a 64 MiB file cap (HEAD skips reading the file body).
-//   On non-Unix platforms, `file` masquerade is rejected with a loud
-//   error at serve startup / runtime prepare (no canonicalize-then-open
-//   fallback). Config `check`/`validate` remains cross-platform
-//   shape-only validation. Directory listing is intentionally NOT
+//   (no symlink TOCTOU escape). On non-Unix platforms, `file` masquerade
+//   is rejected with a loud error at serve startup / runtime prepare (no
+//   canonicalize-then-open fallback). Config `check`/`validate` remains
+//   cross-platform shape-only validation.
 // - `file` mode streams arbitrary file sizes in 16 KiB H3 DATA chunks
 //   with per-chunk idle timeout (`MASQ_STREAM_IDLE_TIMEOUT = 30s`),
-//   `Accept-Ranges: bytes`, single-range `Range` (206/416), and
-//   `Last-Modified` / `If-Modified-Since` (304). Directory listing is
-//   intentionally omitted (directory without index.html returns 404).
+//   `Accept-Ranges: bytes`, single-range `Range` (206/416),
+//   `Last-Modified` / `If-Modified-Since` (304), 301 trailing-slash
+//   redirect on directories, `index.html`, and sorted HTML directory
+//   listings aligned with upstream Go `http.FileServer` (using `fdopendir`
+//   on the pinned `O_NOFOLLOW` directory fd).
 // - `proxy` mode streams request/response bodies without artificial
 //   2 MiB / 64 MiB volume caps (64 KiB header buffer cap) over pooled
 //   HTTPS ALPN `["h2", "http/1.1"]` or streaming HTTP/1.1 with staged
@@ -4676,11 +4676,49 @@ fn masquerade_content_type(path: &std::path::Path) -> &'static str {
 }
 
 #[cfg(unix)]
-struct OpenedMasqFile {
-    file: tokio::fs::File,
-    size: u64,
-    mtime_secs: Option<i64>,
-    content_type: &'static str,
+enum OpenedMasqTarget {
+    File {
+        file: tokio::fs::File,
+        size: u64,
+        mtime_secs: Option<i64>,
+        content_type: &'static str,
+    },
+    DirListing {
+        html: Vec<u8>,
+        mtime_secs: Option<i64>,
+    },
+    RedirectDir,
+}
+
+#[cfg(unix)]
+enum OpenedMasqUnix {
+    File(std::fs::File, u64, Option<i64>, &'static str),
+    DirListing(Vec<u8>, Option<i64>),
+    RedirectDir,
+}
+
+#[cfg(unix)]
+fn civil_year_from_unix_secs(unix_secs: i64) -> Option<i64> {
+    let days = unix_secs.div_euclid(86_400);
+    let z = days.checked_add(719_468)?;
+    let era = if z >= 0 { z } else { z.checked_sub(146_096)? } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    Some(y + if month <= 2 { 1 } else { 0 })
+}
+
+#[cfg(unix)]
+fn current_utc_year() -> i64 {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|d| i64::try_from(d.as_secs()).ok())
+        .unwrap_or(0);
+    civil_year_from_unix_secs(secs).unwrap_or(1970)
 }
 
 #[cfg(unix)]
@@ -4742,7 +4780,7 @@ fn parse_http_month(s: &str) -> Option<u32> {
 
 #[cfg(unix)]
 fn days_from_civil(year: i64, month: u32, day: u32) -> Option<i64> {
-    if !(1..=12).contains(&month) || day == 0 {
+    if !(0..=9999).contains(&year) || !(1..=12).contains(&month) || day == 0 {
         return None;
     }
     let is_leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
@@ -4755,13 +4793,16 @@ fn days_from_civil(year: i64, month: u32, day: u32) -> Option<i64> {
     if day > max_day {
         return None;
     }
-    let y = year - if month <= 2 { 1 } else { 0 };
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = (y - era * 400) as u64;
+    let y = year.checked_sub(if month <= 2 { 1 } else { 0 })?;
+    let era = if y >= 0 { y } else { y.checked_sub(399)? } / 400;
+    let yoe = u64::try_from(y.checked_sub(era.checked_mul(400)?)?).ok()?;
     let m = month as u64;
     let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + u64::from(day) - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    Some(era * 146_097 + doe as i64 - 719_468)
+    let doe_i64 = i64::try_from(doe).ok()?;
+    era.checked_mul(146_097)?
+        .checked_add(doe_i64)?
+        .checked_sub(719_468)
 }
 
 #[cfg(unix)]
@@ -4776,9 +4817,19 @@ fn parse_hms(s: &str) -> Option<(i64, i64, i64)> {
     Some((h, m, sec.min(59)))
 }
 
-/// Parse RFC 9110 HTTP-date (IMF-fixdate, obsolete RFC 850, or ANSI C asctime).
 #[cfg(unix)]
-fn parse_http_date(raw: &str) -> Option<i64> {
+fn unix_secs_from_parts(year: i64, month: u32, day: u32, h: i64, m: i64, sec: i64) -> Option<i64> {
+    let days = days_from_civil(year, month, day)?;
+    days.checked_mul(86_400)?
+        .checked_add(h.checked_mul(3600)?)?
+        .checked_add(m.checked_mul(60)?)?
+        .checked_add(sec)
+}
+
+/// Parse RFC 9110 HTTP-date (IMF-fixdate, obsolete RFC 850, or ANSI C asctime)
+/// using `now_year` for the RFC 9110 §5.6.7 50-year two-digit year pivot.
+#[cfg(unix)]
+fn parse_http_date_with_now_year(raw: &str, now_year: i64) -> Option<i64> {
     let s = raw.trim();
     if let Some((_, rest)) = s.split_once(',') {
         let rest = rest.trim();
@@ -4789,21 +4840,26 @@ fn parse_http_date(raw: &str) -> Option<i64> {
             let month = parse_http_month(toks[1])?;
             let year: i64 = toks[2].parse().ok()?;
             let (h, m, sec) = parse_hms(toks[3])?;
-            let days = days_from_civil(year, month, day)?;
-            return Some(days * 86_400 + h * 3600 + m * 60 + sec);
+            return unix_secs_from_parts(year, month, day, h, m, sec);
         } else if toks.len() == 3 && toks[2] == "GMT" {
             // RFC 850: "06-Nov-94 08:49:37 GMT"
             let dparts: Vec<&str> = toks[0].split('-').collect();
-            if dparts.len() != 3 {
+            if dparts.len() != 3 || dparts[2].len() != 2 || !dparts[2].bytes().all(|b| b.is_ascii_digit()) {
                 return None;
             }
             let day: u32 = dparts[0].parse().ok()?;
             let month = parse_http_month(dparts[1])?;
             let yy: i64 = dparts[2].parse().ok()?;
-            let year = if yy >= 70 { 1900 + yy } else { 2000 + yy };
+            // RFC 9110 §5.6.7: interpret a 2-digit year that appears more than 50 years
+            // in the future as the most recent year in the past with the same last 2 digits.
+            let mut year = (now_year / 100) * 100 + yy;
+            if year > now_year + 50 {
+                year -= 100;
+            } else if year <= now_year - 50 {
+                year += 100;
+            }
             let (h, m, sec) = parse_hms(toks[1])?;
-            let days = days_from_civil(year, month, day)?;
-            return Some(days * 86_400 + h * 3600 + m * 60 + sec);
+            return unix_secs_from_parts(year, month, day, h, m, sec);
         }
         return None;
     }
@@ -4814,10 +4870,15 @@ fn parse_http_date(raw: &str) -> Option<i64> {
         let day: u32 = toks[2].parse().ok()?;
         let (h, m, sec) = parse_hms(toks[3])?;
         let year: i64 = toks[4].parse().ok()?;
-        let days = days_from_civil(year, month, day)?;
-        return Some(days * 86_400 + h * 3600 + m * 60 + sec);
+        return unix_secs_from_parts(year, month, day, h, m, sec);
     }
     None
+}
+
+/// Parse RFC 9110 HTTP-date (IMF-fixdate, obsolete RFC 850, or ANSI C asctime).
+#[cfg(unix)]
+fn parse_http_date(raw: &str) -> Option<i64> {
+    parse_http_date_with_now_year(raw, current_utc_year())
 }
 
 #[cfg(unix)]
@@ -4829,11 +4890,16 @@ enum SingleByteRange {
 }
 
 /// Parse RFC 9110 single-range `Range: bytes=...` header. Multi-range requests
-/// degrade cleanly to `Ignore` (full 200 response).
+/// degrade cleanly to `Ignore` (full 200 response); inverted (`start > end`) or
+/// out-of-bounds single ranges return `Unsatisfiable` (HTTP 416), matching
+/// upstream Go `http.FileServer`.
 #[cfg(unix)]
 fn parse_single_byte_range(header: &str, file_size: u64) -> SingleByteRange {
     let trimmed = header.trim();
-    if trimmed.len() < 6 || !trimmed[..6].eq_ignore_ascii_case("bytes=") {
+    let Some(prefix) = trimmed.as_bytes().get(..6) else {
+        return SingleByteRange::Ignore;
+    };
+    if !prefix.eq_ignore_ascii_case(b"bytes=") {
         return SingleByteRange::Ignore;
     }
     let spec = trimmed[6..].trim();
@@ -4876,10 +4942,7 @@ fn parse_single_byte_range(header: &str, file_size: u64) -> SingleByteRange {
     let Ok(end) = end_s.parse::<u64>() else {
         return SingleByteRange::Ignore;
     };
-    if start > end {
-        return SingleByteRange::Ignore;
-    }
-    if start >= file_size {
+    if start > end || start >= file_size {
         return SingleByteRange::Unsatisfiable;
     }
     SingleByteRange::Range {
@@ -4936,20 +4999,152 @@ fn open_index_html_raw_fd(
     ))
 }
 
-/// Open a masquerade target file relative to the startup-pinned `root_fd`
-/// without following any symlinks inside `root_fd` (eliminating both root-swap
-/// and intra-tree TOCTOU escapes). Type, size, and mtime are verified via
-/// `fstat` on the opened descriptor itself.
+#[cfg(unix)]
+fn html_escape_dir_name(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&#34;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+#[cfg(unix)]
+fn percent_encode_path_segment(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(bytes.len());
+    for &b in bytes {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+        }
+    }
+    out
+}
+
+/// Generate a sorted HTML directory listing directly from an open directory fd
+/// (`O_NOFOLLOW | O_DIRECTORY`), matching upstream Go `net/http.FileServer`'s
+/// `dirList` format without following symlinks.
+#[cfg(unix)]
+fn render_dir_listing_raw_fd(
+    dir_raw_fd: std::os::fd::RawFd,
+) -> std::result::Result<(Vec<u8>, Option<i64>), u16> {
+    use std::ffi::CStr;
+    const MAX_DIR_ENTRIES: usize = 65_536;
+
+    let mut dir_st: libc::stat = unsafe { std::mem::zeroed() };
+    let mtime_secs = if unsafe { libc::fstat(dir_raw_fd, &mut dir_st) } == 0 {
+        i64::try_from(dir_st.st_mtime).ok()
+    } else {
+        None
+    };
+
+    // dup + F_SETFD(FD_CLOEXEC) because fdopendir takes ownership of the fd.
+    let dup_fd = unsafe { libc::fcntl(dir_raw_fd, libc::F_DUPFD_CLOEXEC, 0) };
+    if dup_fd < 0 {
+        return Err(500);
+    }
+    // Rewind the duplicated directory stream offset before reading.
+    unsafe {
+        libc::lseek(dup_fd, 0, libc::SEEK_SET);
+    }
+    let dirp = unsafe { libc::fdopendir(dup_fd) };
+    if dirp.is_null() {
+        unsafe {
+            libc::close(dup_fd);
+        }
+        return Err(500);
+    }
+
+    let mut entries: Vec<(Vec<u8>, bool)> = Vec::new();
+    loop {
+        let ent = unsafe { libc::readdir(dirp) };
+        if ent.is_null() {
+            break;
+        }
+        let name_cstr = unsafe { CStr::from_ptr((*ent).d_name.as_ptr()) };
+        let name_bytes = name_cstr.to_bytes();
+        if name_bytes == b"." || name_bytes == b".." {
+            continue;
+        }
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        let is_dir = unsafe {
+            libc::fstatat(
+                dir_raw_fd,
+                name_cstr.as_ptr(),
+                &mut st,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        } == 0
+            && (st.st_mode & libc::S_IFMT) == libc::S_IFDIR;
+        entries.push((name_bytes.to_vec(), is_dir));
+        if entries.len() >= MAX_DIR_ENTRIES {
+            break;
+        }
+    }
+    unsafe {
+        libc::closedir(dirp);
+    }
+
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut html = String::from("<!doctype html>\n<meta name=\"viewport\" content=\"width=device-width\">\n<pre>\n");
+    for (name_bytes, is_dir) in entries {
+        let mut href = percent_encode_path_segment(&name_bytes);
+        let display_raw = String::from_utf8_lossy(&name_bytes);
+        let mut display = html_escape_dir_name(&display_raw);
+        if is_dir {
+            href.push('/');
+            display.push('/');
+        }
+        html.push_str("<a href=\"");
+        html.push_str(&href);
+        html.push_str("\">");
+        html.push_str(&display);
+        html.push_str("</a>\n");
+    }
+    html.push_str("</pre>\n");
+    Ok((html.into_bytes(), mtime_secs))
+}
+
+#[cfg(unix)]
+fn open_dir_index_or_listing_raw_fd(
+    dir_raw_fd: std::os::fd::RawFd,
+) -> std::result::Result<OpenedMasqUnix, u16> {
+    match open_index_html_raw_fd(dir_raw_fd) {
+        Ok((file, size, mtime_secs, ct)) => Ok(OpenedMasqUnix::File(file, size, mtime_secs, ct)),
+        Err(403) => Err(403),
+        Err(_) => {
+            let (html, mtime_secs) = render_dir_listing_raw_fd(dir_raw_fd)?;
+            Ok(OpenedMasqUnix::DirListing(html, mtime_secs))
+        }
+    }
+}
+
+/// Open a masquerade target file or directory relative to the startup-pinned
+/// `root_fd` without following any symlinks inside `root_fd` (eliminating both
+/// root-swap and intra-tree TOCTOU escapes). Type, size, and mtime are verified
+/// via `fstat` on the opened descriptor itself.
 #[cfg(unix)]
 fn open_masquerade_file_unix(
     root_fd: &std::os::fd::OwnedFd,
     segments: &[String],
-) -> std::result::Result<(std::fs::File, u64, Option<i64>, &'static str), u16> {
+    has_trailing_slash: bool,
+) -> std::result::Result<OpenedMasqUnix, u16> {
     use std::ffi::CString;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
     if segments.is_empty() {
-        return open_index_html_raw_fd(root_fd.as_raw_fd());
+        return open_dir_index_or_listing_raw_fd(root_fd.as_raw_fd());
     }
 
     // Walk intermediate directories from the pinned `root_fd` with
@@ -5011,16 +5206,25 @@ fn open_masquerade_file_unix(
         libc::S_IFREG => {
             let size = u64::try_from(st.st_size).map_err(|_| 404u16)?;
             let mtime_secs = i64::try_from(st.st_mtime).ok();
-            Ok((
+            Ok(OpenedMasqUnix::File(
                 std::fs::File::from(target_fd),
                 size,
                 mtime_secs,
                 masquerade_content_type(std::path::Path::new(last)),
             ))
         }
-        // Approximation vs upstream Go http.FileServer: serve index.html
-        // when present, otherwise 404 (no directory listing).
-        libc::S_IFDIR => open_index_html_raw_fd(target_fd.as_raw_fd()),
+        // Align with upstream Go `http.FileServer`: redirect missing trailing
+        // slash on directories (301), otherwise serve `index.html` or HTML dir listing.
+        // Reject forbidden/symlink `index.html` with 403 before redirecting.
+        libc::S_IFDIR => {
+            if !has_trailing_slash {
+                if matches!(open_index_html_raw_fd(target_fd.as_raw_fd()), Err(403)) {
+                    return Err(403);
+                }
+                return Ok(OpenedMasqUnix::RedirectDir);
+            }
+            open_dir_index_or_listing_raw_fd(target_fd.as_raw_fd())
+        }
         _ => Err(404),
     }
 }
@@ -5029,19 +5233,27 @@ fn open_masquerade_file_unix(
 async fn open_masquerade_file(
     root: &PinnedMasqRoot,
     segments: &[String],
-) -> std::result::Result<OpenedMasqFile, u16> {
+    has_trailing_slash: bool,
+) -> std::result::Result<OpenedMasqTarget, u16> {
     let root_fd = Arc::clone(&root.dir_fd);
     let segs = segments.to_vec();
-    let (file, size, mtime_secs, content_type) =
-        tokio::task::spawn_blocking(move || open_masquerade_file_unix(&root_fd, &segs))
-            .await
-            .map_err(|_| 500u16)??;
-    Ok(OpenedMasqFile {
-        file: tokio::fs::File::from_std(file),
-        size,
-        mtime_secs,
-        content_type,
+    match tokio::task::spawn_blocking(move || {
+        open_masquerade_file_unix(&root_fd, &segs, has_trailing_slash)
     })
+    .await
+    .map_err(|_| 500u16)??
+    {
+        OpenedMasqUnix::File(file, size, mtime_secs, content_type) => Ok(OpenedMasqTarget::File {
+            file: tokio::fs::File::from_std(file),
+            size,
+            mtime_secs,
+            content_type,
+        }),
+        OpenedMasqUnix::DirListing(html, mtime_secs) => {
+            Ok(OpenedMasqTarget::DirListing { html, mtime_secs })
+        }
+        OpenedMasqUnix::RedirectDir => Ok(OpenedMasqTarget::RedirectDir),
+    }
 }
 
 #[cfg(unix)]
@@ -5053,7 +5265,7 @@ async fn stream_reader_to_h3_with_idle_timeout<R: AsyncRead + Unpin, W: AsyncWri
 ) -> std::result::Result<(), MasqWriteErr> {
     let mut buf = vec![0u8; MASQ_H3_DATA_CHUNK];
     while remaining > 0 {
-        let want = (remaining as usize).min(buf.len());
+        let want = remaining.min(buf.len() as u64) as usize;
         let n = match tokio::time::timeout(idle_timeout, reader.read(&mut buf[..want])).await {
             Ok(Ok(n)) => n,
             Ok(Err(e)) => {
@@ -5110,11 +5322,16 @@ async fn masquerade_file_stream_with_idle<W: AsyncWrite + Unpin>(
         ];
         return h3_write_full_response(send, 405, &headers, body).await;
     }
-    let raw_path = path.split(['?', '#']).next().unwrap_or("");
+    let without_frag = path.split('#').next().unwrap_or("");
+    let (raw_path, raw_query) = match without_frag.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (without_frag, None),
+    };
     let raw_path = if raw_path.is_empty() { "/" } else { raw_path };
     if !raw_path.starts_with('/') {
         return h3_write_plain_response(send, 404, b"404 page not found\n", is_head).await;
     }
+    let has_trailing_slash = raw_path.ends_with('/');
     let Ok(decoded) = percent_decode_strict(raw_path) else {
         return h3_write_plain_response(send, 400, b"400 bad request\n", is_head).await;
     };
@@ -5137,7 +5354,7 @@ async fn masquerade_file_stream_with_idle<W: AsyncWrite + Unpin>(
         segments.push(seg.to_string());
     }
 
-    let opened = match open_masquerade_file(root, &segments).await {
+    let opened = match open_masquerade_file(root, &segments, has_trailing_slash).await {
         Ok(f) => f,
         Err(403) => return h3_write_plain_response(send, 403, b"403 forbidden\n", is_head).await,
         Err(500) => return h3_write_plain_response(send, 500, b"file read error\n", is_head).await,
@@ -5146,11 +5363,60 @@ async fn masquerade_file_stream_with_idle<W: AsyncWrite + Unpin>(
         }
     };
 
-    let last_mod = opened.mtime_secs.and_then(format_http_date);
+    let (mut file, file_size, file_mtime_secs, file_content_type) = match opened {
+        OpenedMasqTarget::RedirectDir => {
+            let last_enc = segments
+                .last()
+                .map(|s| percent_encode_path_segment(s.as_bytes()))
+                .unwrap_or_default();
+            let loc = match raw_query {
+                Some(q) if !q.is_empty() => format!("{last_enc}/?{q}"),
+                _ => format!("{last_enc}/"),
+            };
+            let headers = vec![("location".into(), loc)];
+            return h3_write_full_response(send, 301, &headers, &[]).await;
+        }
+        OpenedMasqTarget::DirListing { html, mtime_secs } => {
+            let last_mod = mtime_secs.and_then(format_http_date);
+            if let (Some(mtime), Some(ims_raw)) = (
+                mtime_secs,
+                header_get(req_headers, "if-modified-since"),
+            ) {
+                if let Some(ims_secs) = parse_http_date(ims_raw) {
+                    if mtime <= ims_secs {
+                        let mut headers = Vec::new();
+                        if let Some(lm) = last_mod {
+                            headers.push(("last-modified".into(), lm));
+                        }
+                        return h3_write_headers(send, 304, &headers)
+                            .await
+                            .map_err(|_| MasqWriteErr::MidStream);
+                    }
+                }
+            }
+            let mut headers = vec![
+                ("content-type".into(), "text/html; charset=utf-8".into()),
+                ("content-length".into(), html.len().to_string()),
+            ];
+            if let Some(lm) = last_mod {
+                headers.push(("last-modified".into(), lm));
+            }
+            let send_body = if is_head { &[][..] } else { html.as_slice() };
+            return h3_write_full_response(send, 200, &headers, send_body).await;
+        }
+        OpenedMasqTarget::File {
+            file,
+            size,
+            mtime_secs,
+            content_type,
+        } => (file, size, mtime_secs, content_type),
+    };
+
+    let last_mod = file_mtime_secs.and_then(format_http_date);
 
     // RFC 9110 §13.1.3: If-Modified-Since (applies to GET/HEAD).
     if let (Some(mtime), Some(ims_raw)) = (
-        opened.mtime_secs,
+        file_mtime_secs,
         header_get(req_headers, "if-modified-since"),
     ) {
         if let Some(ims_secs) = parse_http_date(ims_raw) {
@@ -5166,9 +5432,8 @@ async fn masquerade_file_stream_with_idle<W: AsyncWrite + Unpin>(
         }
     }
 
-    let mut file = opened.file;
     let range_res = header_get(req_headers, "range")
-        .map(|h| parse_single_byte_range(h, opened.size))
+        .map(|h| parse_single_byte_range(h, file_size))
         .unwrap_or(SingleByteRange::Ignore);
 
     match range_res {
@@ -5177,7 +5442,7 @@ async fn masquerade_file_stream_with_idle<W: AsyncWrite + Unpin>(
             let headers = vec![
                 ("content-type".into(), "text/plain; charset=utf-8".into()),
                 ("content-length".into(), body.len().to_string()),
-                ("content-range".into(), format!("bytes */{}", opened.size)),
+                ("content-range".into(), format!("bytes */{file_size}")),
             ];
             let send_body = if is_head { &[][..] } else { body };
             return h3_write_full_response(send, 416, &headers, send_body).await;
@@ -5191,11 +5456,11 @@ async fn masquerade_file_stream_with_idle<W: AsyncWrite + Unpin>(
             }
             let part_len = end - start + 1;
             let mut headers = vec![
-                ("content-type".into(), opened.content_type.into()),
+                ("content-type".into(), file_content_type.into()),
                 ("content-length".into(), part_len.to_string()),
                 (
                     "content-range".into(),
-                    format!("bytes {start}-{end}/{}", opened.size),
+                    format!("bytes {start}-{end}/{file_size}"),
                 ),
                 ("accept-ranges".into(), "bytes".into()),
             ];
@@ -5215,8 +5480,8 @@ async fn masquerade_file_stream_with_idle<W: AsyncWrite + Unpin>(
     }
 
     let mut headers = vec![
-        ("content-type".into(), opened.content_type.into()),
-        ("content-length".into(), opened.size.to_string()),
+        ("content-type".into(), file_content_type.into()),
+        ("content-length".into(), file_size.to_string()),
         ("accept-ranges".into(), "bytes".into()),
     ];
     if let Some(lm) = last_mod {
@@ -5225,10 +5490,10 @@ async fn masquerade_file_stream_with_idle<W: AsyncWrite + Unpin>(
     h3_write_headers(send, 200, &headers)
         .await
         .map_err(|_| MasqWriteErr::MidStream)?;
-    if is_head || opened.size == 0 {
+    if is_head || file_size == 0 {
         return Ok(());
     }
-    stream_reader_to_h3_with_idle_timeout(&mut file, opened.size, send, idle_timeout).await
+    stream_reader_to_h3_with_idle_timeout(&mut file, file_size, send, idle_timeout).await
 }
 
 pub(crate) fn join_proxy_target(target: &Hy2ProxyTarget, req_path: &str) -> String {
@@ -5384,9 +5649,9 @@ impl<'a, R: AsyncRead + Unpin> H1BufReader<'a, R> {
     ) -> Result<()> {
         while need > 0 {
             if !self.buffered().is_empty() {
-                let take = (need as usize)
-                    .min(self.buffered().len())
-                    .min(MASQ_H3_DATA_CHUNK);
+                let take = need
+                    .min(self.buffered().len() as u64)
+                    .min(MASQ_H3_DATA_CHUNK as u64) as usize;
                 let start = self.pos;
                 let end = self.pos + take;
                 h3_write_data_chunk_timed(send, &self.buf[start..end], idle_timeout).await?;
@@ -6068,7 +6333,7 @@ impl<'a, R: AsyncRead + Unpin> H3ReqBodyReader<'a, R> {
                 return Ok(0);
             }
             if self.cur_data_rem > 0 {
-                let want = (self.cur_data_rem as usize).min(buf.len()).max(1);
+                let want = self.cur_data_rem.min(buf.len() as u64) as usize;
                 let n = tokio::time::timeout(self.idle_timeout, self.r.read(&mut buf[..want]))
                     .await
                     .map_err(|_| {
@@ -14533,14 +14798,45 @@ mod tests {
         );
         assert_eq!(header_get(&r.headers, "content-length"), Some("17"));
 
-        // Subdir index.
+        // Subdir without trailing slash -> 301 redirect (aligned with Go http.FileServer).
         let r = masquerade_respond(&cfg, "GET", "/sub", "example.com", &[], &[]).await;
+        assert_eq!(r.status, 301);
+        assert_eq!(header_get(&r.headers, "location"), Some("sub/"));
+
+        // Subdir with trailing slash -> index.html.
+        let r = masquerade_respond(&cfg, "GET", "/sub/", "example.com", &[], &[]).await;
         assert_eq!(r.status, 200);
         assert_eq!(r.body, b"<html>sub</html>");
 
-        // Directory without index.html -> 404 (no listing).
+        // Directory without index.html -> HTML directory listing (aligned with Go http.FileServer).
+        std::fs::create_dir_all(root.join("empty_dir/nested")).unwrap();
+        std::fs::write(root.join("empty_dir/a<b&c.txt"), b"x").unwrap();
+        std::fs::write(root.join("empty_dir/z.txt"), b"z").unwrap();
+        let r = masquerade_respond(&cfg, "GET", "/empty_dir", "example.com", &[], &[]).await;
+        assert_eq!(r.status, 301);
+        assert_eq!(header_get(&r.headers, "location"), Some("empty_dir/"));
         let r = masquerade_respond(&cfg, "GET", "/empty_dir/", "example.com", &[], &[]).await;
-        assert_eq!(r.status, 404);
+        assert_eq!(r.status, 200);
+        assert_eq!(
+            header_get(&r.headers, "content-type"),
+            Some("text/html; charset=utf-8")
+        );
+        let listing = String::from_utf8(r.body.clone()).unwrap();
+        assert!(listing.contains("<!doctype html>"));
+        assert!(listing.contains("<a href=\"a%3Cb%26c.txt\">a&lt;b&amp;c.txt</a>"));
+        assert!(listing.contains("<a href=\"nested/\">nested/</a>"));
+        assert!(listing.contains("<a href=\"z.txt\">z.txt</a>"));
+        let pos_a = listing.find("a&lt;b&amp;c.txt").unwrap();
+        let pos_n = listing.find("nested/").unwrap();
+        let pos_z = listing.find("z.txt").unwrap();
+        assert!(pos_a < pos_n && pos_n < pos_z, "dir listing must be sorted");
+        let r_head = masquerade_respond(&cfg, "HEAD", "/empty_dir/", "example.com", &[], &[]).await;
+        assert_eq!(r_head.status, 200);
+        assert!(r_head.body.is_empty());
+        assert_eq!(
+            header_get(&r_head.headers, "content-length"),
+            Some(listing.len().to_string().as_str())
+        );
 
         // Content types + query stripping + URL decoding.
         let r = masquerade_respond(&cfg, "GET", "/style.css?v=42", "example.com", &[], &[]).await;
@@ -14746,7 +15042,7 @@ mod tests {
             Some(format!("bytes {}-{}/{big_size}", big_size - 16, big_size - 1).as_str())
         );
 
-        // 4) Unsatisfiable range -> 416.
+        // 4) Unsatisfiable ranges -> 416 (both start >= size and inverted start > end).
         let r416 = masquerade_respond(
             &cfg,
             "GET",
@@ -14761,6 +15057,42 @@ mod tests {
             header_get(&r416.headers, "content-range"),
             Some(format!("bytes */{big_size}").as_str())
         );
+        let r416_inv = masquerade_respond(
+            &cfg,
+            "GET",
+            "/large.bin",
+            "example.com",
+            &[("range".into(), "bytes=200-100".into())],
+            &[],
+        )
+        .await;
+        assert_eq!(r416_inv.status, 416);
+        assert_eq!(
+            header_get(&r416_inv.headers, "content-range"),
+            Some(format!("bytes */{big_size}").as_str())
+        );
+
+        // 4b) Non-ASCII Range header crossing byte offset 6 must NEVER panic.
+        assert_eq!(parse_single_byte_range("中文bytes=0-1", 100), SingleByteRange::Ignore);
+        assert_eq!(parse_single_byte_range("byteé=0-1", 100), SingleByteRange::Ignore);
+        assert_eq!(parse_single_byte_range("😀=0-1", 100), SingleByteRange::Ignore);
+        assert_eq!(parse_single_byte_range("bytes=20-10", 100), SingleByteRange::Unsatisfiable);
+
+        // 4c) HTTP-date overflow bounds & RFC 9110 §5.6.7 50-year rule for RFC 850.
+        assert_eq!(parse_http_date("Sun, 06 Nov 9999999999999999 08:49:37 GMT"), None);
+        assert_eq!(parse_http_date("Sun, 06 Nov -9999999999 08:49:37 GMT"), None);
+        assert_eq!(parse_http_date("Sun, 06 Nov 10000 08:49:37 GMT"), None);
+        assert_eq!(parse_http_date("Sunday, 06-Nov-999 08:49:37 GMT"), None);
+        // At now_year=2026: 76 -> 2076 (<= +50y), 77 -> 1977 (> +50y), 94 -> 1994.
+        let t_2076 = parse_http_date_with_now_year("Sunday, 06-Nov-76 08:49:37 GMT", 2026).unwrap();
+        assert_eq!(format_http_date(t_2076).as_deref(), Some("Fri, 06 Nov 2076 08:49:37 GMT"));
+        let t_1977 = parse_http_date_with_now_year("Sunday, 06-Nov-77 08:49:37 GMT", 2026).unwrap();
+        assert_eq!(format_http_date(t_1977).as_deref(), Some("Sun, 06 Nov 1977 08:49:37 GMT"));
+        let t_1994 = parse_http_date_with_now_year("Sunday, 06-Nov-94 08:49:37 GMT", 2026).unwrap();
+        assert_eq!(format_http_date(t_1994).as_deref(), Some("Sun, 06 Nov 1994 08:49:37 GMT"));
+        // Century wraparound: at now_year=2095, 05 -> 2105.
+        let t_2105 = parse_http_date_with_now_year("Sunday, 06-Nov-05 08:49:37 GMT", 2095).unwrap();
+        assert_eq!(format_http_date(t_2105).as_deref(), Some("Fri, 06 Nov 2105 08:49:37 GMT"));
 
         // 5) If-Modified-Since matching Last-Modified -> 304; older date -> 200.
         let r304 = masquerade_respond(
