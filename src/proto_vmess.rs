@@ -1315,12 +1315,28 @@ mod tests {
         async fn dial_tcp(&self, _dest: &Addr) -> Result<BoxStream> {
             Err(anyhow!("tcp not used"))
         }
+        async fn dial_tcp_ctx(
+            &self,
+            dest: &Addr,
+            ctx: &crate::core::DialContext,
+        ) -> Result<BoxStream> {
+            crate::core::check_test_direct_ctx(self.tag(), dest, ctx)?;
+            self.dial_tcp(dest).await
+        }
         async fn dial_udp(&self, _dest: &Addr) -> Result<Box<dyn UdpSession>> {
             let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
             Ok(Box::new(MemUdpEchoSession {
                 tx,
                 rx: tokio::sync::Mutex::new(rx),
             }))
+        }
+        async fn dial_udp_ctx(
+            &self,
+            dest: &Addr,
+            ctx: &crate::core::DialContext,
+        ) -> Result<Box<dyn UdpSession>> {
+            crate::core::check_test_direct_ctx(self.tag(), dest, ctx)?;
+            self.dial_udp(dest).await
         }
     }
 

@@ -7973,10 +7973,26 @@ mod tests {
                 tokio::net::TcpStream::connect(dest.resolve().await?).await?,
             ))
         }
+        async fn dial_tcp_ctx(
+            &self,
+            dest: &Addr,
+            ctx: &crate::core::DialContext,
+        ) -> Result<BoxStream> {
+            crate::core::check_test_direct_ctx(self.tag(), dest, ctx)?;
+            self.dial_tcp(dest).await
+        }
         async fn dial_udp(&self, _dest: &Addr) -> Result<Box<dyn UdpSession>> {
             Ok(Box::new(DirectUdp {
                 sock: tokio::net::UdpSocket::bind("127.0.0.1:0").await?,
             }))
+        }
+        async fn dial_udp_ctx(
+            &self,
+            dest: &Addr,
+            ctx: &crate::core::DialContext,
+        ) -> Result<Box<dyn UdpSession>> {
+            crate::core::check_test_direct_ctx(self.tag(), dest, ctx)?;
+            self.dial_udp(dest).await
         }
     }
     fn test_router() -> Arc<crate::route::Router> {

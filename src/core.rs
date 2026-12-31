@@ -822,3 +822,199 @@ impl Outbound for TimedOutbound {
 pub fn wrap_timed(ob: OutboundRef) -> OutboundRef {
     Arc::new(TimedOutbound(ob))
 }
+
+/// Shared constraint verifier for `#[cfg(test)]` `kind() == "direct"` outbound mocks so
+/// test stubs implement `dial_tcp_ctx`/`dial_udp_ctx` without weakening the trait-level C3
+/// fail-closed default or silently dropping `DirectOnly` / `TunnelOnly` / `FamilyBound` checks.
+#[cfg(test)]
+pub(crate) fn check_test_direct_ctx(tag: &str, dest: &Addr, ctx: &DialContext) -> Result<()> {
+    ctx.constraint.check_direct(tag)?;
+    if let Addr::Socket(sa) = dest {
+        ctx.constraint.check_ip(sa.ip())?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct DummyUdp;
+    #[async_trait]
+    impl UdpSession for DummyUdp {
+        async fn send(&self, _dest: &Addr, _data: &[u8]) -> Result<()> {
+            Ok(())
+        }
+        async fn recv(&self) -> Result<(Addr, Vec<u8>)> {
+            Err(anyhow!("dummy udp closed"))
+        }
+    }
+
+    struct DefaultCtxOnlyOutbound {
+        tag: &'static str,
+        kind: &'static str,
+    }
+    #[async_trait]
+    impl Outbound for DefaultCtxOnlyOutbound {
+        fn tag(&self) -> &str {
+            self.tag
+        }
+        fn kind(&self) -> &str {
+            self.kind
+        }
+        async fn dial_tcp(&self, _dest: &Addr) -> Result<BoxStream> {
+            let (a, _b) = tokio::io::duplex(64);
+            Ok(Box::pin(a))
+        }
+        async fn dial_udp(&self, _dest: &Addr) -> Result<Box<dyn UdpSession>> {
+            Ok(Box::new(DummyUdp))
+        }
+    }
+
+    #[tokio::test]
+    async fn default_dial_ctx_fail_closed_matrix() {
+        let target = Addr::Socket("127.0.0.1:443".parse().unwrap());
+        let cases = [
+            ("direct", "direct"),
+            ("direct", "custom"),
+            ("warp-out", "warp"),
+        ];
+        let forbidden = [
+            EgressConstraint::DirectOnly {
+                tag: "direct".into(),
+            },
+            EgressConstraint::DirectOnly {
+                tag: "other".into(),
+            },
+            EgressConstraint::DirectOnly { tag: String::new() },
+            EgressConstraint::TunnelOnly {
+                tag: "direct".into(),
+            },
+            EgressConstraint::TunnelOnly {
+                tag: "warp-out".into(),
+            },
+            EgressConstraint::FamilyBound {
+                family: IpFamily::V4,
+                target: Box::new(EgressConstraint::DirectOnly {
+                    tag: "direct".into(),
+                }),
+            },
+            EgressConstraint::FamilyBound {
+                family: IpFamily::V6,
+                target: Box::new(EgressConstraint::TunnelOnly {
+                    tag: "warp-out".into(),
+                }),
+            },
+        ];
+
+        for (tag, kind) in cases {
+            let ob = DefaultCtxOnlyOutbound { tag, kind };
+            // Only Unconstrained delegates to dial_tcp/dial_udp.
+            assert!(
+                ob.dial_tcp_ctx(&target, &DialContext::default())
+                    .await
+                    .is_ok(),
+                "Unconstrained TCP should pass for ({tag}, {kind})"
+            );
+            assert!(
+                ob.dial_udp_ctx(&target, &DialContext::default())
+                    .await
+                    .is_ok(),
+                "Unconstrained UDP should pass for ({tag}, {kind})"
+            );
+
+            // Every non-Unconstrained constraint (including matching DirectOnly on kind=="direct")
+            // MUST remain fail-closed in the trait default so C3/C6 boundaries can never be bypassed.
+            for constraint in &forbidden {
+                let ctx = DialContext {
+                    constraint: constraint.clone(),
+                    ..Default::default()
+                };
+                let err_tcp = ob
+                    .dial_tcp_ctx(&target, &ctx)
+                    .await
+                    .err()
+                    .unwrap_or_else(|| {
+                        panic!("expected fail-closed TCP for ({tag}, {kind}) under {constraint:?}")
+                    })
+                    .to_string();
+                assert!(
+                    err_tcp.contains("fail-closed"),
+                    "TCP error must report fail-closed for ({tag}, {kind}) under {constraint:?}: {err_tcp}"
+                );
+                let err_udp = ob
+                    .dial_udp_ctx(&target, &ctx)
+                    .await
+                    .err()
+                    .unwrap_or_else(|| {
+                        panic!("expected fail-closed UDP for ({tag}, {kind}) under {constraint:?}")
+                    })
+                    .to_string();
+                assert!(
+                    err_udp.contains("fail-closed"),
+                    "UDP error must report fail-closed for ({tag}, {kind}) under {constraint:?}: {err_udp}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn egress_constraint_matrix_direct_tunnel_and_family() {
+        let v4 = Addr::Socket("127.0.0.1:443".parse().unwrap());
+        let v6 = Addr::Socket("[::1]:443".parse().unwrap());
+
+        // Unconstrained
+        let unc = DialContext::default();
+        assert!(check_test_direct_ctx("d1", &v4, &unc).is_ok());
+        assert!(check_test_direct_ctx("d1", &v6, &unc).is_ok());
+        assert!(unc.constraint.check_tunnel("warp").is_ok());
+
+        // DirectOnly exact tag match vs mismatch vs tunnel
+        let d_only = DialContext {
+            constraint: EgressConstraint::DirectOnly { tag: "d1".into() },
+            ..Default::default()
+        };
+        assert!(check_test_direct_ctx("d1", &v4, &d_only).is_ok());
+        assert!(check_test_direct_ctx("d2", &v4, &d_only).is_err());
+        assert!(d_only.constraint.check_tunnel("d1").is_err());
+        assert!(d_only.constraint.check_tunnel("warp").is_err());
+
+        // TunnelOnly rejects direct, accepts exact tag and "#child" suffix
+        let t_only = DialContext {
+            constraint: EgressConstraint::TunnelOnly {
+                tag: "warp".into(),
+            },
+            ..Default::default()
+        };
+        assert!(check_test_direct_ctx("direct", &v4, &t_only).is_err());
+        assert!(check_test_direct_ctx("warp", &v4, &t_only).is_err());
+        assert!(t_only.constraint.check_tunnel("warp").is_ok());
+        assert!(t_only.constraint.check_tunnel("warp#wg").is_ok());
+        assert!(t_only.constraint.check_tunnel("tor").is_err());
+
+        // FamilyBound(V4, DirectOnly("d1"))
+        let fam_d = DialContext {
+            constraint: EgressConstraint::FamilyBound {
+                family: IpFamily::V4,
+                target: Box::new(EgressConstraint::DirectOnly { tag: "d1".into() }),
+            },
+            ..Default::default()
+        };
+        assert!(check_test_direct_ctx("d1", &v4, &fam_d).is_ok());
+        assert!(check_test_direct_ctx("d1", &v6, &fam_d).is_err());
+        assert!(check_test_direct_ctx("d2", &v4, &fam_d).is_err());
+        assert!(fam_d.constraint.check_tunnel("d1").is_err());
+
+        // FamilyBound(V6, TunnelOnly("warp"))
+        let fam_t = EgressConstraint::FamilyBound {
+            family: IpFamily::V6,
+            target: Box::new(EgressConstraint::TunnelOnly {
+                tag: "warp".into(),
+            }),
+        };
+        assert!(fam_t.check_tunnel("warp#wg").is_ok());
+        assert!(fam_t.check_ip("::1".parse().unwrap()).is_ok());
+        assert!(fam_t.check_ip("127.0.0.1".parse().unwrap()).is_err());
+        assert!(fam_t.check_direct("direct").is_err());
+    }
+}

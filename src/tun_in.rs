@@ -2836,6 +2836,14 @@ mod tests {
                 tokio::net::TcpStream::connect(dest.resolve().await?).await?,
             ))
         }
+        async fn dial_tcp_ctx(
+            &self,
+            dest: &Addr,
+            ctx: &crate::core::DialContext,
+        ) -> Result<BoxStream> {
+            crate::core::check_test_direct_ctx(self.tag(), dest, ctx)?;
+            self.dial_tcp(dest).await
+        }
         async fn dial_udp(&self, dest: &Addr) -> Result<Box<dyn UdpSession>> {
             let bind = match dest {
                 Addr::Socket(a) if a.is_ipv6() => "[::]:0",
@@ -2844,6 +2852,14 @@ mod tests {
             Ok(Box::new(DirectUdp {
                 sock: tokio::net::UdpSocket::bind(bind).await?,
             }))
+        }
+        async fn dial_udp_ctx(
+            &self,
+            dest: &Addr,
+            ctx: &crate::core::DialContext,
+        ) -> Result<Box<dyn UdpSession>> {
+            crate::core::check_test_direct_ctx(self.tag(), dest, ctx)?;
+            self.dial_udp(dest).await
         }
     }
     fn test_router() -> Arc<crate::route::Router> {
@@ -3075,6 +3091,14 @@ mod tests {
         async fn dial_tcp(&self, _dest: &Addr) -> Result<BoxStream> {
             Err(anyhow!("counting outbound: tcp unsupported"))
         }
+        async fn dial_tcp_ctx(
+            &self,
+            dest: &Addr,
+            ctx: &crate::core::DialContext,
+        ) -> Result<BoxStream> {
+            crate::core::check_test_direct_ctx(self.tag(), dest, ctx)?;
+            self.dial_tcp(dest).await
+        }
         async fn dial_udp(&self, _dest: &Addr) -> Result<Box<dyn UdpSession>> {
             self.dials
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -3083,6 +3107,14 @@ mod tests {
                 tx,
                 rx: Mutex::new(rx),
             }))
+        }
+        async fn dial_udp_ctx(
+            &self,
+            dest: &Addr,
+            ctx: &crate::core::DialContext,
+        ) -> Result<Box<dyn UdpSession>> {
+            crate::core::check_test_direct_ctx(self.tag(), dest, ctx)?;
+            self.dial_udp(dest).await
         }
     }
 

@@ -3072,7 +3072,8 @@ mod tests {
             Ok(Box::pin(s))
         }
 
-        async fn dial_tcp_ctx(&self, dest: &Addr, _ctx: &DialContext) -> Result<BoxStream> {
+        async fn dial_tcp_ctx(&self, dest: &Addr, ctx: &DialContext) -> Result<BoxStream> {
+            crate::core::check_test_direct_ctx(self.tag(), dest, ctx)?;
             self.dial_tcp(dest).await
         }
 
@@ -3087,8 +3088,9 @@ mod tests {
         async fn dial_udp_ctx(
             &self,
             dest: &Addr,
-            _ctx: &DialContext,
+            ctx: &DialContext,
         ) -> Result<Box<dyn UdpSession>> {
+            crate::core::check_test_direct_ctx(self.tag(), dest, ctx)?;
             self.dial_udp(dest).await
         }
     }
@@ -3396,7 +3398,8 @@ mod tests {
             }))
         }
 
-        async fn dial_tcp_ctx(&self, dest: &Addr, _ctx: &DialContext) -> Result<BoxStream> {
+        async fn dial_tcp_ctx(&self, dest: &Addr, ctx: &DialContext) -> Result<BoxStream> {
+            crate::core::check_test_direct_ctx(self.tag(), dest, ctx)?;
             self.dial_tcp(dest).await
         }
 
@@ -3414,8 +3417,9 @@ mod tests {
         async fn dial_udp_ctx(
             &self,
             dest: &Addr,
-            _ctx: &DialContext,
+            ctx: &DialContext,
         ) -> Result<Box<dyn UdpSession>> {
+            crate::core::check_test_direct_ctx(self.tag(), dest, ctx)?;
             self.dial_udp(dest).await
         }
     }

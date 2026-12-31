@@ -1632,6 +1632,14 @@ mod tests {
                 let addr = dest.resolve().await?;
                 Ok(Box::pin(connect_tcp(addr).await?))
             }
+            async fn dial_tcp_ctx(
+                &self,
+                dest: &Addr,
+                ctx: &crate::core::DialContext,
+            ) -> Result<BoxStream> {
+                crate::core::check_test_direct_ctx(self.tag(), dest, ctx)?;
+                self.dial_tcp(dest).await
+            }
         }
 
         let detour_dials = Arc::new(AtomicUsize::new(0));

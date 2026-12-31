@@ -4783,12 +4783,30 @@ mod tests {
             Ok(Box::pin(connect_tcp(addr).await?))
         }
 
+        async fn dial_tcp_ctx(
+            &self,
+            dest: &Addr,
+            ctx: &crate::core::DialContext,
+        ) -> Result<BoxStream> {
+            crate::core::check_test_direct_ctx(self.tag(), dest, ctx)?;
+            self.dial_tcp(dest).await
+        }
+
         async fn dial_udp(&self, _dest: &Addr) -> Result<Box<dyn UdpSession>> {
             let (tx, rx) = tokio::sync::mpsc::channel(64);
             Ok(Box::new(MockUdpEchoSession {
                 tx,
                 rx: Mutex::new(rx),
             }))
+        }
+
+        async fn dial_udp_ctx(
+            &self,
+            dest: &Addr,
+            ctx: &crate::core::DialContext,
+        ) -> Result<Box<dyn UdpSession>> {
+            crate::core::check_test_direct_ctx(self.tag(), dest, ctx)?;
+            self.dial_udp(dest).await
         }
     }
 
