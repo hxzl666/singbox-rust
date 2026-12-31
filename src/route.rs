@@ -440,7 +440,7 @@ enum LogicalMode {
 }
 
 #[derive(Clone, Debug)]
-enum HeadlessRule {
+pub(crate) enum HeadlessRule {
     Default(Box<DefaultRuleMatcher>),
     Logical {
         mode: LogicalMode,
@@ -450,17 +450,17 @@ enum HeadlessRule {
 }
 
 #[derive(Clone, Default, Debug)]
-struct IpRangeList {
+pub(crate) struct IpRangeList {
     v4: Vec<(u32, u32)>,
     v6: Vec<(u128, u128)>,
 }
 
 impl IpRangeList {
-    fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.v4.is_empty() && self.v6.is_empty()
     }
 
-    fn push_cidr(&mut self, s: &str) -> Result<()> {
+    pub(crate) fn push_cidr(&mut self, s: &str) -> Result<()> {
         let s = s.trim();
         if let Some((ip_s, pfx_s)) = s.split_once('/') {
             let ip: IpAddr = ip_s
@@ -512,7 +512,7 @@ impl IpRangeList {
         self.v6.extend(other.v6);
     }
 
-    fn contains(&self, ip: IpAddr) -> bool {
+    pub(crate) fn contains(&self, ip: IpAddr) -> bool {
         match ip {
             IpAddr::V4(v4) => {
                 let n = u32::from(v4);
@@ -527,7 +527,7 @@ impl IpRangeList {
 }
 
 #[derive(Clone, Default, Debug)]
-struct DefaultRuleMatcher {
+pub(crate) struct DefaultRuleMatcher {
     inbound: Vec<String>,
     protocol: Vec<String>,
     domain: Vec<String>,
@@ -682,6 +682,105 @@ impl HeadlessRule {
                     !m
                 } else {
                     m
+                }
+            }
+        }
+    }
+
+    pub(crate) fn has_ip_matcher(&self) -> bool {
+        match self {
+            HeadlessRule::Default(m) => !m.ip_cidr.is_empty() || m.ip_is_private,
+            HeadlessRule::Logical { rules, .. } => rules.iter().any(|r| r.has_ip_matcher()),
+        }
+    }
+
+    pub(crate) fn has_domain_matcher(&self) -> bool {
+        match self {
+            HeadlessRule::Default(m) => {
+                !m.domain.is_empty()
+                    || !m.domain_suffix.is_empty()
+                    || !m.domain_keyword.is_empty()
+                    || !m.domain_regex.is_empty()
+                    || m.domain_matcher.is_some()
+            }
+            HeadlessRule::Logical { rules, .. } => rules.iter().any(|r| r.has_domain_matcher()),
+        }
+    }
+
+    pub(crate) fn matches_dns_domain(&self, domain: &str) -> bool {
+        match self {
+            HeadlessRule::Default(m) => {
+                let has_dom = !m.domain.is_empty()
+                    || !m.domain_suffix.is_empty()
+                    || !m.domain_keyword.is_empty()
+                    || !m.domain_regex.is_empty()
+                    || m.domain_matcher.is_some();
+                if !has_dom {
+                    return false;
+                }
+                let mut hit = m.domain.iter().any(|d| d == domain)
+                    || m.domain_suffix.iter().any(|suf| match_suffix(domain, suf))
+                    || m.domain_keyword.iter().any(|kw| domain.contains(kw.as_str()))
+                    || m.domain_regex.iter().any(|re| re.is_match(domain));
+                if !hit {
+                    if let Some(dm) = &m.domain_matcher {
+                        if dm.matches(domain) {
+                            hit = true;
+                        }
+                    }
+                }
+                if m.invert {
+                    !hit
+                } else {
+                    hit
+                }
+            }
+            HeadlessRule::Logical {
+                mode,
+                rules,
+                invert,
+            } => {
+                let res = match mode {
+                    LogicalMode::And => rules.iter().all(|r| r.matches_dns_domain(domain)),
+                    LogicalMode::Or => rules.iter().any(|r| r.matches_dns_domain(domain)),
+                };
+                if *invert {
+                    !res
+                } else {
+                    res
+                }
+            }
+        }
+    }
+
+    pub(crate) fn matches_dns_ip(&self, ip: IpAddr) -> bool {
+        match self {
+            HeadlessRule::Default(m) => {
+                let has_ip = !m.ip_cidr.is_empty() || m.ip_is_private;
+                if !has_ip {
+                    return false;
+                }
+                let hit = (!m.ip_cidr.is_empty() && m.ip_cidr.contains(ip))
+                    || (m.ip_is_private && is_private_ip(ip));
+                if m.invert {
+                    !hit
+                } else {
+                    hit
+                }
+            }
+            HeadlessRule::Logical {
+                mode,
+                rules,
+                invert,
+            } => {
+                let res = match mode {
+                    LogicalMode::And => rules.iter().all(|r| r.matches_dns_ip(ip)),
+                    LogicalMode::Or => rules.iter().any(|r| r.matches_dns_ip(ip)),
+                };
+                if *invert {
+                    !res
+                } else {
+                    res
                 }
             }
         }
@@ -1037,7 +1136,7 @@ fn match_suffix(host: &str, suf: &str) -> bool {
     }
 }
 
-fn is_private_ip(ip: IpAddr) -> bool {
+pub(crate) fn is_private_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => is_private_ipv4(v4),
         IpAddr::V6(v6) => {
@@ -1113,12 +1212,16 @@ impl Router {
         let clash_mode = Arc::new(RwLock::new(initial_mode));
 
         let Some(route_cfg) = cfg.get("route").filter(|v| !v.is_null()) else {
+            let empty_tags: std::collections::HashSet<String> = std::collections::HashSet::new();
+            dns.validate_rule_set_refs(&empty_tags)?;
+            let rule_sets = Arc::new(RwLock::new(HashMap::new()));
+            dns.attach_rule_sets(rule_sets.clone());
             return Ok(Self {
                 reg,
                 dns,
                 final_tag: None,
                 rules: Vec::new(),
-                rule_sets: Arc::new(RwLock::new(HashMap::new())),
+                rule_sets,
                 clash_mode,
                 find_process: false,
                 process_lookup_limiter: ProcessLookupLimiter::global(),
@@ -1183,7 +1286,11 @@ impl Router {
             rules.push(Rule { matcher, action });
         }
 
+        let known_rs_tags: std::collections::HashSet<String> =
+            initial_sets.keys().cloned().collect();
+        dns.validate_rule_set_refs(&known_rs_tags)?;
         let rule_sets = Arc::new(RwLock::new(initial_sets));
+        dns.attach_rule_sets(rule_sets.clone());
 
         // Spawn background refresh threads for remote rule_sets with update_interval > 0.
         for job in remote_jobs {

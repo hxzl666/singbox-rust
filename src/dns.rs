@@ -126,6 +126,11 @@ pub struct DnsClient {
     /// Attached outbound registry used by `DnsServer.detour` to route DNS transport
     /// through constrained outbounds (Step 2/3).
     registry: std::sync::RwLock<Option<crate::core::Registry>>,
+    /// Shared router `rule_set` map attached by `Router::new` for DNS `rule_set`
+    /// domain/IP matching. Never held across `.await`.
+    rule_sets: std::sync::RwLock<
+        Option<Arc<std::sync::RwLock<HashMap<String, Vec<crate::route::HeadlessRule>>>>>,
+    >,
 }
 
 struct DnsServer {
@@ -996,7 +1001,22 @@ struct DnsDefaultMatcher {
     domain_regex: Vec<Regex>,
     query_type: Vec<u16>,
     inbound: Vec<String>,
+    rule_set: Vec<String>,
+    rule_set_ip_cidr_accept_empty: bool,
+    ip_cidr: crate::route::IpRangeList,
+    ip_is_private: bool,
+    ip_accept_any: bool,
     invert: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PreMatchResult {
+    /// Rule definitely does not match; skip without querying server.
+    NoMatch,
+    /// Rule already matches unconditionally; accept response without address filtering.
+    MatchDirect,
+    /// Rule pre-matched and requires post-response IP address filtering.
+    MatchNeedsAddressFilter,
 }
 
 struct DnsMatchContext<'a> {
@@ -1018,6 +1038,35 @@ impl DnsRuleMatcher {
         match self {
             DnsRuleMatcher::Default(m) => !m.query_type.is_empty(),
             DnsRuleMatcher::Logical { rules, .. } => rules.iter().any(|r| r.uses_query_type()),
+        }
+    }
+
+    fn collect_rule_sets(&self, out: &mut Vec<String>) {
+        match self {
+            DnsRuleMatcher::Default(m) => {
+                for rs in &m.rule_set {
+                    out.push(rs.clone());
+                }
+            }
+            DnsRuleMatcher::Logical { rules, .. } => {
+                for r in rules {
+                    r.collect_rule_sets(out);
+                }
+            }
+        }
+    }
+
+    fn has_explicit_ip_fields(&self) -> bool {
+        match self {
+            DnsRuleMatcher::Default(m) => {
+                !m.ip_cidr.is_empty()
+                    || m.ip_is_private
+                    || m.ip_accept_any
+                    || m.rule_set_ip_cidr_accept_empty
+            }
+            DnsRuleMatcher::Logical { rules, .. } => {
+                rules.iter().any(|r| r.has_explicit_ip_fields())
+            }
         }
     }
 
@@ -1050,17 +1099,119 @@ impl DnsRuleMatcher {
         }
     }
 
-    fn matches(&self, ctx: &DnsMatchContext<'_>) -> bool {
+    fn has_address_filter(
+        &self,
+        rule_sets: Option<&HashMap<String, Vec<crate::route::HeadlessRule>>>,
+    ) -> bool {
         match self {
-            DnsRuleMatcher::Default(m) => m.matches(ctx),
+            DnsRuleMatcher::Default(m) => m.has_address_filter(rule_sets),
+            DnsRuleMatcher::Logical { rules, .. } => {
+                rules.iter().any(|r| r.has_address_filter(rule_sets))
+            }
+        }
+    }
+
+    fn pre_match(
+        &self,
+        ctx: &DnsMatchContext<'_>,
+        rule_sets: Option<&HashMap<String, Vec<crate::route::HeadlessRule>>>,
+    ) -> PreMatchResult {
+        match self {
+            DnsRuleMatcher::Default(m) => m.pre_match(ctx, rule_sets),
+            DnsRuleMatcher::Logical {
+                mode,
+                rules,
+                invert,
+            } => {
+                if !self.has_address_filter(rule_sets) {
+                    let m = match mode {
+                        LogicalMode::And => rules
+                            .iter()
+                            .all(|r| r.pre_match(ctx, rule_sets) == PreMatchResult::MatchDirect),
+                        LogicalMode::Or => rules
+                            .iter()
+                            .any(|r| r.pre_match(ctx, rule_sets) == PreMatchResult::MatchDirect),
+                    };
+                    return if m ^ *invert {
+                        PreMatchResult::MatchDirect
+                    } else {
+                        PreMatchResult::NoMatch
+                    };
+                }
+                // Tri-state evaluation (true / false / needs_addr_filter).
+                let mut any_unknown = false;
+                let short_circuit = match mode {
+                    LogicalMode::And => {
+                        for r in rules {
+                            match r.pre_match(ctx, rule_sets) {
+                                PreMatchResult::NoMatch => {
+                                    return if *invert {
+                                        PreMatchResult::MatchDirect
+                                    } else {
+                                        PreMatchResult::NoMatch
+                                    };
+                                }
+                                PreMatchResult::MatchNeedsAddressFilter => any_unknown = true,
+                                PreMatchResult::MatchDirect => {}
+                            }
+                        }
+                        if any_unknown {
+                            None
+                        } else {
+                            Some(true)
+                        }
+                    }
+                    LogicalMode::Or => {
+                        for r in rules {
+                            match r.pre_match(ctx, rule_sets) {
+                                PreMatchResult::MatchDirect => {
+                                    return if *invert {
+                                        PreMatchResult::NoMatch
+                                    } else {
+                                        PreMatchResult::MatchDirect
+                                    };
+                                }
+                                PreMatchResult::MatchNeedsAddressFilter => any_unknown = true,
+                                PreMatchResult::NoMatch => {}
+                            }
+                        }
+                        if any_unknown {
+                            None
+                        } else {
+                            Some(false)
+                        }
+                    }
+                };
+                match short_circuit {
+                    Some(v) => {
+                        if v ^ *invert {
+                            PreMatchResult::MatchDirect
+                        } else {
+                            PreMatchResult::NoMatch
+                        }
+                    }
+                    None => PreMatchResult::MatchNeedsAddressFilter,
+                }
+            }
+        }
+    }
+
+    fn matches_with_ips(
+        &self,
+        ctx: &DnsMatchContext<'_>,
+        ips: &[IpAddr],
+        rule_sets: Option<&HashMap<String, Vec<crate::route::HeadlessRule>>>,
+    ) -> bool {
+        match self {
+            DnsRuleMatcher::Default(m) => m.matches_with_ips(ctx, ips, rule_sets),
             DnsRuleMatcher::Logical {
                 mode,
                 rules,
                 invert,
             } => {
                 let m = match mode {
-                    LogicalMode::And => rules.iter().all(|r| r.matches(ctx)),
-                    LogicalMode::Or => rules.iter().any(|r| r.matches(ctx)),
+                    LogicalMode::And => rules.iter().all(|r| r.matches_with_ips(ctx, ips, rule_sets)),
+                    LogicalMode::Or => rules.iter().any(|r| r.matches_with_ips(ctx, ips, rule_sets)),
                 };
                 if *invert {
                     !m
@@ -1073,48 +1224,195 @@ impl DnsRuleMatcher {
 }
 
 impl DnsDefaultMatcher {
-    fn matches(&self, ctx: &DnsMatchContext<'_>) -> bool {
-        let mut matched = true;
+    fn rule_sets_have_ip(
+        &self,
+        rule_sets: Option<&HashMap<String, Vec<crate::route::HeadlessRule>>>,
+    ) -> bool {
+        let Some(sets) = rule_sets else {
+            return false;
+        };
+        self.rule_set.iter().any(|tag| {
+            sets.get(tag)
+                .is_some_and(|rules| rules.iter().any(|r| r.has_ip_matcher()))
+        })
+    }
 
+    fn rule_sets_have_domain(
+        &self,
+        rule_sets: Option<&HashMap<String, Vec<crate::route::HeadlessRule>>>,
+    ) -> bool {
+        let Some(sets) = rule_sets else {
+            return false;
+        };
+        self.rule_set.iter().any(|tag| {
+            sets.get(tag)
+                .is_some_and(|rules| rules.iter().any(|r| r.has_domain_matcher()))
+        })
+    }
+
+    fn has_address_filter(
+        &self,
+        rule_sets: Option<&HashMap<String, Vec<crate::route::HeadlessRule>>>,
+    ) -> bool {
+        !self.ip_cidr.is_empty()
+            || self.ip_is_private
+            || self.ip_accept_any
+            || self.rule_sets_have_ip(rule_sets)
+    }
+
+    fn non_dest_match(&self, ctx: &DnsMatchContext<'_>) -> bool {
         if !self.inbound.is_empty() {
             match ctx.inbound {
                 Some(inb) if self.inbound.iter().any(|x| x == inb) => {}
-                _ => matched = false,
+                _ => return false,
             }
         }
-
-        if matched && !self.query_type.is_empty() {
+        if !self.query_type.is_empty() {
             match ctx.query_type {
                 Some(qt) if self.query_type.contains(&qt) => {}
-                _ => matched = false,
+                _ => return false,
             }
         }
+        true
+    }
 
-        let has_domain_filter = !self.domain.is_empty()
+    fn domain_hit(
+        &self,
+        ctx: &DnsMatchContext<'_>,
+        rule_sets: Option<&HashMap<String, Vec<crate::route::HeadlessRule>>>,
+    ) -> bool {
+        if self.domain.iter().any(|d| d == ctx.domain)
+            || self
+                .domain_suffix
+                .iter()
+                .any(|suf| match_suffix(ctx.domain, suf))
+            || self
+                .domain_keyword
+                .iter()
+                .any(|kw| ctx.domain.contains(kw.as_str()))
+            || self.domain_regex.iter().any(|re| re.is_match(ctx.domain))
+        {
+            return true;
+        }
+        if let Some(sets) = rule_sets {
+            for tag in &self.rule_set {
+                if let Some(rules) = sets.get(tag) {
+                    if rules.iter().any(|r| r.matches_dns_domain(ctx.domain)) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    fn ip_hit(
+        &self,
+        ips: &[IpAddr],
+        rule_sets: Option<&HashMap<String, Vec<crate::route::HeadlessRule>>>,
+    ) -> bool {
+        if ips.is_empty() {
+            return !self.rule_set.is_empty() && self.rule_set_ip_cidr_accept_empty;
+        }
+        if self.ip_accept_any {
+            return true;
+        }
+        for &ip in ips {
+            if !self.ip_cidr.is_empty() && self.ip_cidr.contains(ip) {
+                return true;
+            }
+            if self.ip_is_private && crate::route::is_private_ip(ip) {
+                return true;
+            }
+            if let Some(sets) = rule_sets {
+                for tag in &self.rule_set {
+                    if let Some(rules) = sets.get(tag) {
+                        if rules.iter().any(|r| r.matches_dns_ip(ip)) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Exact upstream `sing-box 1.14.11` 12-row Legacy Address Filter pre-match semantics:
+    /// - Pure address filter (no domain*): always enters address filter (`accepted = ip_hit ^ invert`).
+    /// - Mixed domain* + ip_cidr/rule_set (same destination group -> `(dom_hit || ip_hit) ^ invert`):
+    ///   - `invert=false, dom=true`  -> `MatchDirect` (no address filter, no RDRC)
+    ///   - `invert=false, dom=false` -> `NoMatch` (skip rule)
+    ///   - `invert=true,  dom=true`  -> `NoMatch` (skip rule)
+    ///   - `invert=true,  dom=false` -> `MatchNeedsAddressFilter` (evaluate `!ip_hit`)
+    fn pre_match(
+        &self,
+        ctx: &DnsMatchContext<'_>,
+        rule_sets: Option<&HashMap<String, Vec<crate::route::HeadlessRule>>>,
+    ) -> PreMatchResult {
+        let non_dest = self.non_dest_match(ctx);
+        let has_dom = !self.domain.is_empty()
             || !self.domain_suffix.is_empty()
             || !self.domain_keyword.is_empty()
-            || !self.domain_regex.is_empty();
-        if matched && has_domain_filter {
-            let hit = self.domain.iter().any(|d| d == ctx.domain)
-                || self
-                    .domain_suffix
-                    .iter()
-                    .any(|suf| match_suffix(ctx.domain, suf))
-                || self
-                    .domain_keyword
-                    .iter()
-                    .any(|kw| ctx.domain.contains(kw.as_str()))
-                || self.domain_regex.iter().any(|re| re.is_match(ctx.domain));
-            if !hit {
-                matched = false;
-            }
+            || !self.domain_regex.is_empty()
+            || self.rule_sets_have_domain(rule_sets);
+        let has_addr = self.has_address_filter(rule_sets);
+        let has_empty_rs = !self.rule_set.is_empty() && !has_dom && !has_addr;
+
+        if !has_addr {
+            let matched = non_dest
+                && !has_empty_rs
+                && (!has_dom || self.domain_hit(ctx, rule_sets));
+            return if matched ^ self.invert {
+                PreMatchResult::MatchDirect
+            } else {
+                PreMatchResult::NoMatch
+            };
         }
 
-        if self.invert {
-            !matched
-        } else {
-            matched
+        if !non_dest {
+            return if self.invert {
+                PreMatchResult::MatchDirect
+            } else {
+                PreMatchResult::NoMatch
+            };
         }
+
+        if !has_dom {
+            // Pure address filter: pre-match passes into post-response IP check.
+            return PreMatchResult::MatchNeedsAddressFilter;
+        }
+
+        let dom_hit = self.domain_hit(ctx, rule_sets);
+        match (self.invert, dom_hit) {
+            (false, true) => PreMatchResult::MatchDirect,
+            (false, false) => PreMatchResult::NoMatch,
+            (true, true) => PreMatchResult::NoMatch,
+            (true, false) => PreMatchResult::MatchNeedsAddressFilter,
+        }
+    }
+
+    fn matches_with_ips(
+        &self,
+        ctx: &DnsMatchContext<'_>,
+        ips: &[IpAddr],
+        rule_sets: Option<&HashMap<String, Vec<crate::route::HeadlessRule>>>,
+    ) -> bool {
+        if !self.non_dest_match(ctx) {
+            return self.invert;
+        }
+        let has_dom = !self.domain.is_empty()
+            || !self.domain_suffix.is_empty()
+            || !self.domain_keyword.is_empty()
+            || !self.domain_regex.is_empty()
+            || self.rule_sets_have_domain(rule_sets);
+        let has_addr = self.has_address_filter(rule_sets);
+        let dest_hit = match (has_dom, has_addr) {
+            (false, false) => self.rule_set.is_empty(),
+            (true, false) => self.domain_hit(ctx, rule_sets),
+            (false, true) => self.ip_hit(ips, rule_sets),
+            (true, true) => self.domain_hit(ctx, rule_sets) || self.ip_hit(ips, rule_sets),
+        };
+        dest_hit ^ self.invert
     }
 }
 
@@ -1917,6 +2215,7 @@ impl DnsClient {
             sem: Arc::new(tokio::sync::Semaphore::new(DNS_MAX_CONCURRENT)),
             waiters: Arc::new(tokio::sync::Semaphore::new(DNS_MAX_WAITERS)),
             registry: std::sync::RwLock::new(None),
+            rule_sets: std::sync::RwLock::new(None),
         })
     }
 
@@ -1938,6 +2237,63 @@ impl DnsClient {
             sem: Arc::new(tokio::sync::Semaphore::new(DNS_MAX_CONCURRENT)),
             waiters: Arc::new(tokio::sync::Semaphore::new(DNS_MAX_WAITERS)),
             registry: std::sync::RwLock::new(None),
+            rule_sets: std::sync::RwLock::new(None),
+        }
+    }
+
+    /// Attach the shared router `rule_set` map so DNS rules can evaluate
+    /// inline/local/remote `rule_set` entries without duplicating storage.
+    pub(crate) fn attach_rule_sets(
+        &self,
+        sets: Arc<std::sync::RwLock<HashMap<String, Vec<crate::route::HeadlessRule>>>>,
+    ) {
+        *self.rule_sets.write().unwrap() = Some(sets);
+    }
+
+    /// Validate that every `rule_set` tag referenced by `dns.rules[]` exists
+    /// in `known` (loud-fail on undefined `rule_set` tags).
+    pub(crate) fn validate_rule_set_refs(
+        &self,
+        known: &std::collections::HashSet<String>,
+    ) -> Result<()> {
+        let mut refs = Vec::new();
+        for r in &self.rules {
+            r.matcher.collect_rule_sets(&mut refs);
+        }
+        for tag in refs {
+            if !known.contains(&tag) {
+                return Err(anyhow!("dns rule references undefined rule_set '{tag}'"));
+            }
+        }
+        Ok(())
+    }
+
+    fn eval_rule_pre_match(&self, idx: usize, ctx: &DnsMatchContext<'_>) -> PreMatchResult {
+        let sets_arc = self.rule_sets.read().unwrap().clone();
+        match sets_arc {
+            Some(arc) => {
+                let guard = arc.read().unwrap();
+                self.rules[idx].matcher.pre_match(ctx, Some(&guard))
+            }
+            None => self.rules[idx].matcher.pre_match(ctx, None),
+        }
+    }
+
+    fn eval_rule_response_ips(
+        &self,
+        idx: usize,
+        ctx: &DnsMatchContext<'_>,
+        ips: &[IpAddr],
+    ) -> bool {
+        let sets_arc = self.rule_sets.read().unwrap().clone();
+        match sets_arc {
+            Some(arc) => {
+                let guard = arc.read().unwrap();
+                self.rules[idx]
+                    .matcher
+                    .matches_with_ips(ctx, ips, Some(&guard))
+            }
+            None => self.rules[idx].matcher.matches_with_ips(ctx, ips, None),
         }
     }
 
@@ -2827,13 +3183,22 @@ impl DnsClient {
             "ipv6_only" => Some(QTYPE_AAAA),
             _ => None,
         };
-        if let Some((action, explicit_domain)) =
-            self.match_rule_with_domain_flag(&norm_host, qtype_hint, inbound)
-        {
+        let match_ctx = DnsMatchContext {
+            domain: &norm_host,
+            query_type: qtype_hint,
+            inbound,
+        };
+        for idx in 0..self.rules.len() {
+            let pre = self.eval_rule_pre_match(idx, &match_ctx);
+            if pre == PreMatchResult::NoMatch {
+                continue;
+            }
+            let rule = &self.rules[idx];
+            let explicit_domain = rule.matcher.explicitly_targets_domain();
             if is_onion
                 && !explicit_domain
                 && !matches!(
-                    action,
+                    rule.action,
                     DnsRuleAction::Reject { .. } | DnsRuleAction::Predefined(_)
                 )
             {
@@ -2845,9 +3210,23 @@ impl DnsClient {
                     "dns lookup refused for .onion domain '{host}' (RFC 7686 NXDOMAIN)"
                 ));
             }
-            return self
+            if pre == PreMatchResult::MatchDirect {
+                return self
+                    .exec_lookup_action(
+                        &rule.action,
+                        host,
+                        &norm_host,
+                        caller_strat,
+                        caller_disable_cache,
+                        egress_scope,
+                        forbid_local_fallback,
+                    )
+                    .await;
+            }
+            // MatchNeedsAddressFilter: query rule's server and filter returned IPs.
+            let res = self
                 .exec_lookup_action(
-                    action,
+                    &rule.action,
                     host,
                     &norm_host,
                     caller_strat,
@@ -2856,6 +3235,17 @@ impl DnsClient {
                     forbid_local_fallback,
                 )
                 .await;
+            let ips = match res {
+                Ok(v) => v,
+                Err(_) => Vec::new(),
+            };
+            if self.eval_rule_response_ips(idx, &match_ctx, &ips) {
+                return if ips.is_empty() {
+                    Err(anyhow!("dns address filter accepted empty result for {host}"))
+                } else {
+                    Ok(ips)
+                };
+            }
         }
         if is_onion {
             tracing::debug!(host = %host, "RFC 7686: refusing .onion DNS lookup");
@@ -2888,13 +3278,22 @@ impl DnsClient {
         forbid_local_fallback: bool,
     ) -> Result<Vec<IpAddr>> {
         let is_onion = is_rfc7686_onion(norm_host);
-        if let Some((action, explicit_domain)) =
-            self.match_rule_with_domain_flag(norm_host, Some(qtype), inbound)
-        {
+        let match_ctx = DnsMatchContext {
+            domain: norm_host,
+            query_type: Some(qtype),
+            inbound,
+        };
+        for idx in 0..self.rules.len() {
+            let pre = self.eval_rule_pre_match(idx, &match_ctx);
+            if pre == PreMatchResult::NoMatch {
+                continue;
+            }
+            let rule = &self.rules[idx];
+            let explicit_domain = rule.matcher.explicitly_targets_domain();
             if is_onion
                 && !explicit_domain
                 && !matches!(
-                    action,
+                    rule.action,
                     DnsRuleAction::Reject { .. } | DnsRuleAction::Predefined(_)
                 )
             {
@@ -2911,7 +3310,7 @@ impl DnsClient {
             if let DnsRuleAction::Route {
                 strategy: Some(ref rstrat),
                 ..
-            } = action
+            } = rule.action
             {
                 if (family_strat == "ipv4_only" && rstrat == "ipv6_only")
                     || (family_strat == "ipv6_only" && rstrat == "ipv4_only")
@@ -2921,9 +3320,22 @@ impl DnsClient {
                     ));
                 }
             }
-            return self
+            if pre == PreMatchResult::MatchDirect {
+                return self
+                    .exec_lookup_action(
+                        &rule.action,
+                        host,
+                        norm_host,
+                        Some(family_strat),
+                        caller_disable_cache,
+                        egress_scope,
+                        forbid_local_fallback,
+                    )
+                    .await;
+            }
+            let res = self
                 .exec_lookup_action(
-                    action,
+                    &rule.action,
                     host,
                     norm_host,
                     Some(family_strat),
@@ -2932,6 +3344,17 @@ impl DnsClient {
                     forbid_local_fallback,
                 )
                 .await;
+            let ips = match res {
+                Ok(v) => v,
+                Err(_) => Vec::new(),
+            };
+            if self.eval_rule_response_ips(idx, &match_ctx, &ips) {
+                return if ips.is_empty() {
+                    Err(anyhow!("dns address filter accepted empty result for {host}"))
+                } else {
+                    Ok(ips)
+                };
+            }
         }
         if is_onion {
             tracing::debug!(host = %host, qtype, "RFC 7686: refusing .onion DNS lookup");
@@ -3222,76 +3645,133 @@ impl DnsClient {
         };
 
         let is_onion = is_rfc7686_onion(&qname);
-        let matched = self.match_rule_with_domain_flag(&qname, Some(qtype), inbound);
-        let (sv, rule_disable_cache, rewrite_ttl, rule_ecs) = match matched {
-            Some((
+        let match_ctx = DnsMatchContext {
+            domain: &qname,
+            query_type: Some(qtype),
+            inbound,
+        };
+        for idx in 0..self.rules.len() {
+            let pre = self.eval_rule_pre_match(idx, &match_ctx);
+            if pre == PreMatchResult::NoMatch {
+                continue;
+            }
+            let rule = &self.rules[idx];
+            match &rule.action {
                 DnsRuleAction::Reject {
                     method,
                     no_drop,
                     throttle,
-                },
-                _,
-            )) => {
-                return match method {
-                    RejectMethod::Default => {
-                        let dropped = if *no_drop {
-                            false
-                        } else {
-                            throttle
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .record_and_should_drop()
-                        };
-                        if dropped {
-                            Err(anyhow!(
-                                "dns exchange rejected (drop: throttled) for {qname}"
-                            ))
-                        } else {
-                            Ok(build_rcode_response(query, q_end, RCODE_REFUSED))
+                } => {
+                    return match method {
+                        RejectMethod::Default => {
+                            let dropped = if *no_drop {
+                                false
+                            } else {
+                                throttle
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .record_and_should_drop()
+                            };
+                            if dropped {
+                                Err(anyhow!(
+                                    "dns exchange rejected (drop: throttled) for {qname}"
+                                ))
+                            } else {
+                                Ok(build_rcode_response(query, q_end, RCODE_REFUSED))
+                            }
                         }
-                    }
-                    RejectMethod::Drop => Err(anyhow!("dns exchange rejected (drop) for {qname}")),
-                };
-            }
-            Some((DnsRuleAction::Predefined(pred), _)) => {
-                return Ok(build_predefined_response(query, q_end, &qname, pred));
-            }
-            Some((
+                        RejectMethod::Drop => {
+                            Err(anyhow!("dns exchange rejected (drop) for {qname}"))
+                        }
+                    };
+                }
+                DnsRuleAction::Predefined(pred) => {
+                    return Ok(build_predefined_response(query, q_end, &qname, pred));
+                }
                 DnsRuleAction::Route {
                     server_idx,
                     strategy: _,
                     disable_cache,
                     rewrite_ttl,
                     client_subnet,
-                },
-                explicit_domain,
-            )) => {
-                if is_onion && !explicit_domain {
-                    tracing::debug!(
-                        qname = %qname,
-                        "RFC 7686: returning NXDOMAIN for .onion DNS exchange (no explicit domain rule override)"
-                    );
-                    return Ok(build_rcode_response(query, q_end, RCODE_NXDOMAIN));
+                } => {
+                    let explicit_domain = rule.matcher.explicitly_targets_domain();
+                    if is_onion && !explicit_domain {
+                        tracing::debug!(
+                            qname = %qname,
+                            "RFC 7686: returning NXDOMAIN for .onion DNS exchange (no explicit domain rule override)"
+                        );
+                        return Ok(build_rcode_response(query, q_end, RCODE_NXDOMAIN));
+                    }
+                    let sv = &self.servers[*server_idx];
+                    let resp = self
+                        .exchange_on_server(
+                            sv,
+                            query,
+                            &qname,
+                            qtype,
+                            qclass,
+                            q_end,
+                            *disable_cache,
+                            *rewrite_ttl,
+                            client_subnet.as_ref(),
+                            ctx,
+                            forbid_local_fallback,
+                            &egress_scope,
+                        )
+                        .await?;
+                    if pre == PreMatchResult::MatchDirect {
+                        return Ok(resp);
+                    }
+                    let ips = parse_response(&resp).unwrap_or_default();
+                    if self.eval_rule_response_ips(idx, &match_ctx, &ips) {
+                        return Ok(resp);
+                    }
                 }
-                (
-                    &self.servers[*server_idx],
-                    *disable_cache,
-                    *rewrite_ttl,
-                    client_subnet.as_ref(),
-                )
             }
-            None => {
-                if is_onion {
-                    tracing::debug!(
-                        qname = %qname,
-                        "RFC 7686: returning NXDOMAIN for .onion DNS exchange"
-                    );
-                    return Ok(build_rcode_response(query, q_end, RCODE_NXDOMAIN));
-                }
-                (&self.servers[self.default_idx], false, None, None)
-            }
-        };
+        }
 
+        if is_onion {
+            tracing::debug!(
+                qname = %qname,
+                "RFC 7686: returning NXDOMAIN for .onion DNS exchange"
+            );
+            return Ok(build_rcode_response(query, q_end, RCODE_NXDOMAIN));
+        }
+        let sv = &self.servers[self.default_idx];
+        self.exchange_on_server(
+            sv,
+            query,
+            &qname,
+            qtype,
+            qclass,
+            q_end,
+            false,
+            None,
+            None,
+            ctx,
+            forbid_local_fallback,
+            &egress_scope,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn exchange_on_server(
+        &self,
+        sv: &DnsServer,
+        query: &[u8],
+        qname: &str,
+        qtype: u16,
+        qclass: u16,
+        q_end: usize,
+        rule_disable_cache: bool,
+        rewrite_ttl: Option<u32>,
+        rule_ecs: Option<&ClientSubnet>,
+        ctx: &crate::core::DialContext,
+        forbid_local_fallback: bool,
+        egress_scope: &str,
+    ) -> Result<Vec<u8>> {
         self.check_tunnel_dns_server(sv, forbid_local_fallback)?;
 
         let eff_ecs = rule_ecs
@@ -3310,13 +3790,13 @@ impl DnsClient {
         let wire_scope = match &sv.detour {
             Some(det) if !egress_scope.is_empty() => format!("detour:{det}|{egress_scope}"),
             Some(det) => format!("detour:{det}"),
-            None => egress_scope,
+            None => egress_scope.to_string(),
         };
         let wire_key = (
             self.cache.server_key(&sv.tag),
             qtype,
             qclass,
-            qname.clone(),
+            qname.to_string(),
             eff_ecs.cloned(),
             rewrite_ttl,
             edns.flatten(),
@@ -3519,25 +3999,6 @@ impl DnsClient {
         }
 
         Ok(resp)
-    }
-
-    fn match_rule_with_domain_flag(
-        &self,
-        domain: &str,
-        query_type: Option<u16>,
-        inbound: Option<&str>,
-    ) -> Option<(&DnsRuleAction, bool)> {
-        let ctx = DnsMatchContext {
-            domain,
-            query_type,
-            inbound,
-        };
-        for rule in &self.rules {
-            if rule.matcher.matches(&ctx) {
-                return Some((&rule.action, rule.matcher.explicitly_targets_domain()));
-            }
-        }
-        None
     }
 
     pub fn reverse_fakeip(&self, ip: IpAddr) -> Option<String> {
@@ -4246,7 +4707,21 @@ fn parse_server(
 /// client also reads a hosts server's `hosts_path` exactly
 /// like the Engine/check path already does.
 pub(crate) fn validate_dns_section(cfg: &Value) -> Result<()> {
-    DnsClient::new(cfg).map(|_| ())
+    let client = DnsClient::new(cfg)?;
+    let mut known_rs: std::collections::HashSet<String> = std::collections::HashSet::new();
+    if let Some(arr) = cfg
+        .get("route")
+        .and_then(|r| r.get("rule_set"))
+        .and_then(|x| x.as_array())
+    {
+        for rs in arr {
+            if let Some(tag) = rs.get("tag").and_then(|t| t.as_str()).filter(|t| !t.is_empty()) {
+                known_rs.insert(tag.to_string());
+            }
+        }
+    }
+    client.validate_rule_set_refs(&known_rs)?;
+    Ok(())
 }
 
 fn parse_https_headers(v: &Value, ctx: &str) -> Result<Vec<(String, String)>> {
@@ -4410,9 +4885,7 @@ fn parse_hosts_content(content: &str, out: &mut HashMap<String, Vec<IpAddr>>) {
 // ============================================================================
 
 const UNSUPPORTED_RULE_MATCHERS: &[&str] = &[
-    "rule_set",
     "rule_set_ip_cidr_match_source",
-    "rule_set_ip_cidr_accept_empty",
     "geosite",
     "geoip",
     "clash_mode",
@@ -4422,9 +4895,6 @@ const UNSUPPORTED_RULE_MATCHERS: &[&str] = &[
     "ip_version",
     "source_ip_cidr",
     "source_ip_is_private",
-    "ip_cidr",
-    "ip_is_private",
-    "ip_accept_any",
     "outbound",
     "port",
     "port_range",
@@ -4446,6 +4916,11 @@ const UNSUPPORTED_RULE_MATCHERS: &[&str] = &[
     "default_interface_address",
     "client",
     "address_limit",
+    "match_response",
+    "response_rcode",
+    "response_answer",
+    "response_ns",
+    "response_extra",
 ];
 
 const DEFAULT_MATCHER_FIELDS: &[&str] = &[
@@ -4456,6 +4931,11 @@ const DEFAULT_MATCHER_FIELDS: &[&str] = &[
     "domain_regex",
     "query_type",
     "inbound",
+    "rule_set",
+    "rule_set_ip_cidr_accept_empty",
+    "ip_cidr",
+    "ip_is_private",
+    "ip_accept_any",
     "invert",
 ];
 
@@ -4537,6 +5017,11 @@ fn parse_dns_rule(v: &Value, server_idx_by_tag: &HashMap<String, usize>) -> Resu
     };
 
     let matcher = parse_dns_matcher(v, obj, action_fields)?;
+    if matcher.has_explicit_ip_fields() && !matches!(action, DnsRuleAction::Route { .. }) {
+        return Err(anyhow!(
+            "dns rule: address filter fields (ip_cidr/ip_is_private/ip_accept_any/rule_set_ip_cidr_accept_empty) are only valid on route rules"
+        ));
+    }
     Ok(DnsRule { matcher, action })
 }
 
@@ -4619,6 +5104,25 @@ fn parse_dns_matcher(
     }
     let query_type = parse_query_type_list(v, "query_type")?;
     let inbound = parse_str_list_strict(v, "inbound", "dns rule")?;
+    let rule_set = parse_str_list_strict(v, "rule_set", "dns rule")?;
+    let rule_set_ip_cidr_accept_empty =
+        parse_opt_bool(v, "rule_set_ip_cidr_accept_empty", "dns rule")?.unwrap_or(false);
+    let mut ip_cidr = crate::route::IpRangeList::default();
+    for cidr in parse_str_list_strict(v, "ip_cidr", "dns rule")? {
+        ip_cidr
+            .push_cidr(&cidr)
+            .map_err(|e| anyhow!("invalid dns rule ip_cidr '{cidr}': {e}"))?;
+    }
+    let ip_is_private = parse_opt_bool(v, "ip_is_private", "dns rule")?.unwrap_or(false);
+    let ip_accept_any = parse_opt_bool(v, "ip_accept_any", "dns rule")?.unwrap_or(false);
+
+    // Upstream sing-box 1.14.11 rejects combining query_type with response match
+    // fields (ip_cidr / ip_is_private / ip_accept_any) when match_response is absent.
+    if !query_type.is_empty() && (!ip_cidr.is_empty() || ip_is_private || ip_accept_any) {
+        return Err(anyhow!(
+            "dns rule: Response Match Fields (ip_cidr, ip_is_private, ip_accept_any) require match_response to be enabled when combined with query_type"
+        ));
+    }
 
     Ok(DnsRuleMatcher::Default(DnsDefaultMatcher {
         domain,
@@ -4627,6 +5131,11 @@ fn parse_dns_matcher(
         domain_regex,
         query_type,
         inbound,
+        rule_set,
+        rule_set_ip_cidr_accept_empty,
+        ip_cidr,
+        ip_is_private,
+        ip_accept_any,
         invert,
     }))
 }
@@ -7242,7 +7751,7 @@ mod tests {
 
         // Unsupported rule matchers must error naming the field
         for field in [
-            "rule_set",
+            "rule_set_ip_cidr_match_source",
             "geosite",
             "clash_mode",
             "auth_user",
@@ -8951,5 +9460,285 @@ mod tests {
             c.get_lookup_cache_for_test("maxts.test"),
             Some(vec![IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4))])
         );
+    }
+
+    async fn spawn_mock_tcp_dns_server(
+        ip: Option<Ipv4Addr>,
+    ) -> (u16, Arc<std::sync::atomic::AtomicUsize>, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let ln = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = ln.local_addr().unwrap().port();
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_c = hits.clone();
+        let task = tokio::spawn(async move {
+            while let Ok((mut s, _)) = ln.accept().await {
+                let hits_in = hits_c.clone();
+                tokio::spawn(async move {
+                    let mut len_b = [0u8; 2];
+                    if s.read_exact(&mut len_b).await.is_err() {
+                        return;
+                    }
+                    let qlen = u16::from_be_bytes(len_b) as usize;
+                    let mut q = vec![0u8; qlen];
+                    if s.read_exact(&mut q).await.is_err() {
+                        return;
+                    }
+                    hits_in.fetch_add(1, Ordering::SeqCst);
+                    let Ok((_, qtype, _, q_end)) = parse_dns_query_details(&q) else {
+                        return;
+                    };
+                    let ips: Vec<IpAddr> = match (ip, qtype) {
+                        (Some(v4), QTYPE_A) => vec![IpAddr::V4(v4)],
+                        _ => vec![],
+                    };
+                    let resp = build_synthetic_response_ttl(&q, q_end, &ips, qtype, 60);
+                    let _ = s.write_all(&(resp.len() as u16).to_be_bytes()).await;
+                    let _ = s.write_all(&resp).await;
+                });
+            }
+        });
+        (port, hits, task)
+    }
+
+    #[tokio::test]
+    async fn dns_address_filter_12_row_truth_table() {
+        // Exhaustively verify all 12 rows of upstream sing-box 1.14.11 §1.1C:
+        // p1 returns test IP (1.2.3.4 or 5.6.7.8); fb returns 8.8.8.8.
+        let (fb_port, _fb_hits, fb_task) =
+            spawn_mock_tcp_dns_server(Some(Ipv4Addr::new(8, 8, 8, 8))).await;
+        let (p1_match_port, p1_match_hits, t1) =
+            spawn_mock_tcp_dns_server(Some(Ipv4Addr::new(1, 2, 3, 4))).await;
+        let (p1_other_port, p1_other_hits, t2) =
+            spawn_mock_tcp_dns_server(Some(Ipv4Addr::new(5, 6, 7, 8))).await;
+
+        let fb_ip = IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8));
+        let ip_match = IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4));
+        let ip_other = IpAddr::V4(Ipv4Addr::new(5, 6, 7, 8));
+
+        // Helper: run one exchange A query and check returned IP + whether p1 was queried.
+        let run_case = |rule: Value, p1_port: u16, p1_hits: Arc<std::sync::atomic::AtomicUsize>, qhost: &str| {
+            let qhost = qhost.to_string();
+            async move {
+                let before = p1_hits.load(Ordering::SeqCst);
+                let cfg = json!({
+                    "dns": {
+                        "disable_cache": true,
+                        "servers": [
+                            {"tag": "p1", "type": "tcp", "server": "127.0.0.1", "server_port": p1_port},
+                            {"tag": "fb", "type": "tcp", "server": "127.0.0.1", "server_port": fb_port}
+                        ],
+                        "rules": [rule],
+                        "final": "fb"
+                    }
+                });
+                let c = DnsClient::new(&cfg).unwrap();
+                let q = build_query(0x1234, &qhost, QTYPE_A).unwrap();
+                let resp = c.exchange(&q).await.unwrap();
+                let ips = parse_response(&resp).unwrap();
+                let p1_called = p1_hits.load(Ordering::SeqCst) > before;
+                (ips[0], p1_called)
+            }
+        };
+
+        // Rows 1-4: Pure ip_cidr (no domain*), invert=false/true x ip=1.2.3.4/5.6.7.8
+        let r_pure_f = json!({"ip_cidr": ["1.2.3.4/32"], "invert": false, "server": "p1"});
+        let r_pure_t = json!({"ip_cidr": ["1.2.3.4/32"], "invert": true, "server": "p1"});
+        assert_eq!(run_case(r_pure_f.clone(), p1_match_port, p1_match_hits.clone(), "a.test").await, (ip_match, true));
+        assert_eq!(run_case(r_pure_f, p1_other_port, p1_other_hits.clone(), "a.test").await, (fb_ip, true));
+        assert_eq!(run_case(r_pure_t.clone(), p1_match_port, p1_match_hits.clone(), "a.test").await, (fb_ip, true));
+        assert_eq!(run_case(r_pure_t, p1_other_port, p1_other_hits.clone(), "a.test").await, (ip_other, true));
+
+        // Rows 5-8: Mixed domain + ip_cidr, invert=false
+        let r_mix_f = json!({"domain": ["hit.test"], "ip_cidr": ["1.2.3.4/32"], "invert": false, "server": "p1"});
+        // dom=true -> MatchDirect (accept p1 regardless of returned IP)
+        assert_eq!(run_case(r_mix_f.clone(), p1_match_port, p1_match_hits.clone(), "hit.test").await, (ip_match, true));
+        assert_eq!(run_case(r_mix_f.clone(), p1_other_port, p1_other_hits.clone(), "hit.test").await, (ip_other, true));
+        // dom=false -> NoMatch (skip rule, p1 NOT queried!)
+        assert_eq!(run_case(r_mix_f.clone(), p1_match_port, p1_match_hits.clone(), "miss.test").await, (fb_ip, false));
+        assert_eq!(run_case(r_mix_f, p1_other_port, p1_other_hits.clone(), "miss.test").await, (fb_ip, false));
+
+        // Rows 9-12: Mixed domain + ip_cidr, invert=true
+        let r_mix_t = json!({"domain": ["hit.test"], "ip_cidr": ["1.2.3.4/32"], "invert": true, "server": "p1"});
+        // dom=true -> !(T || ?) == F -> NoMatch (skip rule, p1 NOT queried!)
+        assert_eq!(run_case(r_mix_t.clone(), p1_match_port, p1_match_hits.clone(), "hit.test").await, (fb_ip, false));
+        assert_eq!(run_case(r_mix_t.clone(), p1_other_port, p1_other_hits.clone(), "hit.test").await, (fb_ip, false));
+        // dom=false -> !(F || ip_hit) == !ip_hit -> query p1, reject 1.2.3.4 (fb), accept 5.6.7.8 (p1)
+        assert_eq!(run_case(r_mix_t.clone(), p1_match_port, p1_match_hits.clone(), "miss.test").await, (fb_ip, true));
+        assert_eq!(run_case(r_mix_t, p1_other_port, p1_other_hits.clone(), "miss.test").await, (ip_other, true));
+
+        fb_task.abort();
+        t1.abort();
+        t2.abort();
+    }
+
+    #[tokio::test]
+    async fn dns_rule_set_inline_local_remote_ip_filter() {
+        let (p1_port, _, t1) =
+            spawn_mock_tcp_dns_server(Some(Ipv4Addr::new(1, 2, 3, 4))).await;
+        let (fb_port, _, t2) =
+            spawn_mock_tcp_dns_server(Some(Ipv4Addr::new(8, 8, 8, 8))).await;
+
+        let dir = std::env::temp_dir().join(format!(
+            "sb-dns-rs-local-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let rs_file = dir.join("cn.json");
+        std::fs::write(
+            &rs_file,
+            serde_json::to_vec(&json!({
+                "version": 2,
+                "rules": [{"ip_cidr": ["1.2.3.0/24"]}]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let cfg = json!({
+            "dns": {
+                "disable_cache": true,
+                "servers": [
+                    {"tag": "p1", "type": "tcp", "server": "127.0.0.1", "server_port": p1_port},
+                    {"tag": "fb", "type": "tcp", "server": "127.0.0.1", "server_port": fb_port}
+                ],
+                "rules": [
+                    {"rule_set": ["rs_inline"], "invert": true, "server": "p1"},
+                    {"rule_set": ["rs_local"], "server": "p1"}
+                ],
+                "final": "fb"
+            },
+            "route": {
+                "rule_set": [
+                    {"type": "inline", "tag": "rs_inline", "rules": [{"ip_cidr": ["1.2.3.4/32"]}]},
+                    {"type": "local", "tag": "rs_local", "format": "source", "path": rs_file.to_str().unwrap()}
+                ]
+            },
+            "outbounds": [{"type": "direct", "tag": "direct"}]
+        });
+        let eng = crate::engine::Engine::new(&cfg).unwrap();
+        let dns = eng.router.dns_client();
+        // Rule 0 (rs_inline invert=true) rejects 1.2.3.4 -> falls through to Rule 1 (rs_local) which accepts 1.2.3.4!
+        let ips = dns.lookup_with("test.cn", None, "ipv4_only").await.unwrap();
+        assert_eq!(ips, vec![IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4))]);
+
+        t1.abort();
+        t2.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dns_rule_undefined_rule_set_loud_fail() {
+        let cfg = json!({
+            "dns": {
+                "servers": [{"tag": "loc", "type": "local"}],
+                "rules": [{"rule_set": ["does-not-exist"], "server": "loc"}],
+                "final": "loc"
+            },
+            "outbounds": [{"type": "direct", "tag": "direct"}]
+        });
+        let err1 = crate::validate::validate_config(&cfg).unwrap_err().to_string();
+        assert!(err1.contains("does-not-exist"), "{err1}");
+        let err2 = crate::engine::check(&cfg).unwrap_err().to_string();
+        assert!(err2.contains("does-not-exist"), "{err2}");
+        let err3 = crate::engine::Engine::new(&cfg).err().unwrap().to_string();
+        assert!(err3.contains("does-not-exist"), "{err3}");
+    }
+
+    #[test]
+    fn dns_rule_query_type_with_ip_cidr_rejected() {
+        for field in [
+            ("ip_cidr", json!(["1.2.3.4/32"])),
+            ("ip_is_private", json!(true)),
+            ("ip_accept_any", json!(true)),
+        ] {
+            let mut rule = serde_json::Map::new();
+            rule.insert("query_type".into(), json!(["A"]));
+            rule.insert(field.0.into(), field.1);
+            rule.insert("server".into(), json!("loc"));
+            let cfg = json!({
+                "dns": {
+                    "servers": [{"tag": "loc", "type": "local"}],
+                    "rules": [Value::Object(rule)],
+                    "final": "loc"
+                }
+            });
+            let err = DnsClient::new(&cfg).err().unwrap().to_string();
+            assert!(
+                err.contains("match_response"),
+                "expected match_response error for query_type + {}, got: {err}",
+                field.0
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn dns_rule_set_ip_cidr_accept_empty_and_ip_accept_any() {
+        let (empty_port, _, t_empty) = spawn_mock_tcp_dns_server(None).await;
+        let (p1_port, _, t_p1) =
+            spawn_mock_tcp_dns_server(Some(Ipv4Addr::new(9, 9, 9, 9))).await;
+        let (fb_port, _, t_fb) =
+            spawn_mock_tcp_dns_server(Some(Ipv4Addr::new(8, 8, 8, 8))).await;
+
+        // 1. rule_set_ip_cidr_accept_empty: false -> empty response from p1 rejected, falls back to fb (8.8.8.8).
+        let make_empty_cfg = |accept_empty: bool| {
+            json!({
+                "dns": {
+                    "disable_cache": true,
+                    "servers": [
+                        {"tag": "p1", "type": "tcp", "server": "127.0.0.1", "server_port": empty_port},
+                        {"tag": "fb", "type": "tcp", "server": "127.0.0.1", "server_port": fb_port}
+                    ],
+                    "rules": [{
+                        "rule_set": ["rs_ip"],
+                        "rule_set_ip_cidr_accept_empty": accept_empty,
+                        "server": "p1"
+                    }],
+                    "final": "fb"
+                },
+                "route": {
+                    "rule_set": [{"type": "inline", "tag": "rs_ip", "rules": [{"ip_cidr": ["1.2.3.4/32"]}]}]
+                },
+                "outbounds": [{"type": "direct", "tag": "direct"}]
+            })
+        };
+        let eng_rej = crate::engine::Engine::new(&make_empty_cfg(false)).unwrap();
+        let q = build_query(0x4321, "empty.test", QTYPE_A).unwrap();
+        let resp_rej = eng_rej.router.dns_client().exchange(&q).await.unwrap();
+        assert_eq!(
+            parse_response(&resp_rej).unwrap(),
+            vec![IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))]
+        );
+
+        let eng_acc = crate::engine::Engine::new(&make_empty_cfg(true)).unwrap();
+        let resp_acc = eng_acc.router.dns_client().exchange(&q).await.unwrap();
+        assert!(
+            parse_response(&resp_acc).unwrap().is_empty(),
+            "rule_set_ip_cidr_accept_empty=true must accept empty response from p1"
+        );
+
+        // 2. ip_accept_any: true accepts any non-empty IP (9.9.9.9) from p1.
+        let cfg_any = json!({
+            "dns": {
+                "disable_cache": true,
+                "servers": [
+                    {"tag": "p1", "type": "tcp", "server": "127.0.0.1", "server_port": p1_port},
+                    {"tag": "fb", "type": "tcp", "server": "127.0.0.1", "server_port": fb_port}
+                ],
+                "rules": [{"ip_accept_any": true, "server": "p1"}],
+                "final": "fb"
+            },
+            "outbounds": [{"type": "direct", "tag": "direct"}]
+        });
+        let eng_any = crate::engine::Engine::new(&cfg_any).unwrap();
+        let resp_any = eng_any.router.dns_client().exchange(&q).await.unwrap();
+        assert_eq!(
+            parse_response(&resp_any).unwrap(),
+            vec![IpAddr::V4(Ipv4Addr::new(9, 9, 9, 9))]
+        );
+
+        t_empty.abort();
+        t_p1.abort();
+        t_fb.abort();
     }
 }
