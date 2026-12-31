@@ -34,12 +34,13 @@
 //!   task. Budget exhaustion re-wakes the task instead of sleeping
 //!   without a registered waker.
 //!
-//! Parameter choice: consensus split between 30s/600s (512MB box, strict)
-//! and 300s/3600s (protect long-poll/SSE after early FIN). We take the
-//! middle: 120s no-progress / 1800s hard (rate-aware, see above).
-//! A >30s long-poll or slow SSE event gap survives, a dead half-close
-//! is gone in 2 minutes instead of never, and drip-feed cannot pin a
-//! connection much past 30 minutes.
+//! Parameter choice: 512MB relay boxes (e.g. HK2 CLOSE-WAIT=79 audit)
+//! need silent half-closed connections reaped promptly rather than
+//! sitting around for minutes: 30s independent half-close drain
+//! no-progress deadline / 600s hard cap (rate-aware, see above),
+//! separate from the 900s full-open idle timeout. A dead half-close is
+//! gone in 30s, drip-feed cannot pin a connection past ~10 minutes, and
+//! a real >=1 KiB/s download finishing after an early FIN still completes.
 //!
 //! Established-connection quota: 512 concurrent metered relays
 //! (gemini/chat2api consensus for a 512MB relay box; 128 would DoS a
@@ -143,8 +144,8 @@ impl Default for RelayLimits {
     fn default() -> Self {
         Self {
             idle: Duration::from_secs(900),
-            half_close_no_progress: Duration::from_secs(120),
-            half_close_hard: Duration::from_secs(1800),
+            half_close_no_progress: Duration::from_secs(30),
+            half_close_hard: Duration::from_secs(600),
         }
     }
 }
@@ -743,10 +744,14 @@ where
                 None => (prog.last + limits.idle, "idle"),
             };
             if now >= deadline {
+                let half_close_elapsed_ms = prog
+                    .half_since
+                    .map(|s| now.saturating_duration_since(s).as_millis() as u64);
                 tracing::debug!(
                     reason,
                     ab = ab.total,
                     ba = ba.total,
+                    half_close_elapsed_ms,
                     "relay reaped by lifetime bound"
                 );
                 return Poll::Ready(Ok((ab.total, ba.total)));
@@ -766,8 +771,24 @@ where
                 sleep_deadline = deadline;
             }
             // Register the timer waker; stream wakers were registered by
-            // the Pending polls inside step().
-            let _ = std::future::Future::poll(sleep.as_mut(), cx);
+            // the Pending polls inside step(). If the timer already fired
+            // (e.g. timer-wheel granularity or vCPU preemption between
+            // `Instant::now()` and `sleep.poll`), returning Pending without
+            // a registered timer waker would permanently wedge a silent
+            // half-closed relay in CLOSE-WAIT.
+            if std::future::Future::poll(sleep.as_mut(), cx).is_ready() {
+                let half_close_elapsed_ms = prog
+                    .half_since
+                    .map(|s| Instant::now().saturating_duration_since(s).as_millis() as u64);
+                tracing::debug!(
+                    reason,
+                    ab = ab.total,
+                    ba = ba.total,
+                    half_close_elapsed_ms,
+                    "relay reaped by lifetime bound"
+                );
+                return Poll::Ready(Ok((ab.total, ba.total)));
+            }
             return Poll::Pending;
         }
     })
@@ -1655,5 +1676,101 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!((ab, ba), (13, 0));
+    }
+
+    #[tokio::test]
+    async fn relay_default_limits_half_close_is_independent_30s() {
+        let limits = RelayLimits::default();
+        assert_eq!(limits.idle, Duration::from_secs(900));
+        assert_eq!(limits.half_close_no_progress, Duration::from_secs(30));
+        assert_eq!(limits.half_close_hard, Duration::from_secs(600));
+
+        // 1. Verify exact deadline math on production default limits:
+        //    - full-open has no half-close deadline (governed by 900s idle)
+        //    - FIN starts independent 30s no-progress drain deadline
+        //    - drip-feed hits 600s hard cap (not 1800s)
+        //    - sustained >=1KiB/s extends hard cap past 600s
+        let t0 = Instant::now();
+        let mut prog = Progress {
+            last: t0,
+            half_since: None,
+            half_bytes: 0,
+        };
+        assert!(prog.half_close_deadline(&limits).is_none());
+
+        prog.half_since = Some(t0);
+        assert_eq!(
+            prog.half_close_deadline(&limits),
+            Some((t0 + Duration::from_secs(30), "half-close no progress"))
+        );
+
+        // Drip-feed 500B total up to t0 + 590s -> hard cap at t0 + 600s wins over 590+30=620s.
+        prog.last = t0 + Duration::from_secs(590);
+        prog.half_bytes = 500;
+        assert_eq!(
+            prog.half_close_deadline(&limits),
+            Some((t0 + Duration::from_secs(600), "half-close hard limit"))
+        );
+
+        // Sustained >=1KiB/s (600KiB moved) extends hard cap by 600s -> 30s no-progress wins.
+        prog.half_bytes = 600 * 1024;
+        assert_eq!(
+            prog.half_close_deadline(&limits),
+            Some((t0 + Duration::from_secs(620), "half-close no progress"))
+        );
+
+        // 2. Verify live async relay: half-close reaps on independent short
+        //    drain deadline (not 900s idle) and drops both sides so peer sees EOF.
+        let live_limits = RelayLimits {
+            idle: Duration::from_secs(900),
+            half_close_no_progress: Duration::from_millis(120),
+            half_close_hard: Duration::from_millis(600),
+        };
+        let (mut a, mut b, task) = spawn_relay(live_limits, None);
+        a.shutdown().await.unwrap();
+        let mut buf = [0u8; 8];
+        assert_eq!(b.read(&mut buf).await.unwrap(), 0); // EOF propagated
+
+        let started = Instant::now();
+        let res = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("half-closed relay must be reaped on independent drain deadline")
+            .unwrap()
+            .unwrap();
+        assert_eq!(res, (0, 0));
+        assert!(
+            started.elapsed() >= Duration::from_millis(100)
+                && started.elapsed() < Duration::from_secs(1),
+            "unexpected drain reap elapsed: {:?}",
+            started.elapsed()
+        );
+        // Relay dropped both inner duplex ends -> peer `a` now observes EOF.
+        assert_eq!(a.read(&mut buf).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn relay_tight_half_close_deadline_never_wedges_timer_waker() {
+        // Exercises the boundary where `sleep.poll()` can observe Ready
+        // immediately after `Instant::now() < deadline` (timer-wheel
+        // granularity / vCPU preemption): silent half-close must still reap
+        // rather than parking without a registered timer waker.
+        for drain in [Duration::ZERO, Duration::from_millis(1)] {
+            let limits = RelayLimits {
+                idle: Duration::from_secs(900),
+                half_close_no_progress: drain,
+                half_close_hard: Duration::from_secs(600),
+            };
+            let (mut a, mut b, task) = spawn_relay(limits, None);
+            a.shutdown().await.unwrap();
+            let mut buf = [0u8; 8];
+            let _ = b.read(&mut buf).await;
+            let res = tokio::time::timeout(Duration::from_secs(1), task)
+                .await
+                .expect("tight half-close deadline wedged without timer waker")
+                .unwrap()
+                .unwrap();
+            assert_eq!(res, (0, 0));
+            drop((a, b));
+        }
     }
 }
