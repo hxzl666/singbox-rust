@@ -728,16 +728,91 @@ fn download_and_extract_external_ui(target: &Path, url: &str) -> Result<bool> {
 // Cache store
 // ---------------------------------------------------------------------------
 
+use crate::cache_bbolt::{
+    BboltReader, BboltTree, BboltWriter, DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE, MIN_PAGE_SIZE,
+};
+
 #[derive(Default, Clone)]
 pub struct CacheNamespace {
     pub mode: Option<String>,
     pub selected: HashMap<String, String>,
     pub fakeip: HashMap<String, String>,
-    /// `experimental.cache_file.store_dns` snapshot (versioned JSON value).
+    /// `experimental.cache_file.store_dns` snapshot (versioned JSON value,
+    /// superseded by native upstream `dns_cache` bbolt wire format in C4).
     pub dns: Option<Value>,
 }
 
 const CACHE_TMP_FILE_MAX_ATTEMPTS: usize = 32;
+
+pub(crate) fn bbolt_clash_mode_key(cache_id: &str) -> Vec<u8> {
+    if cache_id.is_empty() {
+        b"default".to_vec()
+    } else {
+        let mut k = Vec::with_capacity(1 + cache_id.len());
+        k.push(0);
+        k.extend_from_slice(cache_id.as_bytes());
+        k
+    }
+}
+
+pub(crate) fn bbolt_container_bucket<'a>(
+    tree: &'a BboltTree,
+    cache_id: &str,
+) -> Option<&'a BboltTree> {
+    if cache_id.is_empty() {
+        Some(tree)
+    } else {
+        let mut k = Vec::with_capacity(1 + cache_id.len());
+        k.push(0);
+        k.extend_from_slice(cache_id.as_bytes());
+        tree.get_bucket(&k)
+    }
+}
+
+pub(crate) fn bbolt_ensure_container_bucket<'a>(
+    tree: &'a mut BboltTree,
+    cache_id: &str,
+) -> &'a mut BboltTree {
+    if cache_id.is_empty() {
+        tree
+    } else {
+        let mut k = Vec::with_capacity(1 + cache_id.len());
+        k.push(0);
+        k.extend_from_slice(cache_id.as_bytes());
+        tree.ensure_bucket(k)
+    }
+}
+
+fn default_os_pagesize() -> usize {
+    #[cfg(unix)]
+    {
+        let ps = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        if let Ok(u) = usize::try_from(ps) {
+            if u.is_power_of_two() && (MIN_PAGE_SIZE..=MAX_PAGE_SIZE).contains(&u) {
+                return u;
+            }
+        }
+    }
+    DEFAULT_PAGE_SIZE
+}
+
+fn unique_aside_path(base: &Path, suffix: &str) -> PathBuf {
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let first = PathBuf::from(format!("{}.{suffix}-{ts}", base.display()));
+    if !first.exists() {
+        return first;
+    }
+    for n in 1u32..1000 {
+        let cand = PathBuf::from(format!("{}.{suffix}-{ts}-{n}", base.display()));
+        if !cand.exists() {
+            return cand;
+        }
+    }
+    first
+}
 
 struct TempFileGuard(Option<PathBuf>);
 
@@ -784,103 +859,310 @@ fn create_private_cache_tmp_file(target: &Path) -> Result<(PathBuf, std::fs::Fil
     ))
 }
 
+struct CacheInner {
+    tree: BboltTree,
+    pagesize: usize,
+    last_txid: u64,
+}
+
 pub struct CacheStore {
     path: PathBuf,
     cache_id: String,
-    inner: Mutex<HashMap<String, CacheNamespace>>,
+    readonly: bool,
+    inner: Mutex<CacheInner>,
     /// Serializes flush(): preserves write/rename ordering so concurrent
     /// updates cannot race and overwrite a newer snapshot with an older one.
     flush_lock: Mutex<()>,
+    /// Optional sibling `<path>.lock` holding non-blocking `flock(LOCK_EX | LOCK_NB)`
+    /// during active `Engine::run()` to prevent concurrent writer clobbering.
+    process_lock: Mutex<Option<std::fs::File>>,
 }
 
 impl CacheStore {
     pub fn open(path: &str, cache_id: &str) -> Result<Arc<Self>> {
+        Self::open_with_mode(path, cache_id, false)
+    }
+
+    /// Read-only open used by `engine::check()`: inspects existing cache data
+    /// without ever creating, migrating, renaming, locking, or flushing files.
+    pub fn open_readonly(path: &str, cache_id: &str) -> Result<Arc<Self>> {
+        Self::open_with_mode(path, cache_id, true)
+    }
+
+    fn open_with_mode(path: &str, cache_id: &str, readonly: bool) -> Result<Arc<Self>> {
         let p = PathBuf::from(path);
-        let mut namespaces: HashMap<String, CacheNamespace> = HashMap::new();
+        let mut tree = BboltTree::new();
+        let mut pagesize = default_os_pagesize();
+        let mut last_txid: u64 = 1;
+        let mut migrated_from_legacy_json = false;
+
         if p.exists() {
             match std::fs::read(&p) {
-                Ok(raw) if !raw.is_empty() => match parse_cache(&raw) {
-                    Ok(ns) => namespaces = ns,
-                    Err(e) => {
-                        let ts = std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .map(|d| d.as_secs())
-                            .unwrap_or(0);
-                        let aside = format!("{}.corrupt-{ts}", p.display());
-                        let _ = std::fs::rename(&p, &aside);
-                        tracing::warn!(
-                            "cache_file {} corrupt ({e}); moved to {aside}, starting empty",
-                            p.display()
-                        );
+                Ok(raw) if !raw.is_empty() => match BboltReader::parse(&raw) {
+                    Ok(bf) => {
+                        tree = bf.root;
+                        pagesize = bf.pagesize;
+                        last_txid = bf.txid;
                     }
+                    Err(bbolt_err) => match parse_legacy_json_cache(&raw) {
+                        Ok(legacy_ns) => {
+                            tree = legacy_json_to_bbolt_tree(&legacy_ns);
+                            migrated_from_legacy_json = true;
+                        }
+                        Err(_) => {
+                            if readonly {
+                                tracing::warn!(
+                                    "cache_file {} corrupt ({bbolt_err}); check mode skips moving file aside",
+                                    p.display()
+                                );
+                            } else {
+                                let aside = unique_aside_path(&p, "corrupt");
+                                let _ = std::fs::rename(&p, &aside);
+                                tracing::warn!(
+                                    "cache_file {} corrupt ({bbolt_err}); moved to {}, starting empty",
+                                    p.display(),
+                                    aside.display()
+                                );
+                            }
+                        }
+                    },
                 },
                 Ok(_) => {}
                 Err(e) => return Err(anyhow!("cache_file {} unreadable: {e}", p.display())),
             }
         }
-        Ok(Arc::new(Self {
-            path: p,
+
+        let store = Arc::new(Self {
+            path: p.clone(),
             cache_id: cache_id.to_string(),
-            inner: Mutex::new(namespaces),
+            readonly,
+            inner: Mutex::new(CacheInner {
+                tree,
+                pagesize,
+                last_txid,
+            }),
             flush_lock: Mutex::new(()),
-        }))
+            process_lock: Mutex::new(None),
+        });
+
+        if migrated_from_legacy_json && !readonly {
+            let bak = unique_aside_path(&p, "json.bak");
+            if let Err(e) = std::fs::rename(&p, &bak) {
+                tracing::warn!(
+                    "cache_file {}: failed to backup legacy JSON to {}: {e}",
+                    p.display(),
+                    bak.display()
+                );
+            } else {
+                tracing::info!(
+                    "cache_file {}: migrated legacy JSON cache to bbolt v2 (backup saved at {})",
+                    p.display(),
+                    bak.display()
+                );
+            }
+            if let Err(e) = store.flush() {
+                tracing::warn!(
+                    "cache_file {}: failed to flush migrated bbolt cache: {e}",
+                    p.display()
+                );
+            }
+        }
+
+        Ok(store)
     }
 
-    pub fn namespace(&self) -> CacheNamespace {
-        self.inner
-            .lock()
-            .unwrap()
-            .get(&self.cache_id)
-            .cloned()
-            .unwrap_or_default()
+    /// Acquire a non-blocking exclusive `flock` on sibling `<path>.lock` during
+    /// `Engine::run()` so two live processes do not clobber the same `cache.db`.
+    pub fn acquire_process_lock(&self) -> Result<()> {
+        if self.readonly {
+            return Ok(());
+        }
+        let mut guard = self.process_lock.lock().unwrap();
+        if guard.is_some() {
+            return Ok(());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            use std::os::unix::io::AsRawFd as _;
+            if let Some(parent) = self.path.parent() {
+                if !parent.as_os_str().is_empty() {
+                    std::fs::create_dir_all(parent)?;
+                }
+            }
+            let mut lock_os = self.path.as_os_str().to_os_string();
+            lock_os.push(".lock");
+            let lock_path = PathBuf::from(lock_os);
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&lock_path)
+                .map_err(|e| anyhow!("cache_file lock {}: {e}", lock_path.display()))?;
+            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+            if rc != 0 {
+                let err = std::io::Error::last_os_error();
+                return Err(anyhow!(
+                    "cache_file {} is already locked by another process ({err})",
+                    self.path.display()
+                ));
+            }
+            *guard = Some(file);
+        }
+        Ok(())
     }
 
-    fn update<F: FnOnce(&mut CacheNamespace)>(&self, f: F) -> Result<()> {
+    pub fn cache_id(&self) -> &str {
+        &self.cache_id
+    }
+
+    pub(crate) fn with_tree<R>(&self, f: impl FnOnce(&BboltTree) -> R) -> R {
+        let g = self.inner.lock().unwrap();
+        f(&g.tree)
+    }
+
+    pub(crate) fn mutate_tree_and_flush(&self, f: impl FnOnce(&mut BboltTree)) -> Result<()> {
         {
             let mut g = self.inner.lock().unwrap();
-            f(g.entry(self.cache_id.clone()).or_default());
+            f(&mut g.tree);
         }
         self.flush()
     }
 
-    pub fn set_mode(&self, mode: &str) -> Result<()> {
-        self.update(|ns| ns.mode = Some(mode.to_string()))
-    }
-    pub fn set_selected(&self, selector: &str, member: &str) -> Result<()> {
-        self.update(|ns| {
-            ns.selected.insert(selector.to_string(), member.to_string());
-        })
-    }
-    pub fn set_fakeip(&self, map: HashMap<String, String>) -> Result<()> {
-        self.update(|ns| ns.fakeip = map)
-    }
-    pub fn set_dns_cache(&self, snapshot: Value) -> Result<()> {
-        self.update(|ns| ns.dns = Some(snapshot))
+    pub fn namespace(&self) -> CacheNamespace {
+        let g = self.inner.lock().unwrap();
+        let tree = &g.tree;
+        let mut ns = CacheNamespace::default();
+
+        // 1. Root-level `clash_mode` bucket: key = "default" or "\x00<cache_id>".
+        let mode_key = bbolt_clash_mode_key(&self.cache_id);
+        if let Some(val) = tree.get_bucket(b"clash_mode").and_then(|b| b.get_value(&mode_key)) {
+            if let Ok(s) = std::str::from_utf8(val) {
+                ns.mode = Some(s.to_string());
+            }
+        }
+
+        // 2. Container-scoped `selected` bucket (root when cache_id=="", else "\x00<cache_id>").
+        if let Some(container) = bbolt_container_bucket(tree, &self.cache_id) {
+            if let Some(sel) = container.get_bucket(b"selected") {
+                for (k, v) in sel.iter_values() {
+                    if let (Ok(ks), Ok(vs)) = (std::str::from_utf8(k), std::str::from_utf8(v)) {
+                        ns.selected.insert(ks.to_string(), vs.to_string());
+                    }
+                }
+            }
+            // Temporary bridge for legacy JSON DNS cache snapshot (replaced by native wire `dns_cache` in C4).
+            if let Some(raw_dns) = container
+                .get_bucket(b"dns_cache")
+                .and_then(|b| b.get_value(b"_legacy_json_v1"))
+            {
+                if let Ok(v) = serde_json::from_slice::<Value>(raw_dns) {
+                    ns.dns = Some(v);
+                }
+            }
+        }
+
+        // 3. Root-level shared FakeIP buckets (`fakeip_domain4` across all cache_ids).
+        if let Some(dom4) = tree.get_bucket(b"fakeip_domain4") {
+            for (k, v) in dom4.iter_values() {
+                if v.len() == 4 {
+                    if let Ok(domain) = std::str::from_utf8(k) {
+                        let ip = std::net::Ipv4Addr::new(v[0], v[1], v[2], v[3]);
+                        ns.fakeip.insert(domain.to_string(), ip.to_string());
+                    }
+                }
+            }
+        }
+
+        ns
     }
 
-    /// Atomic write: serialize all namespaces to a freshly created random
+    pub fn set_mode(&self, mode: &str) -> Result<()> {
+        let key = bbolt_clash_mode_key(&self.cache_id);
+        self.mutate_tree_and_flush(|tree| {
+            tree.ensure_bucket(b"clash_mode")
+                .set_value(key, mode.as_bytes().to_vec());
+        })
+    }
+
+    pub fn set_selected(&self, selector: &str, member: &str) -> Result<()> {
+        let cid = self.cache_id.clone();
+        self.mutate_tree_and_flush(|tree| {
+            bbolt_ensure_container_bucket(tree, &cid)
+                .ensure_bucket(b"selected")
+                .set_value(selector.as_bytes().to_vec(), member.as_bytes().to_vec());
+        })
+    }
+
+    pub fn set_fakeip(&self, map: HashMap<String, String>) -> Result<()> {
+        self.mutate_tree_and_flush(|tree| {
+            // Preserve `fakeip_metadata` if already present; rewrite v4 mappings.
+            let meta = tree
+                .get_bucket(b"fakeip_address")
+                .and_then(|b| b.get_value(b"fakeip_metadata"))
+                .map(|b| b.to_vec());
+            let mut old_v6_addrs: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+            if let Some(addr_b) = tree.get_bucket(b"fakeip_address") {
+                for (k, v) in addr_b.iter_values() {
+                    if k.len() == 16 {
+                        old_v6_addrs.push((k.to_vec(), v.to_vec()));
+                    }
+                }
+            }
+            let addr_b = tree.ensure_bucket(b"fakeip_address");
+            addr_b.entries.clear();
+            if let Some(m) = meta {
+                addr_b.set_value(b"fakeip_metadata", m);
+            }
+            for (k, v) in old_v6_addrs {
+                addr_b.set_value(k, v);
+            }
+            let mut v4_pairs: Vec<(String, [u8; 4])> = Vec::new();
+            for (domain, ip_s) in &map {
+                if let Ok(ip) = ip_s.parse::<std::net::Ipv4Addr>() {
+                    let dom = domain.trim_end_matches('.').to_ascii_lowercase();
+                    v4_pairs.push((dom, ip.octets()));
+                }
+            }
+            for (dom, octets) in &v4_pairs {
+                tree.ensure_bucket(b"fakeip_address")
+                    .set_value(octets.to_vec(), dom.as_bytes().to_vec());
+            }
+            let dom4 = tree.ensure_bucket(b"fakeip_domain4");
+            dom4.entries.clear();
+            for (dom, octets) in v4_pairs {
+                dom4.set_value(dom.into_bytes(), octets.to_vec());
+            }
+        })
+    }
+
+    pub fn set_dns_cache(&self, snapshot: Value) -> Result<()> {
+        let encoded = serde_json::to_vec(&snapshot)?;
+        let cid = self.cache_id.clone();
+        self.mutate_tree_and_flush(|tree| {
+            bbolt_ensure_container_bucket(tree, &cid)
+                .ensure_bucket(b"dns_cache")
+                .set_value(b"_legacy_json_v1", encoded);
+        })
+    }
+
+    /// Atomic write: serialize the full bbolt v2 tree (preserving all unknown
+    /// buckets and sibling `cache_id` namespaces) to a freshly created random
     /// sibling `<path>.tmp-<hex>` (`O_EXCL` + `O_NOFOLLOW` + `0600` on Unix),
     /// fsync, and atomically rename over `<path>`.
     pub fn flush(&self) -> Result<()> {
+        if self.readonly {
+            return Ok(());
+        }
         let _flush_guard = self.flush_lock.lock().unwrap();
         let data = {
-            let g = self.inner.lock().unwrap();
-            let mut root = Map::new();
-            root.insert("version".into(), json!(1));
-            let mut nss = Map::new();
-            for (id, ns) in g.iter() {
-                nss.insert(
-                    id.clone(),
-                    json!({
-                        "mode": ns.mode,
-                        "selected": ns.selected,
-                        "fakeip": ns.fakeip,
-                        "dns": ns.dns,
-                    }),
-                );
-            }
-            root.insert("namespaces".into(), Value::Object(nss));
-            serde_json::to_vec(&Value::Object(root))?
+            let mut g = self.inner.lock().unwrap();
+            let next_txid = g.last_txid.saturating_add(1).max(2);
+            let encoded = BboltWriter::encode(&g.tree, g.pagesize, next_txid)?;
+            g.last_txid = next_txid;
+            encoded
         };
         if let Some(parent) = self.path.parent() {
             if !parent.as_os_str().is_empty() {
@@ -897,37 +1179,91 @@ impl CacheStore {
         }
         std::fs::rename(&tmp_path, &self.path)?;
         tmp_guard.disarm();
+        #[cfg(unix)]
+        if let Some(parent) = self.path.parent() {
+            let dir = if parent.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                parent
+            };
+            if let Ok(df) = std::fs::File::open(dir) {
+                let _ = df.sync_all();
+            }
+        }
         Ok(())
     }
 }
 
-fn parse_cache(raw: &[u8]) -> Result<HashMap<String, CacheNamespace>> {
+fn legacy_json_to_bbolt_tree(namespaces: &HashMap<String, CacheNamespace>) -> BboltTree {
+    let mut root = BboltTree::new();
+    for (id, ns) in namespaces {
+        if let Some(mode) = &ns.mode {
+            root.ensure_bucket(b"clash_mode")
+                .set_value(bbolt_clash_mode_key(id), mode.as_bytes().to_vec());
+        }
+        if !ns.selected.is_empty() {
+            let sel = bbolt_ensure_container_bucket(&mut root, id).ensure_bucket(b"selected");
+            for (k, v) in &ns.selected {
+                sel.set_value(k.as_bytes().to_vec(), v.as_bytes().to_vec());
+            }
+        }
+        for (domain, ip_s) in &ns.fakeip {
+            let dom = domain.trim_end_matches('.').to_ascii_lowercase();
+            if let Ok(ip4) = ip_s.parse::<std::net::Ipv4Addr>() {
+                root.ensure_bucket(b"fakeip_address")
+                    .set_value(ip4.octets().to_vec(), dom.as_bytes().to_vec());
+                root.ensure_bucket(b"fakeip_domain4")
+                    .set_value(dom.into_bytes(), ip4.octets().to_vec());
+            } else if let Ok(ip6) = ip_s.parse::<std::net::Ipv6Addr>() {
+                root.ensure_bucket(b"fakeip_address")
+                    .set_value(ip6.octets().to_vec(), dom.as_bytes().to_vec());
+                root.ensure_bucket(b"fakeip_domain6")
+                    .set_value(dom.into_bytes(), ip6.octets().to_vec());
+            }
+        }
+        if let Some(dns_val) = &ns.dns {
+            if let Ok(bytes) = serde_json::to_vec(dns_val) {
+                bbolt_ensure_container_bucket(&mut root, id)
+                    .ensure_bucket(b"dns_cache")
+                    .set_value(b"_legacy_json_v1", bytes);
+            }
+        }
+    }
+    root
+}
+
+fn parse_legacy_json_cache(raw: &[u8]) -> Result<HashMap<String, CacheNamespace>> {
     let v: Value = serde_json::from_slice(raw)?;
+    let obj = v
+        .as_object()
+        .ok_or_else(|| anyhow!("legacy cache JSON root must be an object"))?;
+    let nss = obj
+        .get("namespaces")
+        .and_then(|x| x.as_object())
+        .ok_or_else(|| anyhow!("legacy cache JSON missing 'namespaces' object"))?;
     let mut out = HashMap::new();
-    if let Some(nss) = v.get("namespaces").and_then(|x| x.as_object()) {
-        for (id, ns) in nss {
-            let mut entry = CacheNamespace {
-                mode: ns
-                    .get("mode")
-                    .and_then(|x| x.as_str())
-                    .map(|x| x.to_string()),
-                dns: ns.get("dns").filter(|x| !x.is_null()).cloned(),
-                ..Default::default()
-            };
-            for (field, target) in [
-                ("selected", &mut entry.selected),
-                ("fakeip", &mut entry.fakeip),
-            ] {
-                if let Some(m) = ns.get(field).and_then(|x| x.as_object()) {
-                    for (k, val) in m {
-                        if let Some(val) = val.as_str() {
-                            target.insert(k.clone(), val.to_string());
-                        }
+    for (id, ns) in nss {
+        let mut entry = CacheNamespace {
+            mode: ns
+                .get("mode")
+                .and_then(|x| x.as_str())
+                .map(|x| x.to_string()),
+            dns: ns.get("dns").filter(|x| !x.is_null()).cloned(),
+            ..Default::default()
+        };
+        for (field, target) in [
+            ("selected", &mut entry.selected),
+            ("fakeip", &mut entry.fakeip),
+        ] {
+            if let Some(m) = ns.get(field).and_then(|x| x.as_object()) {
+                for (k, val) in m {
+                    if let Some(val) = val.as_str() {
+                        target.insert(k.clone(), val.to_string());
                     }
                 }
             }
-            out.insert(id.clone(), entry);
         }
+        out.insert(id.clone(), entry);
     }
     Ok(out)
 }
@@ -1281,7 +1617,7 @@ impl ClashApi {
         registry: Registry,
         mode: Arc<RwLock<String>>,
     ) -> Result<Option<Arc<Self>>> {
-        Self::build(cfg, registry, mode, None)
+        Self::build(cfg, registry, mode, None, false)
     }
 
     /// Engine entry point: also wires the router (DNS query endpoint,
@@ -1291,8 +1627,26 @@ impl ClashApi {
         registry: Registry,
         router: Arc<Router>,
     ) -> Result<Option<Arc<Self>>> {
+        Self::from_config_with_router_and_mode(cfg, registry, router, false)
+    }
+
+    /// Engine entry point with explicit read-only cache flag (`true` for
+    /// `engine::check()` so config validation never mutates disk state).
+    pub(crate) fn from_config_with_router_and_mode(
+        cfg: &Value,
+        registry: Registry,
+        router: Arc<Router>,
+        readonly_cache: bool,
+    ) -> Result<Option<Arc<Self>>> {
         let mode = router.clash_mode();
-        Self::build(cfg, registry, mode, Some(router))
+        Self::build(cfg, registry, mode, Some(router), readonly_cache)
+    }
+
+    pub fn acquire_cache_lock(&self) -> Result<()> {
+        if let Some(store) = &self.store {
+            store.acquire_process_lock()?;
+        }
+        Ok(())
     }
 
     fn build(
@@ -1300,6 +1654,7 @@ impl ClashApi {
         registry: Registry,
         mode: Arc<RwLock<String>>,
         router: Option<Arc<Router>>,
+        readonly_cache: bool,
     ) -> Result<Option<Arc<Self>>> {
         if !cfg.is_object() {
             return Err(anyhow!("config must be a JSON object"));
@@ -1340,10 +1695,11 @@ impl ClashApi {
             None => (Vec::new(), String::new()),
         };
         let store = if compat.cache.enabled {
-            Some(CacheStore::open(
-                &compat.cache.path,
-                &compat.cache.cache_id,
-            )?)
+            Some(if readonly_cache {
+                CacheStore::open_readonly(&compat.cache.path, &compat.cache.cache_id)?
+            } else {
+                CacheStore::open(&compat.cache.path, &compat.cache.cache_id)?
+            })
         } else {
             None
         };
@@ -3165,6 +3521,232 @@ mod tests {
     }
 
     #[test]
+    fn cache_bbolt_three_tier_cache_id_isolation() {
+        let dir = std::env::temp_dir().join(format!(
+            "sb-bbolt-3tier-{}-{}",
+            std::process::id(),
+            UI_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("cache.db");
+        let path_s = path.to_string_lossy().to_string();
+
+        // Seed default cache_id ("") plus an unknown upstream bucket `group_expand`.
+        {
+            let s0 = CacheStore::open(&path_s, "").unwrap();
+            s0.mutate_tree_and_flush(|tree| {
+                tree.ensure_bucket(b"group_expand")
+                    .set_value(b"grp", b"\x01");
+            })
+            .unwrap();
+            s0.set_mode("global").unwrap();
+            s0.set_selected("sel", "node0").unwrap();
+            let mut fip = HashMap::new();
+            fip.insert("shared.example".to_string(), "198.18.0.2".to_string());
+            s0.set_fakeip(fip).unwrap();
+        }
+        // Write to cache_id = "ns-a".
+        {
+            let sa = CacheStore::open(&path_s, "ns-a").unwrap();
+            sa.set_mode("direct").unwrap();
+            sa.set_selected("sel", "nodeA").unwrap();
+        }
+
+        // Verify exact bbolt v2 3-tier physical layout on disk.
+        let raw = std::fs::read(&path).unwrap();
+        let bf = BboltReader::parse(&raw).unwrap();
+        // Tier 1: clash_mode is ALWAYS root bucket, keyed by "default" vs "\x00ns-a".
+        let cm = bf.root.get_bucket(b"clash_mode").unwrap();
+        assert_eq!(cm.get_value(b"default"), Some(b"global".as_slice()));
+        assert_eq!(cm.get_value(b"\x00ns-a"), Some(b"direct".as_slice()));
+        // Tier 2: selected in root for "" and in "\x00ns-a" for "ns-a".
+        assert_eq!(
+            bf.root.get_bucket(b"selected").unwrap().get_value(b"sel"),
+            Some(b"node0".as_slice())
+        );
+        assert_eq!(
+            bf.root
+                .get_bucket(b"\x00ns-a")
+                .unwrap()
+                .get_bucket(b"selected")
+                .unwrap()
+                .get_value(b"sel"),
+            Some(b"nodeA".as_slice())
+        );
+        // Tier 3: fakeip_* ALWAYS root-level shared across cache_ids.
+        assert_eq!(
+            bf.root
+                .get_bucket(b"fakeip_domain4")
+                .unwrap()
+                .get_value(b"shared.example"),
+            Some([198u8, 18, 0, 2].as_slice())
+        );
+        assert_eq!(
+            bf.root
+                .get_bucket(b"fakeip_address")
+                .unwrap()
+                .get_value(&[198u8, 18, 0, 2]),
+            Some(b"shared.example".as_slice())
+        );
+        // Unknown bucket `group_expand` survived untouched.
+        assert_eq!(
+            bf.root
+                .get_bucket(b"group_expand")
+                .unwrap()
+                .get_value(b"grp"),
+            Some(b"\x01".as_slice())
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cache_legacy_json_auto_migration_and_backup() {
+        let dir = std::env::temp_dir().join(format!(
+            "sb-legacy-mig-{}-{}",
+            std::process::id(),
+            UI_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("cache.db");
+        let path_s = path.to_string_lossy().to_string();
+
+        let legacy = json!({
+            "version": 1,
+            "namespaces": {
+                "": {
+                    "mode": "global",
+                    "selected": {"proxy": "jp"},
+                    "fakeip": {"legacy.test": "198.18.0.5"},
+                    "dns": null
+                },
+                "work": {
+                    "mode": "direct",
+                    "selected": {"proxy": "us"},
+                    "fakeip": {},
+                    "dns": null
+                }
+            }
+        });
+        std::fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+
+        let store = CacheStore::open(&path_s, "").unwrap();
+        assert_eq!(store.namespace().mode.as_deref(), Some("global"));
+        assert_eq!(
+            store.namespace().selected.get("proxy").map(|s| s.as_str()),
+            Some("jp")
+        );
+        assert_eq!(
+            store
+                .namespace()
+                .fakeip
+                .get("legacy.test")
+                .map(|s| s.as_str()),
+            Some("198.18.0.5")
+        );
+
+        // Backup `.json.bak-*` must exist and `cache.db` must now be valid bbolt v2.
+        let has_bak = std::fs::read_dir(&dir).unwrap().any(|e| {
+            e.ok()
+                .and_then(|e| e.file_name().into_string().ok())
+                .is_some_and(|n| n.starts_with("cache.db.json.bak-"))
+        });
+        assert!(has_bak, "legacy JSON backup file must be created");
+        let on_disk = std::fs::read(&path).unwrap();
+        assert!(
+            crate::cache_bbolt::looks_like_bbolt(&on_disk),
+            "migrated cache.db must be valid bbolt v2"
+        );
+        let work_store = CacheStore::open(&path_s, "work").unwrap();
+        assert_eq!(work_store.namespace().mode.as_deref(), Some("direct"));
+        assert_eq!(
+            work_store
+                .namespace()
+                .selected
+                .get("proxy")
+                .map(|s| s.as_str()),
+            Some("us")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cache_corrupt_moves_aside_no_panic() {
+        let dir = std::env::temp_dir().join(format!(
+            "sb-corrupt-bbolt-{}-{}",
+            std::process::id(),
+            UI_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("cache.db");
+        let path_s = path.to_string_lossy().to_string();
+
+        // Write a truncated/tampered bbolt-like file.
+        let mut bad = BboltWriter::encode(&BboltTree::new(), DEFAULT_PAGE_SIZE, 2).unwrap();
+        bad[20] ^= 0xFF;
+        bad[DEFAULT_PAGE_SIZE + 20] ^= 0xFF;
+        std::fs::write(&path, &bad).unwrap();
+
+        let store = CacheStore::open(&path_s, "").unwrap();
+        assert!(store.namespace().mode.is_none());
+        let has_corrupt = std::fs::read_dir(&dir).unwrap().any(|e| {
+            e.ok()
+                .and_then(|e| e.file_name().into_string().ok())
+                .is_some_and(|n| n.starts_with("cache.db.corrupt-"))
+        });
+        assert!(has_corrupt, "corrupt bbolt file must be moved aside");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cache_check_mode_zero_disk_mutation() {
+        let dir = std::env::temp_dir().join(format!(
+            "sb-check-ro-{}-{}",
+            std::process::id(),
+            UI_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("cache.db");
+
+        let cfg = json!({
+            "inbounds": [{"type": "socks", "tag": "in", "listen": "127.0.0.1", "listen_port": 0}],
+            "outbounds": [{"type": "direct", "tag": "direct"}],
+            "experimental": {
+                "cache_file": {
+                    "enabled": true,
+                    "path": path.to_str().unwrap()
+                }
+            }
+        });
+
+        // 1. Missing cache.db: check must NOT create cache.db or cache.db.lock.
+        assert!(crate::engine::check(&cfg).is_ok());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+
+        // 2. Legacy JSON cache.db: check must NOT migrate or create .json.bak.
+        let legacy_bytes = serde_json::to_vec(&json!({
+            "version": 1,
+            "namespaces": { "": { "mode": "global", "selected": {}, "fakeip": {} } }
+        }))
+        .unwrap();
+        std::fs::write(&path, &legacy_bytes).unwrap();
+        assert!(crate::engine::check(&cfg).is_ok());
+        assert_eq!(std::fs::read(&path).unwrap(), legacy_bytes);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+
+        // 3. Corrupt cache.db: check must NOT rename to .corrupt-*.
+        let corrupt_bytes = b"corrupt-non-bbolt-bytes".to_vec();
+        std::fs::write(&path, &corrupt_bytes).unwrap();
+        assert!(crate::engine::check(&cfg).is_ok());
+        assert_eq!(std::fs::read(&path).unwrap(), corrupt_bytes);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn api04_websocket_endpoints_are_501_in_sync_dispatch() {
         let api = test_api(false);
         // /logs and /memory remain unimplemented everywhere (501);
@@ -3829,7 +4411,9 @@ mod tests {
             );
         }
 
-        // Open with a different cache_id ("ns-b") on the same cache.db: isolated!
+        // Open with a different cache_id ("ns-b") on the same cache.db:
+        // mode, selected, and dns_cache are isolated per cache_id, while
+        // root-level fakeip_* buckets are shared across cache_ids (upstream 1.14.11 layout).
         let ips_b: Vec<std::net::IpAddr> = vec!["192.0.2.22".parse().unwrap()];
         {
             let eng_b = crate::engine::Engine::new(&make_cfg("ns-b")).unwrap();
@@ -3837,7 +4421,10 @@ mod tests {
             assert_eq!(api_b.mode(), "rule");
             let dns_b = eng_b.router.dns_client();
             assert!(dns_b.get_lookup_cache_for_test("dns-a.example").is_none());
-            assert!(dns_b.reverse_fakeip(fake_ip).is_none());
+            assert_eq!(
+                dns_b.reverse_fakeip(fake_ip).as_deref(),
+                Some("fake-coexist.example")
+            );
             dns_b.seed_lookup_cache_for_test("dns-b.example", ips_b.clone(), 600);
             api_b.flush_persisted_cache();
         }

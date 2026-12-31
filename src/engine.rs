@@ -51,6 +51,10 @@ const KNOWN_INBOUND_KINDS: &[&str] = &[
 
 impl Engine {
     pub fn new(cfg: &Value) -> Result<Self> {
+        Self::new_with_cache_mode(cfg, false)
+    }
+
+    fn new_with_cache_mode(cfg: &Value, readonly_cache: bool) -> Result<Self> {
         crate::validate::validate_config(cfg)?;
         // Explicit rejection of assessed-but-unsupported features
         // (tailscale/gVisor/Chrome parrot/v2ray_api/...) so check==run.
@@ -245,8 +249,12 @@ impl Engine {
         let inbounds = inbounds_arr.into_iter().cloned().collect();
         // Single Clash API: dns-branch server + vmess cache_file/
         // external_ui/providers/dns-query grafted in clash_api.rs.
-        let clash_api =
-            crate::clash_api::ClashApi::from_config_with_router(cfg, reg.clone(), router.clone())?;
+        let clash_api = crate::clash_api::ClashApi::from_config_with_router_and_mode(
+            cfg,
+            reg.clone(),
+            router.clone(),
+            readonly_cache,
+        )?;
         Ok(Self {
             router,
             registry: reg,
@@ -260,6 +268,9 @@ impl Engine {
     }
 
     pub async fn run(self) -> Result<()> {
+        if let Some(ref api) = self.clash_api {
+            api.acquire_cache_lock()?;
+        }
         // Endpoint-only configs (e.g. WireGuard server) have no
         // inbounds: start endpoints and serve until killed.
         let mut started_endpoint = false;
@@ -478,7 +489,7 @@ async fn serve_inbound(
 }
 
 pub fn check(cfg: &Value) -> Result<Vec<String>> {
-    let eng = Engine::new(cfg)?;
+    let eng = Engine::new_with_cache_mode(cfg, true)?;
     let mut lines = Vec::new();
     for tag in &eng.registry.order {
         let ob = eng.registry.get(tag)?;
