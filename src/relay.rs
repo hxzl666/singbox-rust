@@ -650,13 +650,71 @@ fn poll_dir<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     Ok(moved)
 }
 
+trait RelayTimer {
+    fn now(&mut self) -> Instant;
+    fn reset(&mut self, deadline: Instant);
+    fn poll_timer(&mut self, cx: &mut Context<'_>) -> Poll<()>;
+}
+
+struct TokioRelayTimer {
+    sleep: Pin<Box<tokio::time::Sleep>>,
+}
+
+impl TokioRelayTimer {
+    fn new(idle: Duration) -> Self {
+        Self {
+            sleep: Box::pin(tokio::time::sleep(idle)),
+        }
+    }
+}
+
+impl RelayTimer for TokioRelayTimer {
+    fn now(&mut self) -> Instant {
+        Instant::now()
+    }
+    fn reset(&mut self, deadline: Instant) {
+        self.sleep.as_mut().reset(deadline);
+    }
+    fn poll_timer(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        std::future::Future::poll(self.sleep.as_mut(), cx)
+    }
+}
+
 async fn run<F>(
     limits: RelayLimits,
     permit: Option<OwnedSemaphorePermit>,
     counted: bool,
+    step: F,
+) -> io::Result<(u64, u64)>
+where
+    F: FnMut(
+        &mut Context<'_>,
+        &mut Dir,
+        &mut Dir,
+        &mut Progress,
+        &mut u64,
+        &mut u64,
+    ) -> io::Result<bool>,
+{
+    run_with_timer(
+        limits,
+        permit,
+        counted,
+        TokioRelayTimer::new(limits.idle),
+        step,
+    )
+    .await
+}
+
+async fn run_with_timer<T, F>(
+    limits: RelayLimits,
+    permit: Option<OwnedSemaphorePermit>,
+    counted: bool,
+    mut timer: T,
     mut step: F,
 ) -> io::Result<(u64, u64)>
 where
+    T: RelayTimer,
     F: FnMut(
         &mut Context<'_>,
         &mut Dir,
@@ -676,12 +734,12 @@ where
     let mut ba = Dir::new();
     let mut reported_ab: u64 = 0;
     let mut reported_ba: u64 = 0;
+    let start = timer.now();
     let mut prog = Progress {
-        last: Instant::now(),
+        last: start,
         half_since: None,
         half_bytes: 0,
     };
-    let mut sleep = Box::pin(tokio::time::sleep(limits.idle));
     let mut sleep_deadline = prog.last + limits.idle;
     std::future::poll_fn(move |cx| {
         if let Some(ref guard) = conn_guard {
@@ -738,7 +796,7 @@ where
             if ab.done() && ba.done() {
                 return Poll::Ready(Ok((ab.total, ba.total)));
             }
-            let now = Instant::now();
+            let now = timer.now();
             let (deadline, reason) = match prog.half_close_deadline(&limits) {
                 Some(d) => d,
                 None => (prog.last + limits.idle, "idle"),
@@ -767,7 +825,7 @@ where
                 continue; // try to move more before sleeping
             }
             if sleep_deadline != deadline {
-                sleep.as_mut().reset(deadline);
+                timer.reset(deadline);
                 sleep_deadline = deadline;
             }
             // Register the timer waker; stream wakers were registered by
@@ -776,10 +834,10 @@ where
             // `Instant::now()` and `sleep.poll`), returning Pending without
             // a registered timer waker would permanently wedge a silent
             // half-closed relay in CLOSE-WAIT.
-            if std::future::Future::poll(sleep.as_mut(), cx).is_ready() {
+            if timer.poll_timer(cx).is_ready() {
                 let half_close_elapsed_ms = prog
                     .half_since
-                    .map(|s| Instant::now().saturating_duration_since(s).as_millis() as u64);
+                    .map(|s| timer.now().saturating_duration_since(s).as_millis() as u64);
                 tracing::debug!(
                     reason,
                     ab = ab.total,
@@ -1750,10 +1808,96 @@ mod tests {
 
     #[tokio::test]
     async fn relay_tight_half_close_deadline_never_wedges_timer_waker() {
-        // Exercises the boundary where `sleep.poll()` can observe Ready
-        // immediately after `Instant::now() < deadline` (timer-wheel
-        // granularity / vCPU preemption): silent half-close must still reap
-        // rather than parking without a registered timer waker.
+        use std::future::Future as _;
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+        use std::sync::Arc;
+        use std::task::{RawWaker, RawWakerVTable, Waker};
+
+        // 1. Deterministic injection test: force the exact race where
+        //    `now < deadline` (so the `now >= deadline` fast-return is NOT
+        //    taken) AND `timer.poll_timer(cx)` immediately returns
+        //    `Poll::Ready(())` (simulating timer-wheel granularity or vCPU
+        //    preemption). The relay future MUST return `Poll::Ready` on that
+        //    exact poll instead of parking in `Poll::Pending` with no waker.
+        struct ReadyBeforeDeadlineTimer {
+            fixed_now: Instant,
+            reset_calls: Arc<AtomicUsize>,
+            poll_calls: Arc<AtomicUsize>,
+        }
+        impl RelayTimer for ReadyBeforeDeadlineTimer {
+            fn now(&mut self) -> Instant {
+                self.fixed_now
+            }
+            fn reset(&mut self, deadline: Instant) {
+                assert!(
+                    self.fixed_now < deadline,
+                    "deterministic test requires now < deadline so now >= deadline shortcut is bypassed"
+                );
+                self.reset_calls.fetch_add(1, AtomicOrdering::SeqCst);
+            }
+            fn poll_timer(&mut self, _cx: &mut Context<'_>) -> Poll<()> {
+                self.poll_calls.fetch_add(1, AtomicOrdering::SeqCst);
+                Poll::Ready(())
+            }
+        }
+
+        fn noop_waker() -> Waker {
+            unsafe fn clone(_: *const ()) -> RawWaker {
+                RawWaker::new(std::ptr::null(), &VTABLE)
+            }
+            unsafe fn noop(_: *const ()) {}
+            static VTABLE: RawWakerVTable = RawWakerVTable::new(clone, noop, noop, noop);
+            unsafe { Waker::from_raw(RawWaker::new(std::ptr::null(), &VTABLE)) }
+        }
+
+        let fixed_now = Instant::now();
+        let reset_calls = Arc::new(AtomicUsize::new(0));
+        let poll_calls = Arc::new(AtomicUsize::new(0));
+        let limits = RelayLimits {
+            idle: Duration::from_secs(900),
+            half_close_no_progress: Duration::from_secs(30),
+            half_close_hard: Duration::from_secs(600),
+        };
+        let timer = ReadyBeforeDeadlineTimer {
+            fixed_now,
+            reset_calls: reset_calls.clone(),
+            poll_calls: poll_calls.clone(),
+        };
+        let mut fut = Box::pin(run_with_timer(
+            limits,
+            None,
+            false,
+            timer,
+            |_cx, ab, _ba, prog, _ab_b, _ba_b| {
+                // Simulate one side already at EOF (half-closed), other side silent (Pending).
+                ab.eof = true;
+                ab.shutdown_done = true;
+                prog.half_since = Some(fixed_now);
+                prog.last = fixed_now;
+                Ok(false)
+            },
+        ));
+        let waker = noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        match fut.as_mut().poll(&mut cx) {
+            Poll::Ready(Ok(totals)) => assert_eq!(totals, (0, 0)),
+            Poll::Ready(Err(e)) => panic!("unexpected relay error: {e}"),
+            Poll::Pending => panic!(
+                "relay returned Poll::Pending when sleep.poll() was already Ready (waker wedge!)"
+            ),
+        }
+        assert_eq!(
+            reset_calls.load(AtomicOrdering::SeqCst),
+            1,
+            "timer.reset must be called for the half-close deadline"
+        );
+        assert_eq!(
+            poll_calls.load(AtomicOrdering::SeqCst),
+            1,
+            "timer.poll_timer Ready branch must be exercised directly"
+        );
+
+        // 2. Live duplex smoke check with tight deadlines as well.
         for drain in [Duration::ZERO, Duration::from_millis(1)] {
             let limits = RelayLimits {
                 idle: Duration::from_secs(900),
