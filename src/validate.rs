@@ -4829,13 +4829,18 @@ mod tests {
             ("server_ports", json!(["443-444"])),
             ("server_ports", json!(["2080:3000", "443"])),
             ("server_ports", json!("2080:3000")),
+            ("hop_interval", json!("5s")),
             ("hop_interval", json!("30s")),
-            ("hop_interval_max", json!("60s")),
         ] {
             let mut cfg = hy2.clone();
             cfg["outbounds"][0][field] = value;
             assert_all_paths_agree(&cfg, true, &format!("hy2 outbound valid {field}"));
         }
+        // hop_interval_max paired with hop_interval >= 5s is valid.
+        let mut cfg = hy2.clone();
+        cfg["outbounds"][0]["hop_interval"] = json!("30s");
+        cfg["outbounds"][0]["hop_interval_max"] = json!("60s");
+        assert_all_paths_agree(&cfg, true, "hy2 outbound valid hop_interval + hop_interval_max");
         // Outbound server_ports allows omitting server_port or setting it to 0.
         let mut cfg = hy2.clone();
         cfg["outbounds"][0]
@@ -4870,8 +4875,11 @@ mod tests {
             ("server_ports", json!(["3000:2080"])),
             ("server_ports", json!([443])),
             ("hop_interval", json!("0s")),
+            ("hop_interval", json!("100ms")),
+            ("hop_interval", json!("4999ms")),
             ("hop_interval", json!("bogus")),
             ("hop_interval_max", json!("20s")),
+            ("hop_interval_max", json!("60s")),
             ("bbr_profile", json!("standard")),
             ("network", json!("tcp")),
         ] {
