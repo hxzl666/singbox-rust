@@ -687,7 +687,10 @@ pub(crate) fn spawn_conn_watchdog(
     let activity = activity.clone();
     tokio::spawn(async move {
         loop {
-            tokio::time::sleep(QUIC_WATCHDOG_TICK).await;
+            tokio::select! {
+                _ = conn.closed() => break,
+                _ = tokio::time::sleep(QUIC_WATCHDOG_TICK) => {}
+            }
             if conn.close_reason().is_some() {
                 break;
             }
