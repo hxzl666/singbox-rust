@@ -573,15 +573,57 @@ fn diag_tag(tag: &str) -> &str {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct QuicDiagTiming {
+    negotiated_idle_timeout_ms: Option<u64>,
+    last_rx_ms: Option<u64>,
+    timer_lateness_ms: u64,
+}
+
+impl QuicDiagTiming {
+    fn from_conn(conn: &quinn::Connection) -> Self {
+        Self::from_stats(&conn.stats(), std::time::Instant::now())
+    }
+
+    fn from_stats(stats: &quinn::ConnectionStats, now: std::time::Instant) -> Self {
+        let negotiated_idle_timeout_ms = stats
+            .negotiated_idle_timeout
+            .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+        let last_rx_ms = stats.last_rx.map(|rx| {
+            u64::try_from(now.saturating_duration_since(rx).as_millis()).unwrap_or(u64::MAX)
+        });
+        let lateness = stats
+            .idle_timer_lateness
+            .unwrap_or(stats.max_timer_lateness);
+        let timer_lateness_ms = u64::try_from(lateness.as_millis()).unwrap_or(u64::MAX);
+        Self {
+            negotiated_idle_timeout_ms,
+            last_rx_ms,
+            timer_lateness_ms,
+        }
+    }
+}
+
+fn fmt_opt_ms(v: Option<u64>) -> String {
+    match v {
+        Some(ms) => ms.to_string(),
+        None => "none".to_string(),
+    }
+}
+
 fn format_conn_watchdog_reap_msg(
     tag: &str,
     peer: SocketAddr,
     idle_secs: u64,
     active_streams: usize,
+    timing: QuicDiagTiming,
 ) -> String {
     let tag = diag_tag(tag);
+    let nit = fmt_opt_ms(timing.negotiated_idle_timeout_ms);
+    let lrx = fmt_opt_ms(timing.last_rx_ms);
+    let tl = timing.timer_lateness_ms;
     format!(
-        "quic server conn watchdog reaping idle conn: tag={tag} peer={peer} idle_secs={idle_secs} active_streams={active_streams}"
+        "quic server conn watchdog reaping idle conn: tag={tag} peer={peer} idle_secs={idle_secs} active_streams={active_streams} negotiated_idle_timeout_ms={nit} last_rx_ms={lrx} timer_lateness_ms={tl}"
     )
 }
 
@@ -593,10 +635,14 @@ fn format_server_conn_closed_msg(
     is_authed: bool,
     active_streams: usize,
     idle_secs: u64,
+    timing: QuicDiagTiming,
 ) -> String {
     let tag = diag_tag(tag);
+    let nit = fmt_opt_ms(timing.negotiated_idle_timeout_ms);
+    let lrx = fmt_opt_ms(timing.last_rx_ms);
+    let tl = timing.timer_lateness_ms;
     format!(
-        "{proto} server conn closed: tag={tag} peer={peer} reason={close_reason:?} authed={is_authed} active_streams={active_streams} idle_secs={idle_secs}"
+        "{proto} server conn closed: tag={tag} peer={peer} reason={close_reason:?} authed={is_authed} active_streams={active_streams} idle_secs={idle_secs} negotiated_idle_timeout_ms={nit} last_rx_ms={lrx} timer_lateness_ms={tl}"
     )
 }
 
@@ -608,6 +654,7 @@ pub(crate) fn log_server_conn_closed(
     activity: &ConnActivity,
 ) {
     let close_reason = conn.close_reason();
+    let timing = QuicDiagTiming::from_conn(conn);
     let msg = format_server_conn_closed_msg(
         proto,
         tag,
@@ -616,6 +663,7 @@ pub(crate) fn log_server_conn_closed(
         is_authed,
         activity.active_streams(),
         activity.idle_for().as_secs(),
+        timing,
     );
     if is_authed {
         tracing::info!("{msg}");
@@ -653,6 +701,7 @@ pub(crate) fn spawn_conn_watchdog(
                         conn.remote_address(),
                         activity.idle_for().as_secs(),
                         activity.active_streams(),
+                        QuicDiagTiming::from_conn(&conn),
                     )
                 );
                 conn.close(0u32.into(), b"idle timeout");
@@ -3482,10 +3531,18 @@ impl Drop for Hy2ActivityGuard {
     }
 }
 
-fn format_hy2_idle_reaper_msg(tag: &str, peer: SocketAddr, idle_secs: u64) -> String {
+fn format_hy2_idle_reaper_msg(
+    tag: &str,
+    peer: SocketAddr,
+    idle_secs: u64,
+    timing: QuicDiagTiming,
+) -> String {
     let tag = diag_tag(tag);
+    let nit = fmt_opt_ms(timing.negotiated_idle_timeout_ms);
+    let lrx = fmt_opt_ms(timing.last_rx_ms);
+    let tl = timing.timer_lateness_ms;
     format!(
-        "hy2 client idle reaper closing cached conn: tag={tag} peer={peer} idle_secs={idle_secs}"
+        "hy2 client idle reaper closing cached conn: tag={tag} peer={peer} idle_secs={idle_secs} negotiated_idle_timeout_ms={nit} last_rx_ms={lrx} timer_lateness_ms={tl}"
     )
 }
 
@@ -3520,6 +3577,7 @@ fn spawn_hy2_idle_reaper(
                         &tag,
                         state.conn.remote_address(),
                         state.idle_for().as_secs(),
+                        QuicDiagTiming::from_conn(&state.conn),
                     )
                 );
                 state.conn.close(0u32.into(), b"idle timeout");
@@ -11859,46 +11917,81 @@ mod tests {
         let peer_v4: SocketAddr = "198.51.100.10:54321".parse().unwrap();
         let peer_v6: SocketAddr = "[2001:db8::1]:44321".parse().unwrap();
         let reason = quinn::ConnectionError::TimedOut;
+        let timing = QuicDiagTiming {
+            negotiated_idle_timeout_ms: Some(30_000),
+            last_rx_ms: Some(30_012),
+            timer_lateness_ms: 12,
+        };
+        let timing_none = QuicDiagTiming {
+            negotiated_idle_timeout_ms: None,
+            last_rx_ms: None,
+            timer_lateness_ms: 0,
+        };
 
-        let hy2_line =
-            format_server_conn_closed_msg("hy2", "hy2-hk2", peer_v4, Some(&reason), true, 0, 33);
+        let hy2_line = format_server_conn_closed_msg(
+            "hy2",
+            "hy2-hk2",
+            peer_v4,
+            Some(&reason),
+            true,
+            0,
+            33,
+            timing,
+        );
         assert_eq!(
             hy2_line,
-            "hy2 server conn closed: tag=hy2-hk2 peer=198.51.100.10:54321 reason=Some(TimedOut) authed=true active_streams=0 idle_secs=33"
+            "hy2 server conn closed: tag=hy2-hk2 peer=198.51.100.10:54321 reason=Some(TimedOut) authed=true active_streams=0 idle_secs=33 negotiated_idle_timeout_ms=30000 last_rx_ms=30012 timer_lateness_ms=12"
         );
 
-        let tuic_line =
-            format_server_conn_closed_msg("tuic", "tuic-hk2", peer_v6, Some(&reason), true, 2, 5);
+        let tuic_line = format_server_conn_closed_msg(
+            "tuic",
+            "tuic-hk2",
+            peer_v6,
+            Some(&reason),
+            true,
+            2,
+            5,
+            timing,
+        );
         assert_eq!(
             tuic_line,
-            "tuic server conn closed: tag=tuic-hk2 peer=[2001:db8::1]:44321 reason=Some(TimedOut) authed=true active_streams=2 idle_secs=5"
+            "tuic server conn closed: tag=tuic-hk2 peer=[2001:db8::1]:44321 reason=Some(TimedOut) authed=true active_streams=2 idle_secs=5 negotiated_idle_timeout_ms=30000 last_rx_ms=30012 timer_lateness_ms=12"
         );
 
-        let untagged_line =
-            format_server_conn_closed_msg("hysteria", "", peer_v4, None, false, 0, 10);
+        let untagged_line = format_server_conn_closed_msg(
+            "hysteria",
+            "",
+            peer_v4,
+            None,
+            false,
+            0,
+            10,
+            timing_none,
+        );
         assert_eq!(
             untagged_line,
-            "hysteria server conn closed: tag=- peer=198.51.100.10:54321 reason=None authed=false active_streams=0 idle_secs=10"
+            "hysteria server conn closed: tag=- peer=198.51.100.10:54321 reason=None authed=false active_streams=0 idle_secs=10 negotiated_idle_timeout_ms=none last_rx_ms=none timer_lateness_ms=0"
         );
 
-        let watchdog_line = format_conn_watchdog_reap_msg("hy2-hk2", peer_v4, 900, 0);
+        let watchdog_line =
+            format_conn_watchdog_reap_msg("hy2-hk2", peer_v4, 900, 0, timing);
         assert_eq!(
             watchdog_line,
-            "quic server conn watchdog reaping idle conn: tag=hy2-hk2 peer=198.51.100.10:54321 idle_secs=900 active_streams=0"
+            "quic server conn watchdog reaping idle conn: tag=hy2-hk2 peer=198.51.100.10:54321 idle_secs=900 active_streams=0 negotiated_idle_timeout_ms=30000 last_rx_ms=30012 timer_lateness_ms=12"
         );
         assert_eq!(
-            format_conn_watchdog_reap_msg("", peer_v6, 901, 0),
-            "quic server conn watchdog reaping idle conn: tag=- peer=[2001:db8::1]:44321 idle_secs=901 active_streams=0"
+            format_conn_watchdog_reap_msg("", peer_v6, 901, 0, timing_none),
+            "quic server conn watchdog reaping idle conn: tag=- peer=[2001:db8::1]:44321 idle_secs=901 active_streams=0 negotiated_idle_timeout_ms=none last_rx_ms=none timer_lateness_ms=0"
         );
 
-        let reaper_line = format_hy2_idle_reaper_msg("hy2-out", peer_v4, 60);
+        let reaper_line = format_hy2_idle_reaper_msg("hy2-out", peer_v4, 60, timing);
         assert_eq!(
             reaper_line,
-            "hy2 client idle reaper closing cached conn: tag=hy2-out peer=198.51.100.10:54321 idle_secs=60"
+            "hy2 client idle reaper closing cached conn: tag=hy2-out peer=198.51.100.10:54321 idle_secs=60 negotiated_idle_timeout_ms=30000 last_rx_ms=30012 timer_lateness_ms=12"
         );
         assert_eq!(
-            format_hy2_idle_reaper_msg("", peer_v6, 61),
-            "hy2 client idle reaper closing cached conn: tag=- peer=[2001:db8::1]:44321 idle_secs=61"
+            format_hy2_idle_reaper_msg("", peer_v6, 61, timing_none),
+            "hy2 client idle reaper closing cached conn: tag=- peer=[2001:db8::1]:44321 idle_secs=61 negotiated_idle_timeout_ms=none last_rx_ms=none timer_lateness_ms=0"
         );
     }
 
@@ -11958,8 +12051,11 @@ mod tests {
         assert!(
             info_out.contains(&format!(
                 "hy2 server conn closed: tag=hy2-diag-in peer={cli_addr} reason=Some("
-            )),
-            "expected hy2 info disconnect log with tag+peer, got: {info_out}"
+            )) && info_out.contains("negotiated_idle_timeout_ms=30000")
+                && info_out.contains("last_rx_ms=")
+                && !info_out.contains("last_rx_ms=none")
+                && info_out.contains("timer_lateness_ms="),
+            "expected hy2 info disconnect log with tag+peer+timing, got: {info_out}"
         );
         assert!(
             !info_out.contains("tuic-unauthed"),
@@ -11980,8 +12076,285 @@ mod tests {
         assert!(
             debug_out.contains(&format!(
                 "tuic server conn closed: tag=tuic-diag-in peer={cli_addr} reason=Some("
-            )) && debug_out.contains("authed=false"),
-            "expected tuic debug disconnect log with tag+peer, got: {debug_out}"
+            )) && debug_out.contains("authed=false")
+                && debug_out.contains("negotiated_idle_timeout_ms=30000")
+                && debug_out.contains("last_rx_ms=")
+                && debug_out.contains("timer_lateness_ms="),
+            "expected tuic debug disconnect log with tag+peer+timing, got: {debug_out}"
+        );
+    }
+
+    #[tokio::test]
+    async fn hy2_diag_log_captures_negotiated_min_idle_last_rx_and_idle_timeout_lateness() {
+        struct SharedBuf(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl io::Write for SharedBuf {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        // Server advertises 2000ms idle, client advertises 350ms idle (no keep-alive):
+        // RFC 9000 negotiates min(2000ms, 350ms) = 350ms on both ends.
+        let srv_cfg_json = serde_json::json!({"type": "hysteria2", "tag": "hy2-idle-in"});
+        let cli_cfg_json = serde_json::json!({
+            "type": "hysteria2",
+            "tls": {"insecure": true, "server_name": "localhost"}
+        });
+        let mut srv_cfg = server_config(&srv_cfg_json, "h3", "test hy2 idle").unwrap();
+        let mut srv_tc = quinn::TransportConfig::default();
+        srv_tc.keep_alive_interval(None);
+        srv_tc.max_idle_timeout(Some(
+            quinn::IdleTimeout::try_from(Duration::from_millis(2000)).unwrap(),
+        ));
+        srv_cfg.transport_config(Arc::new(srv_tc));
+
+        let (mut cli_cfg, _) = client_config(&cli_cfg_json, "h3", "test hy2 idle").unwrap();
+        let mut cli_tc = quinn::TransportConfig::default();
+        cli_tc.keep_alive_interval(None);
+        cli_tc.max_idle_timeout(Some(
+            quinn::IdleTimeout::try_from(Duration::from_millis(350)).unwrap(),
+        ));
+        cli_cfg.transport_config(Arc::new(cli_tc));
+
+        let srv_ep = make_endpoint("127.0.0.1:0".parse().unwrap(), Some(srv_cfg), None).unwrap();
+        let srv_addr = srv_ep.local_addr().unwrap();
+        let cli_ep = make_endpoint("127.0.0.1:0".parse().unwrap(), None, None).unwrap();
+
+        let accept_task = tokio::spawn(async move {
+            let incoming = srv_ep.accept().await.unwrap();
+            incoming.await.unwrap()
+        });
+        let _cli_conn = cli_ep
+            .connect_with(cli_cfg, srv_addr, "localhost")
+            .unwrap()
+            .await
+            .unwrap();
+        let srv_conn = accept_task.await.unwrap();
+
+        // Wait for negotiated 350ms QUIC idle timeout to fire.
+        let reason = tokio::time::timeout(Duration::from_secs(5), srv_conn.closed())
+            .await
+            .expect("server conn should time out on negotiated 350ms idle");
+        assert!(
+            matches!(reason, quinn::ConnectionError::TimedOut),
+            "expected TimedOut, got: {reason:?}"
+        );
+
+        let stats = srv_conn.stats();
+        assert_eq!(
+            stats.negotiated_idle_timeout,
+            Some(Duration::from_millis(350))
+        );
+        assert!(stats.last_rx.is_some(), "last_rx must be recorded");
+        assert!(
+            stats.idle_timer_lateness.is_some(),
+            "idle_timer_lateness must be recorded when Timer::Idle fires"
+        );
+        let timing = QuicDiagTiming::from_conn(&srv_conn);
+        assert_eq!(timing.negotiated_idle_timeout_ms, Some(350));
+        assert!(
+            timing.last_rx_ms.unwrap_or(0) >= 300,
+            "last_rx_ms should reflect >= ~350ms silence, got {:?}",
+            timing.last_rx_ms
+        );
+
+        let activity = ConnActivity::new();
+        let buf = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let w = buf.clone();
+        let sub = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::INFO)
+            .with_ansi(false)
+            .with_writer(move || SharedBuf(w.clone()))
+            .finish();
+        tracing::subscriber::with_default(sub, || {
+            log_server_conn_closed("hy2", "hy2-idle-in", &srv_conn, true, &activity);
+        });
+        let out = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
+        assert!(
+            out.contains("reason=Some(TimedOut)")
+                && out.contains("negotiated_idle_timeout_ms=350")
+                && out.contains("last_rx_ms=")
+                && !out.contains("last_rx_ms=none")
+                && out.contains("timer_lateness_ms="),
+            "unexpected disconnect log output: {out}"
+        );
+    }
+
+    #[test]
+    fn hy2_quinn_proto_stats_exact_negotiated_idle_last_rx_and_timer_lateness() {
+        // Deterministic in-memory quinn_proto test verifying:
+        // 1. negotiated_idle_timeout == min(local=60s, peer=30s) == 30s on both sides
+        // 2. last_rx tracks the exact Instant of the last authenticated QUIC packet
+        // 3. Delayed Timer::Idle fire records exact timer_lateness == now - scheduled
+        let certified = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let cert = rustls::pki_types::CertificateDer::from(certified.cert.der().to_vec());
+        let key = rustls::pki_types::PrivateKeyDer::Pkcs8(certified.key_pair.serialize_der().into());
+        let provider = Arc::new(crate::tls_util::ring_provider());
+        let mut srv_tls = rustls::ServerConfig::builder_with_provider(provider.clone())
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert.clone()], key)
+            .unwrap();
+        srv_tls.alpn_protocols = vec![b"h3".to_vec()];
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert).unwrap();
+        let mut cli_tls = rustls::ClientConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        cli_tls.alpn_protocols = vec![b"h3".to_vec()];
+
+        let mut cli_tc = quinn_proto::TransportConfig::default();
+        cli_tc.keep_alive_interval(None);
+        cli_tc.max_idle_timeout(Some(
+            quinn_proto::IdleTimeout::try_from(Duration::from_secs(30)).unwrap(),
+        ));
+        let mut srv_tc = quinn_proto::TransportConfig::default();
+        srv_tc.keep_alive_interval(None);
+        srv_tc.max_idle_timeout(Some(
+            quinn_proto::IdleTimeout::try_from(Duration::from_secs(60)).unwrap(),
+        ));
+
+        let mut cli_cfg = quinn_proto::ClientConfig::new(Arc::new(
+            quinn::crypto::rustls::QuicClientConfig::try_from(cli_tls).unwrap(),
+        ));
+        cli_cfg.transport_config(Arc::new(cli_tc));
+        let mut srv_cfg = quinn_proto::ServerConfig::with_crypto(Arc::new(
+            quinn::crypto::rustls::QuicServerConfig::try_from(srv_tls).unwrap(),
+        ));
+        srv_cfg.transport_config(Arc::new(srv_tc));
+
+        let mut cli_ep = quinn_proto::Endpoint::new(
+            Arc::new(quinn_proto::EndpointConfig::default()),
+            None,
+            false,
+            Some([11u8; 32]),
+        );
+        let mut srv_ep = quinn_proto::Endpoint::new(
+            Arc::new(quinn_proto::EndpointConfig::default()),
+            Some(Arc::new(srv_cfg)),
+            false,
+            Some([22u8; 32]),
+        );
+        let cli_addr: SocketAddr = "127.0.0.1:41001".parse().unwrap();
+        let srv_addr: SocketAddr = "127.0.0.1:4443".parse().unwrap();
+        let t0 = std::time::Instant::now();
+        let mut now = t0;
+        let (_cli_h, mut cli_conn) = cli_ep
+            .connect(now, cli_cfg, srv_addr, "localhost")
+            .unwrap();
+        let mut srv_pair: Option<(quinn_proto::ConnectionHandle, quinn_proto::Connection)> = None;
+        let mut tx_buf = Vec::new();
+        let mut resp_buf = Vec::new();
+
+        // Drive handshake to completion.
+        for _ in 0..32 {
+            let mut progressed = false;
+            tx_buf.clear();
+            while let Some(tx) = cli_conn.poll_transmit(now, 1, &mut tx_buf) {
+                progressed = true;
+                let pkt = bytes::BytesMut::from(&tx_buf[..tx.size]);
+                tx_buf.clear();
+                resp_buf.clear();
+                match srv_ep.handle(now, cli_addr, None, None, pkt, &mut resp_buf) {
+                    Some(quinn_proto::DatagramEvent::NewConnection(inc)) => {
+                        let (h, c) = srv_ep.accept(inc, now, &mut resp_buf, None).unwrap();
+                        srv_pair = Some((h, c));
+                    }
+                    Some(quinn_proto::DatagramEvent::ConnectionEvent(_, ev)) => {
+                        if let Some((_, ref mut sc)) = srv_pair {
+                            sc.handle_event(ev);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let Some((sh, ref mut sc)) = srv_pair {
+                while let Some(ev) = sc.poll_endpoint_events() {
+                    if let Some(ce) = srv_ep.handle_event(sh, ev) {
+                        sc.handle_event(ce);
+                    }
+                }
+                tx_buf.clear();
+                while let Some(tx) = sc.poll_transmit(now, 1, &mut tx_buf) {
+                    progressed = true;
+                    let pkt = bytes::BytesMut::from(&tx_buf[..tx.size]);
+                    tx_buf.clear();
+                    resp_buf.clear();
+                    if let Some(quinn_proto::DatagramEvent::ConnectionEvent(_, ev)) =
+                        cli_ep.handle(now, srv_addr, None, None, pkt, &mut resp_buf)
+                    {
+                        cli_conn.handle_event(ev);
+                    }
+                }
+            }
+            while let Some(_) = cli_conn.poll() {}
+            if let Some((_, ref mut sc)) = srv_pair {
+                while let Some(_) = sc.poll() {}
+            }
+            now += Duration::from_millis(5);
+            if !progressed {
+                break;
+            }
+        }
+
+        let (_, mut srv_conn) = srv_pair.expect("server must accept handshake");
+        let cli_stats = cli_conn.stats();
+        let srv_stats = srv_conn.stats();
+        assert_eq!(cli_stats.negotiated_idle_timeout, Some(Duration::from_secs(30)));
+        assert_eq!(srv_stats.negotiated_idle_timeout, Some(Duration::from_secs(30)));
+        assert!(cli_stats.last_rx.is_some());
+        let srv_last_rx = srv_stats.last_rx.expect("server last_rx recorded");
+        assert!(srv_last_rx >= t0 && srv_last_rx <= now);
+        assert_eq!(srv_stats.idle_timer_lateness, None);
+
+        // Drain any non-idle timers (e.g. MaxAckDelay / KeyDiscard) on time, then fire
+        // Timer::Idle 250ms late to simulate vCPU/runtime stall.
+        let mut fired_timed_out = false;
+        let lateness = Duration::from_millis(250);
+        let mut fire_at = now;
+        for _ in 0..16 {
+            let Some(due) = srv_conn.poll_timeout() else {
+                break;
+            };
+            // The idle timer is scheduled >= 29s after srv_last_rx.
+            if due.saturating_duration_since(srv_last_rx) >= Duration::from_secs(29) {
+                fire_at = due + lateness;
+                srv_conn.handle_timeout(fire_at);
+                while let Some(ev) = srv_conn.poll() {
+                    if matches!(
+                        ev,
+                        quinn_proto::Event::ConnectionLost {
+                            reason: quinn_proto::ConnectionError::TimedOut
+                        }
+                    ) {
+                        fired_timed_out = true;
+                    }
+                }
+                break;
+            } else {
+                srv_conn.handle_timeout(due);
+                while let Some(_) = srv_conn.poll() {}
+            }
+        }
+        assert!(fired_timed_out, "server must close with TimedOut when idle timer fires");
+
+        let after = srv_conn.stats();
+        assert_eq!(after.idle_timer_lateness, Some(lateness));
+        assert!(after.max_timer_lateness >= lateness);
+        let timing = QuicDiagTiming::from_stats(&after, fire_at);
+        assert_eq!(timing.negotiated_idle_timeout_ms, Some(30_000));
+        assert_eq!(timing.timer_lateness_ms, 250);
+        assert!(
+            timing.last_rx_ms.unwrap_or(0) >= 30_250,
+            "last_rx_ms should be >= 30250ms, got {:?}",
+            timing.last_rx_ms
         );
     }
 

@@ -1,4 +1,4 @@
-use crate::Instant;
+use crate::{Duration, Instant};
 
 #[derive(Debug, Copy, Clone, Ord, PartialOrd, Eq, PartialEq)]
 pub(crate) enum Timer {
@@ -59,7 +59,8 @@ impl TimerTable {
         self.data.iter().filter_map(|&x| x).min()
     }
 
-    pub(super) fn is_expired(&self, timer: Timer, after: Instant) -> bool {
-        self.data[timer as usize].is_some_and(|x| x <= after)
+    pub(super) fn expired_lateness(&self, timer: Timer, after: Instant) -> Option<Duration> {
+        self.data[timer as usize]
+            .and_then(|x| (x <= after).then(|| after.saturating_duration_since(x)))
     }
 }

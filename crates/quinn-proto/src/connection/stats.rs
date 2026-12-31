@@ -1,6 +1,6 @@
 //! Connection statistics
 
-use crate::{Dir, Duration, frame::Frame};
+use crate::{Dir, Duration, Instant, frame::Frame};
 
 /// Statistics about UDP datagrams transmitted or received on a connection
 ///
@@ -173,4 +173,12 @@ pub struct ConnectionStats {
     pub frame_rx: FrameStats,
     /// Statistics related to the current transmission path
     pub path: PathStats,
+    /// RFC 9000 negotiated `max_idle_timeout` (`min(local, peer)`, `None` if disabled)
+    pub negotiated_idle_timeout: Option<Duration>,
+    /// Monotonic timestamp of the last authenticated QUIC packet received from the peer
+    pub last_rx: Option<Instant>,
+    /// Scheduling lateness (`actual_fire - scheduled`) when `Timer::Idle` expired
+    pub idle_timer_lateness: Option<Duration>,
+    /// Peak scheduling lateness (`actual_fire - scheduled`) observed across all QUIC timers
+    pub max_timer_lateness: Duration,
 }

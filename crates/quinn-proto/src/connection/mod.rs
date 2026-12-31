@@ -1191,8 +1191,14 @@ impl Connection {
     /// no-op and therefore are safe.
     pub fn handle_timeout(&mut self, now: Instant) {
         for &timer in &Timer::VALUES {
-            if !self.timers.is_expired(timer, now) {
+            let Some(lateness) = self.timers.expired_lateness(timer, now) else {
                 continue;
+            };
+            if lateness > self.stats.max_timer_lateness {
+                self.stats.max_timer_lateness = lateness;
+            }
+            if timer == Timer::Idle {
+                self.stats.idle_timer_lateness = Some(lateness);
             }
             self.timers.stop(timer);
             trace!(timer = ?timer, "timeout");
@@ -1294,6 +1300,7 @@ impl Connection {
         stats.path.min_rtt = self.path.rtt.min();
         stats.path.cwnd = self.path.congestion.window();
         stats.path.current_mtu = self.path.mtud.current_mtu();
+        stats.negotiated_idle_timeout = self.idle_timeout;
 
         stats
     }
@@ -1958,6 +1965,7 @@ impl Connection {
         is_1rtt: bool,
     ) {
         self.total_authed_packets += 1;
+        self.stats.last_rx = Some(now);
         self.reset_keep_alive(now);
         self.reset_idle_timeout(now, space_id);
         self.permit_idle_reset = true;
