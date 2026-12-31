@@ -8,8 +8,9 @@
 //!   `apernet/hysteria` / `sing-quic` 逐状态移植的 Brutal，由 vendored
 //!   `quinn-proto` 独立传输层 pacer 控速，详见 `docs/hysteria2-brutal.md`）；
 //!   协商速率按 `HY1_MIN_SPEED_BPS = 16384`（字节/秒）做下限 clamp。
-//! - **带宽协商近似**：若客户端在 `ClientHello` 中通告 `SendBPS == 0` 或 `RecvBPS == 0`，
-//!   服务端回退取本端对应 `down` / `up` 配置值。
+//! - **带宽协商（与上游对齐）**：服务端在校验认证前拒绝 `ClientHello` 中 `SendBPS == 0`
+//!   或 `RecvBPS == 0` 的握手（对齐 `sing-quic/hysteria.ReadClientHello`），客户端同样拒绝
+//!   `ServerHello { ok: true }` 中 `send_bps == 0` 或 `recv_bps == 0` 的非法响应。
 //! - **空 users**：入站 `users` 缺失或为空数组时接受任意 auth（与上游开放模式一致）。
 //! - **接收窗口**：`recv_window_conn`（默认 15728640）/ `recv_window` / `recv_window_client`
 //!   （默认 67108864）真接线到 quinn `TransportConfig`；窗口是 QUIC 流控上限而非预分配内存，
@@ -1160,15 +1161,18 @@ impl Hy1Outbound {
             conn.close(0u32.into(), b"auth rejected");
             bail!("hysteria server rejected handshake: {}", resp.msg);
         }
+        if resp.send_bps == 0 || resp.recv_bps == 0 {
+            conn.close(0u32.into(), b"invalid server speed");
+            bail!(
+                "hysteria server returned zero speed (send_bps={}, recv_bps={})",
+                resp.send_bps,
+                resp.recv_bps
+            );
+        }
 
         // 协商后客户端发送速率 = 服务端 RecvBPS * 8（按 MinSpeedBPS 下限 clamp）
         if let Some(cc) = &self.cc {
-            let negotiated_send_bps = if resp.recv_bps > 0 {
-                resp.recv_bps
-            } else {
-                self.up_bps
-            };
-            cc.set(negotiated_send_bps.max(HY1_MIN_SPEED_BPS).saturating_mul(8));
+            cc.set(resp.recv_bps.max(HY1_MIN_SPEED_BPS).saturating_mul(8));
         }
 
         // 本连接专属 UDP datagram 分发循环（带分片重组）
@@ -1469,6 +1473,23 @@ async fn hy1_serve_conn(
         return;
     }
 
+    if hello.send_bps == 0 || hello.recv_bps == 0 {
+        if let Ok(resp) = (ServerHello {
+            ok: false,
+            send_bps: 0,
+            recv_bps: 0,
+            msg: "invalid speed: send_bps and recv_bps must be > 0".to_string(),
+        })
+        .encode()
+        {
+            let _ = write_all_timed(&mut ctrl_send, &resp, "hysteria ServerHello speed err").await;
+            let _ = ctrl_send.finish();
+            let _ = tokio::time::timeout(Duration::from_millis(200), ctrl_send.stopped()).await;
+        }
+        conn.close(0u32.into(), b"invalid speed");
+        return;
+    }
+
     if !auth_matches_any(&hello.auth, &srv.users) {
         if let Ok(resp) = (ServerHello {
             ok: false,
@@ -1486,17 +1507,9 @@ async fn hy1_serve_conn(
         return;
     }
 
-    // 带宽协商：客户端给 0 时回退取服务端值（近似，见模块头注释）
-    let negotiated_send_bps = if hello.recv_bps == 0 {
-        srv.up_bps
-    } else {
-        srv.up_bps.min(hello.recv_bps)
-    };
-    let negotiated_recv_bps = if hello.send_bps == 0 {
-        srv.down_bps
-    } else {
-        srv.down_bps.min(hello.send_bps)
-    };
+    // 带宽协商：双方速率已在上方严格校验 > 0（对齐 sing-quic/hysteria.ReadClientHello）
+    let negotiated_send_bps = srv.up_bps.min(hello.recv_bps);
+    let negotiated_recv_bps = srv.down_bps.min(hello.send_bps);
     cc.set(negotiated_send_bps.max(HY1_MIN_SPEED_BPS).saturating_mul(8));
     authed.store(true, Ordering::Relaxed);
     activity.touch();
@@ -2615,5 +2628,156 @@ mod tests {
         .unwrap()
         .unwrap();
         assert!(udp_only.dial_tcp(&Addr::Socket(tcp_echo)).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn hy1_server_rejects_zero_speed_client_hello() {
+        let port = free_udp_port();
+        let certified = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let cert_pem = certified.cert.pem();
+        let key_pem = certified.key_pair.serialize_pem();
+
+        let srv_task = tokio::spawn(serve_inbound(
+            json!({
+                "type": "hysteria",
+                "tag": "hy1-zero-in",
+                "listen": "127.0.0.1",
+                "listen_port": port,
+                "up": "100 Mbps",
+                "down": "100 Mbps",
+                "users": [{"name": "alice", "auth_str": "secret-pw"}],
+                "tls": {"enabled": true, "certificate": cert_pem, "key": key_pem}
+            }),
+            test_router(),
+        ));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        let cli_cfg_json = json!({
+            "type": "hysteria",
+            "up": "50 Mbps",
+            "down": "50 Mbps",
+            "tls": {"enabled": true, "insecure": true, "server_name": "localhost"}
+        });
+        let (cli_cfg, _) = client_config(&cli_cfg_json, HY1_DEFAULT_ALPN, "hy1-zero-test").unwrap();
+        let srv_addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+
+        // Cover all three invalid zero-speed combinations, including with valid auth
+        // and wrong auth (must fail on speed before revealing auth outcome).
+        for (send_bps, recv_bps, auth) in [
+            (0u64, 100_000u64, b"secret-pw".as_slice()),
+            (100_000u64, 0u64, b"secret-pw".as_slice()),
+            (0u64, 0u64, b"wrong-pw".as_slice()),
+        ] {
+            let ep = make_endpoint("0.0.0.0:0".parse().unwrap(), None, None).unwrap();
+            let conn = tokio::time::timeout(
+                Duration::from_secs(5),
+                ep.connect_with(cli_cfg.clone(), srv_addr, "localhost").unwrap(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            let (mut send, mut recv) = conn.open_bi().await.unwrap();
+            let bytes = ClientHello {
+                version: HY1_PROTOCOL_VERSION,
+                send_bps,
+                recv_bps,
+                auth: auth.to_vec(),
+            }
+            .encode()
+            .unwrap();
+            send.write_all(&bytes).await.unwrap();
+
+            let resp = tokio::time::timeout(Duration::from_secs(5), ServerHello::read_from(&mut recv))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(!resp.ok, "expected ok=false for ({send_bps}, {recv_bps})");
+            assert_eq!(resp.send_bps, 0);
+            assert_eq!(resp.recv_bps, 0);
+            assert!(
+                resp.msg.contains("invalid speed"),
+                "expected speed error before auth for ({send_bps}, {recv_bps}), got: {}",
+                resp.msg
+            );
+
+            // Server must close the connection cleanly after sending ServerHello(ok=false).
+            let closed = tokio::time::timeout(Duration::from_secs(5), conn.closed()).await;
+            assert!(
+                closed.is_ok(),
+                "server did not close conn for zero-speed ({send_bps}, {recv_bps})"
+            );
+        }
+
+        srv_task.abort();
+    }
+
+    #[tokio::test]
+    async fn hy1_client_rejects_zero_speed_server_hello() {
+        let certified = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let cert_pem = certified.cert.pem();
+        let key_pem = certified.key_pair.serialize_pem();
+        let srv_cfg_json = json!({
+            "type": "hysteria",
+            "up": "50 Mbps",
+            "down": "50 Mbps",
+            "tls": {"enabled": true, "certificate": cert_pem, "key": key_pem}
+        });
+        let srv_cfg = server_config(&srv_cfg_json, HY1_DEFAULT_ALPN, "hy1-mock-srv").unwrap();
+
+        for (srv_send_bps, srv_recv_bps) in [(0u64, 100_000u64), (100_000u64, 0u64), (0u64, 0u64)] {
+            let srv_ep = make_endpoint("127.0.0.1:0".parse().unwrap(), Some(srv_cfg.clone()), None)
+                .unwrap();
+            let port = srv_ep.local_addr().unwrap().port();
+
+            let mock_srv = tokio::spawn(async move {
+                let incoming = srv_ep.accept().await.unwrap();
+                let conn = incoming.await.unwrap();
+                let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+                let _hello = ClientHello::read_from(&mut recv).await.unwrap();
+                let resp = ServerHello {
+                    ok: true,
+                    send_bps: srv_send_bps,
+                    recv_bps: srv_recv_bps,
+                    msg: String::new(),
+                }
+                .encode()
+                .unwrap();
+                send.write_all(&resp).await.unwrap();
+                let _ = tokio::time::timeout(Duration::from_secs(5), conn.closed()).await;
+            });
+
+            let client = build_outbound(&json!({
+                "type": "hysteria",
+                "tag": "hy1-cli-zero",
+                "server": "127.0.0.1",
+                "server_port": port,
+                "up": "20 Mbps",
+                "down": "20 Mbps",
+                "auth_str": "pw",
+                "tls": {"enabled": true, "insecure": true, "server_name": "localhost"}
+            }))
+            .unwrap()
+            .unwrap();
+
+            let err = tokio::time::timeout(
+                Duration::from_secs(5),
+                client.dial_tcp(&Addr::Socket("127.0.0.1:9".parse().unwrap())),
+            )
+            .await
+            .unwrap()
+            .err()
+            .expect("client must reject zero-speed ServerHello")
+            .to_string();
+            assert!(
+                err.contains("zero speed"),
+                "unexpected client error for ({srv_send_bps}, {srv_recv_bps}): {err}"
+            );
+
+            // Mock server must observe client closing the rejected connection.
+            tokio::time::timeout(Duration::from_secs(5), mock_srv)
+                .await
+                .unwrap()
+                .unwrap();
+        }
     }
 }
