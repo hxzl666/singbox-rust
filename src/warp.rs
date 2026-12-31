@@ -991,6 +991,7 @@ pub struct WarpOutbound {
     /// Underlying tunnel outbound (always a real `WgOutbound` in production; trait object
     /// allows deterministic unit testing of family routing and fail-closed semantics).
     wg_ob: OutboundRef,
+    #[cfg(test)]
     inner_wg: Option<Arc<WgOutbound>>,
     wg_tag: String,
     endpoint_raw: String,
@@ -1077,7 +1078,9 @@ impl WarpOutbound {
             bootstrap_ip,
             bootstrap_tag,
         );
-        let wg_ob: OutboundRef = inner_wg.clone();
+        #[cfg(test)]
+        let test_inner_wg = Some(inner_wg.clone());
+        let wg_ob: OutboundRef = inner_wg;
 
         Ok(Self {
             tag,
@@ -1085,7 +1088,8 @@ impl WarpOutbound {
             direct_tag: cfg.direct_outbound,
             direct_ob,
             wg_ob,
-            inner_wg: Some(inner_wg),
+            #[cfg(test)]
+            inner_wg: test_inner_wg,
             wg_tag,
             endpoint_raw: cfg.endpoint_raw,
             allowed_ips_summary,
