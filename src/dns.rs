@@ -241,6 +241,160 @@ impl ClientSubnet {
             addr_bytes,
         })
     }
+
+    /// Format in canonical CIDR form matching Go `netip.Prefix.String()`
+    /// (e.g. `"1.2.3.0/24"` or compressed IPv6 `"2001:db8::/32"`).
+    fn to_cidr_string(&self) -> String {
+        match self.family {
+            1 => {
+                let mut oct = [0u8; 4];
+                let n = self.addr_bytes.len().min(4);
+                oct[..n].copy_from_slice(&self.addr_bytes[..n]);
+                format!("{}/{}", Ipv4Addr::from(oct), self.source_prefix)
+            }
+            2 => {
+                let mut oct = [0u8; 16];
+                let n = self.addr_bytes.len().min(16);
+                oct[..n].copy_from_slice(&self.addr_bytes[..n]);
+                format!("{}/{}", Ipv6Addr::from(oct), self.source_prefix)
+            }
+            _ => String::new(),
+        }
+    }
+}
+
+/// Upstream `sing-box 1.14.11` bbolt `dns_cache` entry:
+/// `dns_cache/<subbucket>/<key> = i64_be(expire_unix_secs) || raw_dns_wire`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BboltDnsEntry {
+    pub subbucket: Vec<u8>,
+    pub key: Vec<u8>,
+    pub expire_unix_secs: i64,
+    pub wire: Vec<u8>,
+}
+
+pub(crate) fn format_dns_bbolt_subbucket(server_tag: &str, ecs: Option<&str>) -> Vec<u8> {
+    match ecs {
+        Some(e) if !e.is_empty() => {
+            let mut out = Vec::with_capacity(server_tag.len() + 1 + e.len());
+            out.extend_from_slice(server_tag.as_bytes());
+            out.push(0);
+            out.extend_from_slice(e.as_bytes());
+            out
+        }
+        _ => server_tag.as_bytes().to_vec(),
+    }
+}
+
+pub(crate) fn format_dns_bbolt_key(qtype: u16, host: &str) -> Vec<u8> {
+    let trimmed = host.trim_end_matches('.').to_ascii_lowercase();
+    let mut out = Vec::with_capacity(2 + trimmed.len() + 1);
+    out.extend_from_slice(&qtype.to_be_bytes());
+    out.extend_from_slice(trimmed.as_bytes());
+    out.push(b'.');
+    out
+}
+
+/// Convert a legacy v1 JSON `store_dns` snapshot into upstream bbolt `dns_cache`
+/// wire entries during automatic JSON -> bbolt migration. Corrupt, expired, or
+/// non-empty `egress_scope` (WARP-isolated) entries are safely dropped.
+pub(crate) fn migrate_legacy_json_dns_to_bbolt(value: &Value) -> Vec<BboltDnsEntry> {
+    let Ok(snap) = serde_json::from_value::<PersistedDnsCache>(value.clone()) else {
+        return Vec::new();
+    };
+    if snap.version != DNS_CACHE_PERSIST_VERSION {
+        return Vec::new();
+    }
+    let now_ms = unix_time_ms();
+    let mut out = Vec::new();
+    let mut seen: std::collections::HashSet<(Vec<u8>, Vec<u8>)> = std::collections::HashSet::new();
+    for entry in &snap.wire {
+        if !entry.key.egress_scope.is_empty()
+            || entry.key.qclass != 1
+            || !entry.key.rd
+            || entry.key.ad
+            || entry.key.cd
+            || entry.expires_at_ms <= now_ms
+            || entry.response.len() < 12
+        {
+            continue;
+        }
+        let tag = if entry.key.server_key.is_empty() {
+            "default"
+        } else {
+            entry.key.server_key.as_str()
+        };
+        let ecs_str = entry.key.ecs.as_ref().map(|e| e.to_cidr_string());
+        let subbucket = format_dns_bbolt_subbucket(tag, ecs_str.as_deref());
+        let key = format_dns_bbolt_key(entry.key.qtype, &entry.key.qname);
+        if seen.insert((subbucket.clone(), key.clone())) {
+            out.push(BboltDnsEntry {
+                subbucket,
+                key,
+                expire_unix_secs: (entry.expires_at_ms / 1000).min(i64::MAX as u64) as i64,
+                wire: entry.response.clone(),
+            });
+        }
+    }
+    for entry in &snap.lookup {
+        if !entry.key.egress_scope.is_empty()
+            || entry.expires_at_ms <= now_ms
+            || entry.ips.is_empty()
+        {
+            continue;
+        }
+        let tag = if entry.key.server_key.is_empty() {
+            "default"
+        } else {
+            entry.key.server_key.as_str()
+        };
+        let ecs_str = entry.key.ecs.as_ref().map(|e| e.to_cidr_string());
+        let subbucket = format_dns_bbolt_subbucket(tag, ecs_str.as_deref());
+        let rem_secs = entry
+            .expires_at_ms
+            .saturating_sub(now_ms)
+            .div_ceil(1000)
+            .clamp(1, u32::MAX as u64) as u32;
+        let exp_secs = (entry.expires_at_ms / 1000).min(i64::MAX as u64) as i64;
+        for (qtype, fam_ips) in [
+            (
+                QTYPE_A,
+                entry
+                    .ips
+                    .iter()
+                    .copied()
+                    .filter(|ip| ip.is_ipv4())
+                    .collect::<Vec<_>>(),
+            ),
+            (
+                QTYPE_AAAA,
+                entry
+                    .ips
+                    .iter()
+                    .copied()
+                    .filter(|ip| ip.is_ipv6())
+                    .collect::<Vec<_>>(),
+            ),
+        ] {
+            if fam_ips.is_empty() {
+                continue;
+            }
+            let key = format_dns_bbolt_key(qtype, &entry.key.host);
+            if !seen.insert((subbucket.clone(), key.clone())) {
+                continue;
+            }
+            if let Ok(q) = build_query(0, &entry.key.host, qtype) {
+                let wire = build_synthetic_response_ttl(&q, q.len(), &fam_ips, qtype, rem_secs);
+                out.push(BboltDnsEntry {
+                    subbucket: subbucket.clone(),
+                    key,
+                    expire_unix_secs: exp_secs,
+                    wire,
+                });
+            }
+        }
+    }
+    out
 }
 
 // ============================================================================
@@ -395,6 +549,10 @@ fn unix_time_ms() -> u64 {
 
 struct TimedEntry<V> {
     value: V,
+    /// Upstream server tag that produced this entry (preserved even when
+    /// `independent_cache == false` clears `server_key` in the memory key, so
+    /// bbolt `dns_cache/<tag[\x00ecs]>` matches `sing-box v1.14.11`).
+    origin_server_tag: String,
     inserted_at: Instant,
     expires_at: Instant,
     /// Age inherited from a restored persistent entry. Kept separately so
@@ -462,6 +620,17 @@ impl<K: Eq + std::hash::Hash + Clone, V: Clone> BoundedCache<K, V> {
     }
 
     fn insert(&mut self, key: K, value: V, ttl: Duration, capacity: usize) {
+        self.insert_tagged(key, String::new(), value, ttl, capacity);
+    }
+
+    fn insert_tagged(
+        &mut self,
+        key: K,
+        origin_server_tag: String,
+        value: V,
+        ttl: Duration,
+        capacity: usize,
+    ) {
         if capacity == 0 {
             return;
         }
@@ -471,6 +640,7 @@ impl<K: Eq + std::hash::Hash + Clone, V: Clone> BoundedCache<K, V> {
             key,
             TimedEntry {
                 value,
+                origin_server_tag,
                 inserted_at,
                 expires_at,
                 age_offset: Duration::ZERO,
@@ -485,6 +655,20 @@ impl<K: Eq + std::hash::Hash + Clone, V: Clone> BoundedCache<K, V> {
     fn insert_restored(
         &mut self,
         key: K,
+        value: V,
+        age: Duration,
+        remaining: Duration,
+        expired: bool,
+        capacity: usize,
+    ) {
+        self.insert_restored_tagged(key, String::new(), value, age, remaining, expired, capacity);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn insert_restored_tagged(
+        &mut self,
+        key: K,
+        origin_server_tag: String,
         value: V,
         age: Duration,
         remaining: Duration,
@@ -507,6 +691,7 @@ impl<K: Eq + std::hash::Hash + Clone, V: Clone> BoundedCache<K, V> {
             key,
             TimedEntry {
                 value,
+                origin_server_tag,
                 inserted_at: now,
                 expires_at,
                 age_offset: age,
@@ -712,6 +897,17 @@ impl DnsCache {
     }
 
     fn put_lookup(&self, key: LookupCacheKey, ips: Vec<IpAddr>, ttl_secs: u32) {
+        let fallback_tag = key.0.clone();
+        self.put_lookup_tagged(key, fallback_tag, ips, ttl_secs);
+    }
+
+    fn put_lookup_tagged(
+        &self,
+        key: LookupCacheKey,
+        origin_server_tag: String,
+        ips: Vec<IpAddr>,
+        ttl_secs: u32,
+    ) {
         if self.disable_cache || ttl_secs == 0 {
             return;
         }
@@ -719,8 +915,9 @@ impl DnsCache {
         if self.capacity == 0 {
             return;
         }
-        guard.insert(
+        guard.insert_tagged(
             key,
+            origin_server_tag,
             ips,
             Duration::from_secs(ttl_secs as u64),
             self.capacity,
@@ -738,6 +935,17 @@ impl DnsCache {
     }
 
     fn put_wire(&self, key: WireCacheKey, resp: Vec<u8>, ttl_secs: u32) {
+        let fallback_tag = key.0.clone();
+        self.put_wire_tagged(key, fallback_tag, resp, ttl_secs);
+    }
+
+    fn put_wire_tagged(
+        &self,
+        key: WireCacheKey,
+        origin_server_tag: String,
+        resp: Vec<u8>,
+        ttl_secs: u32,
+    ) {
         if self.disable_cache || ttl_secs == 0 {
             return;
         }
@@ -745,8 +953,9 @@ impl DnsCache {
         if self.capacity == 0 {
             return;
         }
-        guard.insert(
+        guard.insert_tagged(
             key,
+            origin_server_tag,
             resp,
             Duration::from_secs(ttl_secs as u64),
             self.capacity,
@@ -1959,18 +2168,392 @@ impl DnsClient {
         (n, false)
     }
 
-    /// Serialize the DNS response caches for `experimental.cache_file.store_dns`.
+    /// Serialize the DNS response caches for `experimental.cache_file.store_dns` (legacy JSON helper).
+    #[cfg(test)]
     pub(crate) fn dns_cache_snapshot_json(&self) -> Result<Value> {
         serde_json::to_value(self.cache.snapshot())
             .map_err(|e| anyhow!("cache_file: serialize dns cache: {e}"))
     }
 
-    /// Restore DNS response caches persisted by `store_dns`. Returns the number
-    /// of restored (non-expired, or retained when `disable_expire`) entries.
+    /// Restore DNS response caches persisted by legacy JSON format.
+    #[cfg(test)]
     pub(crate) fn restore_dns_cache_json(&self, value: &Value) -> Result<usize> {
         let snap: PersistedDnsCache = serde_json::from_value(value.clone())
             .map_err(|e| anyhow!("cache_file: invalid dns cache snapshot: {e}"))?;
         self.cache.restore(&snap)
+    }
+
+    fn default_server_tag(&self) -> &str {
+        self.servers
+            .get(self.default_idx)
+            .map(|s| s.tag.as_str())
+            .unwrap_or("default")
+    }
+
+    /// Export DNS caches in upstream `sing-box 1.14.11` bbolt `dns_cache` wire format:
+    /// `dns_cache/<tag[\x00ecs]>/<u16_be(qtype) || fqdn_dot> = i64_be(exp) || raw_wire`.
+    ///
+    /// Hard isolation gate: entries with non-empty `egress_scope` (WARP / detour
+    /// scoped DNS) and entries with TTL == 0 are NEVER persisted to the shared bucket.
+    pub(crate) fn dns_cache_snapshot_bbolt(&self) -> Vec<BboltDnsEntry> {
+        if self.cache.disable_cache {
+            return Vec::new();
+        }
+        let now_i = Instant::now();
+        let now_unix = (unix_time_ms() / 1000).min(i64::MAX as u64) as i64;
+        let default_tag = self.default_server_tag();
+        let mut out = Vec::new();
+        let mut seen: std::collections::HashSet<(Vec<u8>, Vec<u8>)> =
+            std::collections::HashSet::new();
+
+        // 1. Export standard RFC 1035 wire entries first (exact wire fidelity).
+        {
+            let guard = self.cache.wire.lock().unwrap_or_else(|e| e.into_inner());
+            for (key, entry) in &guard.map {
+                let (
+                    server_key,
+                    qtype,
+                    qclass,
+                    qname,
+                    ecs,
+                    rewrite_ttl,
+                    _edns,
+                    rd,
+                    ad,
+                    cd,
+                    egress_scope,
+                ) = key;
+                // Hard WARP / egress isolation gate + standard IN/RD query filter.
+                if !egress_scope.is_empty()
+                    || *qclass != 1
+                    || !*rd
+                    || *ad
+                    || *cd
+                    || rewrite_ttl.is_some()
+                    || entry.value.len() < 12
+                {
+                    continue;
+                }
+                if !self.cache.disable_expire && now_i >= entry.expires_at {
+                    continue;
+                }
+                let remaining_secs = entry.expires_at.saturating_duration_since(now_i).as_secs();
+                if remaining_secs == 0 && !self.cache.disable_expire {
+                    continue;
+                }
+                let tag = if !entry.origin_server_tag.is_empty() {
+                    entry.origin_server_tag.as_str()
+                } else if !server_key.is_empty() {
+                    server_key.as_str()
+                } else {
+                    default_tag
+                };
+                let ecs_str = ecs.as_ref().map(|e| e.to_cidr_string());
+                let subbucket = format_dns_bbolt_subbucket(tag, ecs_str.as_deref());
+                let bkey = format_dns_bbolt_key(*qtype, qname);
+                if seen.insert((subbucket.clone(), bkey.clone())) {
+                    let expire_unix_secs =
+                        now_unix.saturating_add(remaining_secs.min(i32::MAX as u64) as i64);
+                    out.push(BboltDnsEntry {
+                        subbucket,
+                        key: bkey,
+                        expire_unix_secs,
+                        wire: entry.value.clone(),
+                    });
+                }
+            }
+        }
+
+        // 2. Synthesize minimal RFC 1035 wire entries for pure `lookup` cache hits
+        //    not already covered by a wire entry.
+        {
+            let guard = self.cache.lookup.lock().unwrap_or_else(|e| e.into_inner());
+            for (key, entry) in &guard.map {
+                let (server_key, _strategy, host, ecs, rewrite_ttl, egress_scope) = key;
+                if !egress_scope.is_empty() || rewrite_ttl.is_some() || entry.value.is_empty() {
+                    continue;
+                }
+                if !self.cache.disable_expire && now_i >= entry.expires_at {
+                    continue;
+                }
+                let remaining_secs = entry.expires_at.saturating_duration_since(now_i).as_secs();
+                if remaining_secs == 0 && !self.cache.disable_expire {
+                    continue;
+                }
+                let tag = if !entry.origin_server_tag.is_empty() {
+                    entry.origin_server_tag.as_str()
+                } else if !server_key.is_empty() {
+                    server_key.as_str()
+                } else {
+                    default_tag
+                };
+                let ecs_str = ecs.as_ref().map(|e| e.to_cidr_string());
+                let subbucket = format_dns_bbolt_subbucket(tag, ecs_str.as_deref());
+                let ttl_u32 = remaining_secs.clamp(1, u32::MAX as u64) as u32;
+                let expire_unix_secs =
+                    now_unix.saturating_add(remaining_secs.min(i32::MAX as u64) as i64);
+
+                for (qtype, fam_ips) in [
+                    (
+                        QTYPE_A,
+                        entry
+                            .value
+                            .iter()
+                            .copied()
+                            .filter(|ip| ip.is_ipv4())
+                            .collect::<Vec<_>>(),
+                    ),
+                    (
+                        QTYPE_AAAA,
+                        entry
+                            .value
+                            .iter()
+                            .copied()
+                            .filter(|ip| ip.is_ipv6())
+                            .collect::<Vec<_>>(),
+                    ),
+                ] {
+                    if fam_ips.is_empty() {
+                        continue;
+                    }
+                    let bkey = format_dns_bbolt_key(qtype, host);
+                    if !seen.insert((subbucket.clone(), bkey.clone())) {
+                        continue;
+                    }
+                    if let Ok(q) = build_query(0, host, qtype) {
+                        let wire =
+                            build_synthetic_response_ttl(&q, q.len(), &fam_ips, qtype, ttl_u32);
+                        out.push(BboltDnsEntry {
+                            subbucket: subbucket.clone(),
+                            key: bkey,
+                            expire_unix_secs,
+                            wire,
+                        });
+                    }
+                }
+            }
+        }
+
+        out
+    }
+
+    /// Restore upstream bbolt `dns_cache` entries into both `wire` and `lookup` caches.
+    /// Malformed wire bytes, bad keys, or extreme timestamps are skipped without panicking.
+    pub(crate) fn restore_dns_cache_bbolt(&self, entries: &[BboltDnsEntry]) -> usize {
+        if self.cache.disable_cache || self.cache.capacity == 0 {
+            return 0;
+        }
+        let now_unix = (unix_time_ms() / 1000).min(i64::MAX as u64) as i64;
+        let mut restored = 0usize;
+
+        // Collect A/AAAA answers per (server_tag, ecs, host) so dual-stack
+        // lookup entries merge IPv4 + IPv6 cleanly.
+        struct LookupMerge {
+            server_tag: String,
+            v4: Vec<IpAddr>,
+            v6: Vec<IpAddr>,
+            min_remaining: Duration,
+            any_expired: bool,
+        }
+        let mut lookup_groups: HashMap<(String, Option<ClientSubnet>, String), LookupMerge> =
+            HashMap::new();
+
+        {
+            let mut wguard = self.cache.wire.lock().unwrap_or_else(|e| e.into_inner());
+            for entry in entries {
+                if entry.key.len() < 3 || entry.wire.len() < 12 {
+                    continue;
+                }
+                let (tag_bytes, ecs_opt) = match entry.subbucket.iter().position(|&b| b == 0) {
+                    Some(pos) => (&entry.subbucket[..pos], Some(&entry.subbucket[pos + 1..])),
+                    None => (entry.subbucket.as_slice(), None),
+                };
+                let Ok(server_tag) = std::str::from_utf8(tag_bytes) else {
+                    continue;
+                };
+                if server_tag.is_empty() {
+                    continue;
+                }
+                let ecs = match ecs_opt {
+                    Some(eb) => {
+                        let Ok(es) = std::str::from_utf8(eb) else {
+                            continue;
+                        };
+                        match ClientSubnet::parse(es) {
+                            Ok(parsed) => Some(parsed),
+                            Err(_) => continue,
+                        }
+                    }
+                    None => None,
+                };
+                let qtype = u16::from_be_bytes([entry.key[0], entry.key[1]]);
+                let Ok(qname_raw) = std::str::from_utf8(&entry.key[2..]) else {
+                    continue;
+                };
+                let host = qname_raw.trim_end_matches('.').to_ascii_lowercase();
+                if host.is_empty() {
+                    continue;
+                }
+                // Validate wire packet parses cleanly (no panic on malformed bytes).
+                let Some((_rcode, wire_min_ttl)) =
+                    extract_wire_response_rcode_and_min_ttl(&entry.wire)
+                else {
+                    continue;
+                };
+
+                let expired = entry.expire_unix_secs <= now_unix;
+                if expired && !self.cache.disable_expire {
+                    continue;
+                }
+                let rem_secs = entry
+                    .expire_unix_secs
+                    .saturating_sub(now_unix)
+                    .clamp(0, i32::MAX as i64) as u64;
+                let remaining = Duration::from_secs(rem_secs);
+                let age = wire_min_ttl
+                    .map(|orig| Duration::from_secs((orig as u64).saturating_sub(rem_secs)))
+                    .unwrap_or(Duration::ZERO);
+
+                let skey = self.cache.server_key(server_tag);
+                let wkey: WireCacheKey = (
+                    skey,
+                    qtype,
+                    1, // IN
+                    host.clone(),
+                    ecs.clone(),
+                    None,
+                    None,
+                    true,  // RD
+                    false, // AD
+                    false, // CD
+                    String::new(),
+                );
+                wguard.insert_restored_tagged(
+                    wkey,
+                    server_tag.to_string(),
+                    entry.wire.clone(),
+                    age,
+                    remaining,
+                    expired,
+                    self.cache.capacity,
+                );
+                restored += 1;
+
+                if qtype == QTYPE_A || qtype == QTYPE_AAAA {
+                    if let Ok((ips, _)) = parse_response_with_ttl(&entry.wire) {
+                        if !ips.is_empty() {
+                            let gk = (server_tag.to_string(), ecs, host);
+                            let grp = lookup_groups.entry(gk).or_insert_with(|| LookupMerge {
+                                server_tag: server_tag.to_string(),
+                                v4: Vec::new(),
+                                v6: Vec::new(),
+                                min_remaining: remaining,
+                                any_expired: expired,
+                            });
+                            for ip in ips {
+                                if ip.is_ipv4() && !grp.v4.contains(&ip) {
+                                    grp.v4.push(ip);
+                                } else if ip.is_ipv6() && !grp.v6.contains(&ip) {
+                                    grp.v6.push(ip);
+                                }
+                            }
+                            grp.min_remaining = grp.min_remaining.min(remaining);
+                            grp.any_expired |= expired;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Populate `lookup` cache from decoded A/AAAA wire answers.
+        if !lookup_groups.is_empty() {
+            let mut lguard = self.cache.lookup.lock().unwrap_or_else(|e| e.into_inner());
+            for ((_tag, ecs, host), grp) in lookup_groups {
+                let skey = self.cache.server_key(&grp.server_tag);
+                if !grp.v4.is_empty() {
+                    let k_v4: LookupCacheKey = (
+                        skey.clone(),
+                        "ipv4_only".to_string(),
+                        host.clone(),
+                        ecs.clone(),
+                        None,
+                        String::new(),
+                    );
+                    lguard.insert_restored_tagged(
+                        k_v4,
+                        grp.server_tag.clone(),
+                        grp.v4.clone(),
+                        Duration::ZERO,
+                        grp.min_remaining,
+                        grp.any_expired,
+                        self.cache.capacity,
+                    );
+                }
+                if !grp.v6.is_empty() {
+                    let k_v6: LookupCacheKey = (
+                        skey.clone(),
+                        "ipv6_only".to_string(),
+                        host.clone(),
+                        ecs.clone(),
+                        None,
+                        String::new(),
+                    );
+                    lguard.insert_restored_tagged(
+                        k_v6,
+                        grp.server_tag.clone(),
+                        grp.v6.clone(),
+                        Duration::ZERO,
+                        grp.min_remaining,
+                        grp.any_expired,
+                        self.cache.capacity,
+                    );
+                }
+                let mut pref4 = grp.v4.clone();
+                pref4.extend(grp.v6.iter().copied());
+                if !pref4.is_empty() {
+                    let k_p4: LookupCacheKey = (
+                        skey.clone(),
+                        "prefer_ipv4".to_string(),
+                        host.clone(),
+                        ecs.clone(),
+                        None,
+                        String::new(),
+                    );
+                    lguard.insert_restored_tagged(
+                        k_p4,
+                        grp.server_tag.clone(),
+                        pref4,
+                        Duration::ZERO,
+                        grp.min_remaining,
+                        grp.any_expired,
+                        self.cache.capacity,
+                    );
+                }
+                let mut pref6 = grp.v6.clone();
+                pref6.extend(grp.v4.iter().copied());
+                if !pref6.is_empty() {
+                    let k_p6: LookupCacheKey = (
+                        skey,
+                        "prefer_ipv6".to_string(),
+                        host,
+                        ecs,
+                        None,
+                        String::new(),
+                    );
+                    lguard.insert_restored_tagged(
+                        k_p6,
+                        grp.server_tag,
+                        pref6,
+                        Duration::ZERO,
+                        grp.min_remaining,
+                        grp.any_expired,
+                        self.cache.capacity,
+                    );
+                }
+            }
+        }
+
+        restored
     }
 
     /// Enable DNS cache persistence notifications; subsequent inserts wake the saver.
@@ -2006,7 +2589,8 @@ impl DnsClient {
             None,
             String::new(),
         );
-        self.cache.put_lookup(key, ips, ttl_secs);
+        self.cache
+            .put_lookup_tagged(key, self.default_server_tag().to_string(), ips, ttl_secs);
     }
 
     #[cfg(test)]
@@ -2589,7 +3173,8 @@ impl DnsClient {
             let ttl = rewrite_ttl
                 .or(upstream_ttl)
                 .unwrap_or(DEFAULT_CACHE_TTL_SECS);
-            self.cache.put_lookup(cache_key, ips.clone(), ttl);
+            self.cache
+                .put_lookup_tagged(cache_key, sv.tag.clone(), ips.clone(), ttl);
         }
         Ok(ips)
     }
@@ -2926,7 +3511,8 @@ impl DnsClient {
                 // (rewrite_ttl, when set, is the operator's explicit TTL).
                 if rcode == RCODE_NOERROR as u16 && !truncated {
                     if let Some(ttl) = rewrite_ttl.or(min_ttl) {
-                        self.cache.put_wire(wire_key, resp.clone(), ttl);
+                        self.cache
+                            .put_wire_tagged(wire_key, sv.tag.clone(), resp.clone(), ttl);
                     }
                 }
             }
@@ -8084,5 +8670,286 @@ mod tests {
             .restore_dns_cache_json(&json!({"version": 99, "lookup": [], "wire": []}))
             .is_err());
         assert!(fourth.restore_dns_cache_json(&json!("corrupt")).is_err());
+    }
+
+    #[test]
+    fn dns_cache_bbolt_wire_and_lookup_roundtrip() {
+        let cfg = json!({
+            "dns": {
+                "servers": [{ "tag": "p1", "address": "127.0.0.1" }],
+                "final": "p1"
+            }
+        });
+        let c1 = DnsClient::new(&cfg).unwrap();
+
+        // 1. Seed a wire A response (independent_cache=false clears server_key,
+        //    but origin_server_tag="p1" must still populate dns_cache/p1).
+        let q = build_query(0x1111, "wire.test", QTYPE_A).unwrap();
+        let resp = build_synthetic_response_ttl(
+            &q,
+            q.len(),
+            &[IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))],
+            QTYPE_A,
+            300,
+        );
+        let wkey: WireCacheKey = (
+            String::new(),
+            QTYPE_A,
+            1,
+            "wire.test".into(),
+            None,
+            None,
+            None,
+            true,
+            false,
+            false,
+            String::new(),
+        );
+        c1.cache
+            .put_wire_tagged(wkey.clone(), "p1".into(), resp.clone(), 300);
+
+        // 2. Seed a pure lookup entry (no wire entry) -> must synthesize RFC 1035 wire.
+        c1.seed_lookup_cache_for_test(
+            "lookup.test",
+            vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9))],
+            600,
+        );
+
+        let entries = c1.dns_cache_snapshot_bbolt();
+        assert_eq!(entries.len(), 2);
+        assert!(entries
+            .iter()
+            .any(|e| e.subbucket == b"p1" && e.key == b"\x00\x01wire.test."));
+        assert!(entries
+            .iter()
+            .any(|e| e.subbucket == b"p1" && e.key == b"\x00\x01lookup.test."));
+
+        // Restore into fresh client: both wire AND lookup paths must hit!
+        let c2 = DnsClient::new(&cfg).unwrap();
+        assert_eq!(c2.restore_dns_cache_bbolt(&entries), 2);
+        let (got_wire, _age) = c2.cache.get_wire(&wkey).expect("wire cache hit");
+        assert_eq!(got_wire, resp);
+        assert_eq!(
+            c2.get_lookup_cache_for_test("wire.test"),
+            Some(vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))])
+        );
+        assert_eq!(
+            c2.get_lookup_cache_for_test("lookup.test"),
+            Some(vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9))])
+        );
+    }
+
+    #[test]
+    fn dns_cache_ipv4_ipv6_ecs_subbucket_keys() {
+        let cfg = json!({
+            "dns": {
+                "servers": [{ "tag": "dns-tcp", "address": "127.0.0.1" }],
+                "final": "dns-tcp",
+                "independent_cache": true
+            }
+        });
+        let c1 = DnsClient::new(&cfg).unwrap();
+        let ecs4 = ClientSubnet::parse("1.2.3.4/24").unwrap();
+        let ecs6 = ClientSubnet::parse("2001:db8:0000:0000::1/32").unwrap();
+        assert_eq!(ecs4.to_cidr_string(), "1.2.3.0/24");
+        assert_eq!(ecs6.to_cidr_string(), "2001:db8::/32");
+
+        let qa = build_query(1, "ecs4.test", QTYPE_A).unwrap();
+        let ra = build_synthetic_response_ttl(
+            &qa,
+            qa.len(),
+            &[IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1))],
+            QTYPE_A,
+            300,
+        );
+        let q6 = build_query(2, "ecs6.test", QTYPE_AAAA).unwrap();
+        let r6 = build_synthetic_response_ttl(
+            &q6,
+            q6.len(),
+            &[IpAddr::V6("2001:db8::42".parse().unwrap())],
+            QTYPE_AAAA,
+            300,
+        );
+        c1.cache.put_wire_tagged(
+            (
+                "dns-tcp".into(),
+                QTYPE_A,
+                1,
+                "ecs4.test".into(),
+                Some(ecs4.clone()),
+                None,
+                None,
+                true,
+                false,
+                false,
+                String::new(),
+            ),
+            "dns-tcp".into(),
+            ra,
+            300,
+        );
+        c1.cache.put_wire_tagged(
+            (
+                "dns-tcp".into(),
+                QTYPE_AAAA,
+                1,
+                "ecs6.test".into(),
+                Some(ecs6.clone()),
+                None,
+                None,
+                true,
+                false,
+                false,
+                String::new(),
+            ),
+            "dns-tcp".into(),
+            r6,
+            300,
+        );
+
+        let entries = c1.dns_cache_snapshot_bbolt();
+        assert!(entries
+            .iter()
+            .any(|e| e.subbucket == b"dns-tcp\x001.2.3.0/24" && e.key == b"\x00\x01ecs4.test."));
+        assert!(entries
+            .iter()
+            .any(|e| e.subbucket == b"dns-tcp\x002001:db8::/32" && e.key == b"\x00\x1cecs6.test."));
+
+        let c2 = DnsClient::new(&cfg).unwrap();
+        assert_eq!(c2.restore_dns_cache_bbolt(&entries), 2);
+        assert!(c2
+            .cache
+            .get_wire(&(
+                "dns-tcp".into(),
+                QTYPE_AAAA,
+                1,
+                "ecs6.test".into(),
+                Some(ecs6),
+                None,
+                None,
+                true,
+                false,
+                false,
+                String::new(),
+            ))
+            .is_some());
+    }
+
+    #[test]
+    fn dns_cache_warp_egress_scope_never_persisted() {
+        let cfg = json!({
+            "dns": {
+                "servers": [{ "tag": "p1", "address": "127.0.0.1" }],
+                "final": "p1"
+            }
+        });
+        let c = DnsClient::new(&cfg).unwrap();
+        let q = build_query(1, "warp-secret.test", QTYPE_A).unwrap();
+        let r = build_synthetic_response_ttl(
+            &q,
+            q.len(),
+            &[IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))],
+            QTYPE_A,
+            300,
+        );
+        // Wire entry with non-empty egress_scope (WARP/detour isolation).
+        c.cache.put_wire_tagged(
+            (
+                String::new(),
+                QTYPE_A,
+                1,
+                "warp-secret.test".into(),
+                None,
+                None,
+                None,
+                true,
+                false,
+                false,
+                "warp-dual".into(),
+            ),
+            "p1".into(),
+            r,
+            300,
+        );
+        // Lookup entry with non-empty egress_scope.
+        c.cache.put_lookup_tagged(
+            (
+                String::new(),
+                "prefer_ipv4".into(),
+                "warp-lookup.test".into(),
+                None,
+                None,
+                "detour:proxy".into(),
+            ),
+            "p1".into(),
+            vec![IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2))],
+            300,
+        );
+        assert!(
+            c.dns_cache_snapshot_bbolt().is_empty(),
+            "entries with non-empty egress_scope must NEVER be persisted to public dns_cache"
+        );
+    }
+
+    #[test]
+    fn dns_cache_malformed_wire_or_extreme_timestamp_no_panic() {
+        let cfg = json!({
+            "dns": {
+                "servers": [{ "tag": "p1", "address": "127.0.0.1" }],
+                "final": "p1"
+            }
+        });
+        let c = DnsClient::new(&cfg).unwrap();
+        let valid_q = build_query(1, "ok.test", QTYPE_A).unwrap();
+        let valid_r = build_synthetic_response_ttl(
+            &valid_q,
+            valid_q.len(),
+            &[IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4))],
+            QTYPE_A,
+            300,
+        );
+        let bad_entries = vec![
+            // Too short key
+            BboltDnsEntry {
+                subbucket: b"p1".to_vec(),
+                key: b"\x00".to_vec(),
+                expire_unix_secs: i64::MAX,
+                wire: valid_r.clone(),
+            },
+            // Truncated wire (< 12 bytes)
+            BboltDnsEntry {
+                subbucket: b"p1".to_vec(),
+                key: b"\x00\x01short.test.".to_vec(),
+                expire_unix_secs: i64::MAX,
+                wire: vec![0, 1, 2],
+            },
+            // Malformed wire garbage (>= 12 bytes, corrupt pointers)
+            BboltDnsEntry {
+                subbucket: b"p1".to_vec(),
+                key: b"\x00\x01badwire.test.".to_vec(),
+                expire_unix_secs: i64::MAX,
+                wire: vec![0xFF; 32],
+            },
+            // Negative / extreme past timestamp (expired)
+            BboltDnsEntry {
+                subbucket: b"p1".to_vec(),
+                key: b"\x00\x01neg.test.".to_vec(),
+                expire_unix_secs: i64::MIN,
+                wire: valid_r.clone(),
+            },
+            // Extreme future timestamp (i64::MAX) -> clamped safely, no Instant overflow!
+            BboltDnsEntry {
+                subbucket: b"p1".to_vec(),
+                key: b"\x00\x01maxts.test.".to_vec(),
+                expire_unix_secs: i64::MAX,
+                wire: valid_r,
+            },
+        ];
+        // Only the valid extreme-future entry should be restored (clamped cleanly, zero panics).
+        assert_eq!(c.restore_dns_cache_bbolt(&bad_entries), 1);
+        assert_eq!(
+            c.get_lookup_cache_for_test("maxts.test"),
+            Some(vec![IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4))])
+        );
     }
 }

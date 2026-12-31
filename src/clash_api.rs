@@ -1053,15 +1053,7 @@ impl CacheStore {
                     }
                 }
             }
-            // Temporary bridge for legacy JSON DNS cache snapshot (replaced by native wire `dns_cache` in C4).
-            if let Some(raw_dns) = container
-                .get_bucket(b"dns_cache")
-                .and_then(|b| b.get_value(b"_legacy_json_v1"))
-            {
-                if let Ok(v) = serde_json::from_slice::<Value>(raw_dns) {
-                    ns.dns = Some(v);
-                }
-            }
+            // Temporary bridge removed: native bbolt `dns_cache` is read via `load_dns_cache_bbolt()`.
         }
 
         // 3. Root-level shared FakeIP buckets (`fakeip_domain4` across all cache_ids).
@@ -1233,13 +1225,47 @@ impl CacheStore {
         })
     }
 
-    pub fn set_dns_cache(&self, snapshot: Value) -> Result<()> {
-        let encoded = serde_json::to_vec(&snapshot)?;
+    pub(crate) fn load_dns_cache_bbolt(&self) -> Vec<crate::dns::BboltDnsEntry> {
+        self.with_tree(|tree| {
+            let Some(container) = bbolt_container_bucket(tree, &self.cache_id) else {
+                return Vec::new();
+            };
+            let Some(dns_root) = container.get_bucket(b"dns_cache") else {
+                return Vec::new();
+            };
+            let mut out = Vec::new();
+            for (sub_name, sub_bucket) in dns_root.iter_buckets() {
+                for (k, v) in sub_bucket.iter_values() {
+                    if v.len() < 8 {
+                        continue;
+                    }
+                    let exp = i64::from_be_bytes(v[..8].try_into().unwrap());
+                    out.push(crate::dns::BboltDnsEntry {
+                        subbucket: sub_name.to_vec(),
+                        key: k.to_vec(),
+                        expire_unix_secs: exp,
+                        wire: v[8..].to_vec(),
+                    });
+                }
+            }
+            out
+        })
+    }
+
+    pub(crate) fn save_dns_cache_bbolt(&self, entries: &[crate::dns::BboltDnsEntry]) -> Result<()> {
         let cid = self.cache_id.clone();
         self.mutate_tree_and_flush(|tree| {
-            bbolt_ensure_container_bucket(tree, &cid)
-                .ensure_bucket(b"dns_cache")
-                .set_value(b"_legacy_json_v1", encoded);
+            let container = bbolt_ensure_container_bucket(tree, &cid);
+            let dns_root = container.ensure_bucket(b"dns_cache");
+            dns_root.entries.clear();
+            for e in entries {
+                let mut val = Vec::with_capacity(8 + e.wire.len());
+                val.extend_from_slice(&e.expire_unix_secs.to_be_bytes());
+                val.extend_from_slice(&e.wire);
+                dns_root
+                    .ensure_bucket(e.subbucket.clone())
+                    .set_value(e.key.clone(), val);
+            }
         })
     }
 
@@ -1317,10 +1343,18 @@ fn legacy_json_to_bbolt_tree(namespaces: &HashMap<String, CacheNamespace>) -> Bb
             }
         }
         if let Some(dns_val) = &ns.dns {
-            if let Ok(bytes) = serde_json::to_vec(dns_val) {
-                bbolt_ensure_container_bucket(&mut root, id)
-                    .ensure_bucket(b"dns_cache")
-                    .set_value(b"_legacy_json_v1", bytes);
+            let entries = crate::dns::migrate_legacy_json_dns_to_bbolt(dns_val);
+            if !entries.is_empty() {
+                let dns_root =
+                    bbolt_ensure_container_bucket(&mut root, id).ensure_bucket(b"dns_cache");
+                for e in entries {
+                    let mut val = Vec::with_capacity(8 + e.wire.len());
+                    val.extend_from_slice(&e.expire_unix_secs.to_be_bytes());
+                    val.extend_from_slice(&e.wire);
+                    dns_root
+                        .ensure_bucket(e.subbucket)
+                        .set_value(e.key, val);
+                }
             }
         }
     }
@@ -1861,15 +1895,10 @@ impl ClashApi {
                 match &router {
                     Some(r) => {
                         let dns = r.dns_client();
-                        if let Some(snapshot) = &ns.dns {
-                            match dns.restore_dns_cache_json(snapshot) {
-                                Ok(n) => {
-                                    tracing::debug!("cache_file: restored {n} dns cache entries")
-                                }
-                                Err(e) => {
-                                    tracing::warn!("cache_file: ignored stored dns cache: {e}")
-                                }
-                            }
+                        let entries = store.load_dns_cache_bbolt();
+                        if !entries.is_empty() {
+                            let n = dns.restore_dns_cache_bbolt(&entries);
+                            tracing::debug!("cache_file: restored {n} dns_cache bbolt entries");
                         }
                         dns.enable_cache_persistence();
                     }
@@ -1947,13 +1976,9 @@ impl ClashApi {
                         last_generation = dns.dns_cache_generation();
                     }
                 }
-                match dns.dns_cache_snapshot_json() {
-                    Ok(snapshot) => {
-                        if let Err(e) = store.set_dns_cache(snapshot) {
-                            tracing::warn!("cache_file: persist dns cache: {e}");
-                        }
-                    }
-                    Err(e) => tracing::warn!("cache_file: snapshot dns cache: {e}"),
+                let entries = dns.dns_cache_snapshot_bbolt();
+                if let Err(e) = store.save_dns_cache_bbolt(&entries) {
+                    tracing::warn!("cache_file: persist dns cache: {e}");
                 }
             }
         });
@@ -1973,13 +1998,11 @@ impl ClashApi {
             }
         }
         if self.compat.cache.store_dns {
-            match router.dns_client().dns_cache_snapshot_json() {
-                Ok(snapshot) => {
-                    if let Err(e) = store.set_dns_cache(snapshot) {
-                        tracing::warn!("cache_file: flush dns cache: {e}");
-                    }
+            let entries = router.dns_client().dns_cache_snapshot_bbolt();
+            if !entries.is_empty() {
+                if let Err(e) = store.save_dns_cache_bbolt(&entries) {
+                    tracing::warn!("cache_file: flush dns cache: {e}");
                 }
-                Err(e) => tracing::warn!("cache_file: snapshot dns cache: {e}"),
             }
         }
     }
