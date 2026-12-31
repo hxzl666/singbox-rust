@@ -782,11 +782,15 @@ class TcpWireTap:
         self._active_conns = 0
         self.conns: list[TapConnRecord] = []
         self._stop = threading.Event()
+        self._accept_pause = threading.Event()
         self.srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self.srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self.srv.bind(("127.0.0.1", 0))
         self.srv.listen(64)
-        self.srv.settimeout(0.2)
+        self.srv.setblocking(False)
+        self._wake_r, self._wake_w = socket.socketpair()
+        self._wake_r.setblocking(False)
+        self._wake_w.setblocking(False)
         self.port = self.srv.getsockname()[1]
         self._thread = threading.Thread(target=self._accept_loop, daemon=True)
         self._thread.start()
@@ -799,15 +803,110 @@ class TcpWireTap:
         with self.lock:
             return list(self.conns)
 
-    def wait_idle(self, timeout: float = 10.0) -> bool:
+    def _has_pending_accept_locked(self) -> bool:
+        if self._stop.is_set():
+            return False
+        try:
+            rlist, _, _ = select.select([self.srv], [], [], 0.0)
+            return bool(rlist)
+        except (OSError, ValueError):
+            return False
+
+    def _drain_pending_accepts_locked(self) -> int:
+        """Accept all queued connections atomically under self.lock.
+
+        Holding self.lock across non-blocking accept() and _active_conns += 1 eliminates
+        both the listen-queue race and the accept-to-counter handoff race.
+        """
+        if self._stop.is_set():
+            return 0
+        accepted = 0
+        while True:
+            try:
+                client, _ = self.srv.accept()
+            except (BlockingIOError, InterruptedError):
+                break
+            except OSError:
+                break
+            try:
+                client.setblocking(True)
+            except OSError:
+                pass
+            rec = TapConnRecord()
+            self.conns.append(rec)
+            self._active_conns += 1
+            accepted += 1
+            try:
+                threading.Thread(target=self._handle_conn, args=(client, rec), daemon=True).start()
+            except Exception:
+                self._active_conns -= 1
+                self.conns.pop()
+                try:
+                    client.close()
+                except OSError:
+                    pass
+                raise
+        return accepted
+
+    def is_idle(self) -> bool:
+        with self.lock:
+            return self._active_conns == 0 and not self._has_pending_accept_locked()
+
+    def capture_count_if_idle(self) -> Optional[int]:
+        with self.lock:
+            if self._active_conns == 0 and not self._has_pending_accept_locked():
+                return len(self.conns)
+            return None
+
+    def wait_idle(
+        self,
+        timeout: float = 10.0,
+        min_conns: int = 0,
+        quiet_sec: float = 0.0,
+    ) -> bool:
         deadline = time.monotonic() + timeout
+        idle_since: Optional[float] = None
         with self._idle_cond:
-            while self._active_conns > 0:
-                rem = deadline - time.monotonic()
-                if rem <= 0:
-                    return False
-                self._idle_cond.wait(timeout=rem)
-            return True
+            while True:
+                if self._drain_pending_accepts_locked() > 0:
+                    idle_since = None
+                    self._idle_cond.notify_all()
+
+                if self._active_conns > 0:
+                    idle_since = None
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        return False
+                    self._idle_cond.wait(timeout=rem)
+                    continue
+
+                if len(self.conns) < min_conns:
+                    if self._stop.is_set():
+                        return False
+                    idle_since = None
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        return False
+                    self._idle_cond.wait(timeout=min(rem, 0.02))
+                    continue
+
+                if quiet_sec > 0.0 and not self._stop.is_set():
+                    now = time.monotonic()
+                    if idle_since is None:
+                        idle_since = now
+                    quiet_rem = quiet_sec - (now - idle_since)
+                    if quiet_rem > 0.0:
+                        rem = deadline - now
+                        if rem <= 0:
+                            return False
+                        self._idle_cond.wait(timeout=min(rem, quiet_rem, 0.02))
+                        continue
+
+                if self._drain_pending_accepts_locked() > 0:
+                    idle_since = None
+                    self._idle_cond.notify_all()
+                    continue
+                return True
 
     def latest_capture(self) -> TapConnRecord:
         with self.lock:
@@ -817,17 +916,23 @@ class TcpWireTap:
 
     def _accept_loop(self) -> None:
         while not self._stop.is_set():
-            try:
-                client, _ = self.srv.accept()
-            except socket.timeout:
+            if self._accept_pause.is_set():
+                time.sleep(0.01)
                 continue
-            except OSError:
+            try:
+                rlist, _, _ = select.select([self.srv, self._wake_r], [], [], 0.1)
+            except (OSError, ValueError):
                 break
-            rec = TapConnRecord()
-            with self.lock:
-                self.conns.append(rec)
-                self._active_conns += 1
-            threading.Thread(target=self._handle_conn, args=(client, rec), daemon=True).start()
+            if self._stop.is_set():
+                break
+            if self.srv in rlist:
+                if self._accept_pause.is_set():
+                    continue
+                with self._idle_cond:
+                    if self._accept_pause.is_set():
+                        continue
+                    if self._drain_pending_accepts_locked() > 0:
+                        self._idle_cond.notify_all()
 
     def _send_fuzzed(
         self,
@@ -983,10 +1088,20 @@ class TcpWireTap:
 
     def close(self) -> None:
         self._stop.set()
+        self._accept_pause.clear()
         try:
-            self.srv.close()
+            self._wake_w.send(b"\x01")
         except OSError:
             pass
+        if self._thread.is_alive() and threading.current_thread() is not self._thread:
+            self._thread.join(timeout=2.0)
+        for sock in (self.srv, self._wake_r, self._wake_w):
+            try:
+                sock.close()
+            except OSError:
+                pass
+        with self._idle_cond:
+            self._idle_cond.notify_all()
 
 
 # ---------------------------------------------------------------------------
@@ -2394,10 +2509,23 @@ class HarnessRunner:
             def check_all_fallback_conns(
                 name: str, out_tap: TcpWireTap, dst_tap: TcpWireTap, idle_timeout: float
             ) -> None:
-                if not out_tap.wait_idle(timeout=idle_timeout):
-                    raise AssertionError(f"T6[{name}] outer_tap still had active connections after {idle_timeout:.1f}s")
-                if not dst_tap.wait_idle(timeout=5.0):
-                    raise AssertionError(f"T6[{name}] dest_tap still had active connections after 5.0s")
+                deadline = time.monotonic() + idle_timeout
+                while True:
+                    rem = deadline - time.monotonic()
+                    if rem <= 0 or not out_tap.wait_idle(timeout=rem, min_conns=1, quiet_sec=0.05):
+                        raise AssertionError(
+                            f"T6[{name}] outer_tap did not settle (active/pending or zero captures) "
+                            f"after {idle_timeout:.1f}s"
+                        )
+                    out_count = len(out_tap.all_captures())
+                    dst_timeout = max(5.0, deadline - time.monotonic())
+                    if not dst_tap.wait_idle(timeout=dst_timeout, min_conns=out_count, quiet_sec=0.05):
+                        raise AssertionError(
+                            f"T6[{name}] dest_tap did not settle to >= {out_count} connections "
+                            f"(recorded={len(dst_tap.all_captures())}) after {dst_timeout:.1f}s"
+                        )
+                    if out_tap.capture_count_if_idle() == out_count and dst_tap.is_idle():
+                        break
                 out_caps = out_tap.all_captures()
                 dst_caps = dst_tap.all_captures()
                 if not out_caps or len(out_caps) != len(dst_caps):
@@ -3307,20 +3435,91 @@ def run_selftest() -> int:
             got = c.recv(4096)
             c.close()
             assert got == b"ACK:" + payload, f"unexpected delayed echo: {got!r}"
-        assert tap_out.wait_idle(timeout=3.0), "tap_out.wait_idle timed out"
-        assert tap_dst.wait_idle(timeout=3.0), "tap_dst.wait_idle timed out"
+        assert tap_out.wait_idle(timeout=3.0, min_conns=3, quiet_sec=0.05), "tap_out.wait_idle timed out"
+        assert tap_dst.wait_idle(timeout=3.0, min_conns=3, quiet_sec=0.05), "tap_dst.wait_idle timed out"
         oc = tap_out.all_captures()
         dc = tap_dst.all_captures()
         assert len(oc) == 3 and len(dc) == 3, f"expected 3 pairs, got {len(oc)}/{len(dc)}"
         for i, (o, d) in enumerate(zip(oc, dc)):
             assert o.c2s and o.s2c, f"pair #{i} empty capture"
             assert bytes(o.c2s) == bytes(d.c2s) and bytes(o.s2c) == bytes(d.s2c), f"pair #{i} mismatch"
+
+        # 8) Pending-accept race guard: connection sits in kernel listen backlog while accept thread
+        # is paused (_active_conns == 0). wait_idle() must NOT return early; it must atomically
+        # drain the backlog, wait for full bidirectional completion, and enforce min_conns.
+        tap_out.reset_captures()
+        tap_dst.reset_captures()
+        tap_out._accept_pause.set()
+        q_reply: list[bytes] = []
+        q_sock = socket.create_connection(("127.0.0.1", tap_out.port), timeout=5.0)
+        q_sock.settimeout(5.0)
+        q_sock.sendall(b"queued-out-race")
+        assert tap_out._active_conns == 0 and len(tap_out.all_captures()) == 0, "expected unaccepted conn in backlog"
+        assert not tap_out.is_idle(), "is_idle() falsely returned True with pending listen-queue conn"
+
+        def _finish_client(sock: socket.socket, out_list: list[bytes]) -> None:
+            try:
+                out_list.append(sock.recv(4096))
+            finally:
+                sock.close()
+
+        rt = threading.Thread(target=_finish_client, args=(q_sock, q_reply), daemon=True)
+        rt.start()
+        assert tap_out.wait_idle(timeout=3.0), "tap_out.wait_idle failed to drain pending listen-queue conn"
+        assert tap_dst.wait_idle(timeout=3.0, min_conns=1, quiet_sec=0.05), "tap_dst.wait_idle timed out"
+        rt.join(timeout=3.0)
+        assert q_reply == [b"ACK:queued-out-race"], f"queued-out echo mismatch: {q_reply!r}"
+        oc_q = tap_out.all_captures()
+        dc_q = tap_dst.all_captures()
+        assert len(oc_q) == 1 and len(dc_q) == 1, f"expected 1 queued pair, got {len(oc_q)}/{len(dc_q)}"
+        assert bytes(oc_q[0].c2s) == bytes(dc_q[0].c2s) == b"queued-out-race"
+        assert bytes(oc_q[0].s2c) == bytes(dc_q[0].s2c) == b"ACK:queued-out-race"
+
+        # 8b) Same pending-accept race on tap_dst directly
+        tap_out._accept_pause.clear()
+        tap_dst.reset_captures()
+        tap_dst._accept_pause.set()
+        qd_reply: list[bytes] = []
+        qd_sock = socket.create_connection(("127.0.0.1", tap_dst.port), timeout=5.0)
+        qd_sock.settimeout(5.0)
+        qd_sock.sendall(b"queued-dst-race")
+        assert tap_dst._active_conns == 0 and len(tap_dst.all_captures()) == 0
+        assert not tap_dst.is_idle(), "tap_dst.is_idle() falsely returned True with pending accept"
+        rtd = threading.Thread(target=_finish_client, args=(qd_sock, qd_reply), daemon=True)
+        rtd.start()
+        assert tap_dst.wait_idle(timeout=3.0), "tap_dst.wait_idle failed to drain pending listen-queue conn"
+        rtd.join(timeout=3.0)
+        assert qd_reply == [b"ACK:queued-dst-race"], f"queued-dst echo mismatch: {qd_reply!r}"
+        dc_qd = tap_dst.all_captures()
+        assert len(dc_qd) == 1 and bytes(dc_qd[0].c2s) == b"queued-dst-race" and bytes(dc_qd[0].s2c) == b"ACK:queued-dst-race"
+
+        # 8c) Cross-hop delayed arrival (min_conns + quiet_sec) and negative timeout check
+        tap_dst._accept_pause.clear()
+        tap_dst.reset_captures()
+        late_reply: list[bytes] = []
+
+        def _late_dial() -> None:
+            time.sleep(0.12)
+            ls = socket.create_connection(("127.0.0.1", tap_dst.port), timeout=5.0)
+            ls.settimeout(5.0)
+            ls.sendall(b"late-hop")
+            late_reply.append(ls.recv(4096))
+            ls.close()
+
+        lt = threading.Thread(target=_late_dial, daemon=True)
+        lt.start()
+        assert tap_dst.wait_idle(timeout=3.0, min_conns=1, quiet_sec=0.05), "min_conns wait failed for delayed hop"
+        lt.join(timeout=3.0)
+        assert late_reply == [b"ACK:late-hop"]
+        assert len(tap_dst.all_captures()) == 1
+        assert not tap_dst.wait_idle(timeout=0.12, min_conns=2), "wait_idle falsely succeeded with unmet min_conns"
     finally:
         tap_out.close()
         tap_dst.close()
         echo_raw_stop.set()
         echo_raw_srv.close()
     checks.append("t6_delayed_multi_attempt_wait_idle: PASS (3/3 delayed pairs matched)")
+    checks.append("t6_wait_idle_pending_accept_race: PASS (queued-out + queued-dst + delayed min_conns + neg timeout)")
 
     for line in checks:
         print(f"SELFTEST {line}", flush=True)
