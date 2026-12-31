@@ -12,6 +12,7 @@ pub mod generate;
 pub mod h2conn;
 pub mod h3conn;
 pub mod http_types;
+pub mod hy2_masq_h2;
 pub mod hy2_realm;
 pub mod inbound_local;
 pub mod outbound_basic;

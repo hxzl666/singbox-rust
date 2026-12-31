@@ -868,7 +868,7 @@ fn qpack_decode(buf: &[u8]) -> Result<Vec<(String, String)>> {
         Err(e) => bail!("qpack decode: {e}"),
     }
 }
-fn header_get<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+pub(crate) fn header_get<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
     headers
         .iter()
         .find(|(n, _)| n.eq_ignore_ascii_case(name))
@@ -4022,33 +4022,43 @@ impl Outbound for Hy2Outbound {
 //   HTTPS ALPN `["h2", "http/1.1"]` or streaming HTTP/1.1 with staged
 //   connect / header TTFB / per-chunk idle timeouts.
 
-const MASQ_MAX_CONCURRENT_REQUESTS: usize = 16;
-const MASQ_MAX_REQ_BODY: usize = 2 * 1024 * 1024;
+const MASQ_MAX_CONCURRENT_REQUESTS: usize = 128;
+const MASQ_MAX_CONCURRENT_ENV: &str = "SINGBOX_HY2_MASQ_MAX_CONCURRENT";
+const MASQ_MAX_CONCURRENT_MIN: usize = 1;
+const MASQ_MAX_CONCURRENT_MAX: usize = 512;
 const MASQ_MAX_SKIP_BYTES: usize = 2 * 1024 * 1024;
 const MASQ_MAX_UNKNOWN_FRAME: u64 = 1 << 20;
-const MASQ_REQ_BODY_TIMEOUT: Duration = Duration::from_secs(30);
-const MASQ_STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const MASQ_STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const MASQ_MAX_PROXY_RESP_HEADERS: usize = 64 * 1024;
-const MASQ_MAX_PROXY_RESP_BODY: usize = 64 * 1024 * 1024;
-const MASQ_PROXY_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
-const MASQ_PROXY_IO_TIMEOUT: Duration = Duration::from_secs(30);
-const MASQ_H3_DATA_CHUNK: usize = 16 * 1024;
+pub(crate) const MASQ_PROXY_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+pub(crate) const MASQ_PROXY_RESP_HEADER_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const MASQ_H3_DATA_CHUNK: usize = 16 * 1024;
+
+fn masquerade_max_concurrent_from_env() -> usize {
+    match std::env::var(MASQ_MAX_CONCURRENT_ENV) {
+        Ok(raw) => match raw.trim().parse::<usize>() {
+            Ok(n) if n > 0 => n.clamp(MASQ_MAX_CONCURRENT_MIN, MASQ_MAX_CONCURRENT_MAX),
+            _ => MASQ_MAX_CONCURRENT_REQUESTS,
+        },
+        Err(_) => MASQ_MAX_CONCURRENT_REQUESTS,
+    }
+}
 
 fn masquerade_request_semaphore() -> &'static Arc<tokio::sync::Semaphore> {
     static SEM: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
-    SEM.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(MASQ_MAX_CONCURRENT_REQUESTS)))
+    SEM.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(masquerade_max_concurrent_from_env())))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Hy2ProxyTarget {
-    https: bool,
-    host: String,
-    port: u16,
+pub(crate) struct Hy2ProxyTarget {
+    pub(crate) https: bool,
+    pub(crate) host: String,
+    pub(crate) port: u16,
     /// `host` or `[ipv6]` with `:port` appended when port differs from the
     /// scheme default (80/443).
-    authority: String,
-    base_path: String,
-    base_query: Option<String>,
+    pub(crate) authority: String,
+    pub(crate) base_path: String,
+    pub(crate) base_query: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -4074,6 +4084,7 @@ enum Hy2Masquerade {
 #[cfg(unix)]
 #[derive(Debug, Clone)]
 struct PinnedMasqRoot {
+    #[allow(dead_code)]
     directory: std::path::PathBuf,
     dir_fd: Arc<std::os::fd::OwnedFd>,
 }
@@ -4209,7 +4220,7 @@ enum MasqStreamErr {
     MidStream,
 }
 
-fn is_http_token(s: &str) -> bool {
+pub(crate) fn is_http_token(s: &str) -> bool {
     !s.is_empty()
         && s.bytes().all(|b| {
             b.is_ascii_alphanumeric()
@@ -4233,7 +4244,7 @@ fn is_http_token(s: &str) -> bool {
         })
 }
 
-fn is_valid_header_value(s: &str) -> bool {
+pub(crate) fn is_valid_header_value(s: &str) -> bool {
     !s.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0)
 }
 
@@ -5030,7 +5041,7 @@ async fn stream_reader_to_h3_with_idle_timeout<R: AsyncRead + Unpin, W: AsyncWri
     send: &mut W,
     idle_timeout: Duration,
 ) -> std::result::Result<(), MasqWriteErr> {
-    let mut buf = [0u8; MASQ_H3_DATA_CHUNK];
+    let mut buf = vec![0u8; MASQ_H3_DATA_CHUNK];
     while remaining > 0 {
         let want = (remaining as usize).min(buf.len());
         let n = match tokio::time::timeout(idle_timeout, reader.read(&mut buf[..want])).await {
@@ -5210,7 +5221,7 @@ async fn masquerade_file_stream_with_idle<W: AsyncWrite + Unpin>(
     stream_reader_to_h3_with_idle_timeout(&mut file, opened.size, send, idle_timeout).await
 }
 
-fn join_proxy_target(target: &Hy2ProxyTarget, req_path: &str) -> String {
+pub(crate) fn join_proxy_target(target: &Hy2ProxyTarget, req_path: &str) -> String {
     let without_frag = req_path.split('#').next().unwrap_or("");
     let (rp, rq) = match without_frag.split_once('?') {
         Some((p, q)) => (p, Some(q)),
@@ -5247,7 +5258,7 @@ fn join_proxy_target(target: &Hy2ProxyTarget, req_path: &str) -> String {
     }
 }
 
-fn parse_connection_tokens(headers: &[(String, String)]) -> Vec<String> {
+pub(crate) fn parse_connection_tokens(headers: &[(String, String)]) -> Vec<String> {
     let mut out = Vec::new();
     for (k, v) in headers {
         if k.eq_ignore_ascii_case("connection") {
@@ -5262,31 +5273,12 @@ fn parse_connection_tokens(headers: &[(String, String)]) -> Vec<String> {
     out
 }
 
-fn is_hop_by_hop_header(name_lower: &str, conn_tokens: &[String]) -> bool {
+pub(crate) fn is_hop_by_hop_header(name_lower: &str, conn_tokens: &[String]) -> bool {
     matches!(
         name_lower,
         "connection" | "keep-alive" | "te" | "trailer" | "transfer-encoding" | "upgrade"
     ) || name_lower.starts_with("proxy-")
         || conn_tokens.iter().any(|t| t == name_lower)
-}
-
-fn masquerade_https_client_config() -> Result<Arc<rustls::ClientConfig>> {
-    static CFG: std::sync::OnceLock<Arc<rustls::ClientConfig>> = std::sync::OnceLock::new();
-    if let Some(cfg) = CFG.get() {
-        return Ok(cfg.clone());
-    }
-    let mut roots = rustls::RootCertStore::empty();
-    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    let mut cfg =
-        rustls::ClientConfig::builder_with_provider(Arc::new(crate::tls_util::ring_provider()))
-            .with_safe_default_protocol_versions()
-            .map_err(|e| anyhow!("masquerade tls versions: {e}"))?
-            .with_root_certificates(roots)
-            .with_no_client_auth();
-    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
-    let arc = Arc::new(cfg);
-    let _ = CFG.set(arc.clone());
-    Ok(arc)
 }
 
 struct H1BufReader<'a, R> {
@@ -5319,36 +5311,42 @@ impl<'a, R: AsyncRead + Unpin> H1BufReader<'a, R> {
         }
     }
 
-    async fn fill(&mut self) -> Result<usize> {
-        let mut tmp = [0u8; 8192];
-        let n = self.stream.read(&mut tmp).await?;
+    async fn fill(&mut self, timeout: Duration) -> Result<usize> {
+        let mut tmp = vec![0u8; 8192];
+        let n = tokio::time::timeout(timeout, self.stream.read(&mut tmp))
+            .await
+            .map_err(|_| anyhow!("upstream read idle timeout"))??;
         if n > 0 {
             self.buf.extend_from_slice(&tmp[..n]);
         }
         Ok(n)
     }
 
-    async fn read_until_double_crlf(&mut self, cap: usize) -> Result<Vec<u8>> {
-        loop {
-            let b = self.buffered();
-            if let Some(idx) = b.windows(4).position(|w| w == b"\r\n\r\n") {
-                if idx > cap {
+    async fn read_until_double_crlf(&mut self, cap: usize, timeout: Duration) -> Result<Vec<u8>> {
+        tokio::time::timeout(timeout, async {
+            loop {
+                let b = self.buffered();
+                if let Some(idx) = b.windows(4).position(|w| w == b"\r\n\r\n") {
+                    if idx > cap {
+                        bail!("upstream response headers exceed {cap}B cap");
+                    }
+                    let head = b[..idx].to_vec();
+                    self.consume(idx + 4);
+                    return Ok(head);
+                }
+                if b.len() >= cap {
                     bail!("upstream response headers exceed {cap}B cap");
                 }
-                let head = b[..idx].to_vec();
-                self.consume(idx + 4);
-                return Ok(head);
+                if self.fill(timeout).await? == 0 {
+                    bail!("upstream EOF before end of response headers");
+                }
             }
-            if b.len() >= cap {
-                bail!("upstream response headers exceed {cap}B cap");
-            }
-            if self.fill().await? == 0 {
-                bail!("upstream EOF before end of response headers");
-            }
-        }
+        })
+        .await
+        .map_err(|_| anyhow!("upstream response header timeout"))?
     }
 
-    async fn read_line_crlf(&mut self, cap: usize) -> Result<Vec<u8>> {
+    async fn read_line_crlf(&mut self, cap: usize, idle_timeout: Duration) -> Result<Vec<u8>> {
         loop {
             let b = self.buffered();
             if let Some(idx) = b.windows(2).position(|w| w == b"\r\n") {
@@ -5362,7 +5360,7 @@ impl<'a, R: AsyncRead + Unpin> H1BufReader<'a, R> {
             if b.len() >= cap {
                 bail!("upstream chunk line exceeds {cap}B cap");
             }
-            if self.fill().await? == 0 {
+            if self.fill(idle_timeout).await? == 0 {
                 bail!("upstream EOF in chunk line");
             }
         }
@@ -5370,77 +5368,121 @@ impl<'a, R: AsyncRead + Unpin> H1BufReader<'a, R> {
 
     async fn stream_exact<W: AsyncWrite + Unpin>(
         &mut self,
-        mut need: usize,
+        mut need: u64,
         send: &mut W,
+        idle_timeout: Duration,
     ) -> Result<()> {
         while need > 0 {
             if !self.buffered().is_empty() {
-                let take = need.min(self.buffered().len()).min(MASQ_H3_DATA_CHUNK);
+                let take = (need as usize)
+                    .min(self.buffered().len())
+                    .min(MASQ_H3_DATA_CHUNK);
                 let start = self.pos;
                 let end = self.pos + take;
-                h3_write_data_chunk(send, &self.buf[start..end]).await?;
+                h3_write_data_chunk_timed(send, &self.buf[start..end], idle_timeout).await?;
                 self.consume(take);
-                need -= take;
+                need -= take as u64;
                 continue;
             }
-            if self.fill().await? == 0 {
+            if self.fill(idle_timeout).await? == 0 {
                 bail!("upstream EOF before reading {need} remaining bytes");
             }
         }
         Ok(())
     }
 
-    async fn stream_to_eof_capped<W: AsyncWrite + Unpin>(
+    async fn stream_to_eof<W: AsyncWrite + Unpin>(
         &mut self,
-        cap: usize,
         send: &mut W,
+        idle_timeout: Duration,
     ) -> Result<()> {
-        let mut sent = 0usize;
         while !self.buffered().is_empty() {
             let take = self.buffered().len().min(MASQ_H3_DATA_CHUNK);
-            if sent.checked_add(take).is_none_or(|n| n > cap) {
-                bail!("upstream response body exceeds {cap}B cap");
-            }
             let start = self.pos;
             let end = self.pos + take;
-            h3_write_data_chunk(send, &self.buf[start..end]).await?;
+            h3_write_data_chunk_timed(send, &self.buf[start..end], idle_timeout).await?;
             self.consume(take);
-            sent += take;
         }
-        let mut tmp = [0u8; MASQ_H3_DATA_CHUNK];
+        let mut tmp = vec![0u8; MASQ_H3_DATA_CHUNK];
         loop {
-            let n = self.stream.read(&mut tmp).await?;
+            let n = tokio::time::timeout(idle_timeout, self.stream.read(&mut tmp))
+                .await
+                .map_err(|_| anyhow!("upstream response body idle timeout"))??;
             if n == 0 {
                 break;
             }
-            if sent.checked_add(n).is_none_or(|t| t > cap) {
-                bail!("upstream response body exceeds {cap}B cap");
-            }
-            h3_write_data_chunk(send, &tmp[..n]).await?;
-            sent += n;
+            h3_write_data_chunk_timed(send, &tmp[..n], idle_timeout).await?;
         }
         Ok(())
     }
 }
 
-enum ProxyStreamErr {
+pub(crate) enum ProxyStreamErr {
     /// Failed before committing H3 response headers; caller may send 502.
     BeforeHeaders(anyhow::Error),
     /// Failed after H3 response headers were written; caller must reset stream.
     AfterHeaders(anyhow::Error),
 }
 
-async fn stream_h1_response<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+/// Request body classification prepared before committing upstream headers.
+pub(crate) enum H1PrefetchedBody {
+    /// Request declared an explicit valid `Content-Length` header; stream exact bytes.
+    Fixed(u64),
+    /// Entire body was <= 16 KiB and reached EOF during initial peek.
+    BufferedSmall(Vec<u8>),
+    /// Body exceeds initial peek without `Content-Length`; stream chunked / H2 DATA.
+    Chunked { first: Vec<u8> },
+}
+
+fn parse_req_content_length(req_headers: &[(String, String)]) -> Result<Option<u64>> {
+    let mut cl: Option<u64> = None;
+    for (k, v) in req_headers {
+        if k.eq_ignore_ascii_case("content-length") {
+            let parsed: u64 = v
+                .trim()
+                .parse()
+                .map_err(|_| anyhow!("invalid request content-length '{v}'"))?;
+            if let Some(prev) = cl {
+                if prev != parsed {
+                    bail!("conflicting request content-length headers");
+                }
+            }
+            cl = Some(parsed);
+        }
+    }
+    Ok(cl)
+}
+
+async fn prepare_proxy_body<R: AsyncRead + Unpin>(
+    req_headers: &[(String, String)],
+    req_body: &mut H3ReqBodyReader<'_, R>,
+) -> std::result::Result<H1PrefetchedBody, H3ReqBodyErr> {
+    match parse_req_content_length(req_headers) {
+        Ok(Some(cl)) => Ok(H1PrefetchedBody::Fixed(cl)),
+        Ok(None) => {
+            let (buf, is_eof) = req_body.peek_initial(MASQ_H3_DATA_CHUNK).await?;
+            if is_eof {
+                Ok(H1PrefetchedBody::BufferedSmall(buf))
+            } else {
+                Ok(H1PrefetchedBody::Chunked { first: buf })
+            }
+        }
+        Err(e) => Err(H3ReqBodyErr::Malformed(e)),
+    }
+}
+
+async fn stream_h1_response_streaming<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     stream: &mut R,
     is_head: bool,
     send: &mut W,
-    headers_committed: &mut bool,
+    headers_committed: &std::sync::atomic::AtomicBool,
+    idle_timeout: Duration,
 ) -> std::result::Result<(), ProxyStreamErr> {
     let mut reader = H1BufReader::new(stream);
     let mut interim_count = 0usize;
     let (status, raw_headers) = loop {
         let head_bytes = reader
-            .read_until_double_crlf(MASQ_MAX_PROXY_RESP_HEADERS)
+            .read_until_double_crlf(MASQ_MAX_PROXY_RESP_HEADERS, MASQ_PROXY_RESP_HEADER_TIMEOUT)
             .await
             .map_err(ProxyStreamErr::BeforeHeaders)?;
         let head_str = std::str::from_utf8(&head_bytes).map_err(|_| {
@@ -5498,12 +5540,12 @@ async fn stream_h1_response<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
 
     let conn_tokens = parse_connection_tokens(&raw_headers);
     let mut is_chunked = false;
-    let mut content_length: Option<usize> = None;
+    let mut content_length: Option<u64> = None;
     for (k, v) in &raw_headers {
         if k == "transfer-encoding" && v.to_ascii_lowercase().contains("chunked") {
             is_chunked = true;
         } else if k == "content-length" {
-            let parsed: usize = v.parse().map_err(|_| {
+            let parsed: u64 = v.parse().map_err(|_| {
                 ProxyStreamErr::BeforeHeaders(anyhow!("invalid upstream content-length: {v}"))
             })?;
             if let Some(prev) = content_length {
@@ -5518,16 +5560,6 @@ async fn stream_h1_response<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     }
 
     let no_body = is_head || (100..=199).contains(&status) || status == 204 || status == 304;
-    if !no_body && !is_chunked {
-        if let Some(cl) = content_length {
-            if cl > MASQ_MAX_PROXY_RESP_BODY {
-                return Err(ProxyStreamErr::BeforeHeaders(anyhow!(
-                    "upstream content-length {cl} exceeds {MASQ_MAX_PROXY_RESP_BODY}B cap"
-                )));
-            }
-        }
-    }
-
     let mut out_headers = Vec::with_capacity(raw_headers.len() + 1);
     for (k, v) in raw_headers {
         if k.starts_with(':') || is_hop_by_hop_header(&k, &conn_tokens) {
@@ -5544,7 +5576,7 @@ async fn stream_h1_response<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         }
     }
 
-    *headers_committed = true;
+    headers_committed.store(true, Ordering::Release);
     h3_write_headers(send, status, &out_headers)
         .await
         .map_err(ProxyStreamErr::AfterHeaders)?;
@@ -5554,23 +5586,22 @@ async fn stream_h1_response<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     }
 
     if is_chunked {
-        let mut total_sent = 0usize;
         loop {
             let line = reader
-                .read_line_crlf(4096)
+                .read_line_crlf(4096, idle_timeout)
                 .await
                 .map_err(ProxyStreamErr::AfterHeaders)?;
             let line_str = std::str::from_utf8(&line)
                 .map_err(|_| ProxyStreamErr::AfterHeaders(anyhow!("non-utf8 chunk size line")))?;
             let size_hex = line_str.split(';').next().unwrap_or("").trim();
-            let chunk_size = usize::from_str_radix(size_hex, 16).map_err(|_| {
+            let chunk_size = u64::from_str_radix(size_hex, 16).map_err(|_| {
                 ProxyStreamErr::AfterHeaders(anyhow!("invalid chunk size '{size_hex}'"))
             })?;
             if chunk_size == 0 {
                 let mut trailer_lines = 0usize;
                 loop {
                     let tline = reader
-                        .read_line_crlf(4096)
+                        .read_line_crlf(4096, idle_timeout)
                         .await
                         .map_err(ProxyStreamErr::AfterHeaders)?;
                     if tline.is_empty() {
@@ -5585,20 +5616,12 @@ async fn stream_h1_response<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
                 }
                 break;
             }
-            if total_sent
-                .checked_add(chunk_size)
-                .is_none_or(|n| n > MASQ_MAX_PROXY_RESP_BODY)
-            {
-                return Err(ProxyStreamErr::AfterHeaders(anyhow!(
-                    "upstream chunked response exceeds {MASQ_MAX_PROXY_RESP_BODY}B cap"
-                )));
-            }
             reader
-                .stream_exact(chunk_size, send)
+                .stream_exact(chunk_size, send, idle_timeout)
                 .await
                 .map_err(ProxyStreamErr::AfterHeaders)?;
             let crlf = reader
-                .read_line_crlf(4)
+                .read_line_crlf(4, idle_timeout)
                 .await
                 .map_err(ProxyStreamErr::AfterHeaders)?;
             if !crlf.is_empty() {
@@ -5606,16 +5629,15 @@ async fn stream_h1_response<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
                     "missing CRLF after chunk payload"
                 )));
             }
-            total_sent += chunk_size;
         }
     } else if let Some(cl) = content_length {
         reader
-            .stream_exact(cl, send)
+            .stream_exact(cl, send, idle_timeout)
             .await
             .map_err(ProxyStreamErr::AfterHeaders)?;
     } else {
         reader
-            .stream_to_eof_capped(MASQ_MAX_PROXY_RESP_BODY, send)
+            .stream_to_eof(send, idle_timeout)
             .await
             .map_err(ProxyStreamErr::AfterHeaders)?;
     }
@@ -5623,79 +5645,24 @@ async fn stream_h1_response<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     Ok(())
 }
 
-async fn proxy_h1_exchange<S, W>(
-    stream: &mut S,
-    req_head: Vec<u8>,
-    req_body: Vec<u8>,
-    is_head: bool,
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn proxy_h1_exchange_prefetched<S, R, W>(
+    stream: S,
+    method: &str,
+    full_target: &str,
+    host_hdr: &str,
+    req_headers: &[(String, String)],
+    prefetched: H1PrefetchedBody,
+    req_body: &mut H3ReqBodyReader<'_, R>,
     send: &mut W,
     proto_label: &str,
+    idle_timeout: Duration,
 ) -> std::result::Result<(), ProxyStreamErr>
 where
     S: AsyncRead + AsyncWrite + Unpin,
+    R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    let mut headers_committed = false;
-    let res = tokio::time::timeout(MASQ_PROXY_IO_TIMEOUT, async {
-        stream.write_all(&req_head).await.map_err(|e| {
-            ProxyStreamErr::BeforeHeaders(anyhow!("proxy {proto_label} write head: {e}"))
-        })?;
-        if !req_body.is_empty() {
-            stream.write_all(&req_body).await.map_err(|e| {
-                ProxyStreamErr::BeforeHeaders(anyhow!("proxy {proto_label} write body: {e}"))
-            })?;
-        }
-        drop(req_head);
-        drop(req_body);
-        stream.flush().await.map_err(|e| {
-            ProxyStreamErr::BeforeHeaders(anyhow!("proxy {proto_label} flush: {e}"))
-        })?;
-        stream_h1_response(stream, is_head, send, &mut headers_committed).await
-    })
-    .await;
-    match res {
-        Ok(r) => r,
-        Err(_) if headers_committed => Err(ProxyStreamErr::AfterHeaders(anyhow!(
-            "proxy {proto_label} io timeout"
-        ))),
-        Err(_) => Err(ProxyStreamErr::BeforeHeaders(anyhow!(
-            "proxy {proto_label} io timeout"
-        ))),
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn masquerade_proxy_stream<W: AsyncWrite + Unpin>(
-    target: &Hy2ProxyTarget,
-    rewrite_host: bool,
-    method: &str,
-    path: &str,
-    authority: &str,
-    req_headers: &[(String, String)],
-    req_body: Vec<u8>,
-    send: &mut W,
-) -> std::result::Result<(), ProxyStreamErr> {
-    if !is_http_token(method) {
-        return Err(ProxyStreamErr::BeforeHeaders(anyhow!(
-            "invalid HTTP method"
-        )));
-    }
-    if path.chars().any(|c| c.is_whitespace() || c.is_control()) {
-        return Err(ProxyStreamErr::BeforeHeaders(anyhow!(
-            "invalid request path"
-        )));
-    }
-    let full_target = join_proxy_target(target, path);
-    let host_hdr = if rewrite_host {
-        target.authority.as_str()
-    } else if !authority.is_empty() && is_valid_header_value(authority) {
-        authority
-    } else if let Some(h) = header_get(req_headers, "host").filter(|h| is_valid_header_value(h)) {
-        h
-    } else {
-        target.authority.as_str()
-    };
-
     let mut req_head = Vec::with_capacity(512);
     req_head.extend_from_slice(method.as_bytes());
     req_head.push(b' ');
@@ -5724,68 +5691,261 @@ async fn masquerade_proxy_stream<W: AsyncWrite + Unpin>(
         req_head.extend_from_slice(v.as_bytes());
         req_head.extend_from_slice(b"\r\n");
     }
-    if !req_body.is_empty() || matches!(method, "POST" | "PUT" | "PATCH") {
-        req_head.extend_from_slice(format!("content-length: {}\r\n", req_body.len()).as_bytes());
+    // Emit strictly either Content-Length OR Transfer-Encoding: chunked (never both).
+    match &prefetched {
+        H1PrefetchedBody::Fixed(cl) => {
+            req_head.extend_from_slice(format!("content-length: {cl}\r\n").as_bytes());
+        }
+        H1PrefetchedBody::BufferedSmall(buf) => {
+            if !buf.is_empty() || matches!(method, "POST" | "PUT" | "PATCH") {
+                req_head.extend_from_slice(format!("content-length: {}\r\n", buf.len()).as_bytes());
+            }
+        }
+        H1PrefetchedBody::Chunked { .. } => {
+            req_head.extend_from_slice(b"transfer-encoding: chunked\r\n");
+        }
     }
     req_head.extend_from_slice(b"\r\n");
 
-    // Resolve and connect with bounded timeout.
-    let tcp = tokio::time::timeout(MASQ_PROXY_CONNECT_TIMEOUT, async {
-        if let Ok(ip) = target.host.parse::<std::net::IpAddr>() {
-            return tokio::net::TcpStream::connect(SocketAddr::new(ip, target.port))
-                .await
-                .map_err(|e| anyhow!("proxy connect: {e}"));
-        }
-        let addrs: Vec<SocketAddr> = tokio::net::lookup_host((target.host.as_str(), target.port))
-            .await
-            .map_err(|e| anyhow!("proxy dns lookup: {e}"))?
-            .collect();
-        if addrs.is_empty() {
-            bail!("proxy dns lookup returned no addresses");
-        }
-        let mut last_err = None;
-        for sa in addrs {
-            match tokio::net::TcpStream::connect(sa).await {
-                Ok(s) => return Ok(s),
-                Err(e) => last_err = Some(e),
-            }
-        }
-        Err(anyhow!(
-            "proxy connect failed: {}",
-            last_err
-                .map(|e| e.to_string())
-                .unwrap_or_else(|| "no addresses".into())
-        ))
-    })
+    let (mut up_rd, mut up_wr) = tokio::io::split(stream);
+    write_all_timed_dur(
+        &mut up_wr,
+        &req_head,
+        &format!("proxy {proto_label} head"),
+        idle_timeout,
+    )
     .await
-    .map_err(|_| ProxyStreamErr::BeforeHeaders(anyhow!("proxy connect timeout")))?
     .map_err(ProxyStreamErr::BeforeHeaders)?;
+    drop(req_head);
 
     let is_head = method == "HEAD";
-    if target.https {
-        let tls_cfg = masquerade_https_client_config().map_err(ProxyStreamErr::BeforeHeaders)?;
-        let sni = rustls::pki_types::ServerName::try_from(target.host.clone()).map_err(|_| {
-            ProxyStreamErr::BeforeHeaders(anyhow!("proxy invalid SNI '{}'", target.host))
-        })?;
-        let connector = tokio_rustls::TlsConnector::from(tls_cfg);
-        let mut tls = tokio::time::timeout(MASQ_PROXY_CONNECT_TIMEOUT, connector.connect(sni, tcp))
+    let headers_committed = std::sync::atomic::AtomicBool::new(false);
+
+    let upload_fut = async {
+        match prefetched {
+            H1PrefetchedBody::Fixed(expected_cl) => {
+                let mut sent: u64 = 0;
+                let mut buf = vec![0u8; MASQ_H3_DATA_CHUNK];
+                loop {
+                    let n = req_body
+                        .next_chunk(&mut buf)
+                        .await
+                        .map_err(|e| anyhow!("proxy {proto_label} read req body: {e:?}"))?;
+                    if n == 0 {
+                        break;
+                    }
+                    sent = sent
+                        .checked_add(n as u64)
+                        .ok_or_else(|| anyhow!("request body length overflow"))?;
+                    if sent > expected_cl {
+                        bail!("request body exceeded declared content-length {expected_cl}");
+                    }
+                    write_all_timed_dur(
+                        &mut up_wr,
+                        &buf[..n],
+                        &format!("proxy {proto_label} body"),
+                        idle_timeout,
+                    )
+                    .await?;
+                }
+                if sent != expected_cl {
+                    bail!("request body truncated: got {sent}B, declared {expected_cl}B");
+                }
+            }
+            H1PrefetchedBody::BufferedSmall(buf) => {
+                if !buf.is_empty() {
+                    write_all_timed_dur(
+                        &mut up_wr,
+                        &buf,
+                        &format!("proxy {proto_label} body"),
+                        idle_timeout,
+                    )
+                    .await?;
+                }
+            }
+            H1PrefetchedBody::Chunked { first } => {
+                if !first.is_empty() {
+                    let hdr = format!("{:x}\r\n", first.len());
+                    write_all_timed_dur(
+                        &mut up_wr,
+                        hdr.as_bytes(),
+                        &format!("proxy {proto_label} chunk hdr"),
+                        idle_timeout,
+                    )
+                    .await?;
+                    write_all_timed_dur(
+                        &mut up_wr,
+                        &first,
+                        &format!("proxy {proto_label} chunk"),
+                        idle_timeout,
+                    )
+                    .await?;
+                    write_all_timed_dur(
+                        &mut up_wr,
+                        b"\r\n",
+                        &format!("proxy {proto_label} chunk crlf"),
+                        idle_timeout,
+                    )
+                    .await?;
+                }
+                let mut buf = vec![0u8; MASQ_H3_DATA_CHUNK];
+                loop {
+                    let n = req_body
+                        .next_chunk(&mut buf)
+                        .await
+                        .map_err(|e| anyhow!("proxy {proto_label} read req body: {e:?}"))?;
+                    if n == 0 {
+                        break;
+                    }
+                    let hdr = format!("{n:x}\r\n");
+                    write_all_timed_dur(
+                        &mut up_wr,
+                        hdr.as_bytes(),
+                        &format!("proxy {proto_label} chunk hdr"),
+                        idle_timeout,
+                    )
+                    .await?;
+                    write_all_timed_dur(
+                        &mut up_wr,
+                        &buf[..n],
+                        &format!("proxy {proto_label} chunk"),
+                        idle_timeout,
+                    )
+                    .await?;
+                    write_all_timed_dur(
+                        &mut up_wr,
+                        b"\r\n",
+                        &format!("proxy {proto_label} chunk crlf"),
+                        idle_timeout,
+                    )
+                    .await?;
+                }
+                write_all_timed_dur(
+                    &mut up_wr,
+                    b"0\r\n\r\n",
+                    &format!("proxy {proto_label} chunk end"),
+                    idle_timeout,
+                )
+                .await?;
+            }
+        }
+        tokio::time::timeout(idle_timeout, up_wr.flush())
             .await
-            .map_err(|_| ProxyStreamErr::BeforeHeaders(anyhow!("proxy tls handshake timeout")))?
-            .map_err(|e| ProxyStreamErr::BeforeHeaders(anyhow!("proxy tls handshake: {e}")))?;
-        proxy_h1_exchange(&mut tls, req_head, req_body, is_head, send, "https").await
-    } else {
-        let mut tcp = tcp;
-        proxy_h1_exchange(&mut tcp, req_head, req_body, is_head, send, "http").await
+            .map_err(|_| anyhow!("proxy {proto_label} flush timeout"))?
+            .map_err(|e| anyhow!("proxy {proto_label} flush: {e}"))?;
+        Ok::<(), anyhow::Error>(())
+    };
+
+    let resp_fut =
+        stream_h1_response_streaming(&mut up_rd, is_head, send, &headers_committed, idle_timeout);
+
+    tokio::pin!(upload_fut);
+    tokio::pin!(resp_fut);
+    let mut upload_done = false;
+    loop {
+        if upload_done {
+            return resp_fut.await;
+        }
+        tokio::select! {
+            biased;
+            r = &mut resp_fut => {
+                return r;
+            }
+            u = &mut upload_fut => {
+                match u {
+                    Ok(()) => upload_done = true,
+                    Err(e) => {
+                        return Err(if headers_committed.load(Ordering::Acquire) {
+                            ProxyStreamErr::AfterHeaders(e)
+                        } else {
+                            ProxyStreamErr::BeforeHeaders(e)
+                        });
+                    }
+                }
+            }
+        }
     }
 }
 
-async fn masquerade_write_response<W: AsyncWrite + Unpin>(
+#[allow(clippy::too_many_arguments)]
+async fn masquerade_proxy_stream<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+    target: &Hy2ProxyTarget,
+    rewrite_host: bool,
+    method: &str,
+    path: &str,
+    authority: &str,
+    req_headers: &[(String, String)],
+    prefetched: H1PrefetchedBody,
+    req_body: &mut H3ReqBodyReader<'_, R>,
+    send: &mut W,
+) -> std::result::Result<(), ProxyStreamErr> {
+    if !is_http_token(method) {
+        return Err(ProxyStreamErr::BeforeHeaders(anyhow!(
+            "invalid HTTP method"
+        )));
+    }
+    if path.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(ProxyStreamErr::BeforeHeaders(anyhow!(
+            "invalid request path"
+        )));
+    }
+    if target.https {
+        let tls_cfg = crate::hy2_masq_h2::masquerade_https_client_config()
+            .map_err(ProxyStreamErr::BeforeHeaders)?;
+        crate::hy2_masq_h2::proxy_https_dual_stack(
+            crate::hy2_masq_h2::MasqH2Pool::global(),
+            tls_cfg,
+            target,
+            rewrite_host,
+            method,
+            path,
+            authority,
+            req_headers,
+            prefetched,
+            req_body,
+            send,
+            MASQ_STREAM_IDLE_TIMEOUT,
+        )
+        .await
+    } else {
+        let full_target = join_proxy_target(target, path);
+        let host_hdr = if rewrite_host {
+            target.authority.as_str()
+        } else if !authority.is_empty() && is_valid_header_value(authority) {
+            authority
+        } else if let Some(h) = header_get(req_headers, "host").filter(|h| is_valid_header_value(h))
+        {
+            h
+        } else {
+            target.authority.as_str()
+        };
+        let tcp = crate::hy2_masq_h2::connect_proxy_tcp(target)
+            .await
+            .map_err(ProxyStreamErr::BeforeHeaders)?;
+        proxy_h1_exchange_prefetched(
+            tcp,
+            method,
+            &full_target,
+            host_hdr,
+            req_headers,
+            prefetched,
+            req_body,
+            send,
+            "http",
+            MASQ_STREAM_IDLE_TIMEOUT,
+        )
+        .await
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn masquerade_write_response<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     cfg: &Hy2MasqueradeRuntime,
     method: &str,
     path: &str,
     authority: &str,
     req_headers: &[(String, String)],
-    req_body: Vec<u8>,
+    req_body: &mut H3ReqBodyReader<'_, R>,
     send: &mut W,
 ) -> std::result::Result<(), MasqWriteErr> {
     match cfg {
@@ -5794,7 +5954,11 @@ async fn masquerade_write_response<W: AsyncWrite + Unpin>(
             headers,
             content,
         } => {
-            drop(req_body);
+            if let Err(H3ReqBodyErr::Malformed(e)) = req_body.discard_all().await {
+                tracing::debug!("hy2 masquerade malformed request body: {e}");
+                return h3_write_plain_response(send, 400, b"Bad Request\n", method == "HEAD")
+                    .await;
+            }
             let is_head = method == "HEAD";
             let mut out_headers = headers.clone();
             let has_cl = out_headers.iter().any(|(k, _)| k == "content-length");
@@ -5812,94 +5976,131 @@ async fn masquerade_write_response<W: AsyncWrite + Unpin>(
         }
         #[cfg(unix)]
         Hy2MasqueradeRuntime::File(root) => {
-            drop(req_body);
-            masquerade_file_stream(root, method, path, req_headers, send).await
+            if let Err(H3ReqBodyErr::Malformed(e)) = req_body.discard_all().await {
+                tracing::debug!("hy2 masquerade malformed request body: {e}");
+                return h3_write_plain_response(send, 400, b"Bad Request\n", method == "HEAD")
+                    .await;
+            }
+            Box::pin(masquerade_file_stream(root, method, path, req_headers, send)).await
         }
         Hy2MasqueradeRuntime::Proxy {
             target,
             rewrite_host,
-        } => match masquerade_proxy_stream(
-            target,
-            *rewrite_host,
-            method,
-            path,
-            authority,
-            req_headers,
-            req_body,
-            send,
-        )
-        .await
-        {
-            Ok(()) => Ok(()),
-            Err(ProxyStreamErr::BeforeHeaders(e)) => {
-                tracing::debug!("hy2 masquerade proxy failed before headers: {e}");
-                h3_write_plain_response(send, 502, b"Bad Gateway\n", method == "HEAD").await
+        } => {
+            let prefetched = match prepare_proxy_body(req_headers, req_body).await {
+                Ok(p) => p,
+                Err(H3ReqBodyErr::Malformed(e)) => {
+                    tracing::debug!("hy2 masquerade malformed proxy request body: {e}");
+                    return h3_write_plain_response(send, 400, b"Bad Request\n", method == "HEAD")
+                        .await;
+                }
+            };
+            match Box::pin(masquerade_proxy_stream(
+                target,
+                *rewrite_host,
+                method,
+                path,
+                authority,
+                req_headers,
+                prefetched,
+                req_body,
+                send,
+            ))
+            .await
+            {
+                Ok(()) => Ok(()),
+                Err(ProxyStreamErr::BeforeHeaders(e)) => {
+                    tracing::debug!("hy2 masquerade proxy failed before headers: {e}");
+                    h3_write_plain_response(send, 502, b"Bad Gateway\n", method == "HEAD").await
+                }
+                Err(ProxyStreamErr::AfterHeaders(e)) => {
+                    tracing::debug!("hy2 masquerade proxy failed mid-stream: {e}");
+                    Err(MasqWriteErr::MidStream)
+                }
             }
-            Err(ProxyStreamErr::AfterHeaders(e)) => {
-                tracing::debug!("hy2 masquerade proxy failed mid-stream: {e}");
-                Err(MasqWriteErr::MidStream)
-            }
-        },
+        }
     }
 }
 
-enum H3ReqBodyErr {
-    PayloadTooLarge,
+#[derive(Debug)]
+pub(crate) enum H3ReqBodyErr {
     Malformed(anyhow::Error),
 }
 
-/// Read remaining HTTP/3 request frames on a stream until FIN.
-/// DATA frames (0x00) are collected when `collect_body` is true and
-/// discarded otherwise; both modes enforce `max_body` and read
-/// incrementally so a peer varint never triggers an unbounded allocation.
-/// Unknown / trailer frames are skipped with bounded size.
-async fn h3_read_request_frames<R: AsyncRead + Unpin>(
-    r: &mut R,
-    collect_body: bool,
-    max_body: usize,
-) -> std::result::Result<Vec<u8>, H3ReqBodyErr> {
-    let read_fut = async {
-        let mut body = Vec::new();
-        let mut body_seen: usize = 0;
-        let mut skipped_seen: usize = 0;
-        let mut scratch = [0u8; 16 * 1024];
+/// Incremental streaming HTTP/3 request body reader.
+/// Yields DATA (0x00) payload chunks directly without buffering the whole request body,
+/// while enforcing per-chunk idle timeouts and bounded skipping of non-DATA / GREASE frames.
+pub(crate) struct H3ReqBodyReader<'a, R> {
+    r: &'a mut R,
+    cur_data_rem: u64,
+    skipped_seen: usize,
+    eof: bool,
+    idle_timeout: Duration,
+}
+
+impl<'a, R: AsyncRead + Unpin> H3ReqBodyReader<'a, R> {
+    pub(crate) fn new(r: &'a mut R, idle_timeout: Duration) -> Self {
+        Self {
+            r,
+            cur_data_rem: 0,
+            skipped_seen: 0,
+            eof: false,
+            idle_timeout,
+        }
+    }
+
+    pub(crate) async fn next_chunk(&mut self, buf: &mut [u8]) -> std::result::Result<usize, H3ReqBodyErr> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
         loop {
-            let ty = match read_varint_opt(r).await {
-                Ok(Some(ty)) => ty,
-                Ok(None) => return Ok(body),
-                Err(e) => return Err(H3ReqBodyErr::Malformed(e)),
+            if self.eof {
+                return Ok(0);
+            }
+            if self.cur_data_rem > 0 {
+                let want = (self.cur_data_rem as usize).min(buf.len()).max(1);
+                let n = tokio::time::timeout(self.idle_timeout, self.r.read(&mut buf[..want]))
+                    .await
+                    .map_err(|_| {
+                        H3ReqBodyErr::Malformed(anyhow!("h3 request body read idle timeout"))
+                    })?
+                    .map_err(|e| H3ReqBodyErr::Malformed(anyhow!("h3 data read: {e}")))?;
+                if n == 0 {
+                    return Err(H3ReqBodyErr::Malformed(anyhow!(
+                        "unexpected EOF inside h3 DATA frame"
+                    )));
+                }
+                self.cur_data_rem -= n as u64;
+                return Ok(n);
+            }
+
+            let ty = tokio::time::timeout(self.idle_timeout, read_varint_opt(self.r))
+                .await
+                .map_err(|_| {
+                    H3ReqBodyErr::Malformed(anyhow!("h3 request frame idle timeout"))
+                })?
+                .map_err(H3ReqBodyErr::Malformed)?;
+            let Some(ty) = ty else {
+                self.eof = true;
+                return Ok(0);
             };
-            let len = read_varint(r).await.map_err(H3ReqBodyErr::Malformed)?;
+            let len = tokio::time::timeout(self.idle_timeout, read_varint(self.r))
+                .await
+                .map_err(|_| {
+                    H3ReqBodyErr::Malformed(anyhow!("h3 request frame length idle timeout"))
+                })?
+                .map_err(H3ReqBodyErr::Malformed)?;
             if ty == 0x00 {
-                // DATA frame
-                let len_usize = usize::try_from(len).map_err(|_| H3ReqBodyErr::PayloadTooLarge)?;
-                if body_seen
-                    .checked_add(len_usize)
-                    .is_none_or(|n| n > max_body)
-                {
-                    return Err(H3ReqBodyErr::PayloadTooLarge);
-                }
-                let mut rem = len_usize;
-                while rem > 0 {
-                    let want = rem.min(scratch.len());
-                    r.read_exact(&mut scratch[..want])
-                        .await
-                        .map_err(|e| H3ReqBodyErr::Malformed(anyhow!("h3 data read: {e}")))?;
-                    if collect_body {
-                        body.extend_from_slice(&scratch[..want]);
-                    }
-                    rem -= want;
-                }
-                body_seen += len_usize;
+                self.cur_data_rem = len;
             } else {
-                // Trailers (0x01) or unknown/GREASE frames: skip bounded.
                 if len > MASQ_MAX_UNKNOWN_FRAME {
                     return Err(H3ReqBodyErr::Malformed(anyhow!(
                         "h3 non-data frame too large: {len}"
                     )));
                 }
                 let len_usize = len as usize;
-                if skipped_seen
+                if self
+                    .skipped_seen
                     .checked_add(len_usize)
                     .is_none_or(|n| n > MASQ_MAX_SKIP_BYTES)
                 {
@@ -5907,21 +6108,45 @@ async fn h3_read_request_frames<R: AsyncRead + Unpin>(
                         "h3 skipped non-data bytes exceed cap"
                     )));
                 }
+                let mut scratch = vec![0u8; 16 * 1024];
                 let mut rem = len_usize;
                 while rem > 0 {
                     let want = rem.min(scratch.len());
-                    r.read_exact(&mut scratch[..want])
+                    tokio::time::timeout(self.idle_timeout, self.r.read_exact(&mut scratch[..want]))
                         .await
+                        .map_err(|_| {
+                            H3ReqBodyErr::Malformed(anyhow!("h3 non-data skip idle timeout"))
+                        })?
                         .map_err(|e| H3ReqBodyErr::Malformed(anyhow!("h3 frame skip: {e}")))?;
                     rem -= want;
                 }
-                skipped_seen += len_usize;
+                self.skipped_seen += len_usize;
             }
         }
-    };
-    tokio::time::timeout(MASQ_REQ_BODY_TIMEOUT, read_fut)
-        .await
-        .map_err(|_| H3ReqBodyErr::Malformed(anyhow!("h3 request body timeout")))?
+    }
+
+    pub(crate) async fn discard_all(&mut self) -> std::result::Result<(), H3ReqBodyErr> {
+        let mut scratch = vec![0u8; 16 * 1024];
+        while self.next_chunk(&mut scratch).await? > 0 {}
+        Ok(())
+    }
+
+    pub(crate) async fn peek_initial(
+        &mut self,
+        max_peek: usize,
+    ) -> std::result::Result<(Vec<u8>, bool), H3ReqBodyErr> {
+        let mut out = Vec::new();
+        let mut tmp = vec![0u8; 4096];
+        while out.len() < max_peek {
+            let want = (max_peek - out.len()).min(tmp.len());
+            let n = self.next_chunk(&mut tmp[..want]).await?;
+            if n == 0 {
+                return Ok((out, true));
+            }
+            out.extend_from_slice(&tmp[..n]);
+        }
+        Ok((out, false))
+    }
 }
 
 /// Serve one masquerade HTTP/3 request under a concurrency semaphore permit.
@@ -5957,25 +6182,18 @@ where
     if let Some(flag) = masquerade_active {
         flag.store(true, Ordering::Relaxed);
     }
-    let collect_body = matches!(masq, Hy2MasqueradeRuntime::Proxy { .. });
-    match h3_read_request_frames(recv, collect_body, MASQ_MAX_REQ_BODY).await {
-        Ok(req_body) => {
-            masquerade_write_response(masq, method, path, authority, headers, req_body, send)
-                .await
-                .map_err(|_| MasqStreamErr::MidStream)
-        }
-        Err(H3ReqBodyErr::PayloadTooLarge) => {
-            h3_write_plain_response(send, 413, b"Payload Too Large\n", method == "HEAD")
-                .await
-                .map_err(|_| MasqStreamErr::MidStream)
-        }
-        Err(H3ReqBodyErr::Malformed(e)) => {
-            tracing::debug!("hy2 masquerade malformed request body: {e}");
-            h3_write_plain_response(send, 400, b"Bad Request\n", method == "HEAD")
-                .await
-                .map_err(|_| MasqStreamErr::MidStream)
-        }
-    }
+    let mut body_reader = H3ReqBodyReader::new(recv, MASQ_STREAM_IDLE_TIMEOUT);
+    masquerade_write_response(
+        masq,
+        method,
+        path,
+        authority,
+        headers,
+        &mut body_reader,
+        send,
+    )
+    .await
+    .map_err(|_| MasqStreamErr::MidStream)
 }
 
 /// Per-connection server negotiation inputs (see hy2_server_negotiate).
@@ -14105,6 +14323,12 @@ mod tests {
         req_headers: &[(String, String)],
         req_body: &[u8],
     ) -> MasqueradeResponse {
+        let mut wire_body = Vec::new();
+        if !req_body.is_empty() {
+            wire_body.extend_from_slice(&h3_frame(0x00, req_body));
+        }
+        let mut cur = io::Cursor::new(wire_body);
+        let mut reader = H3ReqBodyReader::new(&mut cur, MASQ_STREAM_IDLE_TIMEOUT);
         let mut out = Vec::new();
         masquerade_write_response(
             cfg,
@@ -14112,7 +14336,7 @@ mod tests {
             path,
             authority,
             req_headers,
-            req_body.to_vec(),
+            &mut reader,
             &mut out,
         )
         .await
@@ -14755,43 +14979,558 @@ mod tests {
 
     #[tokio::test]
     async fn hy2_masquerade_h3_request_frames_and_bounds() {
-        // Collect DATA + skip GREASE/unknown frame.
+        // Stream DATA + skip GREASE/unknown frame via H3ReqBodyReader.
         let mut wire = Vec::new();
         wire.extend_from_slice(&h3_frame(0x00, b"hello "));
         wire.extend_from_slice(&h3_frame(0x21, b"ignored-grease"));
         wire.extend_from_slice(&h3_frame(0x00, b"world"));
         let mut cur = io::Cursor::new(wire.clone());
-        let collected = h3_read_request_frames(&mut cur, true, 1024)
-            .await
-            .ok()
-            .unwrap();
+        let mut r = H3ReqBodyReader::new(&mut cur, MASQ_STREAM_IDLE_TIMEOUT);
+        let mut collected = Vec::new();
+        let mut buf = [0u8; 4];
+        loop {
+            let n = r.next_chunk(&mut buf).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            collected.extend_from_slice(&buf[..n]);
+        }
         assert_eq!(collected, b"hello world");
 
-        // Discard mode returns empty vec without buffering.
+        // Discard mode drains without buffering.
         let mut cur2 = io::Cursor::new(wire);
-        let discarded = h3_read_request_frames(&mut cur2, false, 1024)
-            .await
-            .ok()
-            .unwrap();
-        assert!(discarded.is_empty());
+        let mut r2 = H3ReqBodyReader::new(&mut cur2, MASQ_STREAM_IDLE_TIMEOUT);
+        r2.discard_all().await.unwrap();
 
-        // Cap exceeded -> PayloadTooLarge.
-        let big = h3_frame(0x00, &[b'a'; 64]);
-        let mut cur3 = io::Cursor::new(big);
-        assert!(matches!(
-            h3_read_request_frames(&mut cur3, true, 32).await,
-            Err(H3ReqBodyErr::PayloadTooLarge)
-        ));
+        // Streaming > 2 MiB DATA frame succeeds without artificial 2 MiB cap.
+        let big_len = 3 * 1024 * 1024u64;
+        let mut hdr = Vec::new();
+        put_varint(&mut hdr, 0x00);
+        put_varint(&mut hdr, big_len);
+        let mut big_wire = Vec::with_capacity(hdr.len() + big_len as usize);
+        big_wire.extend_from_slice(&hdr);
+        big_wire.resize(hdr.len() + big_len as usize, b'x');
+        let mut cur3 = io::Cursor::new(big_wire);
+        let mut r3 = H3ReqBodyReader::new(&mut cur3, MASQ_STREAM_IDLE_TIMEOUT);
+        let mut total = 0u64;
+        let mut scratch = [0u8; 16 * 1024];
+        loop {
+            let n = r3.next_chunk(&mut scratch).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            total += n as u64;
+        }
+        assert_eq!(total, big_len);
 
         // Oversized unknown frame -> Malformed.
         let mut bad_frame = Vec::new();
         put_varint(&mut bad_frame, 0x21);
         put_varint(&mut bad_frame, MASQ_MAX_UNKNOWN_FRAME + 1);
         let mut cur4 = io::Cursor::new(bad_frame);
+        let mut r4 = H3ReqBodyReader::new(&mut cur4, MASQ_STREAM_IDLE_TIMEOUT);
         assert!(matches!(
-            h3_read_request_frames(&mut cur4, true, 1024).await,
+            r4.next_chunk(&mut scratch).await,
             Err(H3ReqBodyErr::Malformed(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn hy2_masquerade_proxy_h1_streams_over_2mib_req_and_64mib_resp() {
+        use tokio::io::AsyncWriteExt;
+
+        let listener = match tokio::net::TcpListener::bind("127.0.0.1:0").await {
+            Ok(l) => l,
+            Err(e) => {
+                eprintln!("skipping proxy H1 large-stream test (TCP bind failed: {e})");
+                return;
+            }
+        };
+        let addr = listener.local_addr().unwrap();
+        let req_total: u64 = 4 * 1024 * 1024; // 4 MiB (> old 2 MiB cap)
+        let resp_total: u64 = 70 * 1024 * 1024; // 70 MiB (> old 64 MiB cap)
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 16 * 1024];
+            let head_end;
+            loop {
+                let n = sock.read(&mut tmp).await.unwrap();
+                assert!(n > 0);
+                buf.extend_from_slice(&tmp[..n]);
+                if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    head_end = i;
+                    break;
+                }
+            }
+            let head_str = String::from_utf8_lossy(&buf[..head_end]).to_string();
+            let lower = head_str.to_ascii_lowercase();
+            assert!(
+                lower.contains("transfer-encoding: chunked"),
+                "expected chunked streaming upload, got headers:\n{head_str}"
+            );
+            assert!(
+                !lower.contains("content-length:"),
+                "must never emit both Content-Length and Transfer-Encoding:\n{head_str}"
+            );
+
+            // Decode chunked request body streamingly.
+            let mut rest = buf[head_end + 4..].to_vec();
+            let mut pos = 0usize;
+            let mut received: u64 = 0;
+            let mut xor_acc: u8 = 0;
+            loop {
+                while !rest[pos..].windows(2).any(|w| w == b"\r\n") {
+                    let n = sock.read(&mut tmp).await.unwrap();
+                    assert!(n > 0);
+                    rest.extend_from_slice(&tmp[..n]);
+                }
+                let crlf = rest[pos..].windows(2).position(|w| w == b"\r\n").unwrap();
+                let sz_str = std::str::from_utf8(&rest[pos..pos + crlf]).unwrap().trim();
+                let chunk_sz = usize::from_str_radix(sz_str, 16).unwrap();
+                pos += crlf + 2;
+                if chunk_sz == 0 {
+                    break;
+                }
+                while rest.len() - pos < chunk_sz + 2 {
+                    let n = sock.read(&mut tmp).await.unwrap();
+                    assert!(n > 0);
+                    rest.extend_from_slice(&tmp[..n]);
+                }
+                for &b in &rest[pos..pos + chunk_sz] {
+                    xor_acc ^= b;
+                }
+                received += chunk_sz as u64;
+                pos += chunk_sz + 2;
+                if pos > 32 * 1024 {
+                    rest.drain(..pos);
+                    pos = 0;
+                }
+            }
+
+            // Stream 70 MiB response back with Content-Length.
+            let resp_head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {resp_total}\r\nX-Recv-Bytes: {received}\r\nX-Recv-Xor: {xor_acc}\r\n\r\n"
+            );
+            sock.write_all(resp_head.as_bytes()).await.unwrap();
+            let chunk = vec![0x5au8; 64 * 1024];
+            let mut rem = resp_total;
+            while rem > 0 {
+                let want = (rem as usize).min(chunk.len());
+                sock.write_all(&chunk[..want]).await.unwrap();
+                rem -= want as u64;
+            }
+            let _ = sock.shutdown().await;
+        });
+
+        // Feed 4 MiB H3 DATA frames over bounded duplex (constant memory) and read 70 MiB H3 response.
+        let (mut req_tx, mut req_rx) = tokio::io::duplex(64 * 1024);
+        let (mut resp_tx, mut resp_rx) = tokio::io::duplex(64 * 1024);
+
+        let req_feeder = tokio::spawn(async move {
+            let mut hdr = Vec::new();
+            put_varint(&mut hdr, 0x00);
+            put_varint(&mut hdr, req_total);
+            req_tx.write_all(&hdr).await.unwrap();
+            let block = vec![0xa5u8; 32 * 1024];
+            let mut rem = req_total;
+            while rem > 0 {
+                let want = (rem as usize).min(block.len());
+                req_tx.write_all(&block[..want]).await.unwrap();
+                rem -= want as u64;
+            }
+            let _ = req_tx.shutdown().await;
+        });
+
+        let cfg = Hy2MasqueradeRuntime::Proxy {
+            target: parse_http_proxy_url(&format!("http://{addr}")).unwrap(),
+            rewrite_host: true,
+        };
+        let proxy_task = tokio::spawn(async move {
+            let mut body_reader = H3ReqBodyReader::new(&mut req_rx, MASQ_STREAM_IDLE_TIMEOUT);
+            let res = masquerade_write_response(
+                &cfg,
+                "POST",
+                "/upload",
+                "example.com",
+                &[],
+                &mut body_reader,
+                &mut resp_tx,
+            )
+            .await;
+            let _ = resp_tx.shutdown().await;
+            res
+        });
+
+        let hty = read_varint(&mut resp_rx).await.unwrap();
+        assert_eq!(hty, 0x01);
+        let hlen = read_varint(&mut resp_rx).await.unwrap() as usize;
+        let mut hbuf = vec![0u8; hlen];
+        resp_rx.read_exact(&mut hbuf).await.unwrap();
+        let headers = qpack_decode(&hbuf).unwrap();
+        assert_eq!(header_get(&headers, ":status"), Some("200"));
+        assert_eq!(
+            header_get(&headers, "x-recv-bytes"),
+            Some(req_total.to_string().as_str())
+        );
+        assert_eq!(header_get(&headers, "x-recv-xor"), Some("0")); // even count of 0xa5 -> xor 0
+
+        let mut got_resp: u64 = 0;
+        let mut scratch = vec![0u8; 32 * 1024];
+        while let Some(ty) = read_varint_opt(&mut resp_rx).await.unwrap() {
+            let len = read_varint(&mut resp_rx).await.unwrap();
+            let mut rem = len;
+            while rem > 0 {
+                let want = (rem as usize).min(scratch.len());
+                resp_rx.read_exact(&mut scratch[..want]).await.unwrap();
+                if ty == 0x00 {
+                    assert!(scratch[..want].iter().all(|&b| b == 0x5a));
+                    got_resp += want as u64;
+                }
+                rem -= want as u64;
+            }
+        }
+        req_feeder.await.unwrap();
+        assert!(proxy_task.await.unwrap().is_ok());
+        server.await.unwrap();
+        assert_eq!(got_resp, resp_total);
+    }
+
+    #[tokio::test]
+    async fn hy2_masquerade_proxy_https_alpn_h2_and_h1_fallback() {
+        use tokio::io::AsyncWriteExt;
+
+        // Verify production HTTPS client config advertises ALPN ["h2", "http/1.1"].
+        let prod_tls = crate::hy2_masq_h2::masquerade_https_client_config().unwrap();
+        assert_eq!(
+            prod_tls.alpn_protocols,
+            vec![b"h2".to_vec(), b"http/1.1".to_vec()]
+        );
+
+        // Self-signed test cert for localhost + 127.0.0.1.
+        let rc = rcgen::generate_simple_self_signed(vec![
+            "localhost".to_string(),
+            "127.0.0.1".to_string(),
+        ])
+        .unwrap();
+        let cert_der = rc.cert.der().clone();
+        let key_der = rustls::pki_types::PrivateKeyDer::Pkcs8(
+            rc.key_pair.serialize_der().into(),
+        );
+
+        let mut test_roots = rustls::RootCertStore::empty();
+        test_roots.add(cert_der.clone()).unwrap();
+        let mut test_client_cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
+            crate::tls_util::ring_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(test_roots)
+        .with_no_client_auth();
+        test_client_cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        let test_client_cfg = Arc::new(test_client_cfg);
+
+        // ---- Part 1: Pure H2 TLS upstream (verifies ALPN h2, pooling/reuse, >2MiB POST, >64MiB resp) ----
+        let mut h2_srv_cfg = rustls::ServerConfig::builder_with_provider(Arc::new(
+            crate::tls_util::ring_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert_der.clone()], key_der.clone_key())
+        .unwrap();
+        h2_srv_cfg.alpn_protocols = vec![b"h2".to_vec()];
+        let h2_acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(h2_srv_cfg));
+        let h2_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let h2_addr = h2_listener.local_addr().unwrap();
+        let h2_accepts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let h2_accepts_srv = h2_accepts.clone();
+
+        let h2_server = tokio::spawn(async move {
+            while let Ok((tcp, _)) = h2_listener.accept().await {
+                h2_accepts_srv.fetch_add(1, Ordering::SeqCst);
+                let acceptor = h2_acceptor.clone();
+                tokio::spawn(async move {
+                    let Ok(tls) = acceptor.accept(tcp).await else {
+                        return;
+                    };
+                    let Ok(mut conn) = h2::server::handshake(tls).await else {
+                        return;
+                    };
+                    while let Some(Ok((req, mut respond))) = conn.accept().await {
+                        tokio::spawn(async move {
+                            let path = req.uri().path().to_string();
+                            let auth = req
+                                .uri()
+                                .authority()
+                                .map(|a| a.as_str().to_string())
+                                .unwrap_or_default();
+                            let mut body = req.into_body();
+                            let mut recv_bytes: u64 = 0;
+                            while let Some(Ok(chunk)) = body.data().await {
+                                recv_bytes += chunk.len() as u64;
+                                let _ = body.flow_control().release_capacity(chunk.len());
+                            }
+                            if path == "/big" {
+                                let resp_total: u64 = 70 * 1024 * 1024;
+                                let resp = http::Response::builder()
+                                    .status(200)
+                                    .header("x-proto", "h2")
+                                    .header("x-authority", &auth)
+                                    .header("x-recv-bytes", recv_bytes.to_string())
+                                    .header("content-length", resp_total.to_string())
+                                    .body(())
+                                    .unwrap();
+                                let mut send = respond.send_response(resp, false).unwrap();
+                                let chunk = bytes::Bytes::from(vec![0x3cu8; 16 * 1024]);
+                                let mut rem = resp_total;
+                                while rem > 0 {
+                                    let want = (rem as usize).min(chunk.len());
+                                    send.reserve_capacity(want);
+                                    let avail = std::future::poll_fn(|cx| send.poll_capacity(cx))
+                                        .await
+                                        .unwrap()
+                                        .unwrap();
+                                    let take = avail.min(want);
+                                    send.send_data(chunk.slice(..take), false).unwrap();
+                                    rem -= take as u64;
+                                }
+                                send.send_data(bytes::Bytes::new(), true).unwrap();
+                            } else {
+                                let payload = format!("h2-ok|auth={auth}|recv={recv_bytes}");
+                                let resp = http::Response::builder()
+                                    .status(200)
+                                    .header("x-proto", "h2")
+                                    .header("content-length", payload.len().to_string())
+                                    .body(())
+                                    .unwrap();
+                                let mut send = respond.send_response(resp, false).unwrap();
+                                send.send_data(bytes::Bytes::from(payload), true).unwrap();
+                            }
+                        });
+                    }
+                });
+            }
+        });
+
+        let pool = crate::hy2_masq_h2::MasqH2Pool::new();
+        let h2_target =
+            parse_http_proxy_url(&format!("https://localhost:{}", h2_addr.port())).unwrap();
+        // Map target host to 127.0.0.1 for reliable local connect while keeping SNI "127.0.0.1" (in cert SAN).
+        let h2_target = Hy2ProxyTarget {
+            host: "127.0.0.1".into(),
+            authority: format!("127.0.0.1:{}", h2_addr.port()),
+            ..h2_target
+        };
+
+        // Request 1: 4 MiB POST + 70 MiB H2 response streamed over bounded duplexes.
+        let req_total: u64 = 4 * 1024 * 1024;
+        let resp_total: u64 = 70 * 1024 * 1024;
+        let (mut req_tx, mut req_rx) = tokio::io::duplex(64 * 1024);
+        let (mut resp_tx, mut resp_rx) = tokio::io::duplex(64 * 1024);
+        let feeder = tokio::spawn(async move {
+            let mut hdr = Vec::new();
+            put_varint(&mut hdr, 0x00);
+            put_varint(&mut hdr, req_total);
+            req_tx.write_all(&hdr).await.unwrap();
+            let block = vec![0x77u8; 32 * 1024];
+            let mut rem = req_total;
+            while rem > 0 {
+                let want = (rem as usize).min(block.len());
+                req_tx.write_all(&block[..want]).await.unwrap();
+                rem -= want as u64;
+            }
+            let _ = req_tx.shutdown().await;
+        });
+
+        let pool_arc = Arc::new(pool);
+        let pool_r1 = pool_arc.clone();
+        let tls_r1 = test_client_cfg.clone();
+        let target_r1 = h2_target.clone();
+        let req_headers_r1 = vec![("content-length".into(), req_total.to_string())];
+        let p1 = tokio::spawn(async move {
+            let mut body_reader = H3ReqBodyReader::new(&mut req_rx, MASQ_STREAM_IDLE_TIMEOUT);
+            let prefetched = prepare_proxy_body(&req_headers_r1, &mut body_reader)
+                .await
+                .unwrap();
+            let res = crate::hy2_masq_h2::proxy_https_dual_stack(
+                &pool_r1,
+                tls_r1,
+                &target_r1,
+                false,
+                "POST",
+                "/big",
+                "orig.example.com",
+                &req_headers_r1,
+                prefetched,
+                &mut body_reader,
+                &mut resp_tx,
+                MASQ_STREAM_IDLE_TIMEOUT,
+            )
+            .await;
+            let _ = resp_tx.shutdown().await;
+            res
+        });
+
+        let hty = read_varint(&mut resp_rx).await.unwrap();
+        assert_eq!(hty, 0x01);
+        let hlen = read_varint(&mut resp_rx).await.unwrap() as usize;
+        let mut hbuf = vec![0u8; hlen];
+        resp_rx.read_exact(&mut hbuf).await.unwrap();
+        let headers = qpack_decode(&hbuf).unwrap();
+        assert_eq!(header_get(&headers, ":status"), Some("200"));
+        assert_eq!(header_get(&headers, "x-proto"), Some("h2"));
+        assert_eq!(header_get(&headers, "x-authority"), Some("orig.example.com"));
+        assert_eq!(
+            header_get(&headers, "x-recv-bytes"),
+            Some(req_total.to_string().as_str())
+        );
+
+        let mut got_resp: u64 = 0;
+        let mut scratch = vec![0u8; 32 * 1024];
+        while let Some(ty) = read_varint_opt(&mut resp_rx).await.unwrap() {
+            let len = read_varint(&mut resp_rx).await.unwrap();
+            let mut rem = len;
+            while rem > 0 {
+                let want = (rem as usize).min(scratch.len());
+                resp_rx.read_exact(&mut scratch[..want]).await.unwrap();
+                if ty == 0x00 {
+                    assert!(scratch[..want].iter().all(|&b| b == 0x3c));
+                    got_resp += want as u64;
+                }
+                rem -= want as u64;
+            }
+        }
+        feeder.await.unwrap();
+        assert!(p1.await.unwrap().is_ok());
+        assert_eq!(got_resp, resp_total);
+
+        // Request 2 on the same pool: MUST reuse the existing H2 connection (accepts stays 1) & test rewrite_host=true.
+        let mut empty_cur = io::Cursor::new(Vec::<u8>::new());
+        let mut empty_reader = H3ReqBodyReader::new(&mut empty_cur, MASQ_STREAM_IDLE_TIMEOUT);
+        let prefetched2 = prepare_proxy_body(&[], &mut empty_reader).await.unwrap();
+        let mut out2 = Vec::new();
+        assert!(
+            crate::hy2_masq_h2::proxy_https_dual_stack(
+                &pool_arc,
+                test_client_cfg.clone(),
+                &h2_target,
+                true,
+                "GET",
+                "/reuse",
+                "orig.example.com",
+                &[],
+                prefetched2,
+                &mut empty_reader,
+                &mut out2,
+                MASQ_STREAM_IDLE_TIMEOUT,
+            )
+            .await
+            .is_ok()
+        );
+        let r2 = decode_h3_response(&out2).await;
+        assert_eq!(r2.status, 200);
+        assert_eq!(header_get(&r2.headers, "x-proto"), Some("h2"));
+        assert_eq!(
+            String::from_utf8_lossy(&r2.body),
+            format!("h2-ok|auth=127.0.0.1:{}|recv=0", h2_addr.port())
+        );
+        assert_eq!(
+            h2_accepts.load(Ordering::SeqCst),
+            1,
+            "second H2 request must reuse pooled connection"
+        );
+        assert_eq!(pool_arc.live_conn_count("127.0.0.1", h2_addr.port()), 1);
+        h2_server.abort();
+
+        // ---- Part 2: Pure HTTP/1.1 TLS upstream (verifies automatic ALPN fallback to streaming H1.1) ----
+        let mut h1_srv_cfg = rustls::ServerConfig::builder_with_provider(Arc::new(
+            crate::tls_util::ring_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert_der], key_der)
+        .unwrap();
+        h1_srv_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let h1_acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(h1_srv_cfg));
+        let h1_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let h1_addr = h1_listener.local_addr().unwrap();
+
+        let h1_server = tokio::spawn(async move {
+            let (tcp, _) = h1_listener.accept().await.unwrap();
+            let mut tls = h1_acceptor.accept(tcp).await.unwrap();
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = tls.read(&mut tmp).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+            }
+            let resp = "HTTP/1.1 200 OK\r\nContent-Length: 10\r\nX-Proto: h1\r\n\r\nh1-tls-ok!";
+            tls.write_all(resp.as_bytes()).await.unwrap();
+            let _ = tls.shutdown().await;
+        });
+
+        let h1_target = Hy2ProxyTarget {
+            https: true,
+            host: "127.0.0.1".into(),
+            port: h1_addr.port(),
+            authority: format!("127.0.0.1:{}", h1_addr.port()),
+            base_path: String::new(),
+            base_query: None,
+        };
+        let mut cur_h1 = io::Cursor::new(Vec::<u8>::new());
+        let mut reader_h1 = H3ReqBodyReader::new(&mut cur_h1, MASQ_STREAM_IDLE_TIMEOUT);
+        let prefetched_h1 = prepare_proxy_body(&[], &mut reader_h1).await.unwrap();
+        let mut out_h1 = Vec::new();
+        assert!(
+            crate::hy2_masq_h2::proxy_https_dual_stack(
+                &pool_arc,
+                test_client_cfg,
+                &h1_target,
+                true,
+                "GET",
+                "/fallback",
+                "orig.example.com",
+                &[],
+                prefetched_h1,
+                &mut reader_h1,
+                &mut out_h1,
+                MASQ_STREAM_IDLE_TIMEOUT,
+            )
+            .await
+            .is_ok()
+        );
+        h1_server.await.unwrap();
+        let r_h1 = decode_h3_response(&out_h1).await;
+        assert_eq!(r_h1.status, 200);
+        assert_eq!(header_get(&r_h1.headers, "x-proto"), Some("h1"));
+        assert_eq!(r_h1.body, b"h1-tls-ok!");
+    }
+
+    #[test]
+    fn hy2_masquerade_concurrency_env_override_and_clamp() {
+        static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _g = ENV_LOCK.lock().unwrap();
+        let _unset = EnvVarGuard::unset(MASQ_MAX_CONCURRENT_ENV);
+        assert_eq!(masquerade_max_concurrent_from_env(), 128);
+
+        {
+            let _set = EnvVarGuard::set(MASQ_MAX_CONCURRENT_ENV, "64");
+            assert_eq!(masquerade_max_concurrent_from_env(), 64);
+        }
+        {
+            let _hi = EnvVarGuard::set(MASQ_MAX_CONCURRENT_ENV, "9999");
+            assert_eq!(masquerade_max_concurrent_from_env(), 512);
+        }
+        {
+            let _bad = EnvVarGuard::set(MASQ_MAX_CONCURRENT_ENV, "0");
+            assert_eq!(masquerade_max_concurrent_from_env(), 128);
+        }
     }
 
     #[tokio::test]
