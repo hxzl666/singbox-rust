@@ -2095,35 +2095,38 @@ fn parse_hy2_hop_config(v: &Value) -> Result<Option<Hy2HopConfig>> {
         }
     }
 
+    // Always validate JSON type and Go duration format for hop_interval /
+    // hop_interval_max (mirrors upstream badoption.Duration.UnmarshalJSON),
+    // even when port hopping is not enabled.
     let raw_interval = match core::s_strict(v, "hop_interval", "hysteria2")? {
         None | Some("") => None,
         Some(s) => {
-            let d =
-                core::parse_go_duration(s).map_err(|e| anyhow!("hysteria2 hop_interval: {e}"))?;
-            if d < HY2_HOP_INTERVAL_MIN {
-                bail!("hysteria2 hop_interval ({d:?}) must be >= 5s");
-            }
-            Some(d)
+            Some(core::parse_go_duration(s).map_err(|e| anyhow!("hysteria2 hop_interval: {e}"))?)
         }
     };
     let raw_interval_max = match core::s_strict(v, "hop_interval_max", "hysteria2")? {
         None | Some("") => None,
-        Some(s) => {
-            let d = core::parse_go_duration(s)
-                .map_err(|e| anyhow!("hysteria2 hop_interval_max: {e}"))?;
-            if d < HY2_HOP_INTERVAL_MIN {
-                bail!("hysteria2 hop_interval_max ({d:?}) must be >= 5s");
-            }
-            Some(d)
-        }
+        Some(s) => Some(
+            core::parse_go_duration(s)
+                .map_err(|e| anyhow!("hysteria2 hop_interval_max: {e}"))?,
+        ),
     };
 
-    // Align with upstream sing-box v1.14.11 (`sing-quic@4e091c605615`
-    // `hysteria/hop.go:NewHopConn`):
+    // Upstream sing-box v1.14.11 (`sing-quic@4e091c605615` `hysteria2/client.go`)
+    // only invokes `hysteria.NewHopConn` when `len(serverPorts) > 0`; neither
+    // `option/hysteria2.go`, `protocol/hysteria2/outbound.go`, nor
+    // `hysteria2.NewClient` validates hop_interval / hop_interval_max bounds or
+    // pairing when port hopping is disabled.
+    if raw_ranges.is_empty() {
+        return Ok(None);
+    }
+
+    // Port hopping is enabled (`server_ports` non-empty): align with upstream
+    // `sing-quic@4e091c605615` `hysteria/hop.go:NewHopConn`:
     // - both unset -> default 30s fixed
     // - only hop_interval set -> fixed hop_interval (>= 5s)
     // - only hop_interval_max set -> error ("min and max hop interval must both be set")
-    // - both set -> error if hop_interval > hop_interval_max, else uniform in [min, max]
+    // - both set -> error if hop_interval > hop_interval_max or < 5s, else uniform in [min, max]
     let (eff_interval, eff_interval_max) = match (raw_interval, raw_interval_max) {
         (None, None) => (HY2_HOP_INTERVAL_DEFAULT, None),
         (Some(min), None) => (min, None),
@@ -2141,9 +2144,8 @@ fn parse_hy2_hop_config(v: &Value) -> Result<Option<Hy2HopConfig>> {
             (min, Some(max))
         }
     };
-
-    if raw_ranges.is_empty() {
-        return Ok(None);
+    if eff_interval < HY2_HOP_INTERVAL_MIN {
+        bail!("hysteria2 hop_interval ({eff_interval:?}) must be >= 5s");
     }
 
     Ok(Some(Hy2HopConfig::from_ranges(
@@ -16248,28 +16250,35 @@ mod tests {
             assert!(d >= Duration::from_secs(15) && d <= Duration::from_secs(45));
         }
 
-        // Without server_ports: valid hop_interval / hop_interval_max parse to None.
-        assert_eq!(
-            parse_hy2_hop_config(&serde_json::json!({
-                "hop_interval": "15s",
-                "hop_interval_max": "30s"
-            }))
-            .unwrap(),
-            None
-        );
-        assert_eq!(
-            parse_hy2_hop_config(&serde_json::json!({
-                "server_ports": "",
-                "hop_interval": "",
-                "hop_interval_max": ""
-            }))
-            .unwrap(),
-            None
-        );
-        assert_eq!(
-            parse_hy2_hop_config(&serde_json::json!({"server_ports": []})).unwrap(),
-            None
-        );
+        // Without server_ports: upstream sing-quic only invokes NewHopConn when
+        // len(serverPorts) > 0, so any syntactically valid duration combination
+        // (<5s, solo hop_interval_max, min > max, empty) parses to None.
+        for ok_disabled in [
+            serde_json::json!({"hop_interval": "15s", "hop_interval_max": "30s"}),
+            serde_json::json!({"server_ports": "", "hop_interval": "", "hop_interval_max": ""}),
+            serde_json::json!({"server_ports": []}),
+            serde_json::json!({"hop_interval": "0s"}),
+            serde_json::json!({"hop_interval": "99ms"}),
+            serde_json::json!({"hop_interval": "100ms"}),
+            serde_json::json!({"hop_interval": "1s"}),
+            serde_json::json!({"hop_interval": "4999ms"}),
+            serde_json::json!({"hop_interval_max": "0s"}),
+            serde_json::json!({"hop_interval_max": "100ms"}),
+            serde_json::json!({"hop_interval_max": "29s"}),
+            serde_json::json!({"hop_interval_max": "45s"}),
+            serde_json::json!({"hop_interval_max": "60s"}),
+            serde_json::json!({"server_ports": [], "hop_interval_max": "60s"}),
+            serde_json::json!({"hop_interval": "20s", "hop_interval_max": "10s"}),
+            serde_json::json!({"hop_interval": "3s", "hop_interval_max": "2s"}),
+            serde_json::json!({"hop_interval": "4s", "hop_interval_max": "10s"}),
+            serde_json::json!({"hop_interval": "10s", "hop_interval_max": "4s"}),
+        ] {
+            assert_eq!(
+                parse_hy2_hop_config(&ok_disabled).unwrap(),
+                None,
+                "expected None without server_ports for {ok_disabled}"
+            );
+        }
 
         // Invalid server_ports: all must fail loudly with field name.
         for bad in [
@@ -16299,66 +16308,82 @@ mod tests {
             );
         }
 
-        // Invalid hop_interval / hop_interval_max (upstream sing-box 1.14.11 NewHopConn rules).
+        // Invalid hop_interval / hop_interval_max format or type (always rejected,
+        // even without server_ports) + upstream NewHopConn bounds/pairing rules
+        // when server_ports is set.
         for (bad, expect_field) in [
-            (serde_json::json!({"hop_interval": "0s"}), "hop_interval"),
-            (serde_json::json!({"hop_interval": "99ms"}), "hop_interval"),
-            (serde_json::json!({"hop_interval": "100ms"}), "hop_interval"),
-            (serde_json::json!({"hop_interval": "1s"}), "hop_interval"),
-            (
-                serde_json::json!({"hop_interval": "4999ms"}),
-                "hop_interval",
-            ),
+            // Format / type errors rejected even without server_ports
             (serde_json::json!({"hop_interval": "-5s"}), "hop_interval"),
             (serde_json::json!({"hop_interval": "bogus"}), "hop_interval"),
             (serde_json::json!({"hop_interval": 30}), "hop_interval"),
             (
-                serde_json::json!({"hop_interval_max": "0s"}),
-                "hop_interval_max",
-            ),
-            (
-                serde_json::json!({"hop_interval_max": "99ms"}),
-                "hop_interval_max",
-            ),
-            (
-                serde_json::json!({"hop_interval_max": "100ms"}),
-                "hop_interval_max",
-            ),
-            (
-                serde_json::json!({"hop_interval_max": "4999ms"}),
+                serde_json::json!({"hop_interval_max": "-5s"}),
                 "hop_interval_max",
             ),
             (
                 serde_json::json!({"hop_interval_max": "bogus"}),
                 "hop_interval_max",
             ),
-            // hop_interval_max set without hop_interval (even when >= 5s or >= 30s)
             (
-                serde_json::json!({"hop_interval_max": "29s"}),
+                serde_json::json!({"hop_interval_max": 60}),
+                "hop_interval_max",
+            ),
+            // With server_ports: <5s rejected
+            (
+                serde_json::json!({"server_ports": ["443"], "hop_interval": "0s"}),
+                "hop_interval",
+            ),
+            (
+                serde_json::json!({"server_ports": ["443"], "hop_interval": "99ms"}),
+                "hop_interval",
+            ),
+            (
+                serde_json::json!({"server_ports": ["443"], "hop_interval": "100ms"}),
+                "hop_interval",
+            ),
+            (
+                serde_json::json!({"server_ports": ["443"], "hop_interval": "1s"}),
+                "hop_interval",
+            ),
+            (
+                serde_json::json!({"server_ports": ["443"], "hop_interval": "4999ms"}),
+                "hop_interval",
+            ),
+            // With server_ports: hop_interval_max without hop_interval (any duration)
+            (
+                serde_json::json!({"server_ports": ["443"], "hop_interval_max": "0s"}),
                 "hop_interval_max",
             ),
             (
-                serde_json::json!({"hop_interval_max": "45s"}),
+                serde_json::json!({"server_ports": ["443"], "hop_interval_max": "100ms"}),
+                "hop_interval_max",
+            ),
+            (
+                serde_json::json!({"server_ports": ["443"], "hop_interval_max": "29s"}),
+                "hop_interval_max",
+            ),
+            (
+                serde_json::json!({"server_ports": ["443"], "hop_interval_max": "45s"}),
                 "hop_interval_max",
             ),
             (
                 serde_json::json!({"server_ports": ["443"], "hop_interval_max": "60s"}),
                 "hop_interval_max",
             ),
-            // sub-5s paired with valid or invalid max
+            // With server_ports: sub-5s paired with valid or invalid max
             (
-                serde_json::json!({"hop_interval": "3s", "hop_interval_max": "2s"}),
+                serde_json::json!({"server_ports": ["443"], "hop_interval": "3s", "hop_interval_max": "2s"}),
                 "hop_interval",
             ),
             (
-                serde_json::json!({"hop_interval": "4s", "hop_interval_max": "10s"}),
+                serde_json::json!({"server_ports": ["443"], "hop_interval": "4s", "hop_interval_max": "10s"}),
                 "hop_interval",
             ),
             (
-                serde_json::json!({"hop_interval": "10s", "hop_interval_max": "4s"}),
+                serde_json::json!({"server_ports": ["443"], "hop_interval": "10s", "hop_interval_max": "4s"}),
                 "hop_interval_max",
             ),
-            // max < interval with >= 5s values
+            // With server_ports: max < interval with >= 5s values
             (
                 serde_json::json!({"server_ports": ["443"], "hop_interval": "20s", "hop_interval_max": "10s"}),
                 "hop_interval_max",
@@ -16672,6 +16697,93 @@ mod tests {
                 build_outbound(&cfg).is_err(),
                 "build_outbound must reject min={min_s:?} max={max_s:?}"
             );
+        }
+
+        // Without server_ports (omitted, "", or []): upstream sing-quic never calls
+        // NewHopConn, so valid duration strings in any range/pairing combination are
+        // accepted as None across parse, validate, and build_outbound, while malformed
+        // durations or wrong JSON types are still rejected across all paths.
+        for server_ports_val in [None, Some(serde_json::json!("")), Some(serde_json::json!([]))] {
+            let make_no_hop_cfg = |interval: Option<serde_json::Value>,
+                                   max: Option<serde_json::Value>| {
+                let mut obj = serde_json::json!({
+                    "type": "hysteria2",
+                    "tag": "hy2-no-hop",
+                    "server": "127.0.0.1",
+                    "server_port": 24443,
+                    "password": "pw",
+                    "tls": {"enabled": true, "server_name": "example.com", "insecure": true}
+                });
+                if let Some(sp) = &server_ports_val {
+                    obj["server_ports"] = sp.clone();
+                }
+                if let Some(v) = interval {
+                    obj["hop_interval"] = v;
+                }
+                if let Some(v) = max {
+                    obj["hop_interval_max"] = v;
+                }
+                obj
+            };
+
+            for (min_s, max_s) in [
+                (Some("0s"), None),
+                (Some("100ms"), None),
+                (Some("4999ms"), None),
+                (Some("5s"), None),
+                (None, Some("0s")),
+                (None, Some("100ms")),
+                (None, Some("20s")),
+                (None, Some("60s")),
+                (Some(""), Some("60s")),
+                (Some("20s"), Some("10s")),
+                (Some("6s"), Some("5s")),
+                (Some("3s"), Some("2s")),
+                (Some("4s"), Some("10s")),
+                (Some("10s"), Some("4s")),
+                (Some("30s"), Some("60s")),
+            ] {
+                let cfg = make_no_hop_cfg(
+                    min_s.map(|s| serde_json::json!(s)),
+                    max_s.map(|s| serde_json::json!(s)),
+                );
+                assert_eq!(
+                    parse_hy2_hop_config(&cfg).unwrap(),
+                    None,
+                    "no-hop parse must return Ok(None) for sp={server_ports_val:?} min={min_s:?} max={max_s:?}"
+                );
+                assert!(
+                    validate_outbound_semantics("hysteria2", &cfg).is_ok(),
+                    "no-hop validate must accept sp={server_ports_val:?} min={min_s:?} max={max_s:?}"
+                );
+                assert!(
+                    build_outbound(&cfg).is_ok(),
+                    "no-hop build_outbound must accept sp={server_ports_val:?} min={min_s:?} max={max_s:?}"
+                );
+            }
+
+            for (min_v, max_v) in [
+                (Some(serde_json::json!("-1s")), None),
+                (Some(serde_json::json!("bogus")), None),
+                (Some(serde_json::json!(30)), None),
+                (None, Some(serde_json::json!("-1s"))),
+                (None, Some(serde_json::json!("bogus"))),
+                (None, Some(serde_json::json!(60))),
+            ] {
+                let cfg = make_no_hop_cfg(min_v.clone(), max_v.clone());
+                assert!(
+                    parse_hy2_hop_config(&cfg).is_err(),
+                    "no-hop parse must reject bad format/type sp={server_ports_val:?} min={min_v:?} max={max_v:?}"
+                );
+                assert!(
+                    validate_outbound_semantics("hysteria2", &cfg).is_err(),
+                    "no-hop validate must reject bad format/type sp={server_ports_val:?} min={min_v:?} max={max_v:?}"
+                );
+                assert!(
+                    build_outbound(&cfg).is_err(),
+                    "no-hop build_outbound must reject bad format/type sp={server_ports_val:?} min={min_v:?} max={max_v:?}"
+                );
+            }
         }
     }
 

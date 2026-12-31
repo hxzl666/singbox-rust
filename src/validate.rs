@@ -4829,18 +4829,33 @@ mod tests {
             ("server_ports", json!(["443-444"])),
             ("server_ports", json!(["2080:3000", "443"])),
             ("server_ports", json!("2080:3000")),
+            // Without server_ports (port hopping disabled), upstream sing-quic
+            // never calls NewHopConn, so valid duration strings in any range or
+            // solo hop_interval_max are accepted across all paths.
+            ("hop_interval", json!("0s")),
+            ("hop_interval", json!("100ms")),
+            ("hop_interval", json!("4999ms")),
             ("hop_interval", json!("5s")),
             ("hop_interval", json!("30s")),
+            ("hop_interval_max", json!("20s")),
+            ("hop_interval_max", json!("60s")),
         ] {
             let mut cfg = hy2.clone();
             cfg["outbounds"][0][field] = value;
             assert_all_paths_agree(&cfg, true, &format!("hy2 outbound valid {field}"));
         }
-        // hop_interval_max paired with hop_interval >= 5s is valid.
-        let mut cfg = hy2.clone();
-        cfg["outbounds"][0]["hop_interval"] = json!("30s");
-        cfg["outbounds"][0]["hop_interval_max"] = json!("60s");
-        assert_all_paths_agree(&cfg, true, "hy2 outbound valid hop_interval + hop_interval_max");
+        // Without server_ports: paired hop_interval + hop_interval_max (even min > max)
+        // is accepted across all paths.
+        for (min_s, max_s, label) in [
+            ("30s", "60s", "valid pair"),
+            ("20s", "10s", "min>max without server_ports"),
+            ("4s", "10s", "sub-5s without server_ports"),
+        ] {
+            let mut cfg = hy2.clone();
+            cfg["outbounds"][0]["hop_interval"] = json!(min_s);
+            cfg["outbounds"][0]["hop_interval_max"] = json!(max_s);
+            assert_all_paths_agree(&cfg, true, &format!("hy2 outbound no-hop {label}"));
+        }
         // Outbound server_ports allows omitting server_port or setting it to 0.
         let mut cfg = hy2.clone();
         cfg["outbounds"][0]
@@ -4859,6 +4874,29 @@ mod tests {
             false,
             "hy2 outbound server_ports bad server_port type",
         );
+        // With server_ports enabled: upstream NewHopConn rules (5s floor,
+        // hop_interval_max pairing, min <= max) must agree across all paths.
+        let mut hy2_hop = hy2.clone();
+        hy2_hop["outbounds"][0]["server_ports"] = json!(["2080:3000"]);
+        for (min_s, max_s, expect_ok, label) in [
+            ("", "", true, "default 30s"),
+            ("5s", "", true, "exact 5s"),
+            ("5s", "5s", true, "5s==5s"),
+            ("30s", "60s", true, "30s..60s"),
+            ("0s", "", false, "0s rejected"),
+            ("100ms", "", false, "100ms rejected"),
+            ("4999ms", "", false, "4999ms rejected"),
+            ("", "20s", false, "solo max 20s rejected"),
+            ("", "60s", false, "solo max 60s rejected"),
+            ("20s", "10s", false, "min>max rejected"),
+            ("4s", "10s", false, "min<5s pair rejected"),
+            ("10s", "4s", false, "max<5s pair rejected"),
+        ] {
+            let mut cfg = hy2_hop.clone();
+            cfg["outbounds"][0]["hop_interval"] = json!(min_s);
+            cfg["outbounds"][0]["hop_interval_max"] = json!(max_s);
+            assert_all_paths_agree(&cfg, expect_ok, &format!("hy2 outbound hop {label}"));
+        }
         // Neither server_port nor server_ports must fail.
         let mut cfg = hy2.clone();
         cfg["outbounds"][0]
@@ -4874,12 +4912,12 @@ mod tests {
             ("server_ports", json!(["0"])),
             ("server_ports", json!(["3000:2080"])),
             ("server_ports", json!([443])),
-            ("hop_interval", json!("0s")),
-            ("hop_interval", json!("100ms")),
-            ("hop_interval", json!("4999ms")),
+            ("hop_interval", json!("-5s")),
             ("hop_interval", json!("bogus")),
-            ("hop_interval_max", json!("20s")),
-            ("hop_interval_max", json!("60s")),
+            ("hop_interval", json!(30)),
+            ("hop_interval_max", json!("-5s")),
+            ("hop_interval_max", json!("bogus")),
+            ("hop_interval_max", json!(60)),
             ("bbr_profile", json!("standard")),
             ("network", json!("tcp")),
         ] {

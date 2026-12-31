@@ -146,9 +146,13 @@ packet counting**:
   `hop_interval_max`) is wired in `src/quic_proto.rs` (`HopSocket`,
   outbound-only; inbound non-zero values loud-fail while explicit zero
   values `""`/`[]` are accepted). Interval semantics match upstream
-  `sing-box v1.14.11` (`sing-quic/hysteria.NewHopConn`): default `30s`,
-  values below `5s` rejected (not clamped), `hop_interval_max` requires
-  `hop_interval` and `hop_interval <= hop_interval_max`. Approximations
+  `sing-box v1.14.11` (`sing-quic/hysteria.NewHopConn`): when
+  `server_ports` is non-empty, default `30s`, values below `5s` rejected
+  (not clamped), `hop_interval_max` requires `hop_interval` and
+  `hop_interval <= hop_interval_max`; when `server_ports` is absent/empty,
+  only JSON type and duration format are validated (matching upstream
+  `hysteria2/client.go`, which only calls `NewHopConn` when
+  `len(serverPorts) > 0`). Approximations
   vs upstream sing-box: incoming packet source ports from the peer IP
   are rewritten back to the initial peer port so quinn does not treat
   hops as path migration (matching upstream udphop `ReadFrom`), and the
