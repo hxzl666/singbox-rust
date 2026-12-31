@@ -1849,10 +1849,13 @@ pub(crate) fn xplus_xform(key: &[u8], salt: &[u8; 16], data: &mut [u8]) {
 // ---------- Hysteria2 端口跳跃（outbound-only）----------
 
 const HY2_HOP_INTERVAL_DEFAULT: Duration = Duration::from_secs(30);
-/// Minimum hop interval clamp (matching mihomo's 5s floor; approximation
-/// relative to upstream sing-box which has no 5s floor — documented in
-/// docs/hysteria2-brutal.md and docs/FEATURE-GAP.md).
-const HY2_HOP_INTERVAL_MIN: Duration = Duration::from_secs(5);
+/// Hard anti-storm floor for `hop_interval` / `hop_interval_max` (loud-fail
+/// below 100ms in both `check` and runtime construction; no silent clamping).
+const HY2_HOP_INTERVAL_HARD_MIN: Duration = Duration::from_millis(100);
+/// Upstream `sing-box v1.14.11` (`sing-quic/hysteria.NewHopConn`) dial-time
+/// floor; intervals in `100ms..5s` are honored as a superset with a one-time
+/// warning noting the upstream difference.
+const HY2_HOP_INTERVAL_UPSTREAM_MIN: Duration = Duration::from_secs(5);
 /// Connected-peer fallback socket cap for hopping clients so EPERM
 /// fallback does not accumulate an unbounded number of fds across hops.
 const HY2_HOP_FALLBACK_MAX_PEERS: usize = 8;
@@ -1864,7 +1867,7 @@ struct Hy2HopConfig {
     ranges: Vec<(u16, u16)>,
     /// Total distinct ports across `ranges` (`>= 1`).
     total_ports: u32,
-    /// Minimum hop interval (clamped to >= 5s when parsed from config).
+    /// Minimum hop interval (`>= 100ms` when parsed from config; no 5s clamp).
     interval: Duration,
     /// Optional maximum hop interval (`>= interval`). When `Some(max)`,
     /// each hop delay is sampled uniformly from `[interval, max]`.
@@ -2037,8 +2040,8 @@ fn parse_hy2_hop_config(v: &Value) -> Result<Option<Hy2HopConfig>> {
         Some(s) => {
             let d =
                 core::parse_go_duration(s).map_err(|e| anyhow!("hysteria2 hop_interval: {e}"))?;
-            if d.is_zero() {
-                bail!("hysteria2 hop_interval must be > 0");
+            if d < HY2_HOP_INTERVAL_HARD_MIN {
+                bail!("hysteria2 hop_interval ({d:?}) must be >= 100ms");
             }
             Some(d)
         }
@@ -2048,8 +2051,8 @@ fn parse_hy2_hop_config(v: &Value) -> Result<Option<Hy2HopConfig>> {
         Some(s) => {
             let d = core::parse_go_duration(s)
                 .map_err(|e| anyhow!("hysteria2 hop_interval_max: {e}"))?;
-            if d.is_zero() {
-                bail!("hysteria2 hop_interval_max must be > 0");
+            if d < HY2_HOP_INTERVAL_HARD_MIN {
+                bail!("hysteria2 hop_interval_max ({d:?}) must be >= 100ms");
             }
             Some(d)
         }
@@ -2068,12 +2071,10 @@ fn parse_hy2_hop_config(v: &Value) -> Result<Option<Hy2HopConfig>> {
         return Ok(None);
     }
 
-    let interval = eff_raw_interval.max(HY2_HOP_INTERVAL_MIN);
-    let interval_max = raw_interval_max.map(|m| m.max(interval));
     Ok(Some(Hy2HopConfig::from_ranges(
         raw_ranges,
-        interval,
-        interval_max,
+        eff_raw_interval,
+        raw_interval_max,
     )))
 }
 
@@ -2148,6 +2149,16 @@ impl HopSocket {
         config: Hy2HopConfig,
         initial_peer: SocketAddr,
     ) -> Self {
+        if config.interval < HY2_HOP_INTERVAL_UPSTREAM_MIN {
+            static SUB_5S_WARN: std::sync::Once = std::sync::Once::new();
+            SUB_5S_WARN.call_once(|| {
+                tracing::warn!(
+                    "hysteria2: hop_interval ({:?}) is below upstream sing-box 1.14.11's 5s \
+                     dial-time floor (NewHopConn); honoring configured interval as superset",
+                    config.interval
+                );
+            });
+        }
         let now = std::time::Instant::now();
         let next_hop = now + config.next_delay();
         Self {
@@ -14197,15 +14208,15 @@ mod tests {
         .unwrap();
         assert_eq!(cfg.ranges, vec![(443, 443), (2080, 2105)]);
         assert_eq!(cfg.total_ports, 27);
-        // <5s clamped to 5s.
-        assert_eq!(cfg.interval, Duration::from_secs(5));
+        // Sub-5s (>= 100ms) is preserved without silent 5s clamping.
+        assert_eq!(cfg.interval, Duration::from_secs(1));
         assert_eq!(cfg.interval_max, Some(Duration::from_secs(10)));
         for _ in 0..100 {
             let p = cfg.pick_port(Some(443));
             assert!(cfg.contains(p));
             assert_ne!(p, 443);
             let d = cfg.next_delay();
-            assert!(d >= Duration::from_secs(5) && d <= Duration::from_secs(10));
+            assert!(d >= Duration::from_secs(1) && d <= Duration::from_secs(10));
         }
 
         // Single port set does not loop or panic when current == only port.
@@ -14217,7 +14228,7 @@ mod tests {
         assert_eq!(single.total_ports, 1);
         assert_eq!(single.pick_port(Some(443)), 443);
 
-        // Both interval and max below 5s (with interval <= max) clamp to [5s, 5s].
+        // Both interval and max below 5s (with interval <= max) preserve [2s, 4s].
         let both_small = parse_hy2_hop_config(&serde_json::json!({
             "server_ports": ["443"],
             "hop_interval": "2s",
@@ -14225,8 +14236,8 @@ mod tests {
         }))
         .unwrap()
         .unwrap();
-        assert_eq!(both_small.interval, Duration::from_secs(5));
-        assert_eq!(both_small.interval_max, Some(Duration::from_secs(5)));
+        assert_eq!(both_small.interval, Duration::from_secs(2));
+        assert_eq!(both_small.interval_max, Some(Duration::from_secs(4)));
 
         // Only hop_interval_max set -> interval defaults to 30s.
         let max_only = parse_hy2_hop_config(&serde_json::json!({
@@ -14292,11 +14303,17 @@ mod tests {
         // Invalid hop_interval / hop_interval_max.
         for (bad, expect_field) in [
             (serde_json::json!({"hop_interval": "0s"}), "hop_interval"),
+            (serde_json::json!({"hop_interval": "99ms"}), "hop_interval"),
+            (serde_json::json!({"hop_interval": "50ms"}), "hop_interval"),
             (serde_json::json!({"hop_interval": "-5s"}), "hop_interval"),
             (serde_json::json!({"hop_interval": "bogus"}), "hop_interval"),
             (serde_json::json!({"hop_interval": 30}), "hop_interval"),
             (
                 serde_json::json!({"hop_interval_max": "0s"}),
+                "hop_interval_max",
+            ),
+            (
+                serde_json::json!({"hop_interval_max": "99ms"}),
                 "hop_interval_max",
             ),
             (
@@ -14308,7 +14325,7 @@ mod tests {
                 serde_json::json!({"hop_interval_max": "29s"}),
                 "hop_interval_max",
             ),
-            // raw max < raw interval even when both < 5s clamp
+            // raw max < raw interval when both < 5s
             (
                 serde_json::json!({"hop_interval": "3s", "hop_interval_max": "2s"}),
                 "hop_interval_max",
@@ -14510,6 +14527,103 @@ mod tests {
             }
             other => panic!("unexpected poll_recv result: {other:?}"),
         }
+    }
+
+    #[test]
+    fn hy2_hop_interval_sub_5s_honored_and_sub_100ms_rejected() {
+        use quinn::AsyncUdpSocket as _;
+
+        // Exact 100ms boundary, 500ms, and 1s are all preserved verbatim.
+        for (spec, expected) in [
+            ("100ms", Duration::from_millis(100)),
+            ("500ms", Duration::from_millis(500)),
+            ("1s", Duration::from_secs(1)),
+        ] {
+            let cfg = parse_hy2_hop_config(&serde_json::json!({
+                "server_ports": ["20001:20004"],
+                "hop_interval": spec,
+            }))
+            .unwrap()
+            .unwrap();
+            assert_eq!(cfg.interval, expected, "interval {spec} must not be clamped");
+        }
+
+        // Below 100ms hard floor fails loudly in both parse and outbound validation.
+        for bad in ["99ms", "1ms", "0s", "-1s"] {
+            let cfg = serde_json::json!({
+                "type": "hysteria2",
+                "tag": "hy2-bad-hop",
+                "server": "127.0.0.1",
+                "server_ports": ["20001:20004"],
+                "hop_interval": bad,
+                "password": "pw",
+                "tls": {"enabled": true, "server_name": "example.com", "insecure": true}
+            });
+            let err = parse_hy2_hop_config(&cfg).unwrap_err().to_string();
+            assert!(
+                err.contains("hop_interval"),
+                "expected hop_interval error for {bad}, got: {err}"
+            );
+            assert!(validate_outbound_semantics("hysteria2", &cfg).is_err());
+        }
+
+        // Verify parsed sub-5s config actually hops within its configured window (150ms).
+        #[derive(Debug)]
+        struct NoopPoller;
+        impl quinn::UdpPoller for NoopPoller {
+            fn poll_writable(self: Pin<&mut Self>, _cx: &mut Context) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+        #[derive(Debug)]
+        struct RecSocket(std::sync::Mutex<Vec<SocketAddr>>);
+        impl quinn::AsyncUdpSocket for RecSocket {
+            fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn quinn::UdpPoller>> {
+                Box::pin(NoopPoller)
+            }
+            fn try_send(&self, transmit: &quinn::udp::Transmit) -> io::Result<()> {
+                self.0.lock().unwrap().push(transmit.destination);
+                Ok(())
+            }
+            fn poll_recv(
+                &self,
+                _cx: &mut Context,
+                _bufs: &mut [IoSliceMut<'_>],
+                _meta: &mut [quinn::udp::RecvMeta],
+            ) -> Poll<io::Result<usize>> {
+                Poll::Pending
+            }
+            fn local_addr(&self) -> io::Result<SocketAddr> {
+                Ok("127.0.0.1:41000".parse().unwrap())
+            }
+        }
+
+        let cfg = parse_hy2_hop_config(&serde_json::json!({
+            "server_ports": ["20001:20004"],
+            "hop_interval": "150ms",
+        }))
+        .unwrap()
+        .unwrap();
+        let initial_peer: SocketAddr = "127.0.0.1:20001".parse().unwrap();
+        let rec = Arc::new(RecSocket(std::sync::Mutex::new(Vec::new())));
+        let hop = Arc::new(HopSocket::new(rec.clone(), cfg.clone(), initial_peer));
+        let tx = quinn::udp::Transmit {
+            destination: initial_peer,
+            ecn: None,
+            contents: b"ping",
+            segment_size: None,
+            src_ip: None,
+        };
+        hop.try_send(&tx).unwrap();
+        assert_eq!(rec.0.lock().unwrap()[0].port(), 20001);
+        std::thread::sleep(Duration::from_millis(200));
+        hop.try_send(&tx).unwrap();
+        let hopped_port = rec.0.lock().unwrap()[1].port();
+        assert!(cfg.contains(hopped_port));
+        assert_ne!(
+            hopped_port, 20001,
+            "parsed 150ms hop_interval must hop without being clamped to 5s"
+        );
     }
 
     #[tokio::test]
