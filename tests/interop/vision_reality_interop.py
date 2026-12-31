@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import errno
 import hashlib
 import json
 import os
@@ -806,11 +807,15 @@ class TcpWireTap:
     def _has_pending_accept_locked(self) -> bool:
         if self._stop.is_set():
             return False
-        try:
-            rlist, _, _ = select.select([self.srv], [], [], 0.0)
-            return bool(rlist)
-        except (OSError, ValueError):
-            return False
+        while not self._stop.is_set():
+            try:
+                rlist, _, _ = select.select([self.srv], [], [], 0.0)
+                return bool(rlist)
+            except InterruptedError:
+                continue
+            except (OSError, ValueError):
+                return False
+        return False
 
     def _drain_pending_accepts_locked(self) -> int:
         """Accept all queued connections atomically under self.lock.
@@ -821,11 +826,13 @@ class TcpWireTap:
         if self._stop.is_set():
             return 0
         accepted = 0
-        while True:
+        while not self._stop.is_set():
             try:
                 client, _ = self.srv.accept()
-            except (BlockingIOError, InterruptedError):
+            except BlockingIOError:
                 break
+            except InterruptedError:
+                continue
             except OSError:
                 break
             try:
@@ -921,6 +928,8 @@ class TcpWireTap:
                 continue
             try:
                 rlist, _, _ = select.select([self.srv, self._wake_r], [], [], 0.1)
+            except InterruptedError:
+                continue
             except (OSError, ValueError):
                 break
             if self._stop.is_set():
@@ -1102,6 +1111,33 @@ class TcpWireTap:
                 pass
         with self._idle_cond:
             self._idle_cond.notify_all()
+
+
+def wait_fallback_taps_idle(
+    name: str,
+    out_tap: TcpWireTap,
+    dst_tap: TcpWireTap,
+    idle_timeout: float,
+    quiet_sec: float = 0.05,
+) -> tuple[list[TapConnRecord], list[TapConnRecord]]:
+    """Wait for outer and dest WireTaps to settle within a single shared deadline budget."""
+    deadline = time.monotonic() + idle_timeout
+    while True:
+        rem = deadline - time.monotonic()
+        if rem <= 0 or not out_tap.wait_idle(timeout=rem, min_conns=1, quiet_sec=quiet_sec):
+            raise AssertionError(
+                f"T6[{name}] outer_tap did not settle (active/pending or zero captures) "
+                f"within {idle_timeout:.1f}s"
+            )
+        out_count = len(out_tap.all_captures())
+        rem = deadline - time.monotonic()
+        if rem <= 0 or not dst_tap.wait_idle(timeout=rem, min_conns=out_count, quiet_sec=quiet_sec):
+            raise AssertionError(
+                f"T6[{name}] dest_tap did not settle to >= {out_count} connections "
+                f"(recorded={len(dst_tap.all_captures())}) within {idle_timeout:.1f}s"
+            )
+        if out_tap.capture_count_if_idle() == out_count and dst_tap.is_idle():
+            return out_tap.all_captures(), dst_tap.all_captures()
 
 
 def match_fallback_captures(
@@ -2587,25 +2623,7 @@ class HarnessRunner:
             def check_all_fallback_conns(
                 name: str, out_tap: TcpWireTap, dst_tap: TcpWireTap, idle_timeout: float
             ) -> None:
-                deadline = time.monotonic() + idle_timeout
-                while True:
-                    rem = deadline - time.monotonic()
-                    if rem <= 0 or not out_tap.wait_idle(timeout=rem, min_conns=1, quiet_sec=0.05):
-                        raise AssertionError(
-                            f"T6[{name}] outer_tap did not settle (active/pending or zero captures) "
-                            f"after {idle_timeout:.1f}s"
-                        )
-                    out_count = len(out_tap.all_captures())
-                    dst_timeout = max(5.0, deadline - time.monotonic())
-                    if not dst_tap.wait_idle(timeout=dst_timeout, min_conns=out_count, quiet_sec=0.05):
-                        raise AssertionError(
-                            f"T6[{name}] dest_tap did not settle to >= {out_count} connections "
-                            f"(recorded={len(dst_tap.all_captures())}) after {dst_timeout:.1f}s"
-                        )
-                    if out_tap.capture_count_if_idle() == out_count and dst_tap.is_idle():
-                        break
-                out_caps = out_tap.all_captures()
-                dst_caps = dst_tap.all_captures()
+                out_caps, dst_caps = wait_fallback_taps_idle(name, out_tap, dst_tap, idle_timeout)
                 evidence[name] = match_fallback_captures(name, out_caps, dst_caps)
 
             # Triggers 1-4: real peer client (M2=Xray, M4=sing-box 1.14.11) with auth failure
@@ -2665,7 +2683,7 @@ class HarnessRunner:
                     # closed the SOCKS5 stream. Stopping cli_p triggers clean FIN drain
                     # through outer_tap -> Rust server -> dest_tap -> dest_srv.
                     cli_p.stop()
-                    check_all_fallback_conns(cname, outer_tap, dest_tap, idle_timeout=max(5.0, delay_s + 3.0))
+                    check_all_fallback_conns(cname, outer_tap, dest_tap, idle_timeout=max(5.0, delay_s + 5.0))
                 finally:
                     cli_p.stop()
                     outer_tap.close()
@@ -3587,6 +3605,72 @@ def run_selftest() -> int:
         assert len(tap_dst.all_captures()) == 1
         assert not tap_dst.wait_idle(timeout=0.12, min_conns=2), "wait_idle falsely succeeded with unmet min_conns"
 
+        # 8d) EINTR during accept drain must retry rather than falsely declaring idle (even with min_conns=0, quiet_sec=0)
+        class _EintrAcceptProxy:
+            def __init__(self, inner: socket.socket, failures: int) -> None:
+                self._inner = inner
+                self._remaining = failures
+                self.eintr_count = 0
+
+            def accept(self) -> tuple[socket.socket, Any]:
+                if self._remaining > 0:
+                    self._remaining -= 1
+                    self.eintr_count += 1
+                    raise InterruptedError(errno.EINTR, "simulated EINTR on accept")
+                return self._inner.accept()
+
+            def fileno(self) -> int:
+                return self._inner.fileno()
+
+            def __getattr__(self, item: str) -> Any:
+                return getattr(self._inner, item)
+
+        tap_dst.reset_captures()
+        tap_dst._accept_pause.set()
+        eintr_reply: list[bytes] = []
+        eintr_sock = socket.create_connection(("127.0.0.1", tap_dst.port), timeout=5.0)
+        eintr_sock.settimeout(5.0)
+        eintr_sock.sendall(b"eintr-retry-race")
+        assert tap_dst._active_conns == 0 and len(tap_dst.all_captures()) == 0
+        real_srv = tap_dst.srv
+        eintr_proxy = _EintrAcceptProxy(real_srv, failures=2)
+        tap_dst.srv = eintr_proxy  # type: ignore[assignment]
+        rte = threading.Thread(target=_finish_client, args=(eintr_sock, eintr_reply), daemon=True)
+        try:
+            rte.start()
+            assert tap_dst.wait_idle(timeout=3.0, min_conns=0, quiet_sec=0.0), "wait_idle failed under EINTR"
+            rte.join(timeout=3.0)
+        finally:
+            tap_dst.srv = real_srv
+            tap_dst._accept_pause.clear()
+        assert eintr_proxy.eintr_count == 2, f"expected 2 EINTR retries, saw {eintr_proxy.eintr_count}"
+        assert eintr_reply == [b"ACK:eintr-retry-race"], f"EINTR echo mismatch: {eintr_reply!r}"
+        dc_eintr = tap_dst.all_captures()
+        assert len(dc_eintr) == 1 and bytes(dc_eintr[0].c2s) == b"eintr-retry-race" and bytes(dc_eintr[0].s2c) == b"ACK:eintr-retry-race"
+
+        # 8e) Shared deadline budget in wait_fallback_taps_idle: dest wait must NOT exceed idle_timeout
+        tap_dst.reset_captures()
+        tap_solo_out = TcpWireTap(echo_raw_port)
+        try:
+            solo_c = socket.create_connection(("127.0.0.1", tap_solo_out.port), timeout=5.0)
+            solo_c.settimeout(5.0)
+            solo_c.sendall(b"solo-out-only")
+            assert solo_c.recv(4096) == b"ACK:solo-out-only"
+            solo_c.close()
+            t_budget_start = time.monotonic()
+            budget_err: Optional[AssertionError] = None
+            try:
+                wait_fallback_taps_idle("selftest-shared-deadline", tap_solo_out, tap_dst, idle_timeout=0.35, quiet_sec=0.05)
+            except AssertionError as e:
+                budget_err = e
+            elapsed_budget = time.monotonic() - t_budget_start
+            assert budget_err is not None and "dest_tap did not settle" in str(budget_err), (
+                f"expected dest_tap timeout AssertionError, got: {budget_err!r}"
+            )
+            assert elapsed_budget < 1.5, f"wait_fallback_taps_idle exceeded shared deadline budget: {elapsed_budget:.3f}s"
+        finally:
+            tap_solo_out.close()
+
         # 9) Content-based multiset fallback pairing (order-independent, unique 1-to-1, non-empty duplex)
         def _mk_cap(c2s: bytes, s2c: bytes) -> TapConnRecord:
             return TapConnRecord(c2s=bytearray(c2s), s2c=bytearray(s2c))
@@ -3707,7 +3791,7 @@ def run_selftest() -> int:
         echo_raw_stop.set()
         echo_raw_srv.close()
     checks.append("t6_delayed_multi_attempt_wait_idle: PASS (3/3 delayed pairs matched)")
-    checks.append("t6_wait_idle_pending_accept_race: PASS (queued-out + queued-dst + delayed min_conns + neg timeout)")
+    checks.append("t6_wait_idle_pending_accept_race: PASS (queued-out + queued-dst + delayed min_conns + neg timeout + EINTR retry + shared deadline)")
     checks.append("t6_fallback_content_multiset_out_of_order: PASS (shuffled + multiset + 7 neg + live 2-tap reversed accept)")
 
     for line in checks:
