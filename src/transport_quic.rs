@@ -181,12 +181,8 @@ impl QuicTransportClient {
     }
 
     #[cfg(test)]
-    async fn cached_stable_id(&self) -> Option<usize> {
-        self.conn
-            .lock()
-            .await
-            .as_ref()
-            .map(|s| s.conn.stable_id())
+    async fn cached_conn(&self) -> Option<quinn::Connection> {
+        self.conn.lock().await.as_ref().map(|s| s.conn.clone())
     }
 }
 
@@ -482,10 +478,11 @@ mod tests {
         for t in tasks {
             t.await.expect("stream task");
         }
-        let first_id = client
-            .cached_stable_id()
+        let first_conn = client
+            .cached_conn()
             .await
             .expect("connection should be cached");
+        let first_id = first_conn.stable_id();
 
         // Another dial reuses the exact same QUIC connection.
         {
@@ -503,7 +500,7 @@ mod tests {
             assert_eq!(got, b"ping-reuse");
         }
         assert_eq!(
-            client.cached_stable_id().await,
+            client.cached_conn().await.map(|c| c.stable_id()),
             Some(first_id),
             "subsequent stream must multiplex onto the same QUIC connection"
         );
@@ -547,14 +544,27 @@ mod tests {
                 .unwrap();
             assert_eq!(got, b"after-restart");
         }
-        let second_id = client
-            .cached_stable_id()
+        // Hold `first_conn` alive across the reconnect so allocator reuse of
+        // `Arc<ConnectionInner>` cannot produce an ABA `stable_id()` collision.
+        let second_conn = client
+            .cached_conn()
             .await
             .expect("new connection should be cached");
+        let second_id = second_conn.stable_id();
+        assert!(
+            first_conn.close_reason().is_some(),
+            "evicted connection must be closed"
+        );
+        assert!(
+            second_conn.close_reason().is_none(),
+            "reconnected connection must be live"
+        );
         assert_ne!(
             first_id, second_id,
             "reconnected client must use a fresh QUIC connection"
         );
+        drop(first_conn);
+        drop(second_conn);
         ep2_handle.close(0u32.into(), b"done");
         srv2_task.abort();
         let _ = srv2_task.await;
