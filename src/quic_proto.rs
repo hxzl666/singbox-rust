@@ -8727,36 +8727,34 @@ mod tests {
 
     /// Mirrors vendored `quinn-proto` `pacing::tests::explicit_pacing_rate_ignores_window_and_zero_rtt`
     /// in the root crate so it executes offline under `cargo test --offline`, plus verifies
-    /// `last_pacing_rate` cache invalidation, sub-byte accumulation, and BBR (`None`/`Some(0)`) fallback.
+    /// EDT credit preservation across late wakeups, `last_pacing_rate` cache invalidation,
+    /// sub-byte accumulation, and BBR (`None`/`Some(0)`) fallback.
     #[test]
     fn brutal_vendored_pacer_explicit_rate_ignores_window_and_zero_rtt() {
         let mtu = 1200u16;
-        let rate = 1_200_000u64; // 1.2 MB/s (9.6 Mbps), capacity = max(2400, 2*1200) = 2400
+        let rate = 1_200_000u64; // 1.2 MB/s (9.6 Mbps), 3ms capacity = max(3600, 2*1200) = 3600
         let huge_window = u64::from(u32::MAX) + 1000;
         let now = std::time::Instant::now();
 
         let mut pacer = quinn_proto::Pacer::new(Duration::from_millis(50), 100_000, mtu, now);
-        // Drain full explicit capacity (2 packets) even with zero RTT and huge window.
-        assert_eq!(
-            pacer.delay(Duration::ZERO, mtu.into(), mtu, huge_window, Some(rate), now),
-            None
-        );
-        assert_eq!(pacer.capacity(), 2 * u64::from(mtu));
-        pacer.on_transmit(mtu);
-        assert_eq!(
-            pacer.delay(Duration::ZERO, mtu.into(), mtu, huge_window, Some(rate), now),
-            None
-        );
-        pacer.on_transmit(mtu);
+        // Drain full explicit capacity (3 packets) even with zero RTT and huge window.
+        for _ in 0..3 {
+            assert_eq!(
+                pacer.delay(Duration::ZERO, mtu.into(), mtu, huge_window, Some(rate), now),
+                None
+            );
+            assert_eq!(pacer.capacity(), 3 * u64::from(mtu));
+            pacer.on_transmit(mtu);
+        }
 
-        // Bucket empty: exact delay to refill 2400 B at 1.2 MB/s = 2ms (no 4/5 or 1.25x scaling).
+        // Bucket empty: EDT wakes as soon as the next packet (1200 B at 1.2 MB/s = 1ms) is due.
         let delay = pacer
             .delay(Duration::ZERO, mtu.into(), mtu, huge_window, Some(rate), now)
             .expect("explicit pacing_rate must pace even at zero RTT / huge window");
-        assert_eq!(delay.duration_since(now), Duration::from_millis(2));
+        assert_eq!(delay.duration_since(now), Duration::from_millis(1));
 
-        // Sub-byte interval (0.5us at 1.2 MB/s = 0.6 B -> 0 tokens) must NOT advance `prev`
-        // and discard accumulated time; calling again at +1ms must still refill 1200 B.
+        // Sub-byte interval (0.5us at 1.2 MB/s = 0.6 B -> 0 tokens) must NOT discard
+        // accumulated time; calling again at +1ms must still refill 1200 B.
         assert!(
             pacer
                 .delay(
@@ -8783,7 +8781,7 @@ mod tests {
         assert_eq!(pacer.tokens(), u64::from(mtu));
 
         // Cache invalidation on `pacing_rate` change (even when window & mtu are unchanged):
-        // 12 MB/s -> capacity = 12_000_000 * 2ms = 24_000 B; dropping back clamps tokens.
+        // 12 MB/s -> 3ms capacity = 36_000 B; dropping back clamps tokens to 3600 B.
         let fast_rate = 12_000_000u64;
         assert_eq!(
             pacer.delay(
@@ -8796,22 +8794,22 @@ mod tests {
             ),
             None
         );
-        assert_eq!(pacer.capacity(), 24_000);
-        // Refill up to 24_000 B by advancing 3ms (12 MB/s * 3ms = 36_000 -> clamped to 24_000).
+        assert_eq!(pacer.capacity(), 36_000);
+        // Refill up to 36_000 B by advancing 4ms (12 MB/s * 4ms = 48_000 -> clamped to 36_000).
         pacer.on_transmit(mtu);
         assert_eq!(
             pacer.delay(
                 Duration::ZERO,
-                24_000,
+                36_000,
                 mtu,
                 huge_window,
                 Some(fast_rate),
-                now + Duration::from_millis(4),
+                now + Duration::from_millis(5),
             ),
             None
         );
-        assert_eq!(pacer.tokens(), 24_000);
-        // Drop back to 1.2 MB/s -> capacity drops to 2400 and tokens clamp to 2400.
+        assert_eq!(pacer.tokens(), 36_000);
+        // Drop back to 1.2 MB/s -> capacity drops to 3600 and tokens clamp to 3600.
         assert_eq!(
             pacer.delay(
                 Duration::ZERO,
@@ -8819,12 +8817,12 @@ mod tests {
                 mtu,
                 huge_window,
                 Some(rate),
-                now + Duration::from_millis(4),
+                now + Duration::from_millis(5),
             ),
             None
         );
-        assert_eq!(pacer.capacity(), 2 * u64::from(mtu));
-        assert_eq!(pacer.tokens(), 2 * u64::from(mtu));
+        assert_eq!(pacer.capacity(), 3 * u64::from(mtu));
+        assert_eq!(pacer.tokens(), 3 * u64::from(mtu));
 
         // Switching back to BBR (`None` or `Some(0)`) invalidates `last_pacing_rate` and
         // restores upstream `optimal_capacity` (window * 2ms / rtt, min 10 * mtu).
@@ -8837,11 +8835,132 @@ mod tests {
                 mtu,
                 bbr_win,
                 Some(0),
-                now + Duration::from_millis(4),
+                now + Duration::from_millis(5),
             ),
             None
         );
         assert_eq!(pacer.capacity(), 80_000);
+    }
+
+    /// Mirrors vendored `quinn-proto` `pacing::tests::explicit_pacing_rate_edt_1ms_timer_wheel_with_jitter`
+    /// in the root crate so it runs under `cargo test --offline`. Simulates Tokio's 1ms timer wheel
+    /// + [0, 250us] scheduling jitter across 1/5/10/20/50 Mbps x 0/5% loss (both GSO 2*mtu and
+    /// single-packet 1*mtu), asserting steady-state wire rate in [0.98, 1.02]*rate and max 10ms
+    /// burst <= `hy2_brutal_netem.py::compute_max_10ms_burst_limit_bytes`.
+    #[test]
+    fn brutal_vendored_pacer_edt_1ms_timer_wheel_with_jitter() {
+        fn max_10ms_burst_limit_bytes(mbps: f64, loss_pct: f64, mtu: u16) -> u64 {
+            let ack_rate = (1.0 - loss_pct / 100.0).max(0.8);
+            let rate_bps_eff = (mbps * 1e6 / 8.0) / ack_rate;
+            let mtu_u64 = u64::from(mtu);
+            let pacer_cap = ((rate_bps_eff * 0.002) as u64).clamp(2 * mtu_u64, 256 * mtu_u64);
+            (pacer_cap as f64 + rate_bps_eff * 0.010 * 1.25 + (2 * mtu_u64) as f64) as u64
+        }
+
+        fn simulate_rate(mbps: f64, loss_pct: f64, mtu: u16, use_gso: bool) {
+            let ack_rate = (1.0 - loss_pct / 100.0).max(0.8);
+            let rate = ((mbps * 1e6 / 8.0) / ack_rate).round() as u64;
+            let t0 = std::time::Instant::now();
+            let mut now = t0;
+            let mut pacer = quinn_proto::Pacer::new(Duration::from_millis(50), 250_000, mtu, now);
+            let sim_dur = Duration::from_secs(2);
+            let warmup = Duration::from_millis(200);
+            let mut rng: u64 = 0x9e37_79b9_7f4a_7c15
+                ^ (rate.wrapping_mul(31))
+                ^ (if use_gso { 0x55aa } else { 0xaa55 });
+
+            let mut tx_events: Vec<(Duration, u64)> = Vec::new();
+            let mut steady_bytes: u64 = 0;
+
+            while now.duration_since(t0) < sim_dur {
+                let mut untracked: u64 = 0;
+
+                let target_wake = loop {
+                    let bytes_to_send = u64::from(mtu) + untracked;
+                    match pacer.delay(Duration::ZERO, bytes_to_send, mtu, 500_000, Some(rate), now)
+                    {
+                        None => {
+                            if untracked > 0 {
+                                pacer.on_transmit(mtu);
+                                let rel = now.duration_since(t0);
+                                if rel >= warmup {
+                                    steady_bytes += u64::from(mtu);
+                                    tx_events.push((rel, u64::from(mtu)));
+                                }
+                            }
+                            if use_gso {
+                                untracked = u64::from(mtu);
+                            } else {
+                                pacer.on_transmit(mtu);
+                                let rel = now.duration_since(t0);
+                                if rel >= warmup {
+                                    steady_bytes += u64::from(mtu);
+                                    tx_events.push((rel, u64::from(mtu)));
+                                }
+                                untracked = 0;
+                            }
+                        }
+                        Some(target_wake) => {
+                            if untracked > 0 {
+                                pacer.on_transmit(mtu);
+                                let rel = now.duration_since(t0);
+                                if rel >= warmup {
+                                    steady_bytes += u64::from(mtu);
+                                    tx_events.push((rel, u64::from(mtu)));
+                                }
+                            }
+                            break target_wake;
+                        }
+                    }
+                };
+                let target_rel_us = target_wake.duration_since(t0).as_micros() as u64;
+                let wheel_tick_us = target_rel_us.div_ceil(1000) * 1000;
+                rng = rng
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let jitter_us = (rng >> 33) % 251; // 0..=250us
+                let next_now = t0 + Duration::from_micros(wheel_tick_us + jitter_us);
+                now = next_now.max(now + Duration::from_micros(1));
+            }
+
+            let steady_dur_s = (now.duration_since(t0) - warmup).as_secs_f64();
+            let achieved_bps = steady_bytes as f64 / steady_dur_s;
+            let ratio = achieved_bps / rate as f64;
+            assert!(
+                (0.98..=1.02).contains(&ratio),
+                "EDT rate drift for {mbps}Mbps loss={loss_pct}% gso={use_gso}: achieved={achieved_bps:.0}B/s vs target={rate}B/s (ratio={ratio:.4})"
+            );
+
+            let burst_limit = max_10ms_burst_limit_bytes(mbps, loss_pct, mtu);
+            let mut max_10ms: u64 = 0;
+            let mut left = 0usize;
+            let mut win_bytes: u64 = 0;
+            for right in 0..tx_events.len() {
+                win_bytes += tx_events[right].1;
+                while tx_events[right].0.saturating_sub(tx_events[left].0)
+                    > Duration::from_millis(10)
+                {
+                    win_bytes -= tx_events[left].1;
+                    left += 1;
+                }
+                if win_bytes > max_10ms {
+                    max_10ms = win_bytes;
+                }
+            }
+            assert!(
+                max_10ms <= burst_limit,
+                "10ms burst exceeded for {mbps}Mbps loss={loss_pct}% gso={use_gso}: max_10ms={max_10ms}B > limit={burst_limit}B"
+            );
+        }
+
+        let mtu = 1452u16;
+        for mbps in [1.0, 5.0, 10.0, 20.0, 50.0] {
+            for loss_pct in [0.0, 5.0] {
+                for use_gso in [false, true] {
+                    simulate_rate(mbps, loss_pct, mtu, use_gso);
+                }
+            }
+        }
     }
 
     /// P4-1 regression: concurrent `Hy2CcState::set` must never allow a reader to observe

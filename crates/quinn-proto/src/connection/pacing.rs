@@ -19,6 +19,14 @@ pub struct Pacer {
     last_pacing_rate: Option<u64>,
     tokens: u64,
     prev: Instant,
+    /// EDT credit origin for explicit `pacing_rate` mode: virtual timestamp when the
+    /// leaky bucket was last empty. Available credit at `now` is `(now - next_send) * rate`,
+    /// clamped only when idle longer than `max_burst_time` (never reset on late wakeups).
+    /// Always `None` when using stock window/RTT pacing so BBR/Cubic behavior is untouched.
+    next_send: Option<Instant>,
+    /// Exact sub-nanosecond numerator remainder (`< rate`) carried across `on_transmit`
+    /// calls in explicit `pacing_rate` mode to prevent integer-division rate drift.
+    pacing_rem_num: u128,
 }
 
 impl Pacer {
@@ -32,6 +40,8 @@ impl Pacer {
             last_pacing_rate: None,
             tokens: capacity,
             prev: now,
+            next_send: None,
+            pacing_rem_num: 0,
         }
     }
 
@@ -47,7 +57,14 @@ impl Pacer {
 
     /// Record that a packet has been transmitted.
     pub fn on_transmit(&mut self, packet_length: u16) {
-        self.tokens = self.tokens.saturating_sub(packet_length.into())
+        self.tokens = self.tokens.saturating_sub(packet_length.into());
+        if let (Some(rate), Some(origin)) = (self.last_pacing_rate, self.next_send.as_mut()) {
+            let rate_u128 = u128::from(rate);
+            let num = u128::from(packet_length) * 1_000_000_000 + self.pacing_rem_num;
+            let advance_ns = num / rate_u128;
+            self.pacing_rem_num = num % rate_u128;
+            *origin += nanos_to_duration(advance_ns);
+        }
     }
 
     /// Return how long we need to wait before sending `bytes_to_send`
@@ -75,45 +92,104 @@ impl Pacer {
 
         if let Some(rate) = pacing_rate {
             if self.last_pacing_rate != Some(rate) || mtu != self.last_mtu {
-                self.capacity = optimal_capacity_for_rate(rate, mtu);
-                self.tokens = self.capacity.min(self.tokens);
+                let new_cap = optimal_capacity_for_rate(rate, mtu);
+                match (self.last_pacing_rate, self.next_send) {
+                    (Some(old_rate), Some(mut old_origin)) => {
+                        let old_max_burst = bytes_to_duration_floor(self.capacity, old_rate);
+                        if let Some(old_floor) = now.checked_sub(old_max_burst) {
+                            if old_origin < old_floor {
+                                old_origin = old_floor;
+                            }
+                        }
+                        if let Some(avail) = now.checked_duration_since(old_origin) {
+                            let cur_tokens =
+                                duration_to_bytes_capped(avail, old_rate, self.capacity);
+                            let preserved = cur_tokens.min(new_cap);
+                            let credit_time = bytes_to_duration_floor(preserved, rate);
+                            self.next_send = Some(now.checked_sub(credit_time).unwrap_or(now));
+                            self.tokens = preserved;
+                        } else {
+                            let deficit = old_origin.duration_since(now);
+                            let deficit_bytes =
+                                duration_to_bytes_capped(deficit, old_rate, new_cap);
+                            let deficit_time = bytes_to_duration_floor(deficit_bytes, rate);
+                            self.next_send = Some(now + deficit_time);
+                            self.tokens = 0;
+                        }
+                    }
+                    _ => {
+                        let init_tokens = self.tokens.min(new_cap);
+                        let credit_time = bytes_to_duration_floor(init_tokens, rate);
+                        self.next_send = Some(now.checked_sub(credit_time).unwrap_or(now));
+                        self.tokens = init_tokens;
+                    }
+                }
+                self.capacity = new_cap;
                 self.last_pacing_rate = Some(rate);
                 self.last_mtu = mtu;
-            }
-
-            if self.tokens >= bytes_to_send {
-                return None;
-            }
-
-            let time_elapsed = now.checked_duration_since(self.prev).unwrap_or_else(|| {
-                warn!("received a timestamp early than a previous recorded time, ignoring");
-                Default::default()
-            });
-
-            let new_tokens = (rate as f64 * time_elapsed.as_secs_f64()) as u64;
-            if new_tokens > 0 {
-                self.tokens = self.tokens.saturating_add(new_tokens).min(self.capacity);
+                self.pacing_rem_num = 0;
                 self.prev = now;
             }
 
-            if self.tokens >= bytes_to_send {
+            let max_burst_time = bytes_to_duration_floor(self.capacity, rate);
+            let origin = self
+                .next_send
+                .get_or_insert_with(|| now.checked_sub(max_burst_time).unwrap_or(now));
+            // Only clamp credit when idle longer than `max_burst_time`; normal late timer
+            // wakeups (e.g. Tokio's 1ms timer wheel + jitter) preserve all accumulated credit.
+            if let Some(floor) = now.checked_sub(max_burst_time) {
+                if *origin < floor {
+                    *origin = floor;
+                    self.pacing_rem_num = 0;
+                }
+            }
+
+            self.tokens = match now.checked_duration_since(*origin) {
+                Some(avail) => duration_to_bytes_capped(avail, rate, self.capacity),
+                None => 0,
+            };
+
+            if bytes_to_send == 0 {
                 return None;
             }
 
-            let needed = bytes_to_send.max(self.capacity) - self.tokens;
-            let delay = Duration::from_secs_f64(needed as f64 / rate as f64);
-            let base = if now >= self.prev { self.prev } else { now };
-            return Some(base + delay);
+            // Cap single-request demand at `capacity` to prevent livelock on synthetic inputs;
+            // in production `bytes_to_send = segment_size + untracked_bytes <= 2*mtu <= capacity`.
+            let effective_needed = bytes_to_send.min(self.capacity);
+            let needed_dur = bytes_to_duration_ceil(effective_needed, self.pacing_rem_num, rate);
+            let ready_at = *origin + needed_dur;
+            if ready_at <= now {
+                return None;
+            }
+            return Some(ready_at);
         }
 
-        if self.last_pacing_rate.is_some() || window != self.last_window || mtu != self.last_mtu {
+        if let Some(old_rate) = self.last_pacing_rate.take() {
+            if let Some(mut old_origin) = self.next_send.take() {
+                let old_max_burst = bytes_to_duration_floor(self.capacity, old_rate);
+                if let Some(old_floor) = now.checked_sub(old_max_burst) {
+                    if old_origin < old_floor {
+                        old_origin = old_floor;
+                    }
+                }
+                self.tokens = match now.checked_duration_since(old_origin) {
+                    Some(avail) => duration_to_bytes_capped(avail, old_rate, self.capacity),
+                    None => 0,
+                };
+            }
+            self.pacing_rem_num = 0;
+            self.prev = now;
+            self.capacity = optimal_capacity(smoothed_rtt, window, mtu);
+            self.tokens = self.capacity.min(self.tokens);
+            self.last_window = window;
+            self.last_mtu = mtu;
+        } else if window != self.last_window || mtu != self.last_mtu {
             self.capacity = optimal_capacity(smoothed_rtt, window, mtu);
 
             // Clamp the tokens
             self.tokens = self.capacity.min(self.tokens);
             self.last_window = window;
             self.last_mtu = mtu;
-            self.last_pacing_rate = None;
         }
 
         // if we can already send a packet, there is no need for delay
@@ -186,20 +262,50 @@ fn optimal_capacity(smoothed_rtt: Duration, window: u64, mtu: u16) -> u64 {
 }
 
 fn optimal_capacity_for_rate(pacing_rate: u64, mtu: u16) -> u64 {
-    let capacity = ((pacing_rate as u128 * BURST_INTERVAL_NANOS) / 1_000_000_000) as u64;
+    let capacity =
+        ((pacing_rate as u128 * EXPLICIT_BURST_INTERVAL_NANOS) / 1_000_000_000) as u64;
     let mtu = u64::from(mtu.max(1));
     // Lower bound 2*mtu guarantees `bytes_to_send` (segment_size + untracked_bytes <= 2*mtu)
     // never exceeds capacity while avoiding 10*mtu bursts at low rates.
     capacity.clamp(MIN_PACING_RATE_BURST_SIZE * mtu, MAX_BURST_SIZE * mtu)
 }
 
-/// The burst interval
+fn nanos_to_duration(ns: u128) -> Duration {
+    let secs = (ns / 1_000_000_000).min(u128::from(u64::MAX)) as u64;
+    let subsec = (ns % 1_000_000_000) as u32;
+    Duration::new(secs, subsec)
+}
+
+fn bytes_to_duration_floor(bytes: u64, rate: u64) -> Duration {
+    let ns = (u128::from(bytes) * 1_000_000_000) / u128::from(rate);
+    nanos_to_duration(ns)
+}
+
+fn bytes_to_duration_ceil(bytes: u64, rem_num: u128, rate: u64) -> Duration {
+    let rate_u128 = u128::from(rate);
+    let num = u128::from(bytes) * 1_000_000_000 + rem_num;
+    let ns = num.div_ceil(rate_u128);
+    nanos_to_duration(ns)
+}
+
+fn duration_to_bytes_capped(dur: Duration, rate: u64, cap: u64) -> u64 {
+    let bytes = dur.as_nanos().saturating_mul(u128::from(rate)) / 1_000_000_000;
+    bytes.min(u128::from(cap)) as u64
+}
+
+/// The burst interval for stock window/RTT pacing
 ///
 /// The capacity will we refilled in 4/5 of that time.
 /// 2ms is chosen here since framework timers might have 1ms precision.
 /// If kernel-level pacing is supported later a higher time here might be
 /// more applicable.
 const BURST_INTERVAL_NANOS: u128 = 2_000_000; // 2ms
+
+/// Burst credit ceiling for explicit `pacing_rate` EDT leaky bucket.
+/// 3ms accommodates Tokio's 1ms timer wheel + scheduling jitter without
+/// clipping credit while staying strictly below the 10ms burst gate limit
+/// (`3ms + 10ms < 2ms + 12.5ms + 2*mtu/rate`).
+const EXPLICIT_BURST_INTERVAL_NANOS: u128 = 3_000_000; // 3ms
 
 /// Allows some usage of GSO, and doesn't slow down the handshake.
 const MIN_BURST_SIZE: u64 = 10;
@@ -371,31 +477,30 @@ mod tests {
     #[test]
     fn explicit_pacing_rate_ignores_window_and_zero_rtt() {
         let mtu = 1200u16;
-        let rate = 1_200_000u64; // 1.2 MB/s (9.6 Mbps), capacity = max(2400, 2*1200) = 2400
+        let rate = 1_200_000u64; // 1.2 MB/s (9.6 Mbps), capacity = max(3600, 2*1200) = 3600 (3 pkts)
         let huge_window = u64::from(u32::MAX) + 1000;
         let now = Instant::now();
 
         let mut pacer = Pacer::new(Duration::from_millis(50), 100_000, mtu, now);
-        // Drain full explicit capacity (2 packets) even with zero RTT and huge window
-        assert_eq!(
-            pacer.delay(Duration::ZERO, mtu.into(), mtu, huge_window, Some(rate), now),
-            None
-        );
-        assert_eq!(pacer.capacity, 2 * u64::from(mtu));
-        pacer.on_transmit(mtu);
-        assert_eq!(
-            pacer.delay(Duration::ZERO, mtu.into(), mtu, huge_window, Some(rate), now),
-            None
-        );
-        pacer.on_transmit(mtu);
+        // Drain full explicit capacity (3 packets) even with zero RTT and huge window
+        for i in 0..3 {
+            assert_eq!(
+                pacer.delay(Duration::ZERO, mtu.into(), mtu, huge_window, Some(rate), now),
+                None,
+                "packet {i} within initial burst capacity must send immediately"
+            );
+            assert_eq!(pacer.capacity, 3 * u64::from(mtu));
+            pacer.on_transmit(mtu);
+        }
 
-        // Bucket empty: exact delay to refill 2400 B at 1.2 MB/s = 2ms (no 4/5 or 1.25x scaling)
+        // Bucket empty: EDT wakes as soon as the next packet (1200 B at 1.2 MB/s = 1ms) is due,
+        // NOT after sleeping for the entire burst capacity (3ms).
         let delay = pacer
             .delay(Duration::ZERO, mtu.into(), mtu, huge_window, Some(rate), now)
             .expect("explicit pacing_rate must pace even at zero RTT / huge window");
-        assert_eq!(delay.duration_since(now), Duration::from_millis(2));
+        assert_eq!(delay.duration_since(now), Duration::from_millis(1));
 
-        // After 1ms, 1200 B refilled -> one packet allowed immediately
+        // After 1ms, 1200 B credit accumulated -> one packet allowed immediately
         assert_eq!(
             pacer.delay(
                 Duration::ZERO,
@@ -408,5 +513,128 @@ mod tests {
             None
         );
         assert_eq!(pacer.tokens, u64::from(mtu));
+    }
+
+    #[test]
+    fn explicit_pacing_rate_edt_1ms_timer_wheel_with_jitter() {
+        // Mirrors `hy2_brutal_netem.py::compute_max_10ms_burst_limit_bytes` exactly.
+        fn max_10ms_burst_limit_bytes(mbps: f64, loss_pct: f64, mtu: u16) -> u64 {
+            let ack_rate = (1.0 - loss_pct / 100.0).max(0.8);
+            let rate_bps_eff = (mbps * 1e6 / 8.0) / ack_rate;
+            let mtu_u64 = u64::from(mtu);
+            let pacer_cap = ((rate_bps_eff * 0.002) as u64).clamp(2 * mtu_u64, 256 * mtu_u64);
+            (pacer_cap as f64 + rate_bps_eff * 0.010 * 1.25 + (2 * mtu_u64) as f64) as u64
+        }
+
+        // Deterministic PRNG for jitter in [0, 250us] + Tokio 1ms timer wheel quantization.
+        fn simulate_rate(mbps: f64, loss_pct: f64, mtu: u16, use_gso: bool) {
+            let ack_rate = (1.0 - loss_pct / 100.0).max(0.8);
+            let rate = ((mbps * 1e6 / 8.0) / ack_rate).round() as u64;
+            let t0 = Instant::now();
+            let mut now = t0;
+            let mut pacer = Pacer::new(Duration::from_millis(50), 250_000, mtu, now);
+            let sim_dur = Duration::from_secs(2);
+            let warmup = Duration::from_millis(200);
+            let mut rng: u64 = 0x9e37_79b9_7f4a_7c15
+                ^ (rate.wrapping_mul(31))
+                ^ (if use_gso { 0x55aa } else { 0xaa55 });
+
+            // Record (timestamp, bytes) of transmitted packets after warmup for 10ms window check.
+            let mut tx_events: Vec<(Duration, u64)> = Vec::new();
+            let mut steady_bytes: u64 = 0;
+
+            while now.duration_since(t0) < sim_dur {
+                let mut untracked: u64 = 0;
+
+                // Simulate quinn-proto's GSO batch loop (`connection/mod.rs:616-637`).
+                let target_wake = loop {
+                    let bytes_to_send = u64::from(mtu) + untracked;
+                    match pacer.delay(Duration::ZERO, bytes_to_send, mtu, 500_000, Some(rate), now)
+                    {
+                        None => {
+                            if untracked > 0 {
+                                pacer.on_transmit(mtu);
+                                let rel = now.duration_since(t0);
+                                if rel >= warmup {
+                                    steady_bytes += u64::from(mtu);
+                                    tx_events.push((rel, u64::from(mtu)));
+                                }
+                            }
+                            if use_gso {
+                                untracked = u64::from(mtu);
+                            } else {
+                                pacer.on_transmit(mtu);
+                                let rel = now.duration_since(t0);
+                                if rel >= warmup {
+                                    steady_bytes += u64::from(mtu);
+                                    tx_events.push((rel, u64::from(mtu)));
+                                }
+                                untracked = 0;
+                            }
+                        }
+                        Some(target_wake) => {
+                            if untracked > 0 {
+                                pacer.on_transmit(mtu);
+                                let rel = now.duration_since(t0);
+                                if rel >= warmup {
+                                    steady_bytes += u64::from(mtu);
+                                    tx_events.push((rel, u64::from(mtu)));
+                                }
+                            }
+                            break target_wake;
+                        }
+                    }
+                };
+                // Tokio 1ms timer wheel rounds wakeups up to next 1ms tick relative to t0,
+                // plus deterministic scheduling jitter in [0, 250us].
+                let target_rel_us = target_wake.duration_since(t0).as_micros() as u64;
+                let wheel_tick_us = target_rel_us.div_ceil(1000) * 1000;
+                rng = rng
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let jitter_us = (rng >> 33) % 251; // 0..=250us
+                let next_now = t0 + Duration::from_micros(wheel_tick_us + jitter_us);
+                now = next_now.max(now + Duration::from_micros(1));
+            }
+
+            let steady_dur_s = (now.duration_since(t0) - warmup).as_secs_f64();
+            let achieved_bps = steady_bytes as f64 / steady_dur_s;
+            let ratio = achieved_bps / rate as f64;
+            assert!(
+                (0.98..=1.02).contains(&ratio),
+                "EDT rate drift for {mbps}Mbps loss={loss_pct}% gso={use_gso}: achieved={achieved_bps:.0}B/s vs target={rate}B/s (ratio={ratio:.4})"
+            );
+
+            // Sliding 10ms burst check across every transmitted packet in steady state.
+            let burst_limit = max_10ms_burst_limit_bytes(mbps, loss_pct, mtu);
+            let mut max_10ms: u64 = 0;
+            let mut left = 0usize;
+            let mut win_bytes: u64 = 0;
+            for right in 0..tx_events.len() {
+                win_bytes += tx_events[right].1;
+                while tx_events[right].0.saturating_sub(tx_events[left].0)
+                    > Duration::from_millis(10)
+                {
+                    win_bytes -= tx_events[left].1;
+                    left += 1;
+                }
+                if win_bytes > max_10ms {
+                    max_10ms = win_bytes;
+                }
+            }
+            assert!(
+                max_10ms <= burst_limit,
+                "10ms burst exceeded for {mbps}Mbps loss={loss_pct}% gso={use_gso}: max_10ms={max_10ms}B > limit={burst_limit}B"
+            );
+        }
+
+        let mtu = 1452u16;
+        for mbps in [1.0, 5.0, 10.0, 20.0, 50.0] {
+            for loss_pct in [0.0, 5.0] {
+                for use_gso in [false, true] {
+                    simulate_rate(mbps, loss_pct, mtu, use_gso);
+                }
+            }
+        }
     }
 }
