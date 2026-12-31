@@ -986,8 +986,129 @@ struct PredefinedRecord {
     ip: Option<IpAddr>,
 }
 
+/// Upstream `sing-box 1.14.11` `fakeip_address["fakeip_metadata"]` wire layout:
+/// 4 length-prefixed (`u16_be`) segments:
+/// 1. `inet4_range`: `00 05 <ipv4:4B> <pfx:1B>` or unset `00 01 ff`
+/// 2. `inet6_range`: `00 11 <ipv6:16B> <pfx:1B>` or unset `00 01 ff`
+/// 3. `last_v4`: `00 04 <ipv4:4B>` or unset `00 00`
+/// 4. `last_v6`: `00 10 <ipv6:16B>` or unset `00 00`
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct FakeIpMetadata {
+    pub inet4_range: Option<(Ipv4Addr, u8)>,
+    pub inet6_range: Option<(Ipv6Addr, u8)>,
+    pub last_v4: Option<Ipv4Addr>,
+    pub last_v6: Option<Ipv6Addr>,
+}
+
+impl FakeIpMetadata {
+    pub(crate) fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(50);
+        // 1. inet4_range
+        if let Some((ip, pfx)) = self.inet4_range {
+            out.extend_from_slice(&5u16.to_be_bytes());
+            out.extend_from_slice(&ip.octets());
+            out.push(pfx);
+        } else {
+            // Go netip.Prefix{}.MarshalBinary() == [0xff]
+            out.extend_from_slice(&1u16.to_be_bytes());
+            out.push(0xff);
+        }
+        // 2. inet6_range
+        if let Some((ip, pfx)) = self.inet6_range {
+            out.extend_from_slice(&17u16.to_be_bytes());
+            out.extend_from_slice(&ip.octets());
+            out.push(pfx);
+        } else {
+            out.extend_from_slice(&1u16.to_be_bytes());
+            out.push(0xff);
+        }
+        // 3. last_v4
+        if let Some(ip) = self.last_v4 {
+            out.extend_from_slice(&4u16.to_be_bytes());
+            out.extend_from_slice(&ip.octets());
+        } else {
+            out.extend_from_slice(&0u16.to_be_bytes());
+        }
+        // 4. last_v6
+        if let Some(ip) = self.last_v6 {
+            out.extend_from_slice(&16u16.to_be_bytes());
+            out.extend_from_slice(&ip.octets());
+        } else {
+            out.extend_from_slice(&0u16.to_be_bytes());
+        }
+        out
+    }
+
+    pub(crate) fn decode(bytes: &[u8]) -> Result<Self> {
+        let mut pos = 0usize;
+        let read_seg = |p: &mut usize| -> Result<&[u8]> {
+            if *p + 2 > bytes.len() {
+                return Err(anyhow!("fakeip_metadata: truncated segment length"));
+            }
+            let len = u16::from_be_bytes([bytes[*p], bytes[*p + 1]]) as usize;
+            *p += 2;
+            if *p + len > bytes.len() {
+                return Err(anyhow!("fakeip_metadata: truncated segment payload"));
+            }
+            let seg = &bytes[*p..*p + len];
+            *p += len;
+            Ok(seg)
+        };
+        let s4 = read_seg(&mut pos)?;
+        let inet4_range = match s4.len() {
+            5 => Some((Ipv4Addr::new(s4[0], s4[1], s4[2], s4[3]), s4[4])),
+            0 => None,
+            1 if s4[0] == 0xff => None,
+            other => return Err(anyhow!("fakeip_metadata: invalid inet4_range len {other}")),
+        };
+        let s6 = read_seg(&mut pos)?;
+        let inet6_range = match s6.len() {
+            17 => {
+                let oct: [u8; 16] = s6[..16].try_into().unwrap();
+                Some((Ipv6Addr::from(oct), s6[16]))
+            }
+            0 => None,
+            1 if s6[0] == 0xff => None,
+            other => return Err(anyhow!("fakeip_metadata: invalid inet6_range len {other}")),
+        };
+        let lv4 = read_seg(&mut pos)?;
+        let last_v4 = match lv4.len() {
+            4 => Some(Ipv4Addr::new(lv4[0], lv4[1], lv4[2], lv4[3])),
+            0 => None,
+            other => return Err(anyhow!("fakeip_metadata: invalid last_v4 len {other}")),
+        };
+        let lv6 = read_seg(&mut pos)?;
+        let last_v6 = match lv6.len() {
+            16 => {
+                let oct: [u8; 16] = lv6.try_into().unwrap();
+                Some(Ipv6Addr::from(oct))
+            }
+            0 => None,
+            other => return Err(anyhow!("fakeip_metadata: invalid last_v6 len {other}")),
+        };
+        Ok(Self {
+            inet4_range,
+            inet6_range,
+            last_v4,
+            last_v6,
+        })
+    }
+
+    pub(crate) fn has_ranges(&self) -> bool {
+        self.inet4_range.is_some() || self.inet6_range.is_some()
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct FakeIpSnapshot {
+    pub metadata: FakeIpMetadata,
+    pub v4: Vec<(String, Ipv4Addr)>,
+    pub v6: Vec<(String, Ipv6Addr)>,
+}
+
 struct FakeIpPool {
     net: u32,
+    pfx: u8,
     mask: u32,
     first_host: u32,
     last_host: u32,
@@ -1006,7 +1127,10 @@ struct FakeIpState {
     order: std::collections::VecDeque<(u64, String)>,
     last_use: HashMap<String, u64>,
     use_seq: u64,
-    next_ip: u32,
+    /// Upstream cursor (`last_assigned`): initialized to `net + 1` (`first_host`),
+    /// incremented before assigning so the first allocated IP is `net + 2`
+    /// (e.g. `198.18.0.2`), matching `sing-box v1.14.11`.
+    last_assigned: u32,
 }
 
 const FAKEIP_MAX_ENTRIES: usize = 65536;
@@ -1029,6 +1153,7 @@ impl FakeIpPool {
         let (first_host, last_host) = (net.saturating_add(1), broadcast.saturating_sub(1));
         Ok(Self {
             net,
+            pfx: pfx as u8,
             mask,
             first_host,
             last_host,
@@ -1038,9 +1163,13 @@ impl FakeIpPool {
                 order: std::collections::VecDeque::new(),
                 last_use: HashMap::new(),
                 use_seq: 0,
-                next_ip: first_host,
+                last_assigned: first_host,
             }),
         })
+    }
+
+    fn cidr(&self) -> (Ipv4Addr, u8) {
+        (Ipv4Addr::from(self.net), self.pfx)
     }
 
     fn contains(&self, ip: Ipv4Addr) -> bool {
@@ -1080,18 +1209,18 @@ impl FakeIpPool {
                 }
             }
         }
-        let mut cand = st.next_ip;
+        let mut cand = if st.last_assigned >= self.last_host || st.last_assigned < self.first_host {
+            self.first_host
+        } else {
+            st.last_assigned + 1
+        };
         for _ in 0..total {
             let ip = Ipv4Addr::from(cand);
             if !st.reverse.contains_key(&ip) {
                 st.forward.insert(key.clone(), ip);
                 st.reverse.insert(ip, key.clone());
                 Self::touch(&mut st, &key);
-                st.next_ip = if cand >= self.last_host {
-                    self.first_host
-                } else {
-                    cand + 1
-                };
+                st.last_assigned = cand;
                 return Ok(ip);
             }
             cand = if cand >= self.last_host {
@@ -1125,15 +1254,32 @@ impl FakeIpPool {
             .collect()
     }
 
+    fn snapshot_typed(&self) -> (Vec<(String, Ipv4Addr)>, Ipv4Addr) {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let entries = st.forward.iter().map(|(h, &ip)| (h.clone(), ip)).collect();
+        (entries, Ipv4Addr::from(st.last_assigned))
+    }
+
     /// Restore persisted mappings that fall inside this pool and do not
     /// collide. Returns how many were restored.
     fn restore(&self, map: &HashMap<String, String>) -> usize {
+        let parsed: Vec<(String, Ipv4Addr)> = map
+            .iter()
+            .filter_map(|(h, ip_s)| ip_s.parse::<Ipv4Addr>().ok().map(|ip| (h.clone(), ip)))
+            .collect();
+        self.restore_typed(&parsed, None)
+    }
+
+    fn restore_typed(
+        &self,
+        entries: &[(String, Ipv4Addr)],
+        last_assigned: Option<Ipv4Addr>,
+    ) -> usize {
         let mut restored = 0;
+        let mut max_restored: Option<u32> = None;
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        for (host, ip_s) in map {
-            let Ok(ip) = ip_s.parse::<Ipv4Addr>() else {
-                continue;
-            };
+        for (host, ip) in entries {
+            let ip = *ip;
             if !self.contains(ip) || st.reverse.contains_key(&ip) {
                 continue;
             }
@@ -1144,9 +1290,30 @@ impl FakeIpPool {
             st.forward.insert(key.clone(), ip);
             st.reverse.insert(ip, key.clone());
             Self::touch(&mut st, &key);
+            let raw = u32::from(ip);
+            max_restored = Some(max_restored.map_or(raw, |m| m.max(raw)));
             restored += 1;
         }
+        if let Some(last) = last_assigned {
+            if self.contains(last) {
+                st.last_assigned = u32::from(last);
+            }
+        } else if let Some(max_ip) = max_restored {
+            if max_ip > st.last_assigned {
+                st.last_assigned = max_ip;
+            }
+        }
         restored
+    }
+
+    fn reset(&self) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.forward.clear();
+        st.reverse.clear();
+        st.order.clear();
+        st.last_use.clear();
+        st.use_seq = 0;
+        st.last_assigned = self.first_host;
     }
 
     fn reverse(&self, ip: Ipv4Addr) -> Option<String> {
@@ -1161,6 +1328,7 @@ impl FakeIpPool {
 
 struct FakeIpPoolV6 {
     net: u128,
+    pfx: u8,
     mask: u128,
     first_host: u128,
     last_host: u128,
@@ -1173,7 +1341,10 @@ struct FakeIpStateV6 {
     order: VecDeque<(u64, String)>,
     last_use: HashMap<String, u64>,
     use_seq: u64,
-    next_ip: u128,
+    /// Upstream cursor (`last_assigned`): initialized to `net + 1` (`first_host`),
+    /// incremented before assigning so the first allocated IP is `net + 2`
+    /// (e.g. `fc00::2`), matching `sing-box v1.14.11`.
+    last_assigned: u128,
 }
 
 impl FakeIpPoolV6 {
@@ -1198,6 +1369,7 @@ impl FakeIpPoolV6 {
         let (first_host, last_host) = (net.saturating_add(1), last.saturating_sub(1));
         Ok(Self {
             net,
+            pfx: pfx as u8,
             mask,
             first_host,
             last_host,
@@ -1207,9 +1379,13 @@ impl FakeIpPoolV6 {
                 order: VecDeque::new(),
                 last_use: HashMap::new(),
                 use_seq: 0,
-                next_ip: first_host,
+                last_assigned: first_host,
             }),
         })
+    }
+
+    fn cidr(&self) -> (Ipv6Addr, u8) {
+        (Ipv6Addr::from(self.net), self.pfx)
     }
 
     fn contains(&self, ip: Ipv6Addr) -> bool {
@@ -1250,18 +1426,18 @@ impl FakeIpPoolV6 {
             }
         }
         let max_scan = total.min(FAKEIP_MAX_ENTRIES as u128 + 1);
-        let mut cand = st.next_ip;
+        let mut cand = if st.last_assigned >= self.last_host || st.last_assigned < self.first_host {
+            self.first_host
+        } else {
+            st.last_assigned + 1
+        };
         for _ in 0..max_scan {
             let ip = Ipv6Addr::from(cand);
             if !st.reverse.contains_key(&ip) {
                 st.forward.insert(key.clone(), ip);
                 st.reverse.insert(ip, key.clone());
                 Self::touch(&mut st, &key);
-                st.next_ip = if cand >= self.last_host {
-                    self.first_host
-                } else {
-                    cand + 1
-                };
+                st.last_assigned = cand;
                 return Ok(ip);
             }
             cand = if cand >= self.last_host {
@@ -1283,6 +1459,58 @@ impl FakeIpPoolV6 {
             st.order
                 .retain(|(seq, host)| last_use.get(host) == Some(seq));
         }
+    }
+
+    fn snapshot_typed(&self) -> (Vec<(String, Ipv6Addr)>, Ipv6Addr) {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let entries = st.forward.iter().map(|(h, &ip)| (h.clone(), ip)).collect();
+        (entries, Ipv6Addr::from(st.last_assigned))
+    }
+
+    fn restore_typed(
+        &self,
+        entries: &[(String, Ipv6Addr)],
+        last_assigned: Option<Ipv6Addr>,
+    ) -> usize {
+        let mut restored = 0;
+        let mut max_restored: Option<u128> = None;
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        for (host, ip) in entries {
+            let ip = *ip;
+            if !self.contains(ip) || st.reverse.contains_key(&ip) {
+                continue;
+            }
+            let key = host.trim_end_matches('.').to_ascii_lowercase();
+            if st.forward.contains_key(&key) {
+                continue;
+            }
+            st.forward.insert(key.clone(), ip);
+            st.reverse.insert(ip, key.clone());
+            Self::touch(&mut st, &key);
+            let raw = u128::from(ip);
+            max_restored = Some(max_restored.map_or(raw, |m| m.max(raw)));
+            restored += 1;
+        }
+        if let Some(last) = last_assigned {
+            if self.contains(last) {
+                st.last_assigned = u128::from(last);
+            }
+        } else if let Some(max_ip) = max_restored {
+            if max_ip > st.last_assigned {
+                st.last_assigned = max_ip;
+            }
+        }
+        restored
+    }
+
+    fn reset(&self) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.forward.clear();
+        st.reverse.clear();
+        st.order.clear();
+        st.last_use.clear();
+        st.use_seq = 0;
+        st.last_assigned = self.first_host;
     }
 
     fn reverse(&self, ip: Ipv6Addr) -> Option<String> {
@@ -1653,6 +1881,82 @@ impl DnsClient {
             }
         }
         n
+    }
+
+    pub(crate) fn has_fakeip_server(&self) -> bool {
+        self.servers
+            .iter()
+            .any(|sv| matches!(&sv.kind, ServerKind::FakeIp { .. }))
+    }
+
+    pub(crate) fn fakeip_snapshot_typed(&self) -> FakeIpSnapshot {
+        let mut snap = FakeIpSnapshot::default();
+        for sv in &self.servers {
+            if let ServerKind::FakeIp { v4, v6 } = &sv.kind {
+                if let Some(pool) = v4 {
+                    let (entries, last) = pool.snapshot_typed();
+                    snap.metadata.inet4_range = Some(pool.cidr());
+                    snap.metadata.last_v4 = Some(last);
+                    snap.v4.extend(entries);
+                }
+                if let Some(pool) = v6 {
+                    let (entries, last) = pool.snapshot_typed();
+                    snap.metadata.inet6_range = Some(pool.cidr());
+                    snap.metadata.last_v6 = Some(last);
+                    snap.v6.extend(entries);
+                }
+            }
+        }
+        snap
+    }
+
+    /// Restore dual-stack FakeIP mappings & cursors from upstream bbolt format.
+    /// If persisted `fakeip_metadata` specifies CIDR ranges that differ from the
+    /// currently configured pools, performs an upstream `FakeIPReset` (clearing
+    /// BOTH v4 and v6 pools and returning `(0, true)`).
+    pub(crate) fn restore_fakeip_typed(&self, snap: &FakeIpSnapshot) -> (usize, bool) {
+        let mut cur_v4: Option<(Ipv4Addr, u8)> = None;
+        let mut cur_v6: Option<(Ipv6Addr, u8)> = None;
+        for sv in &self.servers {
+            if let ServerKind::FakeIp { v4, v6 } = &sv.kind {
+                if let Some(p) = v4 {
+                    cur_v4 = Some(p.cidr());
+                }
+                if let Some(p) = v6 {
+                    cur_v6 = Some(p.cidr());
+                }
+            }
+        }
+        if cur_v4.is_none() && cur_v6.is_none() {
+            return (0, false);
+        }
+        if snap.metadata.has_ranges()
+            && (snap.metadata.inet4_range != cur_v4 || snap.metadata.inet6_range != cur_v6)
+        {
+            for sv in &self.servers {
+                if let ServerKind::FakeIp { v4, v6 } = &sv.kind {
+                    if let Some(p) = v4 {
+                        p.reset();
+                    }
+                    if let Some(p) = v6 {
+                        p.reset();
+                    }
+                }
+            }
+            return (0, true);
+        }
+        let mut n = 0;
+        for sv in &self.servers {
+            if let ServerKind::FakeIp { v4, v6 } = &sv.kind {
+                if let Some(p) = v4 {
+                    n += p.restore_typed(&snap.v4, snap.metadata.last_v4);
+                }
+                if let Some(p) = v6 {
+                    n += p.restore_typed(&snap.v6, snap.metadata.last_v6);
+                }
+            }
+        }
+        (n, false)
     }
 
     /// Serialize the DNS response caches for `experimental.cache_file.store_dns`.
@@ -6802,7 +7106,7 @@ mod tests {
         let r6 = client.exchange(&q6).await.unwrap();
         assert_eq!(&r6[0..2], &[0x60, 0x01]);
         let ips6 = parse_response(&r6).unwrap();
-        let expected_v6: Ipv6Addr = "fc00::1".parse().unwrap();
+        let expected_v6: Ipv6Addr = "fc00::2".parse().unwrap();
         assert_eq!(ips6, vec![IpAddr::V6(expected_v6)]);
         assert!(client.is_fakeip(IpAddr::V6(expected_v6)));
         assert_eq!(
@@ -6822,11 +7126,11 @@ mod tests {
             .lookup_with("second.example.com", None, "prefer_ipv6")
             .await
             .unwrap();
-        assert_eq!(pref_v6[0], IpAddr::V6("fc00::2".parse().unwrap()));
-        assert_eq!(pref_v6[1], IpAddr::V4(Ipv4Addr::new(198, 18, 0, 1)));
+        assert_eq!(pref_v6[0], IpAddr::V6("fc00::3".parse().unwrap()));
+        assert_eq!(pref_v6[1], IpAddr::V4(Ipv4Addr::new(198, 18, 0, 2)));
         assert_eq!(
             client
-                .reverse_fakeip(IpAddr::V6("fc00::2".parse().unwrap()))
+                .reverse_fakeip(IpAddr::V6("fc00::3".parse().unwrap()))
                 .as_deref(),
             Some("second.example.com")
         );
@@ -7075,7 +7379,165 @@ mod tests {
         let r6 = client6.exchange(&q6).await.unwrap();
         assert_eq!(
             parse_response(&r6).unwrap(),
-            vec![IpAddr::V6("fc00::1".parse().unwrap())]
+            vec![IpAddr::V6("fc00::2".parse().unwrap())]
+        );
+    }
+
+    #[test]
+    fn fakeip_metadata_encode_decode_v4_only_v6_only_dual() {
+        // Golden hex vectors frozen from locked upstream sing-box v1.14.11:
+        // 1. v4-only (198.18.0.0/15, last_v4=198.18.0.2) -> 18B
+        let m_v4 = FakeIpMetadata {
+            inet4_range: Some((Ipv4Addr::new(198, 18, 0, 0), 15)),
+            inet6_range: None,
+            last_v4: Some(Ipv4Addr::new(198, 18, 0, 2)),
+            last_v6: None,
+        };
+        let enc_v4 = m_v4.encode();
+        assert_eq!(enc_v4.len(), 18);
+        assert_eq!(
+            hex::encode(&enc_v4),
+            "0005c61200000f0001ff0004c61200020000"
+        );
+        assert_eq!(FakeIpMetadata::decode(&enc_v4).unwrap(), m_v4);
+
+        // 2. v6-only (fc00::/18, last_v6=fc00::2) -> 42B
+        let m_v6 = FakeIpMetadata {
+            inet4_range: None,
+            inet6_range: Some(("fc00::".parse().unwrap(), 18)),
+            last_v4: None,
+            last_v6: Some("fc00::2".parse().unwrap()),
+        };
+        let enc_v6 = m_v6.encode();
+        assert_eq!(enc_v6.len(), 42);
+        assert_eq!(
+            hex::encode(&enc_v6),
+            "0001ff0011fc0000000000000000000000000000001200000010fc000000000000000000000000000002"
+        );
+        assert_eq!(FakeIpMetadata::decode(&enc_v6).unwrap(), m_v6);
+
+        // 3. dual-stack (198.18.0.0/15 + fc00::/18) -> 50B
+        let m_dual = FakeIpMetadata {
+            inet4_range: Some((Ipv4Addr::new(198, 18, 0, 0), 15)),
+            inet6_range: Some(("fc00::".parse().unwrap(), 18)),
+            last_v4: Some(Ipv4Addr::new(198, 18, 0, 2)),
+            last_v6: Some("fc00::2".parse().unwrap()),
+        };
+        let enc_dual = m_dual.encode();
+        assert_eq!(enc_dual.len(), 50);
+        assert_eq!(FakeIpMetadata::decode(&enc_dual).unwrap(), m_dual);
+    }
+
+    #[tokio::test]
+    async fn fakeip_v6_snapshot_restore_roundtrip() {
+        let cfg = json!({
+            "dns": {
+                "servers": [{
+                    "type": "fakeip",
+                    "tag": "fake",
+                    "inet4_range": "198.18.0.0/15",
+                    "inet6_range": "fc00::/18"
+                }],
+                "final": "fake"
+            }
+        });
+        let c1 = DnsClient::new(&cfg).unwrap();
+        let ips1 = c1
+            .lookup_with("alpha.test", None, "prefer_ipv6")
+            .await
+            .unwrap();
+        assert_eq!(
+            ips1,
+            vec![
+                IpAddr::V6("fc00::2".parse().unwrap()),
+                IpAddr::V4(Ipv4Addr::new(198, 18, 0, 2))
+            ]
+        );
+        let snap = c1.fakeip_snapshot_typed();
+        assert_eq!(snap.metadata.last_v4, Some(Ipv4Addr::new(198, 18, 0, 2)));
+        assert_eq!(snap.metadata.last_v6, Some("fc00::2".parse().unwrap()));
+        assert_eq!(snap.v4.len(), 1);
+        assert_eq!(snap.v6.len(), 1);
+
+        // Restore into a fresh DnsClient: existing domain keeps same v4+v6,
+        // and new domain allocates next cursor (.3 / ::3) without colliding.
+        let c2 = DnsClient::new(&cfg).unwrap();
+        let (restored, reset) = c2.restore_fakeip_typed(&snap);
+        assert_eq!(restored, 2);
+        assert!(!reset);
+        assert_eq!(
+            c2.reverse_fakeip(IpAddr::V6("fc00::2".parse().unwrap()))
+                .as_deref(),
+            Some("alpha.test")
+        );
+        assert_eq!(
+            c2.reverse_fakeip(IpAddr::V4(Ipv4Addr::new(198, 18, 0, 2)))
+                .as_deref(),
+            Some("alpha.test")
+        );
+        let ips2 = c2
+            .lookup_with("beta.test", None, "prefer_ipv6")
+            .await
+            .unwrap();
+        assert_eq!(
+            ips2,
+            vec![
+                IpAddr::V6("fc00::3".parse().unwrap()),
+                IpAddr::V4(Ipv4Addr::new(198, 18, 0, 3))
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn fakeip_cidr_change_resets_both_v4_and_v6() {
+        let cfg1 = json!({
+            "dns": {
+                "servers": [{
+                    "type": "fakeip",
+                    "tag": "fake",
+                    "inet4_range": "198.18.0.0/15",
+                    "inet6_range": "fc00::/18"
+                }],
+                "final": "fake"
+            }
+        });
+        let c1 = DnsClient::new(&cfg1).unwrap();
+        let _ = c1
+            .lookup_with("alpha.test", None, "prefer_ipv6")
+            .await
+            .unwrap();
+        let snap = c1.fakeip_snapshot_typed();
+
+        // Change ONLY inet4_range (inet6_range stays identical): upstream FakeIPReset
+        // must clear BOTH v4 and v6 mappings and reset both cursors.
+        let cfg2 = json!({
+            "dns": {
+                "servers": [{
+                    "type": "fakeip",
+                    "tag": "fake",
+                    "inet4_range": "198.19.0.0/16",
+                    "inet6_range": "fc00::/18"
+                }],
+                "final": "fake"
+            }
+        });
+        let c2 = DnsClient::new(&cfg2).unwrap();
+        let (restored, reset) = c2.restore_fakeip_typed(&snap);
+        assert_eq!(restored, 0);
+        assert!(reset, "CIDR change on v4 must trigger full v4+v6 reset");
+        assert!(c2
+            .reverse_fakeip(IpAddr::V6("fc00::2".parse().unwrap()))
+            .is_none());
+        let fresh = c2
+            .lookup_with("fresh.test", None, "prefer_ipv6")
+            .await
+            .unwrap();
+        assert_eq!(
+            fresh,
+            vec![
+                IpAddr::V6("fc00::2".parse().unwrap()),
+                IpAddr::V4(Ipv4Addr::new(198, 19, 0, 2))
+            ]
         );
     }
 

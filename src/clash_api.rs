@@ -1096,6 +1096,101 @@ impl CacheStore {
         })
     }
 
+    pub(crate) fn load_fakeip_typed(&self) -> Option<crate::dns::FakeIpSnapshot> {
+        self.with_tree(|tree| {
+            let addr_b = tree.get_bucket(b"fakeip_address");
+            let dom4_b = tree.get_bucket(b"fakeip_domain4");
+            let dom6_b = tree.get_bucket(b"fakeip_domain6");
+            if addr_b.is_none() && dom4_b.is_none() && dom6_b.is_none() {
+                return None;
+            }
+            let mut snap = crate::dns::FakeIpSnapshot::default();
+            if let Some(meta_raw) = addr_b.and_then(|b| b.get_value(b"fakeip_metadata")) {
+                match crate::dns::FakeIpMetadata::decode(meta_raw) {
+                    Ok(m) => snap.metadata = m,
+                    Err(e) => tracing::warn!("cache_file: ignored invalid fakeip_metadata: {e}"),
+                }
+            }
+            let mut seen_v4: std::collections::HashSet<String> = std::collections::HashSet::new();
+            if let Some(b) = dom4_b {
+                for (k, v) in b.iter_values() {
+                    if v.len() == 4 {
+                        if let Ok(dom) = std::str::from_utf8(k) {
+                            let d = dom.trim_end_matches('.').to_ascii_lowercase();
+                            if seen_v4.insert(d.clone()) {
+                                snap.v4.push((d, std::net::Ipv4Addr::new(v[0], v[1], v[2], v[3])));
+                            }
+                        }
+                    }
+                }
+            }
+            let mut seen_v6: std::collections::HashSet<String> = std::collections::HashSet::new();
+            if let Some(b) = dom6_b {
+                for (k, v) in b.iter_values() {
+                    if v.len() == 16 {
+                        if let Ok(dom) = std::str::from_utf8(k) {
+                            let d = dom.trim_end_matches('.').to_ascii_lowercase();
+                            if seen_v6.insert(d.clone()) {
+                                let oct: [u8; 16] = v.try_into().unwrap();
+                                snap.v6.push((d, std::net::Ipv6Addr::from(oct)));
+                            }
+                        }
+                    }
+                }
+            }
+            // Fallback: merge any raw IP->domain entries in `fakeip_address` not present in domain4/6.
+            if let Some(b) = addr_b {
+                for (k, v) in b.iter_values() {
+                    if k == b"fakeip_metadata" {
+                        continue;
+                    }
+                    let Ok(dom) = std::str::from_utf8(v) else {
+                        continue;
+                    };
+                    let d = dom.trim_end_matches('.').to_ascii_lowercase();
+                    if k.len() == 4 && seen_v4.insert(d.clone()) {
+                        snap.v4.push((d, std::net::Ipv4Addr::new(k[0], k[1], k[2], k[3])));
+                    } else if k.len() == 16 && seen_v6.insert(d.clone()) {
+                        let oct: [u8; 16] = k.try_into().unwrap();
+                        snap.v6.push((d, std::net::Ipv6Addr::from(oct)));
+                    }
+                }
+            }
+            Some(snap)
+        })
+    }
+
+    pub(crate) fn save_fakeip_typed(&self, snap: &crate::dns::FakeIpSnapshot) -> Result<()> {
+        let meta_bytes = snap.metadata.encode();
+        self.mutate_tree_and_flush(|tree| {
+            let addr_b = tree.ensure_bucket(b"fakeip_address");
+            addr_b.entries.clear();
+            addr_b.set_value(b"fakeip_metadata", meta_bytes);
+            for (dom, ip) in &snap.v4 {
+                let d = dom.trim_end_matches('.').to_ascii_lowercase();
+                addr_b.set_value(ip.octets().to_vec(), d.into_bytes());
+            }
+            for (dom, ip) in &snap.v6 {
+                let d = dom.trim_end_matches('.').to_ascii_lowercase();
+                addr_b.set_value(ip.octets().to_vec(), d.into_bytes());
+            }
+
+            let dom4_b = tree.ensure_bucket(b"fakeip_domain4");
+            dom4_b.entries.clear();
+            for (dom, ip) in &snap.v4 {
+                let d = dom.trim_end_matches('.').to_ascii_lowercase();
+                dom4_b.set_value(d.into_bytes(), ip.octets().to_vec());
+            }
+
+            let dom6_b = tree.ensure_bucket(b"fakeip_domain6");
+            dom6_b.entries.clear();
+            for (dom, ip) in &snap.v6 {
+                let d = dom.trim_end_matches('.').to_ascii_lowercase();
+                dom6_b.set_value(d.into_bytes(), ip.octets().to_vec());
+            }
+        })
+    }
+
     pub fn set_fakeip(&self, map: HashMap<String, String>) -> Result<()> {
         self.mutate_tree_and_flush(|tree| {
             // Preserve `fakeip_metadata` if already present; rewrite v4 mappings.
@@ -1732,18 +1827,34 @@ impl ClashApi {
                     }
                 }
             }
-            if compat.cache.store_fakeip && !ns.fakeip.is_empty() {
-                match &router {
-                    Some(r) => {
-                        if r.dns_client().restore_fakeip(&ns.fakeip) == 0 {
-                            tracing::warn!(
-                                "cache_file: stored fakeip mappings did not match any fakeip pool"
-                            );
+            if compat.cache.store_fakeip {
+                if let Some(snap) = store.load_fakeip_typed() {
+                    match &router {
+                        Some(r) => {
+                            let (restored, reset) = r.dns_client().restore_fakeip_typed(&snap);
+                            if reset {
+                                tracing::info!(
+                                    "cache_file: fakeip CIDR range changed; reset persisted v4/v6 fakeip mappings"
+                                );
+                                if !readonly_cache {
+                                    let fresh = r.dns_client().fakeip_snapshot_typed();
+                                    if let Err(e) = store.save_fakeip_typed(&fresh) {
+                                        tracing::warn!(
+                                            "cache_file: persist reset fakeip metadata: {e}"
+                                        );
+                                    }
+                                }
+                            } else if restored == 0 && (!snap.v4.is_empty() || !snap.v6.is_empty())
+                            {
+                                tracing::warn!(
+                                    "cache_file: stored fakeip mappings did not match any fakeip pool"
+                                );
+                            }
                         }
+                        None => tracing::warn!(
+                            "cache_file: store_fakeip set but no router wired; mappings not restored"
+                        ),
                     }
-                    None => tracing::warn!(
-                        "cache_file: store_fakeip set but no router wired; mappings not restored"
-                    ),
                 }
             }
             if compat.cache.store_dns {
@@ -1804,9 +1915,9 @@ impl ClashApi {
             let mut tick = tokio::time::interval(Duration::from_secs(30));
             loop {
                 tick.tick().await;
-                let snap = router.dns_client().fakeip_snapshot();
-                if !snap.is_empty() {
-                    let _ = store.set_fakeip(snap);
+                let snap = router.dns_client().fakeip_snapshot_typed();
+                if !snap.v4.is_empty() || !snap.v6.is_empty() {
+                    let _ = store.save_fakeip_typed(&snap);
                 }
             }
         });
@@ -1853,10 +1964,10 @@ impl ClashApi {
         let (Some(store), Some(router)) = (&self.store, &self.router) else {
             return;
         };
-        if self.compat.cache.store_fakeip {
-            let snap = router.dns_client().fakeip_snapshot();
-            if !snap.is_empty() {
-                if let Err(e) = store.set_fakeip(snap) {
+        if self.compat.cache.store_fakeip && router.dns_client().has_fakeip_server() {
+            let snap = router.dns_client().fakeip_snapshot_typed();
+            if !snap.v4.is_empty() || !snap.v6.is_empty() {
+                if let Err(e) = store.save_fakeip_typed(&snap) {
                     tracing::warn!("cache_file: flush fakeip cache: {e}");
                 }
             }
