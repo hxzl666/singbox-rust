@@ -169,7 +169,7 @@ jobs:
           INTEROP_WORKDIR: /tmp/singbox-hy2-brutal-netem
         run: |
           set -o pipefail
-          sudo -E python3 tests/interop/hy2_brutal_netem.py --strict 2>&1 | tee /tmp/hy2-brutal-netem.log
+          sudo env RUST_BIN="$RUST_BIN" UPSTREAM_BIN="$UPSTREAM_BIN" INTEROP_WORKDIR="$INTEROP_WORKDIR" python3 tests/interop/hy2_brutal_netem.py --strict 2>&1 | tee /tmp/hy2-brutal-netem.log
       - uses: actions/upload-artifact@v4
         if: always()
         with:

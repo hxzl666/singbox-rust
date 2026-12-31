@@ -785,7 +785,7 @@ def run_netem_cell(
         raise RuntimeError("tcpdump is required for phase-isolated pcap pacing/burst verification")
     tcpdump_proc = netns.exec_popen(
         netns.ns_srv,
-        [tcpdump_bin, "-i", netns.veth_srv, "-n", "-s", "96", "-w", pcap_path, "udp", "port", str(srv_port)],
+        [tcpdump_bin, "-U", "-i", netns.veth_srv, "-n", "-s", "96", "-w", pcap_path, "udp", "port", str(srv_port)],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
@@ -818,6 +818,7 @@ def run_netem_cell(
                 except subprocess.TimeoutExpired:
                     p.kill()
         if tcpdump_proc is not None and tcpdump_proc.poll() is None:
+            time.sleep(0.1)
             tcpdump_proc.send_signal(signal.SIGINT)
             try:
                 tcpdump_proc.wait(timeout=3)
