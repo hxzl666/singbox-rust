@@ -24,8 +24,13 @@ pub struct Pacer {
     /// clamped only when idle longer than `max_burst_time` (never reset on late wakeups).
     /// Always `None` when using stock window/RTT pacing so BBR/Cubic behavior is untouched.
     next_send: Option<Instant>,
-    /// Exact sub-nanosecond numerator remainder (`< rate`) carried across `on_transmit`
-    /// calls in explicit `pacing_rate` mode to prevent integer-division rate drift.
+    /// Exact sub-nanosecond numerator remainder (`0 <= pacing_rem_num < rate`) representing
+    /// the fractional nanosecond part of the exact virtual credit origin:
+    ///   `exact_origin_ns = origin_ns + pacing_rem_num / rate`.
+    /// Because `on_transmit` floors `origin` to integer ns, `origin` trails `exact_origin`
+    /// by `pacing_rem_num / rate` ns; therefore `delay(B)` requires
+    ///   `now >= exact_origin + B * 1e9 / rate = origin + (B * 1e9 + pacing_rem_num) / rate`,
+    /// i.e., `ready_at = origin + ceil((B * 1e9 + pacing_rem_num) / rate)`.
     pacing_rem_num: u128,
 }
 
@@ -281,6 +286,8 @@ fn bytes_to_duration_floor(bytes: u64, rate: u64) -> Duration {
     nanos_to_duration(ns)
 }
 
+/// Computes `ceil((bytes * 1e9 + rem_num) / rate)` where `rem_num` is the fractional
+/// nanosecond numerator (`< rate`) already owed on `exact_origin = origin + rem_num / rate`.
 fn bytes_to_duration_ceil(bytes: u64, rem_num: u128, rate: u64) -> Duration {
     let rate_u128 = u128::from(rate);
     let num = u128::from(bytes) * 1_000_000_000 + rem_num;
@@ -634,6 +641,68 @@ mod tests {
                 for use_gso in [false, true] {
                     simulate_rate(mbps, loss_pct, mtu, use_gso);
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn explicit_pacing_rate_exact_subnanosecond_remainder() {
+        // Verify `exact_origin = origin + pacing_rem_num / rate` matches exact rational
+        // arithmetic `ceil(total_bytes * 1e9 / rate)` on every packet, including:
+        // 1) `rate = 3 B/s` (1e9 / 3 = 333_333_333 + 1/3 ns/byte, non-zero remainder every step)
+        // 2) `rate = 7_000_003 B/s` (prime rate with long-term drift check over 10_000 packets)
+        // 3) `rate = 10_000_000_000 B/s` (10 B/ns: after 9x1B, rem_num = 9e9 > 1*1e9, proving
+        //    addition is required and subtraction would underflow).
+        for (rate, pkt_len, count) in [
+            (3u64, 1u16, 12u64),
+            (7_000_003u64, 1200u16, 10_000u64),
+            (10_000_000_000u64, 1u16, 25u64),
+        ] {
+            let t0 = Instant::now();
+            let mut now = t0;
+            let mut pacer = Pacer::new(Duration::from_millis(50), 100_000, pkt_len, now);
+            // Force zero initial tokens so bucket starts empty at `origin = t0`.
+            pacer.tokens = 0;
+            assert!(pacer
+                .delay(Duration::ZERO, 0, pkt_len, 100_000, Some(rate), now)
+                .is_none());
+            assert_eq!(pacer.next_send, Some(t0));
+            assert_eq!(pacer.pacing_rem_num, 0);
+
+            for i in 1..=count {
+                let exact_ready_ns =
+                    (u128::from(i) * u128::from(pkt_len) * 1_000_000_000).div_ceil(u128::from(rate));
+                let exact_ready = t0 + nanos_to_duration(exact_ready_ns);
+                let got = pacer.delay(
+                    Duration::ZERO,
+                    u64::from(pkt_len),
+                    pkt_len,
+                    100_000,
+                    Some(rate),
+                    now,
+                );
+                if exact_ready > now {
+                    assert_eq!(
+                        got,
+                        Some(exact_ready),
+                        "rate={rate} pkt={i}: EDT wakeup diverged from exact rational ceil"
+                    );
+                    now = exact_ready;
+                    assert_eq!(
+                        pacer.delay(
+                            Duration::ZERO,
+                            u64::from(pkt_len),
+                            pkt_len,
+                            100_000,
+                            Some(rate),
+                            now,
+                        ),
+                        None
+                    );
+                } else {
+                    assert_eq!(got, None);
+                }
+                pacer.on_transmit(pkt_len);
             }
         }
     }

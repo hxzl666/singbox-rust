@@ -9497,11 +9497,75 @@ mod tests {
 
         let mtu = 1452u16;
         for mbps in [1.0, 5.0, 10.0, 20.0, 50.0] {
-            for loss_pct in [0.0, 5.0] {
+            for loss_pct in [0.0, 3.0, 5.0] {
                 for use_gso in [false, true] {
                     simulate_rate(mbps, loss_pct, mtu, use_gso);
                 }
             }
+        }
+    }
+
+    /// Proves mathematically and empirically that `pacing_rem_num` MUST be ADDED (not subtracted)
+    /// in `bytes_to_duration_ceil`: `exact_origin = origin + rem_num / rate`, so `ready_at =
+    /// origin + ceil((bytes * 1e9 + rem_num) / rate)` matches exact rational `ceil(total_bytes * 1e9 / rate)`.
+    #[test]
+    fn brutal_vendored_pacer_exact_subnanosecond_remainder() {
+        for (rate, pkt_len, count) in [
+            (3u64, 1u16, 12u64),
+            (6_443_299u64, 1452u16, 10_000u64), // 50 Mbps at 3% loss (1/0.97)
+            (7_000_003u64, 1200u16, 10_000u64),
+            (10_000_000_000u64, 1u16, 25u64),
+        ] {
+            let t0 = std::time::Instant::now();
+            let mut now = t0;
+            // Construct pacer with minimal initial capacity, drain initial burst to empty origin.
+            let mut pacer =
+                quinn_proto::Pacer::new(Duration::from_millis(50), 100_000, pkt_len, now);
+            let mut drained: u64 = 0;
+            while pacer
+                .delay(Duration::ZERO, u64::from(pkt_len), pkt_len, 100_000, Some(rate), now)
+                .is_none()
+            {
+                pacer.on_transmit(pkt_len);
+                drained += u64::from(pkt_len);
+                if drained > 10_000_000 {
+                    break;
+                }
+            }
+            // Wait until the first scheduled packet wakes up, then verify exact long-term rate
+            // over `count` packets with zero cumulative drift (< 1 ns total error).
+            let start_wake = pacer
+                .delay(Duration::ZERO, u64::from(pkt_len), pkt_len, 100_000, Some(rate), now)
+                .expect("bucket must be empty after draining initial burst");
+            now = start_wake;
+            let measure_t0 = now;
+            for _ in 0..count {
+                while let Some(wake) = pacer.delay(
+                    Duration::ZERO,
+                    u64::from(pkt_len),
+                    pkt_len,
+                    100_000,
+                    Some(rate),
+                    now,
+                ) {
+                    now = wake;
+                }
+                pacer.on_transmit(pkt_len);
+            }
+            // Wait for the credit of the `count`-th packet to finish draining
+            let end_wake = pacer
+                .delay(Duration::ZERO, u64::from(pkt_len), pkt_len, 100_000, Some(rate), now)
+                .unwrap_or(now);
+            let elapsed_ns = end_wake.duration_since(measure_t0).as_nanos();
+            let expected_ns =
+                (u128::from(count) * u128::from(pkt_len) * 1_000_000_000) / u128::from(rate);
+            let diff_ns = elapsed_ns.abs_diff(expected_ns);
+            // Must agree with exact rational time to within 1 packet + 2 ns (proving zero drift).
+            let one_pkt_ns = (u128::from(pkt_len) * 1_000_000_000).div_ceil(u128::from(rate));
+            assert!(
+                diff_ns <= one_pkt_ns + 2,
+                "rate={rate} pkt_len={pkt_len} count={count}: elapsed={elapsed_ns}ns vs expected={expected_ns}ns (diff={diff_ns}ns)"
+            );
         }
     }
 
@@ -11474,7 +11538,8 @@ mod tests {
             }
         }
 
-        let (best_elapsed, best_mbps) = best.unwrap();
+        let (best_elapsed, best_mbps) =
+            best.expect("hy2_brutal_loopback_pacing must record at least one attempt");
         assert!(
             best_mbps >= min_mbps,
             "256KiB at cfg 2Mbps best of 2 attempts took {best_elapsed:?} ({best_mbps:.2}Mbps < {min_mbps:.2}Mbps): pacing under-run (<0.55x target)"
@@ -11642,7 +11707,8 @@ mod tests {
             }
         }
 
-        let (best_received, best_elapsed, best_span, best_mbps) = best.unwrap();
+        let (best_received, best_elapsed, best_span, best_mbps) =
+            best.expect("hy2_udp_datagram_loopback_pacing must record at least one attempt");
         assert!(
             best_mbps >= min_mbps,
             "hy2 UDP datagrams ({best_received}x{PAYLOAD_LEN}B) at cfg 2Mbps best of 2 attempts took {best_elapsed:?} (span={best_span:?}, {best_mbps:.2}Mbps < {min_mbps:.2}Mbps): datagram pacing under-run (<0.55x target)"

@@ -214,13 +214,18 @@ def parse_pcap_udp_stats(
         linktype = struct.unpack(endian + "I", ghdr[20:24])[0]
         ip_off = 14 if linktype == 1 else (16 if linktype == 113 else 0)
 
+        truncated_tail = False
         while True:
             phdr = f.read(16)
+            if not phdr:
+                break
             if len(phdr) < 16:
+                truncated_tail = True
                 break
             ts_sec, ts_sub, incl_len, orig_len = struct.unpack(endian + "IIII", phdr)
             data = f.read(incl_len)
             if len(data) < incl_len:
+                truncated_tail = True
                 break
             if len(data) < ip_off + 20:
                 continue
@@ -249,7 +254,12 @@ def parse_pcap_udp_stats(
             total_l2_bytes += orig_len
 
     if len(pkts) < 2:
-        return {"packets": len(pkts), "wire_bytes": total_quic_bytes, "l2_wire_bytes": total_l2_bytes}
+        return {
+            "packets": len(pkts),
+            "wire_bytes": total_quic_bytes,
+            "l2_wire_bytes": total_l2_bytes,
+            "truncated_tail": truncated_tail,
+        }
 
     t_start = pkts[0][0]
     t_end = pkts[-1][0]
@@ -312,6 +322,7 @@ def parse_pcap_udp_stats(
         "max_100ms_wire_mbps": round(max_100ms, 3),
         "max_10ms_burst_bytes": max_10ms_burst_bytes,
         "median_rtt_flight_bytes": median_rtt_flight,
+        "truncated_tail": truncated_tail,
     }
 
 
@@ -818,12 +829,26 @@ def run_netem_cell(
                 except subprocess.TimeoutExpired:
                     p.kill()
         if tcpdump_proc is not None and tcpdump_proc.poll() is None:
-            time.sleep(0.1)
+            # Wait for tcpdump -U pcap file size to stabilize after traffic generators exit
+            # (up to 300ms) instead of a blind fixed sleep, then stop cleanly via SIGINT.
+            prev_sz = -1
+            stable_ticks = 0
+            for _ in range(12):
+                cur_sz = os.path.getsize(pcap_path) if os.path.exists(pcap_path) else -1
+                if cur_sz > 0 and cur_sz == prev_sz:
+                    stable_ticks += 1
+                    if stable_ticks >= 2:
+                        break
+                else:
+                    stable_ticks = 0
+                prev_sz = cur_sz
+                time.sleep(0.025)
             tcpdump_proc.send_signal(signal.SIGINT)
             try:
                 tcpdump_proc.wait(timeout=3)
             except subprocess.TimeoutExpired:
                 tcpdump_proc.kill()
+                tcpdump_proc.wait(timeout=2)
         srv_log.close()
         cli_log.close()
 

@@ -446,6 +446,7 @@ def assert_vision_direct_splice(
     min_direct_large_records: int = 4,
     allow_empty_direct: bool = False,
     min_pre_splice_appdata_bytes: int = 0,
+    pre_close_inner_len: Optional[int] = None,
 ) -> dict[str, Any]:
     """Spec §2.3(1): Machine-assertable True 0x02 Direct Splice byte oracle.
 
@@ -478,7 +479,8 @@ def assert_vision_direct_splice(
            switches to direct splice for the remaining tail bytes of that same record.
     """
     inner_recs, _ = parse_tls_records(inner_wire)
-    inner_appdata = [raw for ctype, ver, raw, _s, _e in inner_recs if ctype == 23 and ver == 0x0303]
+    inner_appdata_entries = [(raw, s) for ctype, ver, raw, s, _e in inner_recs if ctype == 23 and ver == 0x0303]
+    inner_appdata = [raw for raw, _s in inner_appdata_entries]
     min_needed = min_direct_large_records if allow_empty_direct else (min_direct_large_records + 1)
     if len(inner_appdata) < min_needed:
         raise AssertionError(
@@ -505,8 +507,9 @@ def assert_vision_direct_splice(
     outer_recs, _outer_end = parse_tls_records(outer_wire)
     outer_recs_before_splice = 0
     outer_appdata_before_splice = 0
+    outer_appdata_plaintext_cap = 0
     boundary = 0
-    for ctype, _ver, _raw, start, end in outer_recs:
+    for ctype, _ver, raw, start, end in outer_recs:
         if start >= first_direct_pos:
             break
         if end > first_direct_pos:
@@ -521,6 +524,8 @@ def assert_vision_direct_splice(
         outer_recs_before_splice += 1
         if ctype == 23:
             outer_appdata_before_splice += 1
+            # Each outer TLS 1.3 appdata record has 5B header + 16B AEAD tag + 1B inner content type = 22B overhead.
+            outer_appdata_plaintext_cap += max(0, len(raw) - 22)
         boundary = end
 
     split_tail_bytes = 0
@@ -570,6 +575,16 @@ def assert_vision_direct_splice(
                 raise AssertionError(
                     f"[{direction}] Assertion 1 failed: wrapped prefix of split inner record #{first_direct_idx - 1} leaked verbatim into outer wire"
                 )
+            if outer_appdata_plaintext_cap < len(wrapped_prefix):
+                raise AssertionError(
+                    f"[{direction}] Assertion 1/3 failed: outer TLS 17 03 03 plaintext capacity before splice "
+                    f"({outer_appdata_plaintext_cap}B) < split record wrapped prefix ({len(wrapped_prefix)}B)"
+                )
+    if pre_splice_appdata_bytes > 0 and outer_appdata_plaintext_cap < pre_splice_appdata_bytes:
+        raise AssertionError(
+            f"[{direction}] Assertion 1/3 failed: outer TLS 17 03 03 plaintext capacity before splice "
+            f"({outer_appdata_plaintext_cap}B) < wrapped inner appdata ({pre_splice_appdata_bytes}B)"
+        )
     if pre_splice_appdata_bytes < min_pre_splice_appdata_bytes:
         raise AssertionError(
             f"[{direction}] Assertion 1 failed: only {pre_splice_appdata_bytes}B of inner 17 03 03 records wrapped "
@@ -577,23 +592,33 @@ def assert_vision_direct_splice(
         )
 
     # Assertion 2: all subsequent records from first_direct_idx onward must appear verbatim contiguously in order.
-    # Only a single final closing TLS 1.3 close_notify record (len <= 32) after >= min_direct_large_records
-    # large records may be absent if outer teardown closed before inner server flushed close_notify.
-    direct_slice = inner_appdata[first_direct_idx:]
+    # Only a single final TLS 1.3 close_notify record (exact unpadded wire len == 24: 5B TLS header
+    # 17 03 03 00 13 + 2B alert + 1B inner type 0x15 + 16B AEAD tag) emitted strictly after echo
+    # completion (`rec_start >= pre_close_inner_len` when provided) and after >= min_direct_large_records
+    # large records may be absent if outer teardown closed before inner peer flushed close_notify.
+    direct_slice = inner_appdata_entries[first_direct_idx:]
     cursor = first_direct_pos
     large_direct_count = 0
     matched_direct_count = 0
     skipped_trailing_close_notify = False
-    for rel_idx, rec in enumerate(direct_slice):
+    for rel_idx, (rec, rec_start) in enumerate(direct_slice):
         pos = outer_wire.find(rec, cursor)
         if pos == -1:
             is_last = rel_idx == len(direct_slice) - 1
-            if is_last and len(rec) <= 32 and large_direct_count >= min_direct_large_records:
+            is_exact_tls13_close_notify_len = len(rec) == 24
+            after_echo_close = pre_close_inner_len is None or rec_start >= pre_close_inner_len
+            if (
+                is_last
+                and is_exact_tls13_close_notify_len
+                and after_echo_close
+                and large_direct_count >= min_direct_large_records
+            ):
                 skipped_trailing_close_notify = True
                 break
             raise AssertionError(
                 f"[{direction}] Assertion 2 failed (degraded to 0x01 / double-TLS or truncated): "
-                f"direct record #{matched_direct_count} (len={len(rec)}) missing after outer offset {cursor}"
+                f"direct record #{matched_direct_count} (len={len(rec)}, inner_off={rec_start}, "
+                f"pre_close={pre_close_inner_len}) missing after outer offset {cursor}"
             )
         if matched_direct_count > 0 and pos != cursor:
             raise AssertionError(
@@ -797,6 +822,13 @@ class TcpWireTap:
     def has_captures(self) -> bool:
         with self.lock:
             return bool(self.conns)
+
+    def snapshot_latest_lengths(self) -> tuple[int, int]:
+        with self.lock:
+            if not self.conns:
+                return (0, 0)
+            rec = self.conns[-1]
+            return (len(rec.c2s), len(rec.s2c))
 
     def first_capture(self) -> TapConnRecord:
         with self.lock:
@@ -1646,6 +1678,7 @@ def run_inner_tls13_echo(
     chunk_sizes: Optional[list[int]] = None,
     half_close_after_send: bool = False,
     wait_server_eof: bool = False,
+    before_close_cb: Optional[Any] = None,
 ) -> dict[str, Any]:
     """Open inner TLS 1.3 through SOCKS5, send structured chunks via single-threaded select, verify SHA-256."""
     raw = socks5_connect(socks_port, "127.0.0.1", target_port, timeout=30.0)
@@ -1758,6 +1791,8 @@ def run_inner_tls13_echo(
                 select.select(rlist, wlist, [], sel_timeout)
             else:
                 time.sleep(min(sel_timeout, 0.01))
+        if before_close_cb is not None:
+            before_close_cb()
     finally:
         try:
             tls.close()
@@ -1951,6 +1986,7 @@ class HarnessRunner:
             for label, tap_obj, first_sz, c2s_allow_empty, s2c_allow_empty, c2s_min_pre, s2c_min_pre in subcases:
                 tap_obj.reset_captures()
                 outer_tap.reset_captures()
+                pre_close_lens: list[tuple[int, int]] = []
                 echo_res = run_inner_tls13_echo(
                     socks,
                     tap_obj.port,
@@ -1958,16 +1994,19 @@ class HarnessRunner:
                     first_sz,
                     4 * 1024 * 1024,
                     chunk_sizes=[8192, 16384, 8192, 16384],
+                    before_close_cb=lambda: pre_close_lens.append(tap_obj.snapshot_latest_lengths()),
                 )
                 time.sleep(0.1)
                 in_cap = tap_obj.latest_capture()
                 out_cap = outer_tap.latest_capture()
+                pre_c2s, pre_s2c = pre_close_lens[-1] if pre_close_lens else (None, None)
                 c2s_oracle = assert_vision_direct_splice(
                     bytes(in_cap.c2s),
                     bytes(out_cap.c2s),
                     f"{label}-c2s",
                     allow_empty_direct=c2s_allow_empty,
                     min_pre_splice_appdata_bytes=c2s_min_pre,
+                    pre_close_inner_len=pre_c2s,
                 )
                 s2c_oracle = assert_vision_direct_splice(
                     bytes(in_cap.s2c),
@@ -1975,6 +2014,7 @@ class HarnessRunner:
                     f"{label}-s2c",
                     allow_empty_direct=s2c_allow_empty,
                     min_pre_splice_appdata_bytes=s2c_min_pre,
+                    pre_close_inner_len=pre_s2c,
                 )
                 if c2s_oracle["first_direct_idx"] == 0 and s2c_oracle["first_direct_idx"] == 0:
                     raise AssertionError(
@@ -2046,6 +2086,7 @@ class HarnessRunner:
             for off in range(0, len(cli_payload), 4096):
                 tls.sendall(cli_payload[off : off + 4096])
             got_echo = _recv_exact(tls, len(cli_payload))
+            pre_c2s_a, pre_s2c_a = sf_tap.snapshot_latest_lengths()
             tls.close()
             if got_echo != cli_payload:
                 raise AssertionError(f"T2 Scene A echo mismatch: {len(got_echo)}/{len(cli_payload)}")
@@ -2059,6 +2100,7 @@ class HarnessRunner:
                 "T2A-s2c",
                 min_direct_large_records=4,
                 allow_empty_direct=False,
+                pre_close_inner_len=pre_s2c_a,
             )
             c2s_a = assert_vision_direct_splice(
                 bytes(in_cap.c2s),
@@ -2066,6 +2108,7 @@ class HarnessRunner:
                 "T2A-c2s",
                 min_direct_large_records=4,
                 allow_empty_direct=True,
+                pre_close_inner_len=pre_c2s_a,
             )
 
             # Scene B: half-close (TCP FIN) and verify outer wire carries ZERO 0x15 (close_notify)
@@ -2075,6 +2118,7 @@ class HarnessRunner:
             # 64 KiB -> Rust server propagates FIN via poll_shutdown_raw -> client reads EOF.
             echo_tap.reset_captures()
             outer_tap.reset_captures()
+            pre_close_b: list[tuple[int, int]] = []
             hc_res = run_inner_tls13_echo(
                 socks,
                 echo_tap.port,
@@ -2084,18 +2128,21 @@ class HarnessRunner:
                 chunk_sizes=[4096, 8192],
                 half_close_after_send=not is_m4_server_half_close,
                 wait_server_eof=is_m4_server_half_close,
+                before_close_cb=lambda: pre_close_b.append(echo_tap.snapshot_latest_lengths()),
             )
             if is_m4_server_half_close and not hc_res.get("server_eof"):
                 raise AssertionError("T2B(M4): client did not observe propagated server SHUT_WR EOF")
             time.sleep(0.1)
             in_b = echo_tap.latest_capture()
             out_b = outer_tap.latest_capture()
+            pre_c2s_b, pre_s2c_b = pre_close_b[-1] if pre_close_b else (None, None)
             c2s_b = assert_vision_direct_splice(
                 bytes(in_b.c2s),
                 bytes(out_b.c2s),
                 "T2B-c2s",
                 min_direct_large_records=4,
                 allow_empty_direct=True,
+                pre_close_inner_len=pre_c2s_b,
             )
             if is_m4_server_half_close:
                 s2c_b = assert_vision_direct_splice(
@@ -2104,6 +2151,7 @@ class HarnessRunner:
                     "T2B-s2c",
                     min_direct_large_records=4,
                     allow_empty_direct=True,
+                    pre_close_inner_len=pre_s2c_b,
                 )
                 no_alert_s2c = assert_no_outer_close_notify(
                     bytes(out_b.s2c),
@@ -2227,19 +2275,30 @@ class HarnessRunner:
                 tap_kwargs={"split_pattern": [1, 3, 7], "split_limit_bytes": 6144},
             )
             try:
-                res = run_inner_tls13_echo(socks, inner_tap.port, self.certs["ca"], 512, 131072)
+                pre_t4_s: list[tuple[int, int]] = []
+                res = run_inner_tls13_echo(
+                    socks,
+                    inner_tap.port,
+                    self.certs["ca"],
+                    512,
+                    131072,
+                    before_close_cb=lambda: pre_t4_s.append(inner_tap.snapshot_latest_lengths()),
+                )
                 time.sleep(0.1)
+                pre_c2s_t4s, pre_s2c_t4s = pre_t4_s[-1] if pre_t4_s else (None, None)
                 c2s = assert_vision_direct_splice(
                     bytes(inner_tap.latest_capture().c2s),
                     bytes(outer_tap.latest_capture().c2s),
                     "T4-split-c2s",
                     allow_empty_direct=True,
+                    pre_close_inner_len=pre_c2s_t4s,
                 )
                 s2c = assert_vision_direct_splice(
                     bytes(inner_tap.latest_capture().s2c),
                     bytes(outer_tap.latest_capture().s2c),
                     "T4-split-s2c",
                     allow_empty_direct=True,
+                    pre_close_inner_len=pre_s2c_t4s,
                 )
                 evidence["outer_split_1_3_7"] = {
                     "bytes": res["bytes"],
@@ -2264,20 +2323,31 @@ class HarnessRunner:
                 tap_kwargs={"coalesce_after_appdata": True},
             )
             try:
-                res = run_inner_tls13_echo(socks, inner_tap.port, self.certs["ca"], 256, 131072)
+                pre_t4_c: list[tuple[int, int]] = []
+                res = run_inner_tls13_echo(
+                    socks,
+                    inner_tap.port,
+                    self.certs["ca"],
+                    256,
+                    131072,
+                    before_close_cb=lambda: pre_t4_c.append(inner_tap.snapshot_latest_lengths()),
+                )
                 time.sleep(0.1)
                 out_cap = outer_tap.latest_capture()
+                pre_c2s_t4c, pre_s2c_t4c = pre_t4_c[-1] if pre_t4_c else (None, None)
                 c2s = assert_vision_direct_splice(
                     bytes(inner_tap.latest_capture().c2s),
                     bytes(out_cap.c2s),
                     "T4-coalesce-c2s",
                     allow_empty_direct=True,
+                    pre_close_inner_len=pre_c2s_t4c,
                 )
                 s2c = assert_vision_direct_splice(
                     bytes(inner_tap.latest_capture().s2c),
                     bytes(out_cap.s2c),
                     "T4-coalesce-s2c",
                     allow_empty_direct=True,
+                    pre_close_inner_len=pre_s2c_t4c,
                 )
                 if out_cap.coalesced_sends < 1:
                     raise AssertionError("T4-coalesce: record-boundary coalescer emitted 0 coalesced multi-record bursts")
@@ -2986,14 +3056,55 @@ def run_selftest() -> int:
         raise AssertionError("1-byte corrupted cross-splice tail unexpectedly passed Assertion 3")
     except AssertionError as e:
         assert "Assertion 3" in str(e)
+    # Undersized outer 17 03 03 frame that cannot encapsulate wrapped_prefix MUST FAIL Assertion 1/3:
+    outer_split_undersized = outer_hs + _mk_tls_rec(23, 0x0303, deterministic_bytes(256, seed=73)) + split_tail + b"".join(direct_recs)
+    try:
+        assert_vision_direct_splice(
+            inner_frag, outer_split_undersized, "selftest-v4-split-undersized-outer", allow_empty_direct=False
+        )
+        raise AssertionError("undersized outer TLS frame for split wrapped prefix unexpectedly passed")
+    except AssertionError as e:
+        assert "plaintext capacity" in str(e)
 
-    # 1h) V5: trailing single close_notify (len<=32) allowed only at very end after >=min_direct_large_records;
-    #     middle missing <=32B record and trailing >32B record MUST FAIL Assertion 2.
-    cn_rec = _mk_tls_rec(23, 0x0303, deterministic_bytes(19, seed=74))  # 24B total (TLS 1.3 close_notify)
+    # 1h) V5: trailing single close_notify (exact len==24 and at/after pre_close_inner_len) allowed only at very end
+    #     after >=min_direct_large_records; non-24B trailing record, pre-close 24B record, middle missing 24B record,
+    #     and trailing >32B record MUST FAIL Assertion 2.
+    cn_rec = _mk_tls_rec(23, 0x0303, deterministic_bytes(19, seed=74))  # 24B total (exact TLS 1.3 close_notify)
     assert len(cn_rec) == 24
     inner_with_cn = inner_std + cn_rec
-    res_cn = assert_vision_direct_splice(inner_with_cn, outer_good, "selftest-v5-trailing-cn", allow_empty_direct=False)
+    res_cn = assert_vision_direct_splice(
+        inner_with_cn,
+        outer_good,
+        "selftest-v5-trailing-cn",
+        allow_empty_direct=False,
+        pre_close_inner_len=len(inner_std),
+    )
     assert res_cn["skipped_trailing_close_notify"] is True and res_cn["matched_direct_records"] == len(direct_recs)
+    # Trailing 24B record emitted BEFORE pre_close_inner_len (i.e. short appdata, not close_notify) MUST FAIL:
+    try:
+        assert_vision_direct_splice(
+            inner_with_cn,
+            outer_good,
+            "selftest-v5-pre-close-24b",
+            allow_empty_direct=False,
+            pre_close_inner_len=len(inner_with_cn),
+        )
+        raise AssertionError("missing pre-close 24B record unexpectedly passed Assertion 2")
+    except AssertionError as e:
+        assert "Assertion 2" in str(e)
+    # Trailing 25B record (<=32B but != 24B exact TLS 1.3 close_notify length) MUST FAIL:
+    short_app_25 = _mk_tls_rec(23, 0x0303, deterministic_bytes(20, seed=76))  # 25B != 24B
+    try:
+        assert_vision_direct_splice(
+            inner_std + short_app_25,
+            outer_good,
+            "selftest-v5-trailing-25b",
+            allow_empty_direct=False,
+            pre_close_inner_len=len(inner_std),
+        )
+        raise AssertionError("missing trailing 25B record unexpectedly passed Assertion 2")
+    except AssertionError as e:
+        assert "Assertion 2" in str(e)
     # Missing middle 24B record MUST FAIL:
     inner_mid_cn = _mk_tls_rec(22, 0x0301, b"\x01" * 40) + r_pre + b"".join(direct_recs[:2]) + cn_rec + b"".join(direct_recs[2:])
     try:
