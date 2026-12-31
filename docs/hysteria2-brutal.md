@@ -147,10 +147,14 @@ packet counting**:
   outbound-only; inbound non-zero values loud-fail while explicit zero
   values `""`/`[]` are accepted). Interval semantics match upstream
   `sing-box v1.14.11` (`sing-quic/hysteria.NewHopConn`): when
-  `server_ports` is non-empty, default `30s`, values below `5s` rejected
-  (not clamped), `hop_interval_max` requires `hop_interval` and
-  `hop_interval <= hop_interval_max`; when `server_ports` is absent/empty,
-  only JSON type and duration format are validated (matching upstream
+  `server_ports` is non-empty, zero values follow upstream Go order
+  (`0s`/`0s` -> default `30s`, `hop_interval_max: "0s"` -> fixed
+  `hop_interval`, `hop_interval: "0s"` with non-zero `hop_interval_max`
+  -> error), non-zero values below `5s` (including negative durations)
+  are rejected (not clamped), and `hop_interval <= hop_interval_max`;
+  when `server_ports` is absent/empty, only JSON type and signed Go
+  duration format (`time.ParseDuration` / `badoption.Duration`,
+  accepting zero and negative durations) are validated (matching upstream
   `hysteria2/client.go`, which only calls `NewHopConn` when
   `len(serverPorts) > 0`). Approximations
   vs upstream sing-box: incoming packet source ports from the peer IP

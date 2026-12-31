@@ -4830,13 +4830,17 @@ mod tests {
             ("server_ports", json!(["2080:3000", "443"])),
             ("server_ports", json!("2080:3000")),
             // Without server_ports (port hopping disabled), upstream sing-quic
-            // never calls NewHopConn, so valid duration strings in any range or
-            // solo hop_interval_max are accepted across all paths.
+            // never calls NewHopConn, so any Go-valid duration strings (including
+            // zero, negative, <5s, or solo hop_interval_max) are accepted across
+            // all paths.
             ("hop_interval", json!("0s")),
+            ("hop_interval", json!("-5s")),
             ("hop_interval", json!("100ms")),
             ("hop_interval", json!("4999ms")),
             ("hop_interval", json!("5s")),
             ("hop_interval", json!("30s")),
+            ("hop_interval_max", json!("0s")),
+            ("hop_interval_max", json!("-5s")),
             ("hop_interval_max", json!("20s")),
             ("hop_interval_max", json!("60s")),
         ] {
@@ -4874,16 +4878,26 @@ mod tests {
             false,
             "hy2 outbound server_ports bad server_port type",
         );
-        // With server_ports enabled: upstream NewHopConn rules (5s floor,
-        // hop_interval_max pairing, min <= max) must agree across all paths.
+        // With server_ports enabled: upstream NewHopConn rules (explicit zero
+        // defaults, 5s floor incl. negative rejection, hop_interval_max pairing,
+        // min <= max) must agree across all paths.
         let mut hy2_hop = hy2.clone();
         hy2_hop["outbounds"][0]["server_ports"] = json!(["2080:3000"]);
         for (min_s, max_s, expect_ok, label) in [
             ("", "", true, "default 30s"),
+            ("0s", "", true, "explicit 0s defaults to 30s"),
+            ("", "0s", true, "solo max 0s defaults to 30s"),
+            ("0s", "0s", true, "both 0s defaults to 30s"),
+            ("5s", "0s", true, "5s + max 0s fixed 5s"),
             ("5s", "", true, "exact 5s"),
             ("5s", "5s", true, "5s==5s"),
             ("30s", "60s", true, "30s..60s"),
-            ("0s", "", false, "0s rejected"),
+            ("-5s", "", false, "negative hop_interval rejected"),
+            ("-5s", "10s", false, "negative hop_interval pair rejected"),
+            ("10s", "-5s", false, "negative hop_interval_max rejected"),
+            ("", "-5s", false, "solo negative max rejected"),
+            ("0s", "10s", false, "0s + non-zero max rejected"),
+            ("4s", "0s", false, "4s + max 0s rejected"),
             ("100ms", "", false, "100ms rejected"),
             ("4999ms", "", false, "4999ms rejected"),
             ("", "20s", false, "solo max 20s rejected"),
@@ -4912,10 +4926,12 @@ mod tests {
             ("server_ports", json!(["0"])),
             ("server_ports", json!(["3000:2080"])),
             ("server_ports", json!([443])),
-            ("hop_interval", json!("-5s")),
+            ("hop_interval", json!("--5s")),
+            ("hop_interval", json!("5")),
             ("hop_interval", json!("bogus")),
             ("hop_interval", json!(30)),
-            ("hop_interval_max", json!("-5s")),
+            ("hop_interval_max", json!("--5s")),
+            ("hop_interval_max", json!("-")),
             ("hop_interval_max", json!("bogus")),
             ("hop_interval_max", json!(60)),
             ("bbr_profile", json!("standard")),

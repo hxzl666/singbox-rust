@@ -454,6 +454,130 @@ pub fn parse_go_duration(s: &str) -> Result<std::time::Duration> {
     duration_from_secs_f64(total)
 }
 
+/// Parse a Go `time.ParseDuration` / sing-box `badoption.Duration` string into
+/// signed nanoseconds (`i64`, matching Go's `time.Duration`).
+///
+/// Accepts an optional leading `+` or `-` sign, unitless `"0"` / `"+0"` / `"-0"`,
+/// fractional components (`"0.5s"`, `".5s"`, `"5.s"`), and units
+/// `ns`, `us`/`µs`/`μs`, `ms`, `s`, `m`, `h`, `d`.
+/// Rejects empty strings, whitespace, unitless non-zero numbers, duplicate
+/// signs, missing digits, unknown units, and `i64` nanosecond overflow.
+pub fn parse_go_duration_signed_nanos(s: &str) -> Result<i64> {
+    if s.is_empty() {
+        return Err(anyhow!("empty duration"));
+    }
+    let (neg, mut rest) = if let Some(r) = s.strip_prefix('-') {
+        (true, r)
+    } else if let Some(r) = s.strip_prefix('+') {
+        (false, r)
+    } else {
+        (false, s)
+    };
+    if rest.is_empty() {
+        return Err(anyhow!("bad duration '{s}'"));
+    }
+    if rest == "0" {
+        return Ok(0);
+    }
+
+    let max_mag: u128 = if neg {
+        (i64::MAX as u128) + 1
+    } else {
+        i64::MAX as u128
+    };
+
+    let mut total_ns: u128 = 0;
+    while !rest.is_empty() {
+        let first = rest.as_bytes()[0];
+        if !(first.is_ascii_digit() || first == b'.') {
+            return Err(anyhow!("bad duration '{s}'"));
+        }
+        let int_len = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+        let int_str = &rest[..int_len];
+        rest = &rest[int_len..];
+
+        let mut int_val: u128 = 0;
+        for b in int_str.bytes() {
+            int_val = int_val
+                .checked_mul(10)
+                .and_then(|v| v.checked_add(u128::from(b - b'0')))
+                .ok_or_else(|| anyhow!("duration overflow '{s}'"))?;
+            if int_val > max_mag {
+                return Err(anyhow!("duration overflow '{s}'"));
+            }
+        }
+
+        let mut frac_val: u128 = 0;
+        let mut frac_scale: u128 = 1;
+        let mut frac_digits = 0usize;
+        if let Some(after_dot) = rest.strip_prefix('.') {
+            let frac_len = after_dot.bytes().take_while(|b| b.is_ascii_digit()).count();
+            let frac_str = &after_dot[..frac_len];
+            frac_digits = frac_len;
+            rest = &after_dot[frac_len..];
+            for b in frac_str.bytes() {
+                if frac_scale < 1_000_000_000_000_000_000 {
+                    frac_val = frac_val * 10 + u128::from(b - b'0');
+                    frac_scale *= 10;
+                }
+            }
+        }
+
+        if int_len == 0 && frac_digits == 0 {
+            return Err(anyhow!("bad duration '{s}'"));
+        }
+
+        let unit_len = rest
+            .find(|c: char| c.is_ascii_digit() || c == '.')
+            .unwrap_or(rest.len());
+        if unit_len == 0 {
+            return Err(anyhow!("missing unit in duration '{s}'"));
+        }
+        let unit = &rest[..unit_len];
+        rest = &rest[unit_len..];
+
+        let unit_ns: u128 = match unit {
+            "ns" => 1,
+            "us" | "µs" | "μs" => 1_000,
+            "ms" => 1_000_000,
+            "s" => 1_000_000_000,
+            "m" => 60 * 1_000_000_000,
+            "h" => 3_600 * 1_000_000_000,
+            "d" => 86_400 * 1_000_000_000,
+            _ => return Err(anyhow!("unknown duration unit '{unit}' in '{s}'")),
+        };
+
+        let int_ns = int_val
+            .checked_mul(unit_ns)
+            .ok_or_else(|| anyhow!("duration overflow '{s}'"))?;
+        if int_ns > max_mag {
+            return Err(anyhow!("duration overflow '{s}'"));
+        }
+        let frac_ns = (frac_val * unit_ns) / frac_scale;
+        let part_ns = int_ns
+            .checked_add(frac_ns)
+            .ok_or_else(|| anyhow!("duration overflow '{s}'"))?;
+        total_ns = total_ns
+            .checked_add(part_ns)
+            .ok_or_else(|| anyhow!("duration overflow '{s}'"))?;
+        if total_ns > max_mag {
+            return Err(anyhow!("duration overflow '{s}'"));
+        }
+    }
+
+    if neg {
+        if total_ns == 0 {
+            Ok(0)
+        } else if total_ns == (i64::MAX as u128) + 1 {
+            Ok(i64::MIN)
+        } else {
+            Ok(-(total_ns as i64))
+        }
+    } else {
+        Ok(total_ns as i64)
+    }
+}
+
 pub fn s<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
     v.get(k).and_then(|x| x.as_str())
 }
@@ -1121,5 +1245,71 @@ mod tests {
         assert!(check_test_direct_ctx("", &v4, &fam_v4_empty).is_ok());
         assert!(check_test_direct_ctx("d1", &v6, &fam_v4_empty).is_err());
         assert!(check_test_direct_ctx("", &v6, &fam_v4_empty).is_err());
+    }
+
+    #[test]
+    fn parse_go_duration_signed_nanos_matches_go_semantics() {
+        for (input, expected) in [
+            ("0", 0),
+            ("+0", 0),
+            ("-0", 0),
+            ("0s", 0),
+            ("-0s", 0),
+            ("+0s", 0),
+            ("0ms", 0),
+            ("5ns", 5),
+            ("1us", 1_000),
+            ("1µs", 1_000),
+            ("1μs", 1_000),
+            ("500ms", 500_000_000),
+            ("-500ms", -500_000_000),
+            ("5s", 5_000_000_000),
+            ("+5s", 5_000_000_000),
+            ("-5s", -5_000_000_000),
+            ("0.5s", 500_000_000),
+            (".5s", 500_000_000),
+            ("5.s", 5_000_000_000),
+            ("4999ms", 4_999_000_000),
+            ("1m30s", 90_000_000_000),
+            ("-1m30s", -90_000_000_000),
+            ("1h", 3_600_000_000_000),
+            ("1d", 86_400_000_000_000),
+        ] {
+            assert_eq!(
+                parse_go_duration_signed_nanos(input).unwrap(),
+                expected,
+                "input={input}"
+            );
+        }
+
+        for bad in [
+            "",
+            "-",
+            "+",
+            "--5s",
+            "-+5s",
+            "+-5s",
+            "- 5s",
+            " 5s ",
+            "5s ",
+            "5",
+            "-5",
+            "0.0",
+            "1s-2s",
+            ".",
+            ".s",
+            "-.s",
+            "1.2.3s",
+            "bogus",
+            "NaN",
+            "inf",
+            "-inf",
+            "9999999999999999999h",
+        ] {
+            assert!(
+                parse_go_duration_signed_nanos(bad).is_err(),
+                "expected error for bad duration '{bad}'"
+            );
+        }
     }
 }
