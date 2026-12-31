@@ -2383,7 +2383,7 @@ class HarnessRunner:
                 c2s_b = hashlib.sha256(bytes(dst_cap.c2s)).hexdigest()
                 s2c_a = hashlib.sha256(bytes(out_cap.s2c)).hexdigest()
                 s2c_b = hashlib.sha256(bytes(dst_cap.s2c)).hexdigest()
-                if not out_cap.c2s or c2s_a != c2s_b or s2c_a != s2c_b:
+                if not out_cap.c2s or not out_cap.s2c or c2s_a != c2s_b or s2c_a != s2c_b:
                     raise AssertionError(
                         f"T6[{name}] fallback byte mismatch: c2s {len(out_cap.c2s)}/{len(dst_cap.c2s)} "
                         f"({c2s_a[:12]} vs {c2s_b[:12]}), s2c {len(out_cap.s2c)}/{len(dst_cap.s2c)} "
@@ -3313,6 +3313,7 @@ def run_selftest() -> int:
         dc = tap_dst.all_captures()
         assert len(oc) == 3 and len(dc) == 3, f"expected 3 pairs, got {len(oc)}/{len(dc)}"
         for i, (o, d) in enumerate(zip(oc, dc)):
+            assert o.c2s and o.s2c, f"pair #{i} empty capture"
             assert bytes(o.c2s) == bytes(d.c2s) and bytes(o.s2c) == bytes(d.s2c), f"pair #{i} mismatch"
     finally:
         tap_out.close()
