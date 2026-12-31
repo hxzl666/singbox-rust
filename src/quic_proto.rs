@@ -4012,21 +4012,22 @@ impl Outbound for Hy2Outbound {
 //   error at serve startup / runtime prepare (no canonicalize-then-open
 //   fallback). Config `check`/`validate` remains cross-platform
 //   shape-only validation. Directory listing is intentionally NOT
-//   implemented (approximation vs upstream Go http.FileServer:
-//   directory without index.html returns 404).
-// - `proxy` mode streams HTTP/1.1 upstream response bodies in 16 KiB H3
-//   DATA chunks up to a 64 MiB transfer cap (64 KiB header buffer cap)
-//   with bounded connect/IO timeouts.
+// - `file` mode streams arbitrary file sizes in 16 KiB H3 DATA chunks
+//   with per-chunk idle timeout (`MASQ_STREAM_IDLE_TIMEOUT = 30s`),
+//   `Accept-Ranges: bytes`, single-range `Range` (206/416), and
+//   `Last-Modified` / `If-Modified-Since` (304). Directory listing is
+//   intentionally omitted (directory without index.html returns 404).
+// - `proxy` mode streams request/response bodies without artificial
+//   2 MiB / 64 MiB volume caps (64 KiB header buffer cap) over pooled
+//   HTTPS ALPN `["h2", "http/1.1"]` or streaming HTTP/1.1 with staged
+//   connect / header TTFB / per-chunk idle timeouts.
 
 const MASQ_MAX_CONCURRENT_REQUESTS: usize = 16;
 const MASQ_MAX_REQ_BODY: usize = 2 * 1024 * 1024;
 const MASQ_MAX_SKIP_BYTES: usize = 2 * 1024 * 1024;
 const MASQ_MAX_UNKNOWN_FRAME: u64 = 1 << 20;
 const MASQ_REQ_BODY_TIMEOUT: Duration = Duration::from_secs(30);
-#[cfg(unix)]
-const MASQ_MAX_FILE_BYTES: usize = 64 * 1024 * 1024;
-#[cfg(unix)]
-const MASQ_FILE_STREAM_TIMEOUT: Duration = Duration::from_secs(60);
+const MASQ_STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const MASQ_MAX_PROXY_RESP_HEADERS: usize = 64 * 1024;
 const MASQ_MAX_PROXY_RESP_BODY: usize = 64 * 1024 * 1024;
 const MASQ_PROXY_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -4531,18 +4532,27 @@ fn parse_hy2_masquerade(v: &Value) -> Result<Option<Hy2Masquerade>> {
     }
 }
 
-async fn write_all_timed_io<W: AsyncWrite + Unpin>(
+async fn write_all_timed_dur<W: AsyncWrite + Unpin>(
     w: &mut W,
     buf: &[u8],
     what: &str,
+    timeout: Duration,
 ) -> Result<()> {
-    tokio::time::timeout(QUIC_STREAM_IO_TIMEOUT, w.write_all(buf))
+    tokio::time::timeout(timeout, w.write_all(buf))
         .await
         .map_err(|_| anyhow!("quic {what} write timeout"))?
         .map_err(|e| anyhow!("quic {what} write: {e}"))
 }
 
-async fn h3_write_headers<W: AsyncWrite + Unpin>(
+async fn write_all_timed_io<W: AsyncWrite + Unpin>(
+    w: &mut W,
+    buf: &[u8],
+    what: &str,
+) -> Result<()> {
+    write_all_timed_dur(w, buf, what, QUIC_STREAM_IO_TIMEOUT).await
+}
+
+pub(crate) async fn h3_write_headers<W: AsyncWrite + Unpin>(
     send: &mut W,
     status: u16,
     headers: &[(String, String)],
@@ -4563,15 +4573,23 @@ async fn h3_write_headers<W: AsyncWrite + Unpin>(
     write_all_timed_io(send, &head_frame, "masquerade headers").await
 }
 
-async fn h3_write_data_chunk<W: AsyncWrite + Unpin>(send: &mut W, chunk: &[u8]) -> Result<()> {
+pub(crate) async fn h3_write_data_chunk_timed<W: AsyncWrite + Unpin>(
+    send: &mut W,
+    chunk: &[u8],
+    timeout: Duration,
+) -> Result<()> {
     if chunk.is_empty() {
         return Ok(());
     }
     let mut hdr = Vec::with_capacity(10);
     put_varint(&mut hdr, 0x00);
     put_varint(&mut hdr, chunk.len() as u64);
-    write_all_timed_io(send, &hdr, "masquerade data header").await?;
-    write_all_timed_io(send, chunk, "masquerade data").await
+    write_all_timed_dur(send, &hdr, "masquerade data header", timeout).await?;
+    write_all_timed_dur(send, chunk, "masquerade data", timeout).await
+}
+
+async fn h3_write_data_chunk<W: AsyncWrite + Unpin>(send: &mut W, chunk: &[u8]) -> Result<()> {
+    h3_write_data_chunk_timed(send, chunk, MASQ_STREAM_IDLE_TIMEOUT).await
 }
 
 async fn h3_write_full_response<W: AsyncWrite + Unpin>(
@@ -4640,7 +4658,213 @@ fn masquerade_content_type(path: &std::path::Path) -> &'static str {
 struct OpenedMasqFile {
     file: tokio::fs::File,
     size: u64,
+    mtime_secs: Option<i64>,
     content_type: &'static str,
+}
+
+#[cfg(unix)]
+fn format_http_date(unix_secs: i64) -> Option<String> {
+    const WDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    const MONS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let days = unix_secs.div_euclid(86_400);
+    let sec_of_day = unix_secs.rem_euclid(86_400);
+    let hour = sec_of_day / 3600;
+    let min = (sec_of_day % 3600) / 60;
+    let sec = sec_of_day % 60;
+    let wday = (days + 4).rem_euclid(7) as usize;
+    // Howard Hinnant's civil_from_days
+    let z = days.checked_add(719_468)?;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if month <= 2 { 1 } else { 0 };
+    if !(0..=9999).contains(&year) {
+        return None;
+    }
+    Some(format!(
+        "{}, {:02} {} {:04} {:02}:{:02}:{:02} GMT",
+        WDAYS[wday],
+        day,
+        MONS[(month - 1) as usize],
+        year,
+        hour,
+        min,
+        sec
+    ))
+}
+
+#[cfg(unix)]
+fn parse_http_month(s: &str) -> Option<u32> {
+    match s {
+        "Jan" => Some(1),
+        "Feb" => Some(2),
+        "Mar" => Some(3),
+        "Apr" => Some(4),
+        "May" => Some(5),
+        "Jun" => Some(6),
+        "Jul" => Some(7),
+        "Aug" => Some(8),
+        "Sep" => Some(9),
+        "Oct" => Some(10),
+        "Nov" => Some(11),
+        "Dec" => Some(12),
+        _ => None,
+    }
+}
+
+#[cfg(unix)]
+fn days_from_civil(year: i64, month: u32, day: u32) -> Option<i64> {
+    if !(1..=12).contains(&month) || day == 0 {
+        return None;
+    }
+    let is_leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => if is_leap { 29 } else { 28 },
+        _ => return None,
+    };
+    if day > max_day {
+        return None;
+    }
+    let y = year - if month <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let m = month as u64;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + u64::from(day) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    Some(era * 146_097 + doe as i64 - 719_468)
+}
+
+#[cfg(unix)]
+fn parse_hms(s: &str) -> Option<(i64, i64, i64)> {
+    let mut parts = s.split(':');
+    let h: i64 = parts.next()?.parse().ok()?;
+    let m: i64 = parts.next()?.parse().ok()?;
+    let sec: i64 = parts.next()?.parse().ok()?;
+    if parts.next().is_some() || !(0..=23).contains(&h) || !(0..=59).contains(&m) || !(0..=60).contains(&sec) {
+        return None;
+    }
+    Some((h, m, sec.min(59)))
+}
+
+/// Parse RFC 9110 HTTP-date (IMF-fixdate, obsolete RFC 850, or ANSI C asctime).
+#[cfg(unix)]
+fn parse_http_date(raw: &str) -> Option<i64> {
+    let s = raw.trim();
+    if let Some((_, rest)) = s.split_once(',') {
+        let rest = rest.trim();
+        let toks: Vec<&str> = rest.split_whitespace().collect();
+        if toks.len() == 5 && toks[4] == "GMT" {
+            // IMF-fixdate: "06 Nov 1994 08:49:37 GMT"
+            let day: u32 = toks[0].parse().ok()?;
+            let month = parse_http_month(toks[1])?;
+            let year: i64 = toks[2].parse().ok()?;
+            let (h, m, sec) = parse_hms(toks[3])?;
+            let days = days_from_civil(year, month, day)?;
+            return Some(days * 86_400 + h * 3600 + m * 60 + sec);
+        } else if toks.len() == 3 && toks[2] == "GMT" {
+            // RFC 850: "06-Nov-94 08:49:37 GMT"
+            let dparts: Vec<&str> = toks[0].split('-').collect();
+            if dparts.len() != 3 {
+                return None;
+            }
+            let day: u32 = dparts[0].parse().ok()?;
+            let month = parse_http_month(dparts[1])?;
+            let yy: i64 = dparts[2].parse().ok()?;
+            let year = if yy >= 70 { 1900 + yy } else { 2000 + yy };
+            let (h, m, sec) = parse_hms(toks[1])?;
+            let days = days_from_civil(year, month, day)?;
+            return Some(days * 86_400 + h * 3600 + m * 60 + sec);
+        }
+        return None;
+    }
+    // ANSI C asctime: "Sun Nov  6 08:49:37 1994"
+    let toks: Vec<&str> = s.split_whitespace().collect();
+    if toks.len() == 5 {
+        let month = parse_http_month(toks[1])?;
+        let day: u32 = toks[2].parse().ok()?;
+        let (h, m, sec) = parse_hms(toks[3])?;
+        let year: i64 = toks[4].parse().ok()?;
+        let days = days_from_civil(year, month, day)?;
+        return Some(days * 86_400 + h * 3600 + m * 60 + sec);
+    }
+    None
+}
+
+#[cfg(unix)]
+#[derive(Debug, PartialEq, Eq)]
+enum SingleByteRange {
+    Ignore,
+    Unsatisfiable,
+    Range { start: u64, end: u64 },
+}
+
+/// Parse RFC 9110 single-range `Range: bytes=...` header. Multi-range requests
+/// degrade cleanly to `Ignore` (full 200 response).
+#[cfg(unix)]
+fn parse_single_byte_range(header: &str, file_size: u64) -> SingleByteRange {
+    let trimmed = header.trim();
+    if trimmed.len() < 6 || !trimmed[..6].eq_ignore_ascii_case("bytes=") {
+        return SingleByteRange::Ignore;
+    }
+    let spec = trimmed[6..].trim();
+    if spec.is_empty() || spec.contains(',') {
+        return SingleByteRange::Ignore;
+    }
+    let Some((start_s, end_s)) = spec.split_once('-') else {
+        return SingleByteRange::Ignore;
+    };
+    let start_s = start_s.trim();
+    let end_s = end_s.trim();
+    if start_s.is_empty() && end_s.is_empty() {
+        return SingleByteRange::Ignore;
+    }
+    if start_s.is_empty() {
+        let Ok(suffix) = end_s.parse::<u64>() else {
+            return SingleByteRange::Ignore;
+        };
+        if suffix == 0 || file_size == 0 {
+            return SingleByteRange::Unsatisfiable;
+        }
+        let len = suffix.min(file_size);
+        return SingleByteRange::Range {
+            start: file_size - len,
+            end: file_size - 1,
+        };
+    }
+    let Ok(start) = start_s.parse::<u64>() else {
+        return SingleByteRange::Ignore;
+    };
+    if end_s.is_empty() {
+        if start >= file_size {
+            return SingleByteRange::Unsatisfiable;
+        }
+        return SingleByteRange::Range {
+            start,
+            end: file_size - 1,
+        };
+    }
+    let Ok(end) = end_s.parse::<u64>() else {
+        return SingleByteRange::Ignore;
+    };
+    if start > end {
+        return SingleByteRange::Ignore;
+    }
+    if start >= file_size {
+        return SingleByteRange::Unsatisfiable;
+    }
+    SingleByteRange::Range {
+        start,
+        end: end.min(file_size - 1),
+    }
 }
 
 #[cfg(unix)]
@@ -4664,7 +4888,7 @@ fn fstat_fd(fd: &std::os::fd::OwnedFd) -> std::result::Result<libc::stat, u16> {
 #[cfg(unix)]
 fn open_index_html_raw_fd(
     dir_raw_fd: std::os::fd::RawFd,
-) -> std::result::Result<(std::fs::File, u64, &'static str), u16> {
+) -> std::result::Result<(std::fs::File, u64, Option<i64>, &'static str), u16> {
     use std::os::fd::{FromRawFd, OwnedFd};
     let idx_raw = unsafe {
         libc::openat(
@@ -4682,22 +4906,24 @@ fn open_index_html_raw_fd(
         return Err(404);
     }
     let size = u64::try_from(st.st_size).map_err(|_| 404u16)?;
+    let mtime_secs = i64::try_from(st.st_mtime).ok();
     Ok((
         std::fs::File::from(idx_fd),
         size,
+        mtime_secs,
         masquerade_content_type(std::path::Path::new("index.html")),
     ))
 }
 
 /// Open a masquerade target file relative to the startup-pinned `root_fd`
 /// without following any symlinks inside `root_fd` (eliminating both root-swap
-/// and intra-tree TOCTOU escapes). Type and size are verified via `fstat` on
-/// the opened descriptor itself.
+/// and intra-tree TOCTOU escapes). Type, size, and mtime are verified via
+/// `fstat` on the opened descriptor itself.
 #[cfg(unix)]
 fn open_masquerade_file_unix(
     root_fd: &std::os::fd::OwnedFd,
     segments: &[String],
-) -> std::result::Result<(std::fs::File, u64, &'static str), u16> {
+) -> std::result::Result<(std::fs::File, u64, Option<i64>, &'static str), u16> {
     use std::ffi::CString;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
@@ -4763,9 +4989,11 @@ fn open_masquerade_file_unix(
     match st.st_mode & libc::S_IFMT {
         libc::S_IFREG => {
             let size = u64::try_from(st.st_size).map_err(|_| 404u16)?;
+            let mtime_secs = i64::try_from(st.st_mtime).ok();
             Ok((
                 std::fs::File::from(target_fd),
                 size,
+                mtime_secs,
                 masquerade_content_type(std::path::Path::new(last)),
             ))
         }
@@ -4783,15 +5011,50 @@ async fn open_masquerade_file(
 ) -> std::result::Result<OpenedMasqFile, u16> {
     let root_fd = Arc::clone(&root.dir_fd);
     let segs = segments.to_vec();
-    let (file, size, content_type) =
+    let (file, size, mtime_secs, content_type) =
         tokio::task::spawn_blocking(move || open_masquerade_file_unix(&root_fd, &segs))
             .await
             .map_err(|_| 500u16)??;
     Ok(OpenedMasqFile {
         file: tokio::fs::File::from_std(file),
         size,
+        mtime_secs,
         content_type,
     })
+}
+
+#[cfg(unix)]
+async fn stream_reader_to_h3_with_idle_timeout<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+    reader: &mut R,
+    mut remaining: u64,
+    send: &mut W,
+    idle_timeout: Duration,
+) -> std::result::Result<(), MasqWriteErr> {
+    let mut buf = [0u8; MASQ_H3_DATA_CHUNK];
+    while remaining > 0 {
+        let want = (remaining as usize).min(buf.len());
+        let n = match tokio::time::timeout(idle_timeout, reader.read(&mut buf[..want])).await {
+            Ok(Ok(n)) => n,
+            Ok(Err(e)) => {
+                tracing::debug!("hy2 masquerade file read error: {e}");
+                return Err(MasqWriteErr::MidStream);
+            }
+            Err(_) => {
+                tracing::debug!("hy2 masquerade file read idle timeout");
+                return Err(MasqWriteErr::MidStream);
+            }
+        };
+        if n == 0 {
+            tracing::debug!("hy2 masquerade file truncated while streaming");
+            return Err(MasqWriteErr::MidStream);
+        }
+        if let Err(e) = h3_write_data_chunk_timed(send, &buf[..n], idle_timeout).await {
+            tracing::debug!("hy2 masquerade file h3 write error: {e}");
+            return Err(MasqWriteErr::MidStream);
+        }
+        remaining -= n as u64;
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -4799,8 +5062,23 @@ async fn masquerade_file_stream<W: AsyncWrite + Unpin>(
     root: &PinnedMasqRoot,
     method: &str,
     path: &str,
+    req_headers: &[(String, String)],
     send: &mut W,
 ) -> std::result::Result<(), MasqWriteErr> {
+    masquerade_file_stream_with_idle(root, method, path, req_headers, send, MASQ_STREAM_IDLE_TIMEOUT)
+        .await
+}
+
+#[cfg(unix)]
+async fn masquerade_file_stream_with_idle<W: AsyncWrite + Unpin>(
+    root: &PinnedMasqRoot,
+    method: &str,
+    path: &str,
+    req_headers: &[(String, String)],
+    send: &mut W,
+    idle_timeout: Duration,
+) -> std::result::Result<(), MasqWriteErr> {
+    use tokio::io::AsyncSeekExt;
     let is_head = method == "HEAD";
     if method != "GET" && !is_head {
         let body = b"Method Not Allowed\n";
@@ -4847,53 +5125,89 @@ async fn masquerade_file_stream<W: AsyncWrite + Unpin>(
         }
     };
 
-    if opened.size > MASQ_MAX_FILE_BYTES as u64 {
-        tracing::warn!(
-            "hy2 masquerade file exceeds {}B cap: {}/{}",
-            MASQ_MAX_FILE_BYTES,
-            root.directory.display(),
-            segments.join("/")
-        );
-        return h3_write_plain_response(send, 500, b"file too large\n", is_head).await;
+    let last_mod = opened.mtime_secs.and_then(format_http_date);
+
+    // RFC 9110 §13.1.3: If-Modified-Since (applies to GET/HEAD).
+    if let (Some(mtime), Some(ims_raw)) = (
+        opened.mtime_secs,
+        header_get(req_headers, "if-modified-since"),
+    ) {
+        if let Some(ims_secs) = parse_http_date(ims_raw) {
+            if mtime <= ims_secs {
+                let mut headers = Vec::new();
+                if let Some(lm) = last_mod {
+                    headers.push(("last-modified".into(), lm));
+                }
+                return h3_write_headers(send, 304, &headers)
+                    .await
+                    .map_err(|_| MasqWriteErr::MidStream);
+            }
+        }
     }
 
-    let headers = vec![
+    let mut file = opened.file;
+    let range_res = header_get(req_headers, "range")
+        .map(|h| parse_single_byte_range(h, opened.size))
+        .unwrap_or(SingleByteRange::Ignore);
+
+    match range_res {
+        SingleByteRange::Unsatisfiable => {
+            let body = b"Range Not Satisfiable\n";
+            let headers = vec![
+                ("content-type".into(), "text/plain; charset=utf-8".into()),
+                ("content-length".into(), body.len().to_string()),
+                ("content-range".into(), format!("bytes */{}", opened.size)),
+            ];
+            let send_body = if is_head { &[][..] } else { body };
+            return h3_write_full_response(send, 416, &headers, send_body).await;
+        }
+        SingleByteRange::Range { start, end } => {
+            if !is_head && start > 0 {
+                if let Err(e) = file.seek(io::SeekFrom::Start(start)).await {
+                    tracing::debug!("hy2 masquerade file seek({start}) failed: {e}");
+                    return h3_write_plain_response(send, 500, b"file read error\n", is_head).await;
+                }
+            }
+            let part_len = end - start + 1;
+            let mut headers = vec![
+                ("content-type".into(), opened.content_type.into()),
+                ("content-length".into(), part_len.to_string()),
+                (
+                    "content-range".into(),
+                    format!("bytes {start}-{end}/{}", opened.size),
+                ),
+                ("accept-ranges".into(), "bytes".into()),
+            ];
+            if let Some(lm) = last_mod {
+                headers.push(("last-modified".into(), lm));
+            }
+            h3_write_headers(send, 206, &headers)
+                .await
+                .map_err(|_| MasqWriteErr::MidStream)?;
+            if is_head {
+                return Ok(());
+            }
+            return stream_reader_to_h3_with_idle_timeout(&mut file, part_len, send, idle_timeout)
+                .await;
+        }
+        SingleByteRange::Ignore => {}
+    }
+
+    let mut headers = vec![
         ("content-type".into(), opened.content_type.into()),
         ("content-length".into(), opened.size.to_string()),
+        ("accept-ranges".into(), "bytes".into()),
     ];
+    if let Some(lm) = last_mod {
+        headers.push(("last-modified".into(), lm));
+    }
     h3_write_headers(send, 200, &headers)
         .await
         .map_err(|_| MasqWriteErr::MidStream)?;
     if is_head || opened.size == 0 {
         return Ok(());
     }
-
-    let mut file = opened.file;
-    let stream_fut = async {
-        let mut remaining = opened.size;
-        let mut buf = [0u8; MASQ_H3_DATA_CHUNK];
-        while remaining > 0 {
-            let want = (remaining as usize).min(buf.len());
-            let n = file.read(&mut buf[..want]).await?;
-            if n == 0 {
-                bail!("masquerade file truncated while streaming");
-            }
-            h3_write_data_chunk(send, &buf[..n]).await?;
-            remaining -= n as u64;
-        }
-        Ok::<(), anyhow::Error>(())
-    };
-    match tokio::time::timeout(MASQ_FILE_STREAM_TIMEOUT, stream_fut).await {
-        Ok(Ok(())) => Ok(()),
-        Ok(Err(e)) => {
-            tracing::debug!("hy2 masquerade file stream error: {e}");
-            Err(MasqWriteErr::MidStream)
-        }
-        Err(_) => {
-            tracing::debug!("hy2 masquerade file stream timeout");
-            Err(MasqWriteErr::MidStream)
-        }
-    }
+    stream_reader_to_h3_with_idle_timeout(&mut file, opened.size, send, idle_timeout).await
 }
 
 fn join_proxy_target(target: &Hy2ProxyTarget, req_path: &str) -> String {
@@ -5499,7 +5813,7 @@ async fn masquerade_write_response<W: AsyncWrite + Unpin>(
         #[cfg(unix)]
         Hy2MasqueradeRuntime::File(root) => {
             drop(req_body);
-            masquerade_file_stream(root, method, path, send).await
+            masquerade_file_stream(root, method, path, req_headers, send).await
         }
         Hy2MasqueradeRuntime::Proxy {
             target,
@@ -14002,6 +14316,232 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_file(&outside);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn hy2_masquerade_file_streams_over_64mib_and_range_304() {
+        use std::io::{Seek, Write};
+        use tokio::io::AsyncWriteExt;
+
+        let root = std::env::temp_dir().join(format!(
+            "hy2-masq-big-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let big_size: u64 = 70 * 1024 * 1024; // 70 MiB (> old 64 MiB cap)
+        let big_path = root.join("large.bin");
+        {
+            let mut f = std::fs::File::create(&big_path).unwrap();
+            f.set_len(big_size).unwrap();
+            f.seek(io::SeekFrom::Start(0)).unwrap();
+            f.write_all(b"HEAD-MARKER-0123").unwrap();
+            f.seek(io::SeekFrom::Start(35 * 1024 * 1024)).unwrap();
+            f.write_all(b"MID-MARKER-45678").unwrap();
+            f.seek(io::SeekFrom::Start(big_size - 16)).unwrap();
+            f.write_all(b"TAIL-MARKER-9ABC").unwrap();
+            f.flush().unwrap();
+        }
+        let cfg = Hy2MasqueradeRuntime::prepare(Hy2Masquerade::File {
+            directory: root.clone(),
+        })
+        .unwrap();
+        let Hy2MasqueradeRuntime::File(pinned) = &cfg else {
+            unreachable!();
+        };
+
+        // 1) Stream full 70 MiB through a bounded duplex channel (constant memory, no 70 MiB Vec).
+        let (mut tx, mut rx) = tokio::io::duplex(64 * 1024);
+        let pinned_cl = pinned.clone();
+        let producer = tokio::spawn(async move {
+            let res = masquerade_file_stream(&pinned_cl, "GET", "/large.bin", &[], &mut tx).await;
+            let _ = tx.shutdown().await;
+            res
+        });
+
+        // Parse H3 HEADERS frame + stream all DATA frames verifying total length & markers.
+        let hty = read_varint(&mut rx).await.unwrap();
+        assert_eq!(hty, 0x01);
+        let hlen = read_varint(&mut rx).await.unwrap() as usize;
+        let mut hbuf = vec![0u8; hlen];
+        rx.read_exact(&mut hbuf).await.unwrap();
+        let headers = qpack_decode(&hbuf).unwrap();
+        assert_eq!(header_get(&headers, ":status"), Some("200"));
+        assert_eq!(
+            header_get(&headers, "content-length"),
+            Some(big_size.to_string().as_str())
+        );
+        assert_eq!(header_get(&headers, "accept-ranges"), Some("bytes"));
+        let last_mod = header_get(&headers, "last-modified")
+            .expect("last-modified header present")
+            .to_string();
+
+        let mut total_body: u64 = 0;
+        let mut head_capture = Vec::new();
+        let mut tail_capture = Vec::new();
+        let mut scratch = vec![0u8; 32 * 1024];
+        while let Some(ty) = read_varint_opt(&mut rx).await.unwrap() {
+            let len = read_varint(&mut rx).await.unwrap();
+            let mut rem = len;
+            while rem > 0 {
+                let want = (rem as usize).min(scratch.len());
+                rx.read_exact(&mut scratch[..want]).await.unwrap();
+                if ty == 0x00 {
+                    if head_capture.len() < 16 {
+                        let need = 16 - head_capture.len();
+                        head_capture.extend_from_slice(&scratch[..want.min(need)]);
+                    }
+                    let chunk_end = total_body + want as u64;
+                    if chunk_end > big_size - 16 {
+                        let start_off = if total_body < big_size - 16 {
+                            (big_size - 16 - total_body) as usize
+                        } else {
+                            0
+                        };
+                        tail_capture.extend_from_slice(&scratch[start_off..want]);
+                    }
+                    total_body += want as u64;
+                }
+                rem -= want as u64;
+            }
+        }
+        assert!(producer.await.unwrap().is_ok());
+        assert_eq!(total_body, big_size);
+        assert_eq!(head_capture.as_slice(), b"HEAD-MARKER-0123");
+        assert_eq!(tail_capture.as_slice(), b"TAIL-MARKER-9ABC");
+
+        // 2) Range: bytes=0-15 -> 206 Partial Content.
+        let r206 = masquerade_respond(
+            &cfg,
+            "GET",
+            "/large.bin",
+            "example.com",
+            &[("range".into(), "bytes=0-15".into())],
+            &[],
+        )
+        .await;
+        assert_eq!(r206.status, 206);
+        assert_eq!(r206.body, b"HEAD-MARKER-0123");
+        assert_eq!(
+            header_get(&r206.headers, "content-range"),
+            Some(format!("bytes 0-15/{big_size}").as_str())
+        );
+        assert_eq!(header_get(&r206.headers, "content-length"), Some("16"));
+
+        // 3) Suffix range: bytes=-16 -> 206 with tail marker.
+        let rsuf = masquerade_respond(
+            &cfg,
+            "GET",
+            "/large.bin",
+            "example.com",
+            &[("range".into(), "bytes=-16".into())],
+            &[],
+        )
+        .await;
+        assert_eq!(rsuf.status, 206);
+        assert_eq!(rsuf.body, b"TAIL-MARKER-9ABC");
+        assert_eq!(
+            header_get(&rsuf.headers, "content-range"),
+            Some(format!("bytes {}-{}/{big_size}", big_size - 16, big_size - 1).as_str())
+        );
+
+        // 4) Unsatisfiable range -> 416.
+        let r416 = masquerade_respond(
+            &cfg,
+            "GET",
+            "/large.bin",
+            "example.com",
+            &[("range".into(), format!("bytes={big_size}-"))],
+            &[],
+        )
+        .await;
+        assert_eq!(r416.status, 416);
+        assert_eq!(
+            header_get(&r416.headers, "content-range"),
+            Some(format!("bytes */{big_size}").as_str())
+        );
+
+        // 5) If-Modified-Since matching Last-Modified -> 304; older date -> 200.
+        let r304 = masquerade_respond(
+            &cfg,
+            "GET",
+            "/large.bin",
+            "example.com",
+            &[("if-modified-since".into(), last_mod.clone())],
+            &[],
+        )
+        .await;
+        assert_eq!(r304.status, 304);
+        assert!(r304.body.is_empty());
+        assert_eq!(
+            header_get(&r304.headers, "last-modified"),
+            Some(last_mod.as_str())
+        );
+
+        // Verify HTTP-date roundtrip & older date does NOT trigger 304 (use HEAD to avoid reading 70 MiB into Vec).
+        let parsed_lm = parse_http_date(&last_mod).expect("parse IMF-fixdate");
+        assert_eq!(format_http_date(parsed_lm).as_deref(), Some(last_mod.as_str()));
+        let old_date = format_http_date(parsed_lm - 3600).unwrap();
+        let r200_old = masquerade_respond(
+            &cfg,
+            "HEAD",
+            "/large.bin",
+            "example.com",
+            &[("if-modified-since".into(), old_date)],
+            &[],
+        )
+        .await;
+        assert_eq!(r200_old.status, 200);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn hy2_masquerade_idle_timeout_allows_slow_progress_and_kills_stall() {
+        use tokio::io::AsyncWriteExt;
+
+        // 1) Slow steady progress (4 chunks spaced 50ms apart = 200ms total > 120ms idle timeout) SUCCEEDS.
+        let (mut src_w, mut src_r) = tokio::io::duplex(4096);
+        let feeder = tokio::spawn(async move {
+            for _ in 0..4 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                src_w.write_all(b"abcd").await.unwrap();
+            }
+            let _ = src_w.shutdown().await;
+        });
+        let mut out = Vec::new();
+        let ok = stream_reader_to_h3_with_idle_timeout(
+            &mut src_r,
+            16,
+            &mut out,
+            Duration::from_millis(120),
+        )
+        .await;
+        feeder.await.unwrap();
+        assert!(ok.is_ok(), "steady slow progress within per-chunk idle timeout must succeed");
+
+        // 2) Stall longer than idle timeout (250ms > 100ms) MUST fail mid-stream.
+        let (mut src_w2, mut src_r2) = tokio::io::duplex(4096);
+        let staller = tokio::spawn(async move {
+            let _ = src_w2.write_all(b"abcd").await;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let _ = src_w2.write_all(b"efgh").await;
+        });
+        let mut out2 = Vec::new();
+        let err = stream_reader_to_h3_with_idle_timeout(
+            &mut src_r2,
+            8,
+            &mut out2,
+            Duration::from_millis(100),
+        )
+        .await;
+        staller.abort();
+        assert!(
+            err.is_err(),
+            "completely stalled stream must fail after per-chunk idle timeout"
+        );
     }
 
     #[tokio::test]
