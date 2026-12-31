@@ -862,8 +862,8 @@ fn wired_field_type(kind: &str, k: &str) -> Option<FieldType> {
         ("mieru", "transport") => return Some(Str),
         // OpenVPN proto selector is a string, not a transport object.
         ("openvpn", "transport") => return Some(Str),
-        // Naive inbound network accepts "tcp"/"udp" or a list of both.
-        ("naive", "network") => return Some(StrOrList),
+        // Naive inbound & Snell outbound network accept "tcp"/"udp" or a list of both.
+        ("naive", "network") | ("snell", "network") => return Some(StrOrList),
         // Hysteria2 server_ports accepts only string or string array (no integers).
         ("hysteria2", "server_ports") => return Some(StrOrList),
         // Hysteria v1 obfs is a string (xplus key), unlike hysteria2's object.
@@ -2826,7 +2826,7 @@ pub(crate) fn validate_inbound_schema_for_kind(kind: &str, item: &Value, ctx: &s
                     "obfs_host",
                     "network",
                 ],
-                &["userkey", "multi_user_authentication"],
+                &[],
                 Some(&["name", "psk", "userkey"]),
                 false,
                 false,
@@ -4563,7 +4563,7 @@ mod tests {
                 "disable_mtu_discovery": false, "tls": {"enabled": true, "insecure": true}}]}),
             // known-unimplemented fields at their defaults
             json!({"inbounds": [{"type": "snell", "tag": "s", "listen": "127.0.0.1",
-                "listen_port": 8443, "psk": "k", "userkey": "", "mode": ""},
+                "listen_port": 8443, "version": 6, "psk": "0123456789ab", "mode": ""},
                 {"type": "mieru", "tag": "m", "listen": "127.0.0.1", "listen_port": 8000,
                 "traffic_pattern": {},
                 "users": [{"name": "u", "password": "p"}]}],
@@ -5221,10 +5221,9 @@ mod tests {
             for (field, value) in [
                 ("network", json!("bogus")),
                 ("obfs_mode", json!("bogus")),
-                ("obfs_mode", json!("tls")), // default version 4
                 ("obfs_host", json!("a".repeat(256))),
-                ("userkey", json!("x")),
                 ("mode", json!("x")),
+                ("mode", json!("")),
             ] {
                 let mut cfg = base.clone();
                 cfg[section][0][field] = value;
@@ -5233,9 +5232,8 @@ mod tests {
             for (field, value) in [
                 ("network", json!("tcp")),
                 ("obfs_mode", json!("http")),
+                ("obfs_mode", json!("tls")),
                 ("obfs_host", json!("a".repeat(255))),
-                ("userkey", json!("")),
-                ("mode", json!("")),
             ] {
                 let mut cfg = base.clone();
                 cfg[section][0][field] = value;
@@ -5245,6 +5243,35 @@ mod tests {
             cfg[section][0]["version"] = json!(3);
             cfg[section][0]["obfs_mode"] = json!("tls");
             assert_all_paths_agree(&cfg, true, "snell v3 obfs tls ok");
+        }
+        // v4 outbound accepts userkey (<=255B) and network array; inbound rejects top-level userkey
+        {
+            let mut cfg = snell_out.clone();
+            cfg["outbounds"][0]["userkey"] = json!("alice");
+            cfg["outbounds"][0]["network"] = json!(["tcp", "udp"]);
+            assert_all_paths_agree(&cfg, true, "snell v4 out userkey+network array ok");
+            let mut cfg = snell_in.clone();
+            cfg["inbounds"][0]["userkey"] = json!("x");
+            assert_all_paths_agree(&cfg, false, "snell in top-level userkey err");
+            cfg["inbounds"][0]["userkey"] = json!("");
+            assert_all_paths_agree(&cfg, false, "snell in top-level empty userkey err");
+        }
+        // v5 inbound accepts users[].userkey and obfs_mode tls, rejects obfs_host/network/users[].psk
+        {
+            let snell5_in = json!({"inbounds": [{"type": "snell", "tag": "s5",
+                    "listen": "127.0.0.1", "listen_port": 8443, "version": 5, "psk": "k",
+                    "obfs_mode": "tls", "users": [{"name": "a", "userkey": "uk1"}]}],
+                "outbounds": [{"type": "direct", "tag": "d"}]});
+            assert_all_paths_agree(&snell5_in, true, "snell v5 in ok");
+            for (field, val) in [
+                ("obfs_host", json!("bing.com")),
+                ("network", json!("tcp")),
+                ("mode", json!("")),
+            ] {
+                let mut cfg = snell5_in.clone();
+                cfg["inbounds"][0][field] = val;
+                assert_all_paths_agree(&cfg, false, &format!("snell v5 in rejects {field}"));
+            }
         }
 
         // ---- #3b snell v6 semantics, both directions ----
@@ -5261,7 +5288,7 @@ mod tests {
                 ("mode", json!("default")),
                 ("mode", json!("unshaped")),
                 ("mode", json!("unsafe-raw")),
-                ("obfs_mode", json!("none")),
+                ("mode", json!("")),
                 ("psk", json!("a".repeat(255))),
             ] {
                 let mut cfg = base.clone();
@@ -5270,35 +5297,57 @@ mod tests {
             }
             for (field, value) in [
                 ("mode", json!("bogus")),
+                ("obfs_mode", json!("none")),
+                ("obfs_mode", json!("")),
                 ("obfs_mode", json!("http")),
                 ("obfs_mode", json!("tls")),
                 ("obfs_host", json!("bing.com")),
-                ("psk", json!("a".repeat(11))),
-                ("psk", json!("a".repeat(256))),
+                ("obfs_host", json!("")),
             ] {
                 let mut cfg = base.clone();
                 cfg[section][0][field] = value;
                 assert_all_paths_agree(&cfg, false, &format!("snell v6 bad {field}"));
             }
         }
-        // v6 outbound userkey & inbound users[].userkey / multi_user_authentication
+        // v6 psk length: outbound allows short/long non-empty, inbound enforces 12..=255
+        {
+            let mut cfg = snell6_out.clone();
+            cfg["outbounds"][0]["psk"] = json!("k");
+            assert_all_paths_agree(&cfg, true, "snell v6 out short psk ok");
+            let mut cfg = snell6_in.clone();
+            cfg["inbounds"][0]["psk"] = json!("a".repeat(11));
+            assert_all_paths_agree(&cfg, false, "snell v6 in 11B psk err");
+            cfg["inbounds"][0]["psk"] = json!("a".repeat(256));
+            assert_all_paths_agree(&cfg, false, "snell v6 in 256B psk err");
+        }
+        // v6 outbound userkey & network list
         {
             let mut cfg = snell6_out.clone();
             cfg["outbounds"][0]["userkey"] = json!("alice-uk");
+            cfg["outbounds"][0]["network"] = json!(["tcp", "udp"]);
             assert_all_paths_agree(&cfg, true, "snell v6 out userkey ok");
             cfg["outbounds"][0]["userkey"] = json!("u".repeat(256));
             assert_all_paths_agree(&cfg, false, "snell v6 out userkey too long");
         }
+        // v6 inbound users[].userkey, duplicate userkey, users[].psk, network, multi_user_authentication
         {
             let mut cfg = snell6_in.clone();
             cfg["inbounds"][0]["users"] = json!([{"name": "alice", "userkey": "alice-uk"}]);
             assert_all_paths_agree(&cfg, true, "snell v6 in users userkey ok");
+            cfg["inbounds"][0]["users"] = json!([
+                {"name": "alice", "userkey": "alice-uk"},
+                {"name": "bob", "userkey": "alice-uk"}
+            ]);
+            assert_all_paths_agree(&cfg, false, "snell v6 in duplicate userkey err");
             cfg["inbounds"][0]["users"] =
                 json!([{"name": "alice", "psk": "0123456789ab", "userkey": "alice-uk"}]);
-            assert_all_paths_agree(&cfg, false, "snell v6 in users psk+userkey mutex");
+            assert_all_paths_agree(&cfg, false, "snell v6 in users psk+userkey err");
             cfg["inbounds"][0]["users"] = json!([]);
-            cfg["inbounds"][0]["multi_user_authentication"] = json!(true);
-            assert_all_paths_agree(&cfg, false, "snell v6 in multi_user_authentication err");
+            cfg["inbounds"][0]["multi_user_authentication"] = json!(false);
+            assert_all_paths_agree(&cfg, false, "snell v6 in multi_user_authentication false err");
+            let mut cfg2 = snell6_in.clone();
+            cfg2["inbounds"][0]["network"] = json!("tcp");
+            assert_all_paths_agree(&cfg2, false, "snell v6 in network err");
         }
 
         // ---- #4 vmess security, incl. legacy branch + inbound ----

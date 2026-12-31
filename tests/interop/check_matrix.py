@@ -155,6 +155,79 @@ CASES += [
      "upstream requires utls for reality; forcing it would break existing configs - pending decision (audit Phase 3)"),
 ]
 
+# --- Snell v4/v5/v6 11-drift schema parity matrix (S1) ---
+def snell_out(**kw):
+    ob = {"type": "snell", "tag": "s-out", "server": "127.0.0.1", "server_port": 443,
+          "version": 6, "psk": "0123456789ab"}
+    ob.update(kw); return {"outbounds": [ob]}
+
+def snell_in(**kw):
+    ib = {"type": "snell", "tag": "s-in", "listen": "127.0.0.1", "listen_port": 18445,
+          "version": 6, "psk": "0123456789ab"}
+    ib.update(kw)
+    return {"inbounds": [ib], "outbounds": [{"type": "direct", "tag": "direct"}]}
+
+CASES += [
+    # Drift #1: version omitted / legacy v1-v3 extension (documented compat diff)
+    ("snell-out omitted version (legacy default v4)",
+     {"outbounds": [{"type": "snell", "tag": "s", "server": "127.0.0.1", "server_port": 443, "psk": "k"}]},
+     "legacy compat: omitted version defaults to 4 (v1-v3 extension preserved)"),
+    ("snell-out v3 legacy extension", snell_out(version=3, psk="k"),
+     "legacy compat: v1-v3 extension preserved"),
+    # Drift #2: outbound v6 psk length vs inbound v6 12..=255B
+    ("snell-out v6 short psk", snell_out(psk="k"), None),
+    ("snell-out v6 256B psk", snell_out(psk="a" * 256), None),
+    ("snell-out v6 empty psk", snell_out(psk=""), None),
+    ("snell-in v6 11B psk", snell_in(psk="a" * 11), None),
+    ("snell-in v6 12B psk", snell_in(psk="a" * 12), None),
+    ("snell-in v6 255B psk", snell_in(psk="a" * 255), None),
+    ("snell-in v6 256B psk", snell_in(psk="a" * 256), None),
+    # Drift #3: non-v6 mode (including empty "")
+    ("snell-out v4 mode empty", snell_out(version=4, mode=""), None),
+    ("snell-in v5 mode empty", snell_in(version=5, mode=""), None),
+    ("snell-out v6 mode empty", snell_out(mode=""), None),
+    ("snell-in v6 mode unsafe-raw", snell_in(mode="unsafe-raw"), None),
+    # Drift #4: outbound userkey on v4 & v6
+    ("snell-out v4 userkey", snell_out(version=4, userkey="alice"), None),
+    ("snell-out v6 userkey", snell_out(version=6, userkey="alice"), None),
+    # Drift #5: inbound users[] (v5+v6 userkey, duplicate userkey, reject users[].psk)
+    ("snell-in v5 users userkey", snell_in(version=5, users=[{"name": "a", "userkey": "uk1"}]), None),
+    ("snell-in v6 users userkey", snell_in(version=6, users=[{"name": "a", "userkey": "uk1"}]), None),
+    ("snell-in v5 users duplicate userkey", snell_in(version=5, users=[{"name": "a", "userkey": "uk1"}, {"name": "b", "userkey": "uk1"}]), None),
+    ("snell-in v6 users duplicate userkey", snell_in(version=6, users=[{"name": "a", "userkey": "uk1"}, {"name": "b", "userkey": "uk1"}]), None),
+    ("snell-in v5 users psk rejected", snell_in(version=5, users=[{"name": "a", "psk": "0123456789ab"}]), None),
+    ("snell-in v6 users psk rejected", snell_in(version=6, users=[{"name": "a", "psk": "0123456789ab"}]), None),
+    ("snell-in v6 users empty userkey", snell_in(version=6, users=[{"name": "a", "userkey": ""}]), None),
+    # Drift #6: obfs_mode tls on v4/v5 & v6 forbids obfs_*
+    ("snell-out v4 obfs_mode tls", snell_out(version=4, obfs_mode="tls"), None),
+    ("snell-in v5 obfs_mode tls", snell_in(version=5, obfs_mode="tls"), None),
+    ("snell-out v6 obfs_mode none", snell_out(obfs_mode="none"), None),
+    ("snell-out v6 obfs_mode empty", snell_out(obfs_mode=""), None),
+    ("snell-out v6 obfs_host empty", snell_out(obfs_host=""), None),
+    ("snell-in v6 obfs_mode none", snell_in(obfs_mode="none"), None),
+    ("snell-in v6 obfs_host empty", snell_in(obfs_host=""), None),
+    # Drift #7: inbound v5/v6 forbids obfs_host
+    ("snell-in v5 obfs_host bing.com", snell_in(version=5, obfs_host="bing.com"), None),
+    ("snell-in v5 obfs_host empty", snell_in(version=5, obfs_host=""), None),
+    # Drift #8: inbound v5/v6 forbids network
+    ("snell-in v5 network tcp", snell_in(version=5, network="tcp"), None),
+    ("snell-in v6 network tcp", snell_in(version=6, network="tcp"), None),
+    # Drift #9: outbound network string and array
+    ("snell-out v6 network tcp", snell_out(network="tcp"), None),
+    ("snell-out v6 network empty str", snell_out(network=""), None),
+    ("snell-out v6 network array both", snell_out(network=["tcp", "udp"]), None),
+    ("snell-out v6 network array tcp", snell_out(network=["tcp"]), None),
+    ("snell-out v6 network array empty", snell_out(network=[]), None),
+    ("snell-out v6 network array bogus", snell_out(network=["bogus"]), None),
+    ("snell-out v6 network array int", snell_out(network=[123]), None),
+    # Drift #10: inbound multi_user_authentication & top-level userkey rejected
+    ("snell-in v6 mua false", snell_in(multi_user_authentication=False), None),
+    ("snell-in v6 top-level userkey empty", snell_in(userkey=""), None),
+    # Drift #11: inbound listen detour/udp_timeout (repo-wide UNWIRED_LISTEN_FIELDS policy)
+    ("snell-in v6 listen udp_timeout", snell_in(udp_timeout="5m"),
+     "repo-wide UNWIRED_LISTEN_FIELDS loud-fail policy (not Snell-specific)"),
+]
+
 def clean(cfg):
     return json.loads(json.dumps(cfg, default=str).replace("null", "null"))
 

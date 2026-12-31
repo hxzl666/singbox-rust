@@ -240,8 +240,6 @@ struct SnellInboundCfg {
     version: u8,
     v6_mode: SnellV6Mode,
     obfs_mode: ObfsMode,
-    #[allow(dead_code)] // validated for config compat; server obfs does not need host
-    obfs_host: String,
     network: NetworkMode,
 }
 
@@ -274,15 +272,15 @@ fn parse_version(v: &Value) -> Result<u8> {
 }
 
 fn parse_v6_mode(v: &Value, version: u8) -> Result<SnellV6Mode> {
-    let mode_str = s_strict(v, "mode", "snell")?.unwrap_or("");
     if version < 6 {
-        if !mode_str.is_empty() {
+        if v.get("mode").is_some() {
             return Err(anyhow!(
                 "snell: 'mode' is only supported in version 6 (got version {version})"
             ));
         }
         return Ok(SnellV6Mode::Default);
     }
+    let mode_str = s_strict(v, "mode", "snell")?.unwrap_or("");
     match mode_str {
         "" | "default" => Ok(SnellV6Mode::Default),
         "unshaped" => Ok(SnellV6Mode::Unshaped),
@@ -303,7 +301,7 @@ fn validate_v6_psk_len(psk: &str, ctx: &str) -> Result<()> {
     Ok(())
 }
 
-fn validate_v6_userkey_len(uk: &str, ctx: &str) -> Result<()> {
+fn validate_userkey_len(uk: &str, ctx: &str) -> Result<()> {
     let n = uk.len();
     if n > V6_USERKEY_MAX_LEN {
         return Err(anyhow!(
@@ -313,43 +311,43 @@ fn validate_v6_userkey_len(uk: &str, ctx: &str) -> Result<()> {
     Ok(())
 }
 
-fn parse_obfs(v: &Value, version: u8) -> Result<(ObfsMode, String)> {
-    let mode_str = s_strict(v, "obfs_mode", "snell")?.unwrap_or("");
-    let host_opt = s_strict(v, "obfs_host", "snell")?.filter(|x| !x.is_empty());
+fn parse_obfs(v: &Value, version: u8, is_inbound: bool) -> Result<(ObfsMode, String)> {
     if version == 6 {
-        match mode_str {
-            "" | "none" => {}
-            other => {
-                return Err(anyhow!(
-                    "snell: 'obfs_mode' \"{other}\" is not supported in version 6 (v6 uses 'mode' instead of obfs)"
-                ));
-            }
+        if v.get("obfs_mode").is_some() {
+            return Err(anyhow!(
+                "snell: 'obfs_mode' is not supported in version 6 (v6 uses 'mode' instead of obfs)"
+            ));
         }
-        if host_opt.is_some() {
+        if v.get("obfs_host").is_some() {
             return Err(anyhow!(
                 "snell: 'obfs_host' is not supported in version 6 (v6 does not use obfs)"
             ));
         }
         return Ok((ObfsMode::None, String::new()));
     }
+    if is_inbound && version >= 5 && v.get("obfs_host").is_some() {
+        return Err(anyhow!(
+            "snell inbound: 'obfs_host' is not supported in version {version}"
+        ));
+    }
+    let mode_str = s_strict(v, "obfs_mode", "snell")?.unwrap_or("");
     let mode = match mode_str {
         "" | "none" => ObfsMode::None,
         "http" => ObfsMode::Http,
-        "tls" => {
-            if version >= 4 {
-                return Err(anyhow!(
-                    "snell: 'obfs_mode' \"tls\" is only supported for versions 1-3 (got version {version})"
-                ));
-            }
-            ObfsMode::Tls
-        }
+        "tls" => ObfsMode::Tls,
         other => {
             return Err(anyhow!(
                 "snell: unsupported 'obfs_mode' \"{other}\" (expected \"\", \"none\", \"http\", or \"tls\")"
             ))
         }
     };
-    let host = host_opt.unwrap_or("bing.com").to_string();
+    let host_opt = s_strict(v, "obfs_host", "snell")?.filter(|x| !x.is_empty());
+    let default_host = if mode == ObfsMode::Tls {
+        "cloudfront.net"
+    } else {
+        "bing.com"
+    };
+    let host = host_opt.unwrap_or(default_host).to_string();
     if host.len() > 255 {
         return Err(anyhow!("snell: 'obfs_host' exceeds 255 bytes"));
     }
@@ -357,12 +355,58 @@ fn parse_obfs(v: &Value, version: u8) -> Result<(ObfsMode, String)> {
 }
 
 fn parse_network(v: &Value) -> Result<NetworkMode> {
-    match s_strict(v, "network", "snell")?.unwrap_or("") {
-        "" => Ok(NetworkMode::Both),
-        "tcp" => Ok(NetworkMode::Tcp),
-        "udp" => Ok(NetworkMode::Udp),
+    let Some(raw) = v.get("network") else {
+        return Ok(NetworkMode::Both);
+    };
+    match raw {
+        Value::Null => Ok(NetworkMode::Both),
+        Value::String(s) => match s.as_str() {
+            "tcp" => Ok(NetworkMode::Tcp),
+            "udp" => Ok(NetworkMode::Udp),
+            other => Err(anyhow!(
+                "snell: unsupported 'network' value \"{other}\" (expected \"tcp\" or \"udp\")"
+            )),
+        },
+        Value::Array(arr) => {
+            if arr.is_empty() {
+                return Ok(NetworkMode::Both);
+            }
+            let mut has_tcp = false;
+            let mut has_udp = false;
+            for item in arr {
+                let Some(s) = item.as_str() else {
+                    return Err(anyhow!(
+                        "snell: 'network' array elements must be strings, got {item}"
+                    ));
+                };
+                match s {
+                    "tcp" => {
+                        if has_tcp {
+                            return Err(anyhow!("snell: duplicate 'network' entry \"tcp\""));
+                        }
+                        has_tcp = true;
+                    }
+                    "udp" => {
+                        if has_udp {
+                            return Err(anyhow!("snell: duplicate 'network' entry \"udp\""));
+                        }
+                        has_udp = true;
+                    }
+                    other => {
+                        return Err(anyhow!(
+                            "snell: unsupported 'network' value \"{other}\" (expected \"tcp\" or \"udp\")"
+                        ));
+                    }
+                }
+            }
+            match (has_tcp, has_udp) {
+                (true, true) | (false, false) => Ok(NetworkMode::Both),
+                (true, false) => Ok(NetworkMode::Tcp),
+                (false, true) => Ok(NetworkMode::Udp),
+            }
+        }
         other => Err(anyhow!(
-            "snell: unsupported 'network' value \"{other}\" (expected \"\", \"tcp\", or \"udp\")"
+            "snell: 'network' has wrong type: expected a string or array of strings, got {other}"
         )),
     }
 }
@@ -376,26 +420,26 @@ fn parse_outbound_cfg(v: &Value, has_detour: bool) -> Result<SnellOutboundCfg> {
         .to_string();
     let version = parse_version(v)?;
     let v6_mode = parse_v6_mode(v, version)?;
-    let (obfs_mode, obfs_host) = parse_obfs(v, version)?;
+    let (obfs_mode, obfs_host) = parse_obfs(v, version, false)?;
     let network = parse_network(v)?;
     let psk = s_strict(v, "psk", "snell outbound")?
         .filter(|x| !x.is_empty())
         .ok_or_else(|| anyhow!("snell outbound: missing required field 'psk'"))?
         .to_string();
-    if version == 6 {
-        validate_v6_psk_len(&psk, "snell outbound")?;
-    }
-    let userkey = match s_strict(v, "userkey", "snell outbound")?.filter(|x| !x.is_empty()) {
-        Some(uk) => {
-            if version < 6 {
-                return Err(anyhow!(
-                    "snell outbound: 'userkey' is only supported in version 6 in this kernel (got version {version})"
-                ));
+    let userkey = if version == 4 || version == 6 {
+        match s_strict(v, "userkey", "snell outbound")?.filter(|x| !x.is_empty()) {
+            Some(uk) => {
+                validate_userkey_len(uk, "snell outbound")?;
+                Some(uk.to_string())
             }
-            validate_v6_userkey_len(uk, "snell outbound")?;
-            Some(uk.to_string())
+            None => None,
         }
-        None => None,
+    } else if v.get("userkey").is_some() {
+        return Err(anyhow!(
+            "snell outbound: 'userkey' is only supported in versions 4 and 6 (got version {version})"
+        ));
+    } else {
+        None
     };
     let server_opt = s_strict(v, "server", "snell outbound")?.filter(|x| !x.is_empty());
     let server = if has_detour && server_opt.is_none() {
@@ -429,14 +473,12 @@ fn parse_inbound_cfg(v: &Value) -> Result<SnellInboundCfg> {
     if !v.is_object() {
         return Err(anyhow!("snell config must be an object, got {v}"));
     }
-    if s_strict(v, "userkey", "snell inbound")?.is_some_and(|s| !s.is_empty()) {
-        return Err(anyhow!(
-            "snell inbound: top-level 'userkey' is unsupported (use 'users[].userkey' for v6 multi-user)"
-        ));
+    if v.get("userkey").is_some() {
+        return Err(anyhow!("snell inbound: unknown field 'userkey'"));
     }
-    if b_strict(v, "multi_user_authentication", "snell inbound")? {
+    if v.get("multi_user_authentication").is_some() {
         return Err(anyhow!(
-            "snell inbound: field 'multi_user_authentication' is not implemented"
+            "snell inbound: unknown field 'multi_user_authentication'"
         ));
     }
     let tag = s_strict(v, "tag", "snell inbound")?
@@ -444,8 +486,17 @@ fn parse_inbound_cfg(v: &Value) -> Result<SnellInboundCfg> {
         .to_string();
     let version = parse_version(v)?;
     let v6_mode = parse_v6_mode(v, version)?;
-    let (obfs_mode, obfs_host) = parse_obfs(v, version)?;
-    let network = parse_network(v)?;
+    let (obfs_mode, _) = parse_obfs(v, version, true)?;
+    let network = if version >= 5 {
+        if v.get("network").is_some() {
+            return Err(anyhow!(
+                "snell inbound: 'network' is not supported in version {version}"
+            ));
+        }
+        NetworkMode::Both
+    } else {
+        parse_network(v)?
+    };
 
     parse_listen_ip(v, "snell inbound", "0.0.0.0")?;
     let _ = u_strict_range(v, "listen_port", "snell inbound", 1, 65535)?;
@@ -460,8 +511,6 @@ fn parse_inbound_cfg(v: &Value) -> Result<SnellInboundCfg> {
         psks.push(p.to_string());
     }
 
-    let mut saw_userkey = false;
-    let mut saw_user_psk = false;
     for (i, item) in arr_strict(v, "users", "snell inbound")?
         .into_iter()
         .enumerate()
@@ -475,67 +524,41 @@ fn parse_inbound_cfg(v: &Value) -> Result<SnellInboundCfg> {
         let name = s_strict(item, "name", &uctx)?
             .filter(|x| !x.is_empty())
             .map(str::to_string);
-        let user_psk = s_strict(item, "psk", &uctx)?.filter(|x| !x.is_empty());
-        let user_key = s_strict(item, "userkey", &uctx)?.filter(|x| !x.is_empty());
 
-        if version < 6 {
-            if user_key.is_some() {
+        if version >= 5 {
+            if item.get("psk").is_some() {
                 return Err(anyhow!(
-                    "{uctx}: 'userkey' is only supported in version 6 (got version {version})"
+                    "{uctx}: 'psk' is not supported in version {version} users (use 'userkey')"
                 ));
             }
-            let p = user_psk.ok_or_else(|| anyhow!("{uctx}: missing required field 'psk'"))?;
+            let uk = s_strict(item, "userkey", &uctx)?
+                .filter(|x| !x.is_empty())
+                .ok_or_else(|| anyhow!("{uctx}: missing required field 'userkey' (snell: bad user key)"))?;
+            validate_userkey_len(uk, &uctx)?;
+            let bytes = uk.as_bytes().to_vec();
+            if userkeys.iter().any(|(_, existing)| existing == &bytes) {
+                return Err(anyhow!("snell: duplicate user key"));
+            }
+            userkeys.push((name, bytes));
+        } else {
+            if item.get("userkey").is_some() {
+                return Err(anyhow!(
+                    "{uctx}: 'userkey' is only supported in versions 5 and 6 (got version {version})"
+                ));
+            }
+            let p = s_strict(item, "psk", &uctx)?
+                .filter(|x| !x.is_empty())
+                .ok_or_else(|| anyhow!("{uctx}: missing required field 'psk'"))?;
             if !psks.iter().any(|existing| existing == p) {
                 psks.push(p.to_string());
-            }
-        } else {
-            if user_psk.is_some() && user_key.is_some() {
-                return Err(anyhow!(
-                    "{uctx}: 'psk' and 'userkey' are mutually exclusive"
-                ));
-            }
-            match (user_psk, user_key) {
-                (None, Some(uk)) => {
-                    saw_userkey = true;
-                    validate_v6_userkey_len(uk, &uctx)?;
-                    let bytes = uk.as_bytes().to_vec();
-                    if !userkeys.iter().any(|(_, existing)| existing == &bytes) {
-                        userkeys.push((name, bytes));
-                    }
-                }
-                (Some(p), None) => {
-                    saw_user_psk = true;
-                    validate_v6_psk_len(p, &uctx)?;
-                    if !psks.iter().any(|existing| existing == p) {
-                        psks.push(p.to_string());
-                    }
-                }
-                (None, None) => {
-                    return Err(anyhow!(
-                        "{uctx}: missing required field 'userkey' (or 'psk')"
-                    ));
-                }
-                (Some(_), Some(_)) => unreachable!(),
             }
         }
     }
 
-    if version == 6 {
-        if saw_userkey && saw_user_psk {
-            return Err(anyhow!(
-                "snell v6 inbound: cannot mix 'userkey' and 'psk' across 'users' entries"
-            ));
-        }
-        if saw_userkey && top_psk.is_none() {
-            return Err(anyhow!(
-                "snell v6 inbound: top-level 'psk' is required as server key when using 'users[].userkey'"
-            ));
-        }
-        if v6_mode == SnellV6Mode::UnsafeRaw && psks.len() > 1 {
-            return Err(anyhow!(
-                "snell v6 inbound: mode \"unsafe-raw\" cannot authenticate multiple PSKs without encryption; use 'users[].userkey' instead"
-            ));
-        }
+    if version >= 5 && top_psk.is_none() {
+        return Err(anyhow!(
+            "snell inbound: missing required field 'psk' for version {version}"
+        ));
     }
 
     if psks.is_empty() {
@@ -551,7 +574,6 @@ fn parse_inbound_cfg(v: &Value) -> Result<SnellInboundCfg> {
         version,
         v6_mode,
         obfs_mode,
-        obfs_host,
         network,
     })
 }
@@ -2658,16 +2680,18 @@ mod tests {
         let snell_port = free_tcp_port().await;
         let router = direct_router();
 
-        let in_cfg = json!({
+        let mut in_cfg = json!({
             "type": "snell",
             "tag": "snell-in",
             "listen": "127.0.0.1",
             "listen_port": snell_port,
             "psk": "test-secret-psk-1234",
             "version": version,
-            "obfs_mode": obfs_mode,
-            "obfs_host": "example.com"
+            "obfs_mode": obfs_mode
         });
+        if version < 5 {
+            in_cfg["obfs_host"] = json!("example.com");
+        }
         validate_inbound(&in_cfg).unwrap();
         let server_task = tokio::spawn(serve_inbound(in_cfg, router));
         wait_port_ready(snell_port).await;
@@ -2925,9 +2949,16 @@ mod tests {
     fn validate_config_errors() {
         let reg = Registry::default();
 
-        // Version 6 with valid 12-byte psk is accepted; short psk fails
+        // Version 6 outbound accepts any non-empty psk (aligned with snellv6/client.go);
+        // version 6 inbound requires 12..=255 bytes (aligned with snellv6/server.go).
         assert!(build_outbound(
             &json!({"type":"snell","tag":"s","server":"1.2.3.4","server_port":443,"psk":"0123456789ab","version":6}),
+            &reg,
+        )
+        .unwrap()
+        .is_some());
+        assert!(build_outbound(
+            &json!({"type":"snell","tag":"s","server":"1.2.3.4","server_port":443,"psk":"k","version":6}),
             &reg,
         )
         .unwrap()
@@ -2935,32 +2966,21 @@ mod tests {
         validate_inbound(&json!({"type":"snell","tag":"s","psk":"0123456789ab","version":6}))
             .unwrap();
 
-        let e = build_outbound(
-            &json!({"type":"snell","tag":"s","server":"1.2.3.4","server_port":443,"psk":"k","version":6}),
-            &reg,
-        )
-        .err()
-        .unwrap();
-        assert!(e.to_string().contains("psk"));
-
         let e =
             validate_inbound(&json!({"type":"snell","tag":"s","psk":"k","version":6})).unwrap_err();
         assert!(e.to_string().contains("psk"));
 
-        // TLS obfs with v4/v5 error
-        let e = build_outbound(
+        // TLS obfs is accepted on v4 outbound and v5 inbound (aligned with 1.14.11)
+        assert!(build_outbound(
             &json!({"type":"snell","tag":"s","server":"1.2.3.4","server_port":443,"psk":"k","version":4,"obfs_mode":"tls"}),
             &reg,
         )
-        .err()
-        .unwrap();
-        assert!(e.to_string().contains("obfs_mode"));
-
-        let e = validate_inbound(
+        .unwrap()
+        .is_some());
+        validate_inbound(
             &json!({"type":"snell","tag":"s","psk":"k","version":5,"obfs_mode":"tls"}),
         )
-        .unwrap_err();
-        assert!(e.to_string().contains("obfs_mode"));
+        .unwrap();
 
         // Missing psk
         let e = build_outbound(
@@ -2974,9 +2994,10 @@ mod tests {
         let e = validate_inbound(&json!({"type":"snell","tag":"s","version":4})).unwrap_err();
         assert!(e.to_string().contains("psk"));
 
-        // v6 fields userkey/mode rejected on non-v6 (default version 4)
+        // Top-level inbound userkey and non-v6 mode rejected
         assert!(validate_inbound(&json!({"type":"snell","psk":"k","userkey":"u"})).is_err());
         assert!(validate_inbound(&json!({"type":"snell","psk":"k","mode":"a"})).is_err());
+        assert!(validate_inbound(&json!({"type":"snell","psk":"k","mode":""})).is_err());
 
         // Version 0 and 7 rejected
         assert!(validate_inbound(&json!({"type":"snell","psk":"k","version":0})).is_err());
@@ -3129,7 +3150,7 @@ mod tests {
         let utf8_12 = "测试啊一"; // 4*3 = 12 bytes
         let utf8_256 = format!("{}x", "测".repeat(85)); // 85*3 + 1 = 256 bytes
 
-        for (psk, ok) in [
+        for (psk, in_ok) in [
             (&psk11, false),
             (&psk12, true),
             (&psk255, true),
@@ -3138,6 +3159,7 @@ mod tests {
             (&utf8_12.to_string(), true),
             (&utf8_256, false),
         ] {
+            // Outbound v6 accepts any non-empty psk (aligned with snellv6/client.go)
             let out_cfg = json!({
                 "type": "snell",
                 "tag": "s6-out",
@@ -3146,13 +3168,13 @@ mod tests {
                 "version": 6,
                 "psk": psk
             });
-            assert_eq!(
+            assert!(
                 build_outbound(&out_cfg, &reg).is_ok(),
-                ok,
-                "outbound psk len {} expected ok={ok}",
+                "outbound psk len {} should be accepted",
                 psk.len()
             );
 
+            // Inbound v6 enforces 12..=255 UTF-8 bytes (aligned with snellv6/server.go)
             let in_cfg = json!({
                 "type": "snell",
                 "tag": "s6-in",
@@ -3163,24 +3185,24 @@ mod tests {
             });
             assert_eq!(
                 validate_inbound(&in_cfg).is_ok(),
-                ok,
-                "inbound psk len {} expected ok={ok}",
+                in_ok,
+                "inbound psk len {} expected ok={in_ok}",
                 psk.len()
             );
 
+            // Inbound v6 strictly rejects users[].psk
             let in_users_psk_cfg = json!({
                 "type": "snell",
                 "tag": "s6-in-u",
                 "listen": "127.0.0.1",
                 "listen_port": 8443,
                 "version": 6,
+                "psk": "0123456789ab",
                 "users": [{"name": "u1", "psk": psk}]
             });
-            assert_eq!(
-                validate_inbound(&in_users_psk_cfg).is_ok(),
-                ok,
-                "inbound users[].psk len {} expected ok={ok}",
-                psk.len()
+            assert!(
+                validate_inbound(&in_users_psk_cfg).is_err(),
+                "inbound v6 users[].psk must be rejected"
             );
         }
     }
@@ -3228,9 +3250,9 @@ mod tests {
             assert!(err.to_string().contains("mode"));
         }
 
-        // Non-v6 using mode loud fails
+        // Non-v6 using mode (including "") loud fails
         for ver in [1u8, 3, 4, 5] {
-            for mode in ["default", "unshaped", "unsafe-raw"] {
+            for mode in ["", "default", "unshaped", "unsafe-raw"] {
                 assert!(build_outbound(
                     &json!({
                         "type": "snell", "tag": "s", "server": "127.0.0.1",
@@ -3247,8 +3269,8 @@ mod tests {
             }
         }
 
-        // v6 obfs loud fail (obfs_mode other than ""/"none", or non-empty obfs_host)
-        for bad_obfs in ["http", "tls", "bogus"] {
+        // v6 obfs loud fail for ANY obfs_mode (including "" and "none") or obfs_host (including "")
+        for bad_obfs in ["", "none", "http", "tls", "bogus"] {
             let err = build_outbound(
                 &json!({
                     "type": "snell", "tag": "s6", "server": "127.0.0.1",
@@ -3267,27 +3289,21 @@ mod tests {
             .unwrap_err();
             assert!(err.to_string().contains("obfs_mode"));
         }
-        assert!(build_outbound(
-            &json!({
-                "type": "snell", "tag": "s6", "server": "127.0.0.1",
-                "server_port": 443, "version": 6, "psk": valid_psk, "obfs_mode": "none"
-            }),
-            &reg,
-        )
-        .is_ok());
-        assert!(build_outbound(
-            &json!({
-                "type": "snell", "tag": "s6", "server": "127.0.0.1",
-                "server_port": 443, "version": 6, "psk": valid_psk, "obfs_host": "bing.com"
-            }),
-            &reg,
-        )
-        .is_err());
-        assert!(validate_inbound(&json!({
-            "type": "snell", "tag": "s6", "listen_port": 8443,
-            "version": 6, "psk": valid_psk, "obfs_host": "bing.com"
-        }))
-        .is_err());
+        for bad_host in ["", "bing.com"] {
+            assert!(build_outbound(
+                &json!({
+                    "type": "snell", "tag": "s6", "server": "127.0.0.1",
+                    "server_port": 443, "version": 6, "psk": valid_psk, "obfs_host": bad_host
+                }),
+                &reg,
+            )
+            .is_err());
+            assert!(validate_inbound(&json!({
+                "type": "snell", "tag": "s6", "listen_port": 8443,
+                "version": 6, "psk": valid_psk, "obfs_host": bad_host
+            }))
+            .is_err());
+        }
 
         // Unknown field loud fails
         assert!(build_outbound(
@@ -3312,111 +3328,242 @@ mod tests {
         let uk255 = "u".repeat(255);
         let uk256 = "u".repeat(256);
 
-        // Outbound userkey: <=255 ok, 256 err, non-v6 err
-        assert!(build_outbound(
-            &json!({
+        // Outbound userkey: v4 & v6 <=255 ok, 256 err; v1-v3 err
+        for ver in [4u8, 6u8] {
+            assert!(build_outbound(
+                &json!({
+                    "type": "snell", "tag": "s", "server": "127.0.0.1",
+                    "server_port": 443, "version": ver, "psk": valid_psk, "userkey": uk255
+                }),
+                &reg,
+            )
+            .is_ok());
+            assert!(build_outbound(
+                &json!({
+                    "type": "snell", "tag": "s", "server": "127.0.0.1",
+                    "server_port": 443, "version": ver, "psk": valid_psk, "userkey": uk256
+                }),
+                &reg,
+            )
+            .is_err());
+        }
+        for ver in [1u8, 2, 3] {
+            assert!(build_outbound(
+                &json!({
+                    "type": "snell", "tag": "s", "server": "127.0.0.1",
+                    "server_port": 443, "version": ver, "psk": valid_psk, "userkey": "alice"
+                }),
+                &reg,
+            )
+            .is_err());
+        }
+
+        // Inbound v5 & v6 users[{name, userkey}] requires top-level psk; <=255 ok, 256 err, empty err
+        for ver in [5u8, 6u8] {
+            assert!(validate_inbound(&json!({
+                "type": "snell", "tag": "s", "listen_port": 8443, "version": ver,
+                "psk": valid_psk,
+                "users": [{"name": "alice", "userkey": uk255}]
+            }))
+            .is_ok());
+            assert!(validate_inbound(&json!({
+                "type": "snell", "tag": "s", "listen_port": 8443, "version": ver,
+                "psk": valid_psk,
+                "users": [{"name": "alice", "userkey": uk256}]
+            }))
+            .is_err());
+            assert!(validate_inbound(&json!({
+                "type": "snell", "tag": "s", "listen_port": 8443, "version": ver,
+                "psk": valid_psk,
+                "users": [{"name": "alice", "userkey": ""}]
+            }))
+            .is_err());
+            assert!(validate_inbound(&json!({
+                "type": "snell", "tag": "s", "listen_port": 8443, "version": ver,
+                "users": [{"name": "alice", "userkey": "alice-uk"}]
+            }))
+            .is_err());
+            // v5 & v6 reject users[].psk
+            assert!(validate_inbound(&json!({
+                "type": "snell", "tag": "s", "listen_port": 8443, "version": ver,
+                "psk": valid_psk,
+                "users": [{"name": "alice", "psk": "alice-psk-1234"}]
+            }))
+            .is_err());
+            assert!(validate_inbound(&json!({
+                "type": "snell", "tag": "s", "listen_port": 8443, "version": ver,
+                "psk": valid_psk,
+                "users": [{"name": "alice", "psk": "alice-psk-1234", "userkey": "alice-uk"}]
+            }))
+            .is_err());
+            assert!(validate_inbound(&json!({
+                "type": "snell", "tag": "s", "listen_port": 8443, "version": ver,
+                "psk": valid_psk,
+                "users": [{"name": "empty"}]
+            }))
+            .is_err());
+        }
+
+        // Top-level userkey and multi_user_authentication rejected on inbound (even empty/false)
+        for bad in [
+            json!({"type": "snell", "tag": "s6", "listen_port": 8443, "version": 6, "psk": valid_psk, "userkey": "top-uk"}),
+            json!({"type": "snell", "tag": "s6", "listen_port": 8443, "version": 6, "psk": valid_psk, "userkey": ""}),
+            json!({"type": "snell", "tag": "s6", "listen_port": 8443, "version": 6, "psk": valid_psk, "multi_user_authentication": true}),
+            json!({"type": "snell", "tag": "s6", "listen_port": 8443, "version": 6, "psk": valid_psk, "multi_user_authentication": false}),
+        ] {
+            assert!(validate_inbound(&bad).is_err(), "expected err for {bad}");
+        }
+    }
+
+    #[test]
+    fn snell_s1_outbound_network_list_string_and_array() {
+        let reg = Registry::default();
+        let base = |net: Value| {
+            json!({
                 "type": "snell", "tag": "s6", "server": "127.0.0.1",
-                "server_port": 443, "version": 6, "psk": valid_psk, "userkey": uk255
-            }),
-            &reg,
-        )
-        .is_ok());
+                "server_port": 443, "version": 6, "psk": "0123456789ab", "network": net
+            })
+        };
+        assert_eq!(
+            parse_outbound_cfg(&base(json!("tcp")), false).unwrap().network,
+            NetworkMode::Tcp
+        );
+        assert_eq!(
+            parse_outbound_cfg(&base(json!("udp")), false).unwrap().network,
+            NetworkMode::Udp
+        );
+        assert_eq!(
+            parse_outbound_cfg(&base(json!([])), false).unwrap().network,
+            NetworkMode::Both
+        );
+        assert_eq!(
+            parse_outbound_cfg(&base(json!(["tcp"])), false).unwrap().network,
+            NetworkMode::Tcp
+        );
+        assert_eq!(
+            parse_outbound_cfg(&base(json!(["udp"])), false).unwrap().network,
+            NetworkMode::Udp
+        );
+        assert_eq!(
+            parse_outbound_cfg(&base(json!(["tcp", "udp"])), false).unwrap().network,
+            NetworkMode::Both
+        );
+        assert_eq!(
+            parse_outbound_cfg(&base(json!(["udp", "tcp"])), false).unwrap().network,
+            NetworkMode::Both
+        );
+        for bad in [
+            json!(""),
+            json!("sctp"),
+            json!([""]),
+            json!(["tcp", "tcp"]),
+            json!(["udp", "udp"]),
+            json!(["bogus"]),
+            json!([123]),
+            json!(123),
+        ] {
+            assert!(
+                build_outbound(&base(bad.clone()), &reg).is_err(),
+                "expected error for network={bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn snell_s1_v4_outbound_userkey_and_tls_obfs_ok() {
+        let reg = Registry::default();
+        let cfg = json!({
+            "type": "snell", "tag": "s4", "server": "127.0.0.1", "server_port": 443,
+            "version": 4, "psk": "secret", "userkey": "alice-uk", "obfs_mode": "tls"
+        });
+        let parsed = parse_outbound_cfg(&cfg, false).unwrap();
+        assert_eq!(parsed.userkey.as_deref(), Some("alice-uk"));
+        assert_eq!(parsed.obfs_mode, ObfsMode::Tls);
+        assert_eq!(parsed.obfs_host, "cloudfront.net");
+        assert!(build_outbound(&cfg, &reg).unwrap().is_some());
+    }
+
+    #[test]
+    fn snell_s1_v5_inbound_users_userkey_and_tls_obfs_ok() {
+        let cfg = json!({
+            "type": "snell", "tag": "s5", "listen": "127.0.0.1", "listen_port": 8443,
+            "version": 5, "psk": "secret", "obfs_mode": "tls",
+            "users": [{"name": "alice", "userkey": "alice-uk"}, {"name": "bob", "userkey": "bob-uk"}]
+        });
+        validate_inbound(&cfg).unwrap();
+        let parsed = parse_inbound_cfg(&cfg).unwrap();
+        assert_eq!(parsed.obfs_mode, ObfsMode::Tls);
+        assert_eq!(parsed.userkeys.len(), 2);
+    }
+
+    #[test]
+    fn snell_s1_inbound_duplicate_userkey_rejected() {
+        for ver in [5u8, 6u8] {
+            let err = validate_inbound(&json!({
+                "type": "snell", "tag": "s", "listen": "127.0.0.1", "listen_port": 8443,
+                "version": ver, "psk": "0123456789ab",
+                "users": [
+                    {"name": "alice", "userkey": "dup-key"},
+                    {"name": "bob", "userkey": "dup-key"}
+                ]
+            }))
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("duplicate user key"),
+                "ver={ver}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn snell_s1_v6_forbids_obfs_mode_none_and_empty() {
+        let reg = Registry::default();
+        for (k, v) in [("obfs_mode", "none"), ("obfs_mode", ""), ("obfs_host", "")] {
+            assert!(build_outbound(
+                &json!({
+                    "type": "snell", "tag": "s6", "server": "127.0.0.1", "server_port": 443,
+                    "version": 6, "psk": "0123456789ab", k: v
+                }),
+                &reg,
+            )
+            .is_err());
+            assert!(validate_inbound(&json!({
+                "type": "snell", "tag": "s6", "listen_port": 8443,
+                "version": 6, "psk": "0123456789ab", k: v
+            }))
+            .is_err());
+        }
+    }
+
+    #[test]
+    fn snell_s1_non_v6_forbids_empty_mode_and_v5_v6_forbids_in_obfs_host_network_mua() {
+        let reg = Registry::default();
         assert!(build_outbound(
             &json!({
-                "type": "snell", "tag": "s6", "server": "127.0.0.1",
-                "server_port": 443, "version": 6, "psk": valid_psk, "userkey": uk256
+                "type": "snell", "tag": "s4", "server": "127.0.0.1", "server_port": 443,
+                "version": 4, "psk": "k", "mode": ""
             }),
             &reg,
         )
         .is_err());
-        assert!(build_outbound(
-            &json!({
-                "type": "snell", "tag": "s4", "server": "127.0.0.1",
-                "server_port": 443, "version": 4, "psk": valid_psk, "userkey": "alice"
-            }),
-            &reg,
-        )
-        .is_err());
-
-        // Inbound users[{name, userkey}] requires top-level psk; <=255 ok, 256 err
-        assert!(validate_inbound(&json!({
-            "type": "snell", "tag": "s6", "listen_port": 8443, "version": 6,
-            "psk": valid_psk,
-            "users": [{"name": "alice", "userkey": uk255}]
-        }))
-        .is_ok());
-        assert!(validate_inbound(&json!({
-            "type": "snell", "tag": "s6", "listen_port": 8443, "version": 6,
-            "psk": valid_psk,
-            "users": [{"name": "alice", "userkey": uk256}]
-        }))
-        .is_err());
-        assert!(validate_inbound(&json!({
-            "type": "snell", "tag": "s6", "listen_port": 8443, "version": 6,
-            "users": [{"name": "alice", "userkey": "alice-uk"}]
-        }))
-        .is_err());
-
-        // Mutual exclusion: psk + userkey in same entry or mixed across entries
-        assert!(validate_inbound(&json!({
-            "type": "snell", "tag": "s6", "listen_port": 8443, "version": 6,
-            "psk": valid_psk,
-            "users": [{"name": "alice", "psk": "alice-psk-1234", "userkey": "alice-uk"}]
-        }))
-        .is_err());
-        assert!(validate_inbound(&json!({
-            "type": "snell", "tag": "s6", "listen_port": 8443, "version": 6,
-            "psk": valid_psk,
-            "users": [
-                {"name": "alice", "userkey": "alice-uk"},
-                {"name": "bob", "psk": "bob-psk-123456"}
-            ]
-        }))
-        .is_err());
-        assert!(validate_inbound(&json!({
-            "type": "snell", "tag": "s6", "listen_port": 8443, "version": 6,
-            "psk": valid_psk,
-            "users": [{"name": "empty"}]
-        }))
-        .is_err());
-
-        // Non-v6 inbound users[].userkey rejected
-        assert!(validate_inbound(&json!({
-            "type": "snell", "tag": "s5", "listen_port": 8443, "version": 5,
-            "psk": valid_psk,
-            "users": [{"name": "alice", "userkey": "alice-uk"}]
-        }))
-        .is_err());
-
-        // Top-level userkey on inbound rejected even in v6
-        assert!(validate_inbound(&json!({
-            "type": "snell", "tag": "s6", "listen_port": 8443, "version": 6,
-            "psk": valid_psk, "userkey": "top-uk"
-        }))
-        .is_err());
-
-        // multi_user_authentication: true loud fails, false accepted
-        assert!(validate_inbound(&json!({
-            "type": "snell", "tag": "s6", "listen_port": 8443, "version": 6,
-            "psk": valid_psk, "multi_user_authentication": true
-        }))
-        .is_err());
-        assert!(validate_inbound(&json!({
-            "type": "snell", "tag": "s6", "listen_port": 8443, "version": 6,
-            "psk": valid_psk, "multi_user_authentication": false
-        }))
-        .is_ok());
-
-        // unsafe-raw with multiple PSKs without encryption rejected
-        assert!(validate_inbound(&json!({
-            "type": "snell", "tag": "s6", "listen_port": 8443, "version": 6,
-            "mode": "unsafe-raw",
-            "users": [
-                {"name": "a", "psk": "aaaaaaaaaaaa"},
-                {"name": "b", "psk": "bbbbbbbbbbbb"}
-            ]
-        }))
-        .is_err());
+        for ver in [5u8, 6u8] {
+            for (k, v) in [
+                ("obfs_host", json!("bing.com")),
+                ("obfs_host", json!("")),
+                ("network", json!("tcp")),
+                ("multi_user_authentication", json!(false)),
+                ("userkey", json!("")),
+            ] {
+                assert!(
+                    validate_inbound(&json!({
+                        "type": "snell", "tag": "s", "listen_port": 8443,
+                        "version": ver, "psk": "0123456789ab", k: v
+                    }))
+                    .is_err(),
+                    "v{ver} inbound must reject {k}={v}"
+                );
+            }
+        }
     }
 
     #[test]
