@@ -126,7 +126,10 @@ impl QuicTransportClient {
     /// connection was closed or stalled.
     pub(crate) async fn dial_stream(&self) -> Result<BoxStream> {
         // Fast path: reuse healthy cached connection.
-        if let Some(state) = self.conn.lock().await.clone() {
+        // Drop the MutexGuard before awaiting open_bi_timed / shared_open_fail /
+        // evict_cached_conn, which re-lock `self.conn` (and must not serialize opens).
+        let cached = self.conn.lock().await.clone();
+        if let Some(state) = cached {
             if state.conn.close_reason().is_none() {
                 match open_bi_timed(&state.conn).await {
                     Ok((send, recv)) => return Ok(box_quic_state(state, send, recv)),
@@ -142,7 +145,8 @@ impl QuicTransportClient {
 
         // Slow path: serialize reconnect attempts.
         let _connecting = self.connecting.lock().await;
-        if let Some(state) = self.conn.lock().await.clone() {
+        let cached = self.conn.lock().await.clone();
+        if let Some(state) = cached {
             if state.conn.close_reason().is_none() {
                 drop(_connecting);
                 return match open_bi_timed(&state.conn).await {
@@ -506,6 +510,7 @@ mod tests {
 
         // 2. Server restart on the same port -> client evicts dead conn and reconnects
         ep1_handle.close(0u32.into(), b"server restart");
+        let _ = tokio::time::timeout(Duration::from_secs(2), ep1_handle.wait_idle()).await;
         srv1_task.abort();
         let _ = srv1_task.await;
         drop(ep1_handle);
