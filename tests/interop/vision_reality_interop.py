@@ -778,6 +778,8 @@ class TcpWireTap:
         self.initial_c2s_delay_sec = initial_c2s_delay_sec
         self.split_s2c_before_first_appdata = split_s2c_before_first_appdata
         self.lock = threading.Lock()
+        self._idle_cond = threading.Condition(self.lock)
+        self._active_conns = 0
         self.conns: list[TapConnRecord] = []
         self._stop = threading.Event()
         self.srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -792,6 +794,20 @@ class TcpWireTap:
     def reset_captures(self) -> None:
         with self.lock:
             self.conns.clear()
+
+    def all_captures(self) -> list[TapConnRecord]:
+        with self.lock:
+            return list(self.conns)
+
+    def wait_idle(self, timeout: float = 10.0) -> bool:
+        deadline = time.monotonic() + timeout
+        with self._idle_cond:
+            while self._active_conns > 0:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    return False
+                self._idle_cond.wait(timeout=rem)
+            return True
 
     def latest_capture(self) -> TapConnRecord:
         with self.lock:
@@ -810,6 +826,7 @@ class TcpWireTap:
             rec = TapConnRecord()
             with self.lock:
                 self.conns.append(rec)
+                self._active_conns += 1
             threading.Thread(target=self._handle_conn, args=(client, rec), daemon=True).start()
 
     def _send_fuzzed(
@@ -840,116 +857,129 @@ class TcpWireTap:
         return sent_so_far + len(data)
 
     def _handle_conn(self, client: socket.socket, rec: TapConnRecord) -> None:
+        upstream: Optional[socket.socket] = None
         try:
-            upstream = socket.create_connection(("127.0.0.1", self.target_port), timeout=10)
-        except OSError:
-            client.close()
-            return
-        try:
-            client.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-            upstream.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        except OSError:
-            pass
-
-        def pump(src: socket.socket, dst: socket.socket, buf: bytearray, is_c2s: bool) -> None:
-            sent = 0
-            coalescer = TlsRecordBoundaryCoalescer() if self.coalesce_after_appdata else None
-            # Optional s2c TLS 1.3 handshake flight shaping for T1 >8192B pre-splice fragmentation.
-            s2c_flight_mode = (
-                "split_before_appdata"
-                if (not is_c2s and self.split_s2c_before_first_appdata)
-                else None
-            )
-            flight_buf = bytearray()
             try:
-                while True:
-                    if s2c_flight_mode is not None and len(flight_buf) > 0:
-                        rlist, _, _ = select.select([src], [], [], 0.04)
-                        if not rlist:
-                            # Complete TLS 1.3 server handshake flight accumulated.
-                            recs, end_off = parse_tls_records(bytes(flight_buf))
-                            if s2c_flight_mode == "split_before_appdata" and recs:
-                                pre = bytearray()
-                                app = bytearray()
-                                hit_app = False
-                                for ct, ver, raw_r, _s, _e in recs:
-                                    if ct == 23 and ver == 0x0303:
-                                        hit_app = True
-                                    if hit_app:
-                                        app.extend(raw_r)
-                                    else:
-                                        pre.extend(raw_r)
-                                if pre:
-                                    dst.sendall(bytes(pre))
-                                    sent += len(pre)
-                                    time.sleep(0.04)
-                                if app:
-                                    dst.sendall(bytes(app))
-                                    sent += len(app)
-                                if end_off < len(flight_buf):
-                                    tail = bytes(flight_buf[end_off:])
-                                    dst.sendall(tail)
-                                    sent += len(tail)
-                            else:
-                                dst.sendall(bytes(flight_buf))
-                                sent += len(flight_buf)
-                            flight_buf.clear()
-                            s2c_flight_mode = None
-                            continue
-
-                    if coalescer is not None and coalescer.has_pending():
-                        rlist, _, _ = select.select([src], [], [], 0.04)
-                        if not rlist:
-                            flushed = coalescer.flush_pending()
-                            if flushed:
-                                dst.sendall(flushed)
-                                sent += len(flushed)
-                            continue
-
-                    data = src.recv(65536)
-                    if not data:
-                        if flight_buf:
-                            dst.sendall(bytes(flight_buf))
-                            flight_buf.clear()
-                        if coalescer is not None:
-                            for piece in coalescer.finish():
-                                dst.sendall(piece)
-                            with self.lock:
-                                rec.coalesced_sends += coalescer.coalesced_bursts
-                        try:
-                            dst.shutdown(socket.SHUT_WR)
-                        except OSError:
-                            pass
-                        break
-                    with self.lock:
-                        buf.extend(data)
-
-                    if s2c_flight_mode is not None:
-                        flight_buf.extend(data)
-                        continue
-
-                    if coalescer is not None:
-                        prev_bursts = coalescer.coalesced_bursts
-                        for piece in coalescer.feed(data):
-                            dst.sendall(piece)
-                            sent += len(piece)
-                        if coalescer.coalesced_bursts > prev_bursts:
-                            with self.lock:
-                                rec.coalesced_sends += (coalescer.coalesced_bursts - prev_bursts)
-                        continue
-
-                    sent = self._send_fuzzed(dst, data, sent, is_c2s)
+                upstream = socket.create_connection(("127.0.0.1", self.target_port), timeout=10)
+            except OSError:
+                return
+            try:
+                client.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                upstream.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             except OSError:
                 pass
 
-        t1 = threading.Thread(target=pump, args=(client, upstream, rec.c2s, True), daemon=True)
-        t2 = threading.Thread(target=pump, args=(upstream, client, rec.s2c, False), daemon=True)
-        t1.start()
-        t2.start()
-        t1.join()
-        t2.join()
-        client.close()
-        upstream.close()
+            def pump(src: socket.socket, dst: socket.socket, buf: bytearray, is_c2s: bool) -> None:
+                sent = 0
+                coalescer = TlsRecordBoundaryCoalescer() if self.coalesce_after_appdata else None
+                # Optional s2c TLS 1.3 handshake flight shaping for T1 >8192B pre-splice fragmentation.
+                s2c_flight_mode = (
+                    "split_before_appdata"
+                    if (not is_c2s and self.split_s2c_before_first_appdata)
+                    else None
+                )
+                flight_buf = bytearray()
+                try:
+                    while True:
+                        if s2c_flight_mode is not None and len(flight_buf) > 0:
+                            rlist, _, _ = select.select([src], [], [], 0.04)
+                            if not rlist:
+                                # Complete TLS 1.3 server handshake flight accumulated.
+                                recs, end_off = parse_tls_records(bytes(flight_buf))
+                                if s2c_flight_mode == "split_before_appdata" and recs:
+                                    pre = bytearray()
+                                    app = bytearray()
+                                    hit_app = False
+                                    for ct, ver, raw_r, _s, _e in recs:
+                                        if ct == 23 and ver == 0x0303:
+                                            hit_app = True
+                                        if hit_app:
+                                            app.extend(raw_r)
+                                        else:
+                                            pre.extend(raw_r)
+                                    if pre:
+                                        dst.sendall(bytes(pre))
+                                        sent += len(pre)
+                                        time.sleep(0.04)
+                                    if app:
+                                        dst.sendall(bytes(app))
+                                        sent += len(app)
+                                    if end_off < len(flight_buf):
+                                        tail = bytes(flight_buf[end_off:])
+                                        dst.sendall(tail)
+                                        sent += len(tail)
+                                else:
+                                    dst.sendall(bytes(flight_buf))
+                                    sent += len(flight_buf)
+                                flight_buf.clear()
+                                s2c_flight_mode = None
+                                continue
+
+                        if coalescer is not None and coalescer.has_pending():
+                            rlist, _, _ = select.select([src], [], [], 0.04)
+                            if not rlist:
+                                flushed = coalescer.flush_pending()
+                                if flushed:
+                                    dst.sendall(flushed)
+                                    sent += len(flushed)
+                                continue
+
+                        data = src.recv(65536)
+                        if not data:
+                            if flight_buf:
+                                dst.sendall(bytes(flight_buf))
+                                flight_buf.clear()
+                            if coalescer is not None:
+                                for piece in coalescer.finish():
+                                    dst.sendall(piece)
+                                with self.lock:
+                                    rec.coalesced_sends += coalescer.coalesced_bursts
+                            try:
+                                dst.shutdown(socket.SHUT_WR)
+                            except OSError:
+                                pass
+                            break
+                        with self.lock:
+                            buf.extend(data)
+
+                        if s2c_flight_mode is not None:
+                            flight_buf.extend(data)
+                            continue
+
+                        if coalescer is not None:
+                            prev_bursts = coalescer.coalesced_bursts
+                            for piece in coalescer.feed(data):
+                                dst.sendall(piece)
+                                sent += len(piece)
+                            if coalescer.coalesced_bursts > prev_bursts:
+                                with self.lock:
+                                    rec.coalesced_sends += (coalescer.coalesced_bursts - prev_bursts)
+                            continue
+
+                        sent = self._send_fuzzed(dst, data, sent, is_c2s)
+                except OSError:
+                    pass
+
+            t1 = threading.Thread(target=pump, args=(client, upstream, rec.c2s, True), daemon=True)
+            t2 = threading.Thread(target=pump, args=(upstream, client, rec.s2c, False), daemon=True)
+            t1.start()
+            t2.start()
+            t1.join()
+            t2.join()
+        finally:
+            try:
+                client.close()
+            except OSError:
+                pass
+            if upstream is not None:
+                try:
+                    upstream.close()
+                except OSError:
+                    pass
+            with self._idle_cond:
+                self._active_conns -= 1
+                if self._active_conns <= 0:
+                    self._idle_cond.notify_all()
 
     def close(self) -> None:
         self._stop.set()
@@ -2348,7 +2378,7 @@ class HarnessRunner:
         _, wrong_pub = generate_reality_keypair(self.rust_bin)
         evidence: dict[str, Any] = {}
         try:
-            def check_fallback_bytes(name: str, out_cap: TapConnRecord, dst_cap: TapConnRecord) -> None:
+            def check_fallback_bytes(name: str, out_cap: TapConnRecord, dst_cap: TapConnRecord) -> dict[str, Any]:
                 c2s_a = hashlib.sha256(bytes(out_cap.c2s)).hexdigest()
                 c2s_b = hashlib.sha256(bytes(dst_cap.c2s)).hexdigest()
                 s2c_a = hashlib.sha256(bytes(out_cap.s2c)).hexdigest()
@@ -2359,7 +2389,27 @@ class HarnessRunner:
                         f"({c2s_a[:12]} vs {c2s_b[:12]}), s2c {len(out_cap.s2c)}/{len(dst_cap.s2c)} "
                         f"({s2c_a[:12]} vs {s2c_b[:12]})"
                     )
-                evidence[name] = {"c2s_bytes": len(out_cap.c2s), "s2c_bytes": len(out_cap.s2c), "sha_match": True}
+                return {"c2s_bytes": len(out_cap.c2s), "s2c_bytes": len(out_cap.s2c), "sha_match": True}
+
+            def check_all_fallback_conns(
+                name: str, out_tap: TcpWireTap, dst_tap: TcpWireTap, idle_timeout: float
+            ) -> None:
+                if not out_tap.wait_idle(timeout=idle_timeout):
+                    raise AssertionError(f"T6[{name}] outer_tap still had active connections after {idle_timeout:.1f}s")
+                if not dst_tap.wait_idle(timeout=5.0):
+                    raise AssertionError(f"T6[{name}] dest_tap still had active connections after 5.0s")
+                out_caps = out_tap.all_captures()
+                dst_caps = dst_tap.all_captures()
+                if not out_caps or len(out_caps) != len(dst_caps):
+                    raise AssertionError(
+                        f"T6[{name}] fallback connection count mismatch: outer={len(out_caps)} dest={len(dst_caps)}"
+                    )
+                last_ev: dict[str, Any] = {}
+                for idx, (oc, dc) in enumerate(zip(out_caps, dst_caps)):
+                    label = f"{name}#{idx}" if len(out_caps) > 1 else name
+                    last_ev = check_fallback_bytes(label, oc, dc)
+                last_ev["attempts"] = len(out_caps)
+                evidence[name] = last_ev
 
             # Triggers 1-4: real peer client (M2=Xray, M4=sing-box 1.14.11) with auth failure
             peer_cases = [
@@ -2389,16 +2439,30 @@ class HarnessRunner:
                 cli_p = ManagedProcess(self._peer_bin(cli_role), ccfg, self.workdir, f"{group}_T6_{cname}", socks)
                 try:
                     # Trigger outbound dial through SOCKS; auth fails and server splices to dest.
+                    # Xray's VLESS outbound wraps dialer.Dial in retry.ExponentialBackoff(5, 200),
+                    # which with delay_s=2.2s takes ~5*2.2 + 2.0 = 13s; wait for all retries to
+                    # finish cleanly instead of timing out mid-delay and racing latest_capture().
+                    attempt_budget = max(8.0, delay_s * 6.0 + 10.0)
+                    s: Optional[socket.socket] = None
                     try:
-                        s = socks5_connect(socks, "127.0.0.1", 9, timeout=8.0)
+                        s = socks5_connect(socks, "127.0.0.1", 9, timeout=attempt_budget)
                         s.sendall(b"probe")
-                        s.settimeout(3.0)
-                        _ = s.recv(1024)
-                        s.close()
+                        s.settimeout(attempt_budget)
+                        while s.recv(1024):
+                            pass
+                    except TimeoutError:
+                        raise AssertionError(
+                            f"T6[{cname}] peer client did not finish fallback rejection within {attempt_budget:.1f}s"
+                        )
                     except (SocksConnectError, OSError):
                         pass
-                    time.sleep(0.4)
-                    check_fallback_bytes(cname, outer_tap.latest_capture(), dest_tap.latest_capture())
+                    finally:
+                        if s is not None:
+                            try:
+                                s.close()
+                            except OSError:
+                                pass
+                    check_all_fallback_conns(cname, outer_tap, dest_tap, idle_timeout=max(5.0, delay_s + 3.0))
                 finally:
                     cli_p.stop()
                     outer_tap.close()
@@ -2420,8 +2484,7 @@ class HarnessRunner:
                 tls.close()
                 if b"200 OK" not in resp or b"REALITY-DEST-OK-/fallback-probe" not in resp:
                     raise AssertionError(f"T6 plain TLS fallback unexpected response: {resp[:200]!r}")
-                time.sleep(0.2)
-                check_fallback_bytes("plain_tls_https", outer_tap.latest_capture(), dest_tap.latest_capture())
+                check_all_fallback_conns("plain_tls_https", outer_tap, dest_tap, idle_timeout=5.0)
             finally:
                 outer_tap.close()
 
@@ -2437,8 +2500,7 @@ class HarnessRunner:
                 raw.close()
                 if not reply.startswith(b"RAW-NON-TLS-DEST:"):
                     raise AssertionError(f"T6 non-TLS garbage fallback unexpected reply: {reply!r}")
-                time.sleep(0.2)
-                check_fallback_bytes("non_tls_garbage", outer_tap.latest_capture(), dest_tap.latest_capture())
+                check_all_fallback_conns("non_tls_garbage", outer_tap, dest_tap, idle_timeout=5.0)
             finally:
                 outer_tap.close()
 
@@ -3206,6 +3268,58 @@ def run_selftest() -> int:
             echo_std.close()
             echo_srv_hc.close()
     checks.append("single_thread_select_echo_and_half_close: PASS (512KiB duplex + cli SHUT_WR + srv SHUT_WR EOF)")
+
+    # 7) TcpWireTap.wait_idle() + multi-attempt delayed capture pairing (T6 expired_max_time_diff race guard)
+    echo_raw_stop = threading.Event()
+    echo_raw_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    echo_raw_srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    echo_raw_srv.bind(("127.0.0.1", 0))
+    echo_raw_srv.listen(16)
+    echo_raw_srv.settimeout(0.2)
+    echo_raw_port = echo_raw_srv.getsockname()[1]
+
+    def _raw_echo_loop() -> None:
+        while not echo_raw_stop.is_set():
+            try:
+                c, _ = echo_raw_srv.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            try:
+                data = c.recv(4096)
+                if data:
+                    c.sendall(b"ACK:" + data)
+            except OSError:
+                pass
+            finally:
+                c.close()
+
+    threading.Thread(target=_raw_echo_loop, daemon=True).start()
+    tap_dst = TcpWireTap(echo_raw_port)
+    tap_out = TcpWireTap(tap_dst.port, initial_c2s_delay_sec=0.15)
+    try:
+        for i in range(3):
+            payload = f"attempt-{i}".encode("ascii")
+            c = socket.create_connection(("127.0.0.1", tap_out.port), timeout=5.0)
+            c.settimeout(5.0)
+            c.sendall(payload)
+            got = c.recv(4096)
+            c.close()
+            assert got == b"ACK:" + payload, f"unexpected delayed echo: {got!r}"
+        assert tap_out.wait_idle(timeout=3.0), "tap_out.wait_idle timed out"
+        assert tap_dst.wait_idle(timeout=3.0), "tap_dst.wait_idle timed out"
+        oc = tap_out.all_captures()
+        dc = tap_dst.all_captures()
+        assert len(oc) == 3 and len(dc) == 3, f"expected 3 pairs, got {len(oc)}/{len(dc)}"
+        for i, (o, d) in enumerate(zip(oc, dc)):
+            assert bytes(o.c2s) == bytes(d.c2s) and bytes(o.s2c) == bytes(d.s2c), f"pair #{i} mismatch"
+    finally:
+        tap_out.close()
+        tap_dst.close()
+        echo_raw_stop.set()
+        echo_raw_srv.close()
+    checks.append("t6_delayed_multi_attempt_wait_idle: PASS (3/3 delayed pairs matched)")
 
     for line in checks:
         print(f"SELFTEST {line}", flush=True)
