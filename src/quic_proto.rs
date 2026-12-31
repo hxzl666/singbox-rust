@@ -2512,6 +2512,17 @@ impl PeerEntry {
 /// 透明回退为同本地端口复用的已连接 peer UDP socket，并统一在 poll_recv 中轮询收包。
 ///
 /// 注意：必须直接持有 tokio::net::UdpSocket + quinn::udp::UdpSocketState 并调用
+#[derive(Debug, Default)]
+struct PeerTable {
+    map: HashMap<SocketAddr, PeerEntry>,
+    /// Most recently transmitted peer address, protected from premature
+    /// TTL/LRU eviction so in-flight replies on the current hop survive.
+    /// Stored inside the same mutex as `map` so eviction decisions never
+    /// observe a stale active-peer snapshot and lock-ordering deadlocks
+    /// between `peers` and `active_peer` are impossible.
+    active_peer: Option<SocketAddr>,
+}
+
 /// `UdpSocketState::try_send`（而不是通过 `runtime.wrap_udp_socket` 包装），因为 quinn
 /// 默认的 `TokioRuntime::UdpSocket::try_send` 调用 `UdpSocketState::send` 会静默吞掉除
 /// `WouldBlock` 之外的所有错误（含 `EPERM`）并返回 `Ok(())`，导致回退永远不会被触发。
@@ -2521,8 +2532,9 @@ struct FallbackUdpSocket {
     udp_state: quinn::udp::UdpSocketState,
     local_addr: SocketAddr,
     handle: tokio::runtime::Handle,
-    /// Map of destination -> connected peer socket + tx/rx/seq metadata.
-    peers: std::sync::Mutex<HashMap<SocketAddr, PeerEntry>>,
+    /// Map of destination -> connected peer socket + tx/rx/seq metadata,
+    /// together with the current `active_peer` under one atomic mutex.
+    peers: std::sync::Mutex<PeerTable>,
     peer_seq: std::sync::atomic::AtomicU64,
     /// Optional cap on connected peer sockets (set for hopping clients
     /// in EPERM environments to bound fds across port hops; `None` =
@@ -2531,9 +2543,6 @@ struct FallbackUdpSocket {
     /// Optional idle TTL for lazy eviction of stale peer sockets on
     /// hopping clients (`clamp(2 * hop_interval, 10s, 60s)`).
     idle_ttl: Option<Duration>,
-    /// Most recently transmitted peer address, protected from premature
-    /// TTL/LRU eviction so in-flight replies on the current hop survive.
-    active_peer: std::sync::Mutex<Option<SocketAddr>>,
     fallback_active: std::sync::atomic::AtomicBool,
     blocked_peer: std::sync::Mutex<Option<Arc<tokio::net::UdpSocket>>>,
     rx_waker: std::sync::Mutex<Option<std::task::Waker>>,
@@ -2574,11 +2583,10 @@ impl FallbackUdpSocket {
             udp_state,
             local_addr,
             handle,
-            peers: std::sync::Mutex::new(HashMap::new()),
+            peers: std::sync::Mutex::new(PeerTable::default()),
             peer_seq: std::sync::atomic::AtomicU64::new(0),
             max_peers,
             idle_ttl,
-            active_peer: std::sync::Mutex::new(None),
             fallback_active: std::sync::atomic::AtomicBool::new(fallback_active),
             blocked_peer: std::sync::Mutex::new(None),
             rx_waker: std::sync::Mutex::new(None),
@@ -2682,29 +2690,39 @@ impl FallbackUdpSocket {
         Ok(())
     }
     fn get_or_create_peer(&self, dest: SocketAddr) -> io::Result<Arc<tokio::net::UdpSocket>> {
-        let seq = self.peer_seq.fetch_add(1, Ordering::Relaxed);
-        let now = std::time::Instant::now();
-        let active = *self.active_peer.lock().unwrap();
-        if let Some(entry) = self.peers.lock().unwrap().get_mut(&dest) {
-            entry.last_tx = now;
-            entry.seq = seq;
-            return Ok(entry.sock.clone());
+        {
+            let mut st = self.peers.lock().unwrap();
+            if let Some(entry) = st.map.get_mut(&dest) {
+                let now = std::time::Instant::now();
+                let seq = self.peer_seq.fetch_add(1, Ordering::Relaxed);
+                entry.last_tx = now;
+                entry.seq = seq;
+                let sock = entry.sock.clone();
+                st.active_peer = Some(dest);
+                return Ok(sock);
+            }
         }
         let std_sock = bind_reuse_udp(self.local_addr, Some(dest))?;
         let _guard = self.handle.enter();
         let sock = Arc::new(tokio::net::UdpSocket::from_std(std_sock)?);
         let evicted;
         let entry = {
-            let mut map = self.peers.lock().unwrap();
+            let mut st = self.peers.lock().unwrap();
+            let now = std::time::Instant::now();
+            let seq = self.peer_seq.fetch_add(1, Ordering::Relaxed);
+            // Read the live active_peer under the exact same lock that runs
+            // eviction, protecting both the prior active_peer and `dest`,
+            // then atomically advance active_peer to `dest`.
+            let current_active = st.active_peer;
             evicted = Self::evict_peers_locked(
-                &mut map,
+                &mut st.map,
                 dest,
-                active,
+                current_active,
                 self.max_peers,
                 self.idle_ttl,
                 now,
             );
-            let e = map.entry(dest).or_insert_with(|| PeerEntry {
+            let e = st.map.entry(dest).or_insert_with(|| PeerEntry {
                 sock: sock.clone(),
                 last_tx: now,
                 last_rx: None,
@@ -2712,7 +2730,9 @@ impl FallbackUdpSocket {
             });
             e.last_tx = now;
             e.seq = seq;
-            e.sock.clone()
+            let ret = e.sock.clone();
+            st.active_peer = Some(dest);
+            ret
         };
         if !evicted.is_empty() {
             let mut blocked = self.blocked_peer.lock().unwrap();
@@ -2754,22 +2774,23 @@ impl quinn::AsyncUdpSocket for FallbackUdpSocket {
         Box::pin(FallbackUdpPoller { sock: self })
     }
     fn try_send(&self, transmit: &quinn::udp::Transmit) -> io::Result<()> {
-        let now = std::time::Instant::now();
         let existing = {
-            let mut map = self.peers.lock().unwrap();
-            map.get_mut(&transmit.destination).map(|e| {
-                e.last_tx = now;
+            let mut st = self.peers.lock().unwrap();
+            if let Some(e) = st.map.get_mut(&transmit.destination) {
+                e.last_tx = std::time::Instant::now();
                 e.seq = self.peer_seq.fetch_add(1, Ordering::Relaxed);
-                e.sock.clone()
-            })
+                let sock = e.sock.clone();
+                st.active_peer = Some(transmit.destination);
+                Some(sock)
+            } else {
+                None
+            }
         };
         if let Some(peer_sock) = existing {
-            *self.active_peer.lock().unwrap() = Some(transmit.destination);
             return self.send_on_peer(&peer_sock, transmit);
         }
         if self.fallback_active.load(Ordering::Relaxed) {
             let peer_sock = self.get_or_create_peer(transmit.destination)?;
-            *self.active_peer.lock().unwrap() = Some(transmit.destination);
             return self.send_on_peer(&peer_sock, transmit);
         }
         let res = self.io.try_io(tokio::io::Interest::WRITABLE, || {
@@ -2781,7 +2802,6 @@ impl quinn::AsyncUdpSocket for FallbackUdpSocket {
             Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
                 self.fallback_active.store(true, Ordering::Relaxed);
                 let peer_sock = self.get_or_create_peer(transmit.destination)?;
-                *self.active_peer.lock().unwrap() = Some(transmit.destination);
                 self.send_on_peer(&peer_sock, transmit)
             }
             // 与 quinn-udp::UdpSocketState::send 语义一致：非 WouldBlock UDP 发送错误（如 EMSGSIZE）不致命
@@ -2803,11 +2823,11 @@ impl quinn::AsyncUdpSocket for FallbackUdpSocket {
             return Poll::Ready(res);
         }
         let peers: Vec<(SocketAddr, Arc<tokio::net::UdpSocket>)> = {
-            let map = self.peers.lock().unwrap();
-            if map.is_empty() {
+            let st = self.peers.lock().unwrap();
+            if st.map.is_empty() {
                 return Poll::Pending;
             }
-            map.iter().map(|(&a, e)| (a, e.sock.clone())).collect()
+            st.map.iter().map(|(&a, e)| (a, e.sock.clone())).collect()
         };
         let mut filled = 0usize;
         for (peer_addr, sock) in peers {
@@ -2834,9 +2854,9 @@ impl quinn::AsyncUdpSocket for FallbackUdpSocket {
         }
         if filled > 0 {
             let rx_now = std::time::Instant::now();
-            let mut map = self.peers.lock().unwrap();
+            let mut st = self.peers.lock().unwrap();
             for m in &meta[..filled] {
-                if let Some(entry) = map.get_mut(&m.addr) {
+                if let Some(entry) = st.map.get_mut(&m.addr) {
                     entry.last_rx = Some(rx_now);
                 }
             }
@@ -16636,29 +16656,33 @@ mod tests {
             fb.get_or_create_peer(addr).unwrap();
             addrs.push(addr);
         }
-        assert_eq!(fb.peers.lock().unwrap().len(), HY2_HOP_FALLBACK_MAX_PEERS);
+        assert_eq!(fb.peers.lock().unwrap().map.len(), HY2_HOP_FALLBACK_MAX_PEERS);
 
         // 2. Protect addrs[0] as active_peer and mark addrs[1] as blocked_peer.
         //    Inserting a 17th peer must evict addrs[1] (next-oldest) while keeping
         //    addrs[0], and must clear blocked_peer cleanly without deadlock.
-        let sock_1 = fb.peers.lock().unwrap().get(&addrs[1]).unwrap().sock.clone();
-        *fb.active_peer.lock().unwrap() = Some(addrs[0]);
+        let sock_1 = {
+            let mut st = fb.peers.lock().unwrap();
+            st.active_peer = Some(addrs[0]);
+            st.map.get(&addrs[1]).unwrap().sock.clone()
+        };
         *fb.blocked_peer.lock().unwrap() = Some(sock_1);
 
         let peer_17: SocketAddr = "127.0.0.1:30100".parse().unwrap();
         fb.get_or_create_peer(peer_17).unwrap();
         {
-            let map = fb.peers.lock().unwrap();
-            assert_eq!(map.len(), HY2_HOP_FALLBACK_MAX_PEERS);
+            let st = fb.peers.lock().unwrap();
+            assert_eq!(st.map.len(), HY2_HOP_FALLBACK_MAX_PEERS);
+            assert_eq!(st.active_peer, Some(peer_17));
             assert!(
-                map.contains_key(&addrs[0]),
+                st.map.contains_key(&addrs[0]),
                 "active peer must be protected from LRU eviction"
             );
             assert!(
-                !map.contains_key(&addrs[1]),
+                !st.map.contains_key(&addrs[1]),
                 "oldest non-active peer must be evicted"
             );
-            assert!(map.contains_key(&peer_17));
+            assert!(st.map.contains_key(&peer_17));
         }
         assert!(
             fb.blocked_peer.lock().unwrap().is_none(),
@@ -16671,30 +16695,302 @@ mod tests {
         let now = std::time::Instant::now();
         let expired_ts = now.checked_sub(Duration::from_secs(20)).unwrap();
         {
-            let mut map = fb.peers.lock().unwrap();
-            map.get_mut(&addrs[0]).unwrap().last_tx = expired_ts;
-            map.get_mut(&addrs[2]).unwrap().last_tx = expired_ts;
-            let e3 = map.get_mut(&addrs[3]).unwrap();
+            let mut st = fb.peers.lock().unwrap();
+            st.active_peer = Some(addrs[0]);
+            st.map.get_mut(&addrs[0]).unwrap().last_tx = expired_ts;
+            st.map.get_mut(&addrs[2]).unwrap().last_tx = expired_ts;
+            let e3 = st.map.get_mut(&addrs[3]).unwrap();
             e3.last_tx = expired_ts;
             e3.last_rx = Some(now);
         }
         let peer_18: SocketAddr = "127.0.0.1:30101".parse().unwrap();
         fb.get_or_create_peer(peer_18).unwrap();
         {
-            let map = fb.peers.lock().unwrap();
+            let st = fb.peers.lock().unwrap();
             assert!(
-                map.contains_key(&addrs[0]),
+                st.map.contains_key(&addrs[0]),
                 "active peer must be protected from TTL eviction"
             );
             assert!(
-                !map.contains_key(&addrs[2]),
+                !st.map.contains_key(&addrs[2]),
                 "TTL-expired idle peer must be evicted"
             );
             assert!(
-                map.contains_key(&addrs[3]),
+                st.map.contains_key(&addrs[3]),
                 "peer with fresh last_rx must not be TTL-evicted"
             );
-            assert!(map.contains_key(&peer_18));
+            assert!(st.map.contains_key(&peer_18));
+        }
+    }
+
+    #[tokio::test]
+    async fn fallback_udp_socket_concurrent_active_peer_protection() {
+        use quinn::AsyncUdpSocket as _;
+
+        let std_sock = bind_reuse_udp("127.0.0.1:0".parse().unwrap(), None).unwrap();
+        let local_addr = std_sock.local_addr().unwrap();
+        let udp_state = quinn::udp::UdpSocketState::new((&std_sock).into()).unwrap();
+        let io = Arc::new(tokio::net::UdpSocket::from_std(std_sock).unwrap());
+        let fb = Arc::new(FallbackUdpSocket::new(
+            io,
+            udp_state,
+            local_addr,
+            tokio::runtime::Handle::current(),
+            Some(HY2_HOP_FALLBACK_MAX_PEERS),
+            None,
+            true,
+        ));
+
+        let mut base_addrs: Vec<SocketAddr> = Vec::new();
+        for i in 0..HY2_HOP_FALLBACK_MAX_PEERS {
+            let addr: SocketAddr = format!("127.0.0.1:{}", 31000 + i).parse().unwrap();
+            fb.get_or_create_peer(addr).unwrap();
+            base_addrs.push(addr);
+        }
+
+        // Two threads concurrently alternate destination selection (via try_send)
+        // and trigger 17th+ peer insertions (evictions). Because active_peer and
+        // peers share a single mutex, the live active_peer must never be evicted
+        // and no deadlock can occur.
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let fb_a = fb.clone();
+        let fb_b = fb.clone();
+        let bar_a = barrier.clone();
+        let bar_b = barrier.clone();
+        let addrs_a = base_addrs.clone();
+
+        let t1 = std::thread::spawn(move || {
+            bar_a.wait();
+            for iter in 0..160usize {
+                let dest = addrs_a[iter % addrs_a.len()];
+                let tx = quinn::udp::Transmit {
+                    destination: dest,
+                    ecn: None,
+                    contents: b"x",
+                    segment_size: None,
+                    src_ip: None,
+                };
+                let _ = fb_a.try_send(&tx);
+                let st = fb_a.peers.lock().unwrap();
+                assert!(st.map.len() <= HY2_HOP_FALLBACK_MAX_PEERS);
+                if let Some(act) = st.active_peer {
+                    assert!(
+                        st.map.contains_key(&act),
+                        "active peer {act} was evicted concurrently on iter {iter}"
+                    );
+                }
+            }
+        });
+
+        let t2 = std::thread::spawn(move || {
+            bar_b.wait();
+            for iter in 0..160usize {
+                let new_peer: SocketAddr = format!("127.0.0.1:{}", 32000 + iter).parse().unwrap();
+                fb_b.get_or_create_peer(new_peer).unwrap();
+                let st = fb_b.peers.lock().unwrap();
+                assert!(st.map.len() <= HY2_HOP_FALLBACK_MAX_PEERS);
+                if let Some(act) = st.active_peer {
+                    assert!(
+                        st.map.contains_key(&act),
+                        "active peer {act} missing after 17th-peer eviction on iter {iter}"
+                    );
+                }
+            }
+        });
+
+        t1.join().unwrap();
+        t2.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn fallback_udp_socket_lru_reaccess_and_seq_tie_break() {
+        let std_sock = bind_reuse_udp("127.0.0.1:0".parse().unwrap(), None).unwrap();
+        let local_addr = std_sock.local_addr().unwrap();
+        let udp_state = quinn::udp::UdpSocketState::new((&std_sock).into()).unwrap();
+        let io = Arc::new(tokio::net::UdpSocket::from_std(std_sock).unwrap());
+        let fb = FallbackUdpSocket::new(
+            io,
+            udp_state,
+            local_addr,
+            tokio::runtime::Handle::current(),
+            Some(HY2_HOP_FALLBACK_MAX_PEERS),
+            None,
+            true,
+        );
+
+        let mut addrs: Vec<SocketAddr> = Vec::new();
+        for i in 0..HY2_HOP_FALLBACK_MAX_PEERS {
+            let addr: SocketAddr = format!("127.0.0.1:{}", 33000 + i).parse().unwrap();
+            fb.get_or_create_peer(addr).unwrap();
+            addrs.push(addr);
+        }
+
+        // 1. Tie-break on identical timestamp: pin all 16 entries to the same
+        //    last_tx Instant while keeping strictly ascending `seq` (addrs[0]
+        //    lowest). Protect addrs[15] so LRU must evict addrs[0] by `seq`.
+        let base_ts = std::time::Instant::now()
+            .checked_sub(Duration::from_secs(5))
+            .unwrap();
+        {
+            let mut st = fb.peers.lock().unwrap();
+            for (i, addr) in addrs.iter().enumerate() {
+                let e = st.map.get_mut(addr).unwrap();
+                e.last_tx = base_ts;
+                e.last_rx = None;
+                e.seq = i as u64;
+            }
+            st.active_peer = Some(addrs[15]);
+        }
+        let peer_17: SocketAddr = "127.0.0.1:33100".parse().unwrap();
+        fb.get_or_create_peer(peer_17).unwrap();
+        {
+            let st = fb.peers.lock().unwrap();
+            assert!(
+                !st.map.contains_key(&addrs[0]),
+                "seq tie-break must evict smallest seq (addrs[0]) at equal timestamp"
+            );
+            assert!(st.map.contains_key(&addrs[1]));
+            assert!(st.map.contains_key(&peer_17));
+        }
+
+        // 2. Re-access the current oldest peer (addrs[1]) so its LRU recency
+        //    is refreshed, then move active_peer away to addrs[15]. Inserting
+        //    peer_18 must keep addrs[1] and evict the next-oldest (addrs[2]).
+        fb.get_or_create_peer(addrs[1]).unwrap();
+        {
+            let mut st = fb.peers.lock().unwrap();
+            st.active_peer = Some(addrs[15]);
+        }
+        let peer_18: SocketAddr = "127.0.0.1:33101".parse().unwrap();
+        fb.get_or_create_peer(peer_18).unwrap();
+        {
+            let st = fb.peers.lock().unwrap();
+            assert!(
+                st.map.contains_key(&addrs[1]),
+                "re-accessed oldest peer (addrs[1]) must not be evicted"
+            );
+            assert!(
+                !st.map.contains_key(&addrs[2]),
+                "next-oldest peer (addrs[2]) must be evicted after addrs[1] refresh"
+            );
+        }
+
+        // 3. Re-accessing addrs[3] also breaks same-timestamp ties via higher seq:
+        //    reset addrs[3] and addrs[4] back to the same old timestamp while
+        //    preserving addrs[3]'s newer seq; inserting peer_19 must evict addrs[4].
+        fb.get_or_create_peer(addrs[3]).unwrap();
+        {
+            let mut st = fb.peers.lock().unwrap();
+            let seq3 = st.map.get(&addrs[3]).unwrap().seq;
+            let seq4 = st.map.get(&addrs[4]).unwrap().seq;
+            assert!(seq3 > seq4, "re-access must assign a strictly higher seq");
+            let tie_ts = base_ts.checked_sub(Duration::from_secs(1)).unwrap();
+            st.map.get_mut(&addrs[3]).unwrap().last_tx = tie_ts;
+            st.map.get_mut(&addrs[4]).unwrap().last_tx = tie_ts;
+            st.active_peer = Some(addrs[15]);
+        }
+        let peer_19: SocketAddr = "127.0.0.1:33102".parse().unwrap();
+        fb.get_or_create_peer(peer_19).unwrap();
+        {
+            let st = fb.peers.lock().unwrap();
+            assert!(
+                st.map.contains_key(&addrs[3]),
+                "higher-seq peer (addrs[3]) must survive tie-break"
+            );
+            assert!(
+                !st.map.contains_key(&addrs[4]),
+                "lower-seq peer (addrs[4]) must be evicted on tie-break"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn fallback_udp_socket_ttl_refreshed_by_real_poll_recv() {
+        use quinn::AsyncUdpSocket as _;
+
+        // Bind two real loopback UDP responder sockets.
+        let resp_a_std = bind_reuse_udp("127.0.0.1:0".parse().unwrap(), None).unwrap();
+        let resp_a_addr = resp_a_std.local_addr().unwrap();
+        let resp_b_std = bind_reuse_udp("127.0.0.1:0".parse().unwrap(), None).unwrap();
+        let resp_b_addr = resp_b_std.local_addr().unwrap();
+
+        let std_sock = bind_reuse_udp("127.0.0.1:0".parse().unwrap(), None).unwrap();
+        let local_addr = std_sock.local_addr().unwrap();
+        let udp_state = quinn::udp::UdpSocketState::new((&std_sock).into()).unwrap();
+        let io = Arc::new(tokio::net::UdpSocket::from_std(std_sock).unwrap());
+        let fb = FallbackUdpSocket::new(
+            io,
+            udp_state,
+            local_addr,
+            tokio::runtime::Handle::current(),
+            Some(HY2_HOP_FALLBACK_MAX_PEERS),
+            Some(Duration::from_secs(10)),
+            true,
+        );
+
+        // Connect resp_a to fb.local_addr() so sending works even in EPERM sandboxes.
+        resp_a_std.connect(local_addr).unwrap();
+        let resp_a = tokio::net::UdpSocket::from_std(resp_a_std).unwrap();
+        let _resp_b = tokio::net::UdpSocket::from_std(resp_b_std).unwrap();
+
+        // Register both peers in FallbackUdpSocket, then backdate both past TTL.
+        fb.get_or_create_peer(resp_a_addr).unwrap();
+        fb.get_or_create_peer(resp_b_addr).unwrap();
+        let expired_ts = std::time::Instant::now()
+            .checked_sub(Duration::from_secs(20))
+            .unwrap();
+        {
+            let mut st = fb.peers.lock().unwrap();
+            st.active_peer = None;
+            st.map.get_mut(&resp_a_addr).unwrap().last_tx = expired_ts;
+            st.map.get_mut(&resp_a_addr).unwrap().last_rx = None;
+            st.map.get_mut(&resp_b_addr).unwrap().last_tx = expired_ts;
+            st.map.get_mut(&resp_b_addr).unwrap().last_rx = None;
+        }
+
+        // Send a real loopback UDP datagram from resp_a and receive it through
+        // FallbackUdpSocket::poll_recv so last_rx is updated by the real rx path.
+        resp_a.send(b"ttl-refresh-ping").await.unwrap();
+        let mut recv_buf = [0u8; 64];
+        let mut meta = [quinn::udp::RecvMeta::default()];
+        let n = tokio::time::timeout(
+            Duration::from_secs(2),
+            std::future::poll_fn(|cx| {
+                let mut bufs = [IoSliceMut::new(&mut recv_buf)];
+                fb.poll_recv(cx, &mut bufs, &mut meta)
+            }),
+        )
+        .await
+        .expect("timed out waiting for loopback UDP packet via poll_recv")
+        .unwrap();
+        assert_eq!(n, 1);
+        assert_eq!(meta[0].addr, resp_a_addr);
+        assert_eq!(&recv_buf[..meta[0].len], b"ttl-refresh-ping");
+
+        {
+            let st = fb.peers.lock().unwrap();
+            assert!(
+                st.map.get(&resp_a_addr).unwrap().last_rx.is_some(),
+                "real poll_recv must update last_rx on resp_a"
+            );
+            assert!(st.map.get(&resp_b_addr).unwrap().last_rx.is_none());
+        }
+
+        // Trigger TTL eviction via a new peer insertion: resp_a must survive
+        // thanks to its real poll_recv last_rx update, while resp_b is evicted.
+        let peer_new: SocketAddr = "127.0.0.1:33200".parse().unwrap();
+        fb.get_or_create_peer(peer_new).unwrap();
+        {
+            let st = fb.peers.lock().unwrap();
+            assert!(
+                st.map.contains_key(&resp_a_addr),
+                "peer refreshed by real poll_recv must survive TTL eviction"
+            );
+            assert!(
+                !st.map.contains_key(&resp_b_addr),
+                "stale peer without rx must be evicted by TTL"
+            );
+            assert!(st.map.contains_key(&peer_new));
         }
     }
 
